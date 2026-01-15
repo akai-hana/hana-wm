@@ -71,6 +71,7 @@ pub fn deinit(_: *WM) void {
 fn buildKeybindMap(wm: *WM) !void {
     keybind_map.clearRetainingCapacity();
     for (wm.config.keybindings.items) |*keybind| {
+        // Combine modifiers and keysym into a single u64 key (modifiers in upper 32 bits)
         try keybind_map.put((@as(u64, keybind.modifiers) << 32) | keybind.keysym, &keybind.action);
     }
 }
@@ -90,13 +91,36 @@ pub fn handleEvent(event_type: u8, event: *anyopaque, wm: *WM) void {
     }
 }
 
-fn handleKeyPress(event: *const xcb.xcb_key_press_event_t, wm: *WM) void {
-    // Raise window on keypress
-    if (event.child != 0) {
-        _ = xcb.xcb_configure_window(wm.conn, event.child,
-            xcb.XCB_CONFIG_WINDOW_STACK_MODE, &[_]u32{xcb.XCB_STACK_MODE_ABOVE});
+fn setWindowFocus(wm: *WM, window: u32) void {
+    // Set X11 input focus
+    _ = xcb.xcb_set_input_focus(
+        wm.conn,
+        xcb.XCB_INPUT_FOCUS_POINTER_ROOT,
+        window,
+        xcb.XCB_CURRENT_TIME
+    );
+    
+    // Raise window to top
+    _ = xcb.xcb_configure_window(
+        wm.conn,
+        window,
+        xcb.XCB_CONFIG_WINDOW_STACK_MODE,
+        &[_]u32{xcb.XCB_STACK_MODE_ABOVE}
+    );
+    
+    // Update WM state and notify tiling module about focus change
+    const old_focus = wm.focused_window;
+    wm.focused_window = window;
+    
+    // Manually trigger border color update by calling tiling module
+    if (old_focus != window) {
+        tiling.updateWindowFocus(wm, window);
     }
+    
+    _ = xcb.xcb_flush(wm.conn);
+}
 
+fn handleKeyPress(event: *const xcb.xcb_key_press_event_t, wm: *WM) void {
     // Check for keybinding match
     const xkb_ptr: *xkbcommon.XkbState = @ptrCast(@alignCast(wm.xkb_state.?));
     const modifiers: u16 = @intCast(event.state & defs.MOD_MASK_RELEVANT);
@@ -117,6 +141,9 @@ fn handleButtonPress(event: *const xcb.xcb_button_press_event_t, wm: *WM) void {
     if (event.child == 0) return;
 
     logging.debugMouseButtonClick(event.detail, event.root_x, event.root_y, event.child);
+
+    // Set focus to clicked window - THIS IS THE FIX!
+    setWindowFocus(wm, event.child);
 
     // Get window geometry and save drag state
     const geom_cookie = xcb.xcb_get_geometry(wm.conn, event.child);
@@ -169,7 +196,6 @@ fn executeAction(action: *const defs.Action, wm: *WM) !void {
     switch (action.*) {
         .exec => |cmd| {
             logging.debugExecutingCommand(cmd);
-            // Crazy shit (I barely understand any of this)
             const pid = c.fork();
             if (pid < 0) {
                 std.log.err("Fork failed for command: {s}", .{cmd});
@@ -181,25 +207,52 @@ fn executeAction(action: *const defs.Action, wm: *WM) !void {
                 std.process.exit(1);
             }
         },
-        .close_window => if (wm.focused_window) |win_id| {
-            logging.debugClosingWindow(win_id);
-            _ = xcb.xcb_destroy_window(wm.conn, win_id);
-            _ = xcb.xcb_flush(wm.conn);
+        .close_window => {
+            std.log.info("[input] Executing close_window action", .{});
+            if (wm.focused_window) |win_id| {
+                logging.debugClosingWindow(win_id);
+                _ = xcb.xcb_destroy_window(wm.conn, win_id);
+                _ = xcb.xcb_flush(wm.conn);
+            } else {
+                logging.debugNoFocusedWindow();
+            }
         },
         .reload_config => {
+            std.log.info("[input] Executing reload_config action", .{});
             logging.debugConfigReloadTriggered();
             buildKeybindMap(wm) catch |err| {
                 std.log.err("Failed to rebuild keybind map: {}", .{err});
             };
         },
-        .focus_next, .focus_prev => logging.debugFocusNotImplemented(),
-        
+        .focus_next, .focus_prev => {
+            std.log.info("[input] Executing focus navigation action", .{});
+            logging.debugFocusNotImplemented();
+        },
+
         // Tiling actions
-        .toggle_layout => tiling.toggleLayout(wm),
-        .increase_master => tiling.increaseMasterWidth(wm),
-        .decrease_master => tiling.decreaseMasterWidth(wm),
-        .increase_master_count => tiling.increaseMasterCount(wm),
-        .decrease_master_count => tiling.decreaseMasterCount(wm),
-        .toggle_tiling => tiling.toggleTiling(wm),
+        .toggle_layout => {
+            std.log.info("[input] Executing toggle_layout action", .{});
+            tiling.toggleLayout(wm);
+        },
+        .increase_master => {
+            std.log.info("[input] Executing increase_master action", .{});
+            tiling.increaseMasterWidth(wm);
+        },
+        .decrease_master => {
+            std.log.info("[input] Executing decrease_master action", .{});
+            tiling.decreaseMasterWidth(wm);
+        },
+        .increase_master_count => {
+            std.log.info("[input] Executing increase_master_count action", .{});
+            tiling.increaseMasterCount(wm);
+        },
+        .decrease_master_count => {
+            std.log.info("[input] Executing decrease_master_count action", .{});
+            tiling.decreaseMasterCount(wm);
+        },
+        .toggle_tiling => {
+            std.log.info("[input] Executing toggle_tiling action", .{});
+            tiling.toggleTiling(wm);
+        },
     }
 }
