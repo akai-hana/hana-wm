@@ -1,11 +1,10 @@
-//! Streamlined configuration parser with minimal boilerplate
+//! Configuration file parser and loader.
+
 const std = @import("std");
 const defs = @import("defs");
 const parser = @import("parser");
 const xkb = @import("xkbcommon");
 const log = @import("logging");
-
-// VALIDATION HELPERS
 
 fn inRange(comptime T: type, val: T, min: T, max: T) bool {
     return val >= min and val <= max;
@@ -15,7 +14,7 @@ fn isValidColor(val: u32) bool {
     return val <= 0xFFFFFF;
 }
 
-/// Generic config getter with validation
+/// Generic config value getter with validation
 fn get(
     comptime T: type,
     section: *const parser.Section,
@@ -50,17 +49,15 @@ fn get(
 }
 
 pub fn loadConfigDefault(allocator: std.mem.Allocator) !defs.Config {
-    // Try local ./config.toml first
     const cwd = try std.process.getCwdAlloc(allocator);
     defer allocator.free(cwd);
 
     const local = try std.fs.path.join(allocator, &.{ cwd, "config.toml" });
     defer allocator.free(local);
 
-    if (loadConfig(allocator, local)) |config| {
-        return config;
+    if (loadConfig(allocator, local)) |cfg| {
+        return cfg;
     } else |_| {
-        // Fallback to XDG config
         const home = if (std.c.getenv("HOME")) |h| std.mem.span(h) else ".";
         const config_home = if (std.c.getenv("XDG_CONFIG_HOME")) |ch|
             std.mem.span(ch)
@@ -76,7 +73,6 @@ pub fn loadConfigDefault(allocator: std.mem.Allocator) !defs.Config {
 }
 
 pub fn loadConfig(allocator: std.mem.Allocator, path: []const u8) !defs.Config {
-    // Use POSIX APIs directly - read file into buffer
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
 
@@ -89,10 +85,9 @@ pub fn loadConfig(allocator: std.mem.Allocator, path: []const u8) !defs.Config {
     };
     defer std.posix.close(fd);
 
-    // Read file in chunks - allocate reasonable buffer (1MB max)
-    var content = std.ArrayList(u8){};
-    try content.ensureTotalCapacity(allocator, 4096);
+    var content: std.ArrayList(u8) = .{};
     defer content.deinit(allocator);
+    try content.ensureTotalCapacity(allocator, 4096);
 
     var buf: [4096]u8 = undefined;
     while (true) {
@@ -105,22 +100,20 @@ pub fn loadConfig(allocator: std.mem.Allocator, path: []const u8) !defs.Config {
     var doc = try parser.parse(allocator, content.items);
     defer doc.deinit();
 
-    var config = getDefaultConfig();
-    try parseKeybindings(allocator, &doc, &config);
-    parseTiling(&doc, &config);
-    parseWorkspaces(&doc, &config);
-    try parseRules(allocator, &doc, &config);
-    try validateConfig(allocator, &config);
+    var cfg = getDefaultConfig();
+    try parseKeybindings(allocator, &doc, &cfg);
+    parseTiling(&doc, &cfg);
+    parseWorkspaces(&doc, &cfg);
+    try parseRules(allocator, &doc, &cfg);
+    try validateConfig(allocator, &cfg);
 
     log.configLoaded(path);
-    return config;
+    return cfg;
 }
 
 fn getDefaultConfig() defs.Config {
     return .{};
 }
-
-// KEYBINDINGS
 
 const MOD_MAP = std.StaticStringMap(u16).initComptime(.{
     .{ "Super", defs.MOD_SUPER },
@@ -149,7 +142,7 @@ const ACTION_MAP = std.StaticStringMap(defs.Action).initComptime(.{
     .{ "emergency_recover", .emergency_recover },
 });
 
-fn parseKeybindings(allocator: std.mem.Allocator, doc: *const parser.Document, config: *defs.Config) !void {
+fn parseKeybindings(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *defs.Config) !void {
     const section = doc.getSection("Keybindings") orelse return;
 
     const mod_substitute = section.getString("Mod");
@@ -169,7 +162,7 @@ fn parseKeybindings(allocator: std.mem.Allocator, doc: *const parser.Document, c
         const parts = parseKeybindString(keybind_str) catch continue;
         const action = try parseAction(allocator, command);
 
-        try config.keybindings.append(allocator, .{
+        try cfg.keybindings.append(allocator, .{
             .modifiers = parts.modifiers,
             .keysym = parts.keysym,
             .action = action,
@@ -217,7 +210,6 @@ fn keyNameToKeysym(name: []const u8) !u32 {
 fn parseAction(allocator: std.mem.Allocator, cmd: []const u8) !defs.Action {
     if (ACTION_MAP.get(cmd)) |action| return action;
 
-    // Workspace commands
     if (std.mem.startsWith(u8, cmd, "workspace_")) {
         const num = try std.fmt.parseInt(usize, cmd[10..], 10);
         if (num < 1 or num > 20) return error.InvalidWorkspace;
@@ -230,7 +222,6 @@ fn parseAction(allocator: std.mem.Allocator, cmd: []const u8) !defs.Action {
         return .{ .move_to_workspace = num - 1 };
     }
 
-    // Shell command
     return .{ .exec = try allocator.dupe(u8, cmd) };
 }
 
@@ -240,51 +231,90 @@ pub fn resolveKeybindings(keybindings: anytype, xkb_state: *xkb.XkbState) void {
     }
 }
 
-// TILING CONFIG
+fn getColor(section: *const parser.Section, key: []const u8, default: u32) u32 {
+    const value = section.get(key) orelse return default;
 
-fn parseTiling(doc: *const parser.Document, config: *defs.Config) void {
+    if (value.asColor()) |color| {
+        return if (isValidColor(color)) color else default;
+    }
+
+    if (value.asString()) |str| {
+        const color = parseColorString(str) catch {
+            std.log.warn("[config] Invalid color string for {s}: '{s}', using default", .{ key, str });
+            return default;
+        };
+        return if (isValidColor(color)) color else default;
+    }
+
+    if (value.asInt()) |int_val| {
+        const color: u32 = @intCast(int_val);
+        return if (isValidColor(color)) color else default;
+    }
+
+    return default;
+}
+
+fn parseColorString(str: []const u8) !u32 {
+    if (str.len == 0) return error.InvalidColor;
+
+    const offset: usize = if (str[0] == '#') 1 else if (str.len > 2 and str[0] == '0' and str[1] == 'x') 2 else 0;
+    const hex_part = str[offset..];
+
+    if (hex_part.len == 0) return error.InvalidColor;
+
+    const color = std.fmt.parseInt(u32, hex_part, 16) catch return error.InvalidColor;
+
+    if (color > 0xFFFFFF) return error.InvalidColor;
+
+    return color;
+}
+
+fn parseTiling(doc: *const parser.Document, cfg: *defs.Config) void {
     const section = doc.getSection("tiling") orelse return;
 
-    config.tiling.enabled = get(bool, section, "enabled", true, null);
-    config.tiling.layout = get([]const u8, section, "layout", "master_left", null);
-    config.tiling.master_count = get(usize, section, "master_count", 1, struct {
+    cfg.tiling.enabled = get(bool, section, "enabled", true, null);
+    cfg.tiling.layout = get([]const u8, section, "layout", "master_left", null);
+    cfg.tiling.master_side = get([]const u8, section, "master_side", "left", struct {
+        fn v(val: []const u8) bool {
+            return std.mem.eql(u8, val, "left") or std.mem.eql(u8, val, "right");
+        }
+    }.v);
+    cfg.tiling.master_count = get(usize, section, "master_count", 1, struct {
         fn v(n: usize) bool {
             return n >= 1;
         }
     }.v);
-    config.tiling.master_width_factor = get(f32, section, "master_width_factor", 50.0, struct {
+    cfg.tiling.master_width_factor = get(f32, section, "master_width_factor", 50.0, struct {
         fn v(n: f32) bool {
             return inRange(f32, n, 0.05, 0.95);
         }
     }.v);
-    config.tiling.gaps = get(u16, section, "gaps", 10, struct {
+    cfg.tiling.gaps = get(u16, section, "gaps", 10, struct {
         fn v(n: u16) bool {
             return n <= 200;
         }
     }.v);
-    config.tiling.border_width = get(u16, section, "border_width", 2, struct {
+    cfg.tiling.border_width = get(u16, section, "border_width", 2, struct {
         fn v(n: u16) bool {
             return n <= 100;
         }
     }.v);
-    config.tiling.border_focused = get(u32, section, "border_focused", 0x5294E2, isValidColor);
-    config.tiling.border_normal = get(u32, section, "border_normal", 0x383C4A, isValidColor);
+
+    cfg.tiling.border_focused = getColor(section, "border_focused", 0x5294E2);
+    cfg.tiling.border_normal = getColor(section, "border_normal", 0x383C4A);
 }
 
-// WORKSPACES CONFIG
-
-fn parseWorkspaces(doc: *const parser.Document, config: *defs.Config) void {
+fn parseWorkspaces(doc: *const parser.Document, cfg: *defs.Config) void {
     const section = doc.getSection("workspaces") orelse return;
 
-    config.workspaces.count = get(usize, section, "count", 9, struct {
+    cfg.workspaces.count = get(usize, section, "count", 9, struct {
         fn v(n: usize) bool {
             return inRange(usize, n, 1, 20);
         }
     }.v);
 }
 
-fn parseRules(allocator: std.mem.Allocator, doc: *const parser.Document, config: *defs.Config) !void {
-    // Support [rules] section
+fn parseRules(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *defs.Config) !void {
     if (doc.getSection("rules")) |section| {
         var iter = section.pairs.iterator();
         while (iter.next()) |entry| {
@@ -295,11 +325,10 @@ fn parseRules(allocator: std.mem.Allocator, doc: *const parser.Document, config:
                 .class_name = try allocator.dupe(u8, entry.key_ptr.*),
                 .workspace = @intCast(ws_num - 1),
             };
-            try config.workspaces.rules.append(allocator, rule);
+            try cfg.workspaces.rules.append(allocator, rule);
         }
     }
 
-    // Support [rules.N] sections
     var section_iter = doc.sections.iterator();
     while (section_iter.next()) |entry| {
         const name = entry.key_ptr.*;
@@ -319,17 +348,15 @@ fn parseRules(allocator: std.mem.Allocator, doc: *const parser.Document, config:
                 .class_name = try allocator.dupe(u8, class_entry.key_ptr.*),
                 .workspace = ws_num - 1,
             };
-            try config.workspaces.rules.append(allocator, rule);
+            try cfg.workspaces.rules.append(allocator, rule);
         }
     }
 }
 
-// VALIDATION
+fn validateConfig(allocator: std.mem.Allocator, cfg: *const defs.Config) !void {
+    if (cfg.keybindings.items.len < 2) return;
 
-fn validateConfig(allocator: std.mem.Allocator, config: *const defs.Config) !void {
-    if (config.keybindings.items.len < 2) return;
-
-    var sorted = try allocator.dupe(defs.Keybind, config.keybindings.items);
+    var sorted = try allocator.dupe(defs.Keybind, cfg.keybindings.items);
     defer allocator.free(sorted);
 
     std.mem.sort(defs.Keybind, sorted, {}, struct {

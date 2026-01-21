@@ -1,4 +1,5 @@
-//! Tiling system optimized for maximum responsivity
+//! Core tiling system implementation.
+
 const std = @import("std");
 const defs = @import("defs");
 const xcb = defs.xcb;
@@ -6,13 +7,18 @@ const WM = defs.WM;
 const utils = @import("utils");
 const workspaces = @import("workspaces");
 const focus = @import("focus");
-const builtin = @import("builtin");
 
-pub const Layout = enum { master_left, monocle, grid };
+// Import layout implementations
+const master_layout = @import("master");
+const monocle_layout = @import("monocle");
+const grid_layout = @import("grid");
+
+pub const Layout = enum { master, monocle, grid };
 
 pub const State = struct {
     enabled: bool,
     layout: Layout,
+    master_side: []const u8,
     master_width_factor: f32,
     master_count: usize,
     gaps: u16,
@@ -22,8 +28,9 @@ pub const State = struct {
     tiled_windows: std.ArrayList(u32),
     visible_cache: std.ArrayList(u32),
     needs_retile: bool = true,
+    allocator: std.mem.Allocator,
 
-    pub fn margins(self: *const State) utils.Margins {
+    pub inline fn margins(self: *const State) utils.Margins {
         return .{ .gap = self.gaps, .border = self.border_width };
     }
 };
@@ -35,6 +42,7 @@ pub fn init(wm: *WM) void {
     s.* = .{
         .enabled = wm.config.tiling.enabled,
         .layout = parseLayout(wm.config.tiling.layout),
+        .master_side = wm.config.tiling.master_side,
         .master_width_factor = wm.config.tiling.master_width_factor,
         .master_count = wm.config.tiling.master_count,
         .gaps = wm.config.tiling.gaps,
@@ -43,14 +51,15 @@ pub fn init(wm: *WM) void {
         .border_normal = wm.config.tiling.border_normal,
         .tiled_windows = .{},
         .visible_cache = .{},
+        .allocator = wm.allocator,
     };
     state = s;
 }
 
 pub fn deinit(wm: *WM) void {
     if (state) |s| {
-        s.tiled_windows.deinit(wm.allocator);
-        s.visible_cache.deinit(wm.allocator);
+        s.tiled_windows.deinit(s.allocator);
+        s.visible_cache.deinit(s.allocator);
         wm.allocator.destroy(s);
         state = null;
     }
@@ -58,11 +67,11 @@ pub fn deinit(wm: *WM) void {
 
 fn parseLayout(name: []const u8) Layout {
     const map = std.StaticStringMap(Layout).initComptime(.{
-        .{ "master_left", .master_left },
+        .{ "master", .master },
         .{ "monocle", .monocle },
         .{ "grid", .grid },
     });
-    return map.get(name) orelse .master_left;
+    return map.get(name) orelse .master;
 }
 
 pub fn notifyWindowMapped(wm: *WM, win: u32) void {
@@ -77,8 +86,8 @@ pub fn notifyWindowMapped(wm: *WM, win: u32) void {
         }
     }
 
-    s.tiled_windows.insert(wm.allocator, 0, win) catch return;
-    
+    s.tiled_windows.insert(s.allocator, 0, win) catch return;
+
     const attrs = utils.WindowAttrs{
         .border_width = s.border_width,
         .border_color = s.border_focused,
@@ -110,7 +119,7 @@ pub fn notifyWindowDestroyed(wm: *WM, win: u32) void {
     }
 }
 
-/// Update borders when focus changes - O(1) incremental update
+/// Update border colors when focus changes
 pub fn updateWindowFocus(wm: *WM, old_focused: ?u32, new_focused: ?u32) void {
     const s = state orelse return;
     if (!s.enabled) return;
@@ -150,7 +159,7 @@ fn retile(wm: *WM, s: *State) void {
             if (w == win) break true;
         } else false;
 
-        if (on_ws) s.visible_cache.append(wm.allocator, win) catch continue;
+        if (on_ws) s.visible_cache.append(s.allocator, win) catch continue;
     }
 
     if (s.visible_cache.items.len == 0) {
@@ -159,10 +168,12 @@ fn retile(wm: *WM, s: *State) void {
     }
 
     const screen = wm.screen;
+
+    // Delegate to layout-specific implementations
     switch (s.layout) {
-        .master_left => tileMasterLeft(wm, s, s.visible_cache.items, screen.width_in_pixels, screen.height_in_pixels),
-        .monocle => tileMonocle(wm, s, s.visible_cache.items, screen.width_in_pixels, screen.height_in_pixels),
-        .grid => tileGrid(wm, s, s.visible_cache.items, screen.width_in_pixels, screen.height_in_pixels),
+        .master => master_layout.tile(wm, s, s.visible_cache.items, screen.width_in_pixels, screen.height_in_pixels),
+        .monocle => monocle_layout.tile(wm, s, s.visible_cache.items, screen.width_in_pixels, screen.height_in_pixels),
+        .grid => grid_layout.tile(wm, s, s.visible_cache.items, screen.width_in_pixels, screen.height_in_pixels),
     }
 
     if (wm.focused_window) |focused| {
@@ -173,82 +184,17 @@ fn retile(wm: *WM, s: *State) void {
     utils.flush(wm.conn);
 }
 
-fn tileMasterLeft(wm: *WM, s: *State, windows: []const u32, sw: u16, sh: u16) void {
-    const n = windows.len;
-    const m = s.margins();
-    const m_count: u16 = @intCast(@min(s.master_count, n));
-    const s_count: u16 = @intCast(if (n > m_count) n - m_count else 0);
-
-    const master_w: u16 = if (s_count == 0) sw else @intFromFloat(@as(f32, @floatFromInt(sw)) * s.master_width_factor);
-
-    const m_layout = utils.calcColumnLayout(sh, m_count, m);
-    const s_layout = if (s_count > 0)
-        utils.calcColumnLayout(sh, s_count, m)
-    else
-        @TypeOf(m_layout){ .item_h = 0, .spacing = 0 };
-
-    for (windows, 0..) |win, i| {
-        const rect = if (i < m_count) blk: {
-            const row: u16 = @intCast(i);
-            break :blk utils.Rect{
-                .x = @intCast(m.gap),
-                .y = @intCast(m.gap + row * m_layout.spacing),
-                .width = if (master_w > m.total()) master_w - m.total() else utils.MIN_WINDOW_DIM,
-                .height = m_layout.item_h,
-            };
-        } else blk: {
-            const row: u16 = @intCast(i - m_count);
-            const stack_w = sw - master_w;
-            break :blk utils.Rect{
-                .x = @intCast(master_w),
-                .y = @intCast(m.gap + row * s_layout.spacing),
-                .width = if (stack_w > m.gap + 2 * m.border) stack_w - m.gap - 2 * m.border else utils.MIN_WINDOW_DIM,
-                .height = s_layout.item_h,
-            };
-        };
-
-        utils.configureWindow(wm.conn, win, rect);
-    }
-}
-
-fn tileMonocle(wm: *WM, s: *State, windows: []const u32, sw: u16, sh: u16) void {
-    const inner = s.margins().innerRect(sw, sh);
-    for (windows) |win| utils.configureWindow(wm.conn, win, inner);
-    _ = xcb.xcb_configure_window(wm.conn, windows[windows.len - 1], xcb.XCB_CONFIG_WINDOW_STACK_MODE, &[_]u32{xcb.XCB_STACK_MODE_ABOVE});
-}
-
-fn tileGrid(wm: *WM, s: *State, windows: []const u32, sw: u16, sh: u16) void {
-    const dims = utils.calcGridDims(windows.len);
-    const m = s.margins();
-
-    const cell_w = (sw -| (dims.cols + 1) * m.gap) / dims.cols;
-    const cell_h = (sh -| (dims.rows + 1) * m.gap) / dims.rows;
-    const win_w = if (cell_w > 2 * m.border) cell_w - 2 * m.border else utils.MIN_WINDOW_DIM;
-    const win_h = if (cell_h > 2 * m.border) cell_h - 2 * m.border else utils.MIN_WINDOW_DIM;
-
-    for (windows, 0..) |win, idx| {
-        const col: u16 = @intCast(idx % dims.cols);
-        const row: u16 = @intCast(idx / dims.cols);
-
-        utils.configureWindow(wm.conn, win, .{
-            .x = @intCast(m.gap + col * (cell_w + m.gap)),
-            .y = @intCast(m.gap + row * (cell_h + m.gap)),
-            .width = win_w,
-            .height = win_h,
-        });
-    }
-}
-
 fn updateBorders(wm: *WM, s: *State, focused: u32) void {
     const ws_windows = workspaces.getCurrentWindowsView() orelse return;
 
-    var on_workspace = std.AutoHashMap(u32, void).init(wm.allocator);
-    defer on_workspace.deinit();
-
-    for (ws_windows) |w| on_workspace.put(w, {}) catch continue;
-
+    // Direct linear search - faster than HashMap for typical window counts (<50)
     for (s.tiled_windows.items) |win| {
-        if (!on_workspace.contains(win)) continue;
+        const on_workspace = for (ws_windows) |w| {
+            if (w == win) break true;
+        } else false;
+
+        if (!on_workspace) continue;
+
         const color = if (win == focused) s.border_focused else s.border_normal;
         _ = xcb.xcb_change_window_attributes(wm.conn, win, xcb.XCB_CW_BORDER_PIXEL, &[_]u32{color});
     }
@@ -268,9 +214,9 @@ pub fn retileCurrentWorkspace(wm: *WM) void {
 pub fn toggleLayout(wm: *WM) void {
     const s = state orelse return;
     s.layout = switch (s.layout) {
-        .master_left => .monocle,
+        .master => .monocle,
         .monocle => .grid,
-        .grid => .master_left,
+        .grid => .master,
     };
     s.needs_retile = true;
     retile(wm, s);
@@ -317,6 +263,7 @@ pub fn reloadConfig(wm: *WM) void {
     const s = state orelse return;
     s.enabled = wm.config.tiling.enabled;
     s.layout = parseLayout(wm.config.tiling.layout);
+    s.master_side = wm.config.tiling.master_side;
     s.master_width_factor = wm.config.tiling.master_width_factor;
     s.master_count = wm.config.tiling.master_count;
     s.gaps = wm.config.tiling.gaps;
