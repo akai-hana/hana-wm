@@ -1,4 +1,4 @@
-//! Main entry point and event loop.
+// Main event loop - MINIMAL: Maximum responsiveness, zero artificial delays
 
 const std = @import("std");
 const posix = std.posix;
@@ -10,7 +10,7 @@ const xkbcommon = @import("xkbcommon");
 const events = @import("events");
 const input = @import("input");
 const utils = @import("utils");
-const async = @import("async");
+const bar = @import("bar");
 
 const xcb = defs.xcb;
 const WM = defs.WM;
@@ -18,47 +18,36 @@ const WM = defs.WM;
 const WM_EVENT_MASK = xcb.XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT |
     xcb.XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY |
     xcb.XCB_EVENT_MASK_KEY_PRESS |
-    xcb.XCB_EVENT_MASK_ENTER_WINDOW;
-
-const EventFlags = packed struct {
-    critical: bool = false,
-    batchable: bool = false,
-};
-
-/// Compile-time event classification for flush strategy
-const EVENT_FLAGS = blk: {
-    var flags = [_]EventFlags{.{}} ** 128;
-    flags[xcb.XCB_MAP_REQUEST] = .{ .critical = true };
-    flags[xcb.XCB_CONFIGURE_REQUEST] = .{ .critical = true };
-    flags[xcb.XCB_KEY_PRESS] = .{ .critical = true };
-    flags[xcb.XCB_BUTTON_PRESS] = .{ .critical = true };
-    flags[xcb.XCB_BUTTON_RELEASE] = .{ .critical = true };
-    flags[xcb.XCB_ENTER_NOTIFY] = .{ .batchable = true };
-    flags[xcb.XCB_LEAVE_NOTIFY] = .{ .batchable = true };
-    flags[xcb.XCB_FOCUS_IN] = .{ .batchable = true };
-    flags[xcb.XCB_FOCUS_OUT] = .{ .batchable = true };
-    break :blk flags;
-};
-
-inline fn getEventFlags(event_type: u8) EventFlags {
-    return if (event_type < 128) EVENT_FLAGS[event_type] else .{};
-}
+    xcb.XCB_EVENT_MASK_ENTER_WINDOW |
+    xcb.XCB_EVENT_MASK_PROPERTY_CHANGE;
 
 var should_reload = std.atomic.Value(bool).init(false);
+var running = std.atomic.Value(bool).init(true);
 
 fn setupSignalHandler() void {
     const handler = struct {
-        fn h(_: posix.SIG) callconv(.c) void {
+        fn reload(_: posix.SIG) callconv(.c) void {
             should_reload.store(true, .release);
         }
-    }.h;
+        fn terminate(_: posix.SIG) callconv(.c) void {
+            running.store(false, .release);
+        }
+    };
 
-    var sa = posix.Sigaction{
-        .handler = .{ .handler = handler },
+    var sa_reload = posix.Sigaction{
+        .handler = .{ .handler = handler.reload },
         .mask = std.mem.zeroes(posix.sigset_t),
         .flags = posix.SA.RESTART,
     };
-    posix.sigaction(posix.SIG.HUP, &sa, null);
+    posix.sigaction(posix.SIG.HUP, &sa_reload, null);
+
+    var sa_term = posix.Sigaction{
+        .handler = .{ .handler = handler.terminate },
+        .mask = std.mem.zeroes(posix.sigset_t),
+        .flags = posix.SA.RESTART,
+    };
+    posix.sigaction(posix.SIG.TERM, &sa_term, null);
+    posix.sigaction(posix.SIG.INT, &sa_term, null);
 }
 
 fn setupRootCursor(conn: *xcb.xcb_connection_t, screen: *xcb.xcb_screen_t) void {
@@ -116,19 +105,37 @@ fn grabKeybindings(wm: *WM) !void {
 }
 
 fn handleConfigReload(wm: *WM) !void {
-    var new_config = try config.loadConfigDefault(wm.allocator);
+    std.log.info("[config] Reload requested", .{});
+
+    var new_config = config.loadConfigDefault(wm.allocator) catch |err| {
+        std.log.err("[config] Failed to load: {}, keeping old config", .{err});
+        return err;
+    };
     errdefer new_config.deinit(wm.allocator);
 
     config.resolveKeybindings(new_config.keybindings.items, @ptrCast(@alignCast(wm.xkb_state)));
 
-    wm.config.deinit(wm.allocator);
+    var old_config = wm.config;
     wm.config = new_config;
 
-    try grabKeybindings(wm);
-    try input.rebuildKeybindMap(wm);
+    grabKeybindings(wm) catch |err| {
+        std.log.err("[config] Failed to grab keybindings: {}, reverting", .{err});
+        new_config.deinit(wm.allocator);
+        wm.config = old_config;
+        try grabKeybindings(wm);
+        return err;
+    };
+
+    old_config.deinit(wm.allocator);
+
+    input.rebuildKeybindMap(wm) catch |err| {
+        std.log.err("[config] Failed to rebuild keybind map: {}", .{err});
+        return err;
+    };
+
     @import("tiling").reloadConfig(wm);
 
-    std.log.info("[config] Reloaded", .{});
+    std.log.info("[config] Reload complete", .{});
 }
 
 pub fn main() !void {
@@ -163,19 +170,24 @@ pub fn main() !void {
         .screen = screen,
         .root = root,
         .config = user_config,
-        .windows = std.AutoHashMap(u32, defs.Window).init(allocator),
+        .windows = std.AutoHashMap(u32, void).init(allocator),
         .focused_window = null,
         .xkb_state = xkb_state,
         .should_reload_config = &should_reload,
+        .running = &running,
     };
     defer wm.deinit();
-
-    try async.initGlobal(allocator);
-    defer async.deinitGlobal(allocator);
 
     setupSignalHandler();
     events.initModules(&wm);
     defer events.deinitModules(&wm);
+
+    bar.init(&wm) catch |err| {
+        if (err != error.BarDisabled) {
+            std.log.err("[bar] Failed to initialize: {}", .{err});
+        }
+    };
+    defer bar.deinit();
 
     try grabKeybindings(&wm);
     setupExistingWindows(conn, root);
@@ -183,26 +195,17 @@ pub fn main() !void {
 
     std.log.info("[hana] Started", .{});
 
-    // Main event loop with async job processing
-    var batch_count: usize = 0;
-    const MAX_BATCH_SIZE: usize = 10;
+    // MINIMAL LOOP: Process events → flush → repeat
+    while (running.load(.acquire)) {
+        var events_handled = false;
 
-    while (true) {
-        async.processPending(&wm);
+        // Process ALL available events
+        while (true) {
+            const event = xcb.xcb_poll_for_event(conn);
+            if (event == null) break;
+            defer std.c.free(event.?);
 
-        const event = xcb.xcb_poll_for_event(conn);
-
-        if (event) |ev| {
-            defer std.c.free(ev);
-
-            const event_type = @as(*u8, @ptrCast(ev)).*;
-
-            // Fast path for focus events
-            if (event_type == xcb.XCB_ENTER_NOTIFY or event_type == xcb.XCB_FOCUS_IN) {
-                events.dispatch(event_type, ev, &wm);
-                utils.flush(conn);
-                continue;
-            }
+            events_handled = true;
 
             if (should_reload.swap(false, .acq_rel)) {
                 handleConfigReload(&wm) catch |err| {
@@ -210,27 +213,33 @@ pub fn main() !void {
                 };
             }
 
-            events.dispatch(event_type, ev, &wm);
+            const event_type = @as(*u8, @ptrCast(event.?)).*;
+            events.dispatch(event_type, event.?, &wm);
+        }
 
-            // Intelligent flush based on event type
-            const flags = getEventFlags(event_type);
-            if (flags.critical) {
-                utils.flush(conn);
-                batch_count = 0;
-            } else if (flags.batchable) {
-                batch_count += 1;
-                if (batch_count >= MAX_BATCH_SIZE) {
-                    utils.flush(conn);
-                    batch_count = 0;
-                }
-            } else {
-                utils.flush(conn);
-                batch_count = 0;
-            }
+        if (events_handled) {
+            // Events were handled - do any resulting work
+            utils.releaseProtection();
+
+            const tiling_mod = @import("tiling");
+            tiling_mod.retileIfDirty(&wm);
+
+            bar.updateIfDirty(&wm) catch |err| {
+                std.log.err("[main] Failed to update bar: {}", .{err});
+            };
+
+            // FLUSH IMMEDIATELY - no throttling!
+            utils.flush(conn);
         } else {
-            if (!async.getGlobal().?.hasPending()) {
-                std.posix.nanosleep(0, 1 * std.time.ns_per_ms);
-            }
+            // No events - sleep briefly to avoid spinning
+            std.posix.nanosleep(0, 1 * std.time.ns_per_ms);
+        }
+
+        if (xcb.xcb_connection_has_error(conn) != 0) {
+            std.log.err("[main] X11 connection error, shutting down", .{});
+            break;
         }
     }
+
+    std.log.info("[hana] Shutting down gracefully", .{});
 }
