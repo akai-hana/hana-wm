@@ -17,6 +17,7 @@ const XcbOp = union(enum) {
     // Note: set_focus removed - now called directly through focus module
 };
 
+// 256 operations = ~16KB stack (well within safe limits)
 const MAX_BATCH_OPS = 256;
 
 pub const Batch = struct {
@@ -32,38 +33,34 @@ pub const Batch = struct {
         };
     }
 
-    pub fn deinit(_: *Batch) void {
-        // No resources to clean up - stack-allocated array
+    pub inline fn deinit(self: *Batch) void {
+        _ = self; // Stack-allocated, no cleanup needed
+    }
+
+    inline fn pushOp(self: *Batch, op: XcbOp) !void {
+        if (self.count >= MAX_BATCH_OPS) return error.BatchFull;
+        self.ops[self.count] = op;
+        self.count += 1;
     }
 
     pub fn map(self: *Batch, win: u32) !void {
-        if (self.count >= MAX_BATCH_OPS) return error.BatchFull;
-        self.ops[self.count] = .{ .map = win };
-        self.count += 1;
+        try self.pushOp(.{ .map = win });
     }
 
     pub fn unmap(self: *Batch, win: u32) !void {
-        if (self.count >= MAX_BATCH_OPS) return error.BatchFull;
-        self.ops[self.count] = .{ .unmap = win };
-        self.count += 1;
+        try self.pushOp(.{ .unmap = win });
     }
 
     pub fn configure(self: *Batch, win: u32, rect: utils.Rect) !void {
-        if (self.count >= MAX_BATCH_OPS) return error.BatchFull;
-        self.ops[self.count] = .{ .configure = .{ .win = win, .rect = rect } };
-        self.count += 1;
+        try self.pushOp(.{ .configure = .{ .win = win, .rect = rect } });
     }
 
     pub fn setBorder(self: *Batch, win: u32, color: u32) !void {
-        if (self.count >= MAX_BATCH_OPS) return error.BatchFull;
-        self.ops[self.count] = .{ .set_border = .{ .win = win, .color = color } };
-        self.count += 1;
+        try self.pushOp(.{ .set_border = .{ .win = win, .color = color } });
     }
 
     pub fn setBorderWidth(self: *Batch, win: u32, width: u16) !void {
-        if (self.count >= MAX_BATCH_OPS) return error.BatchFull;
-        self.ops[self.count] = .{ .set_border_width = .{ .win = win, .width = width } };
-        self.count += 1;
+        try self.pushOp(.{ .set_border_width = .{ .win = win, .width = width } });
     }
 
     pub fn setFocus(self: *Batch, win: u32) !void {
@@ -73,9 +70,7 @@ pub const Batch = struct {
     }
 
     pub fn raise(self: *Batch, win: u32) !void {
-        if (self.count >= MAX_BATCH_OPS) return error.BatchFull;
-        self.ops[self.count] = .{ .raise = win };
-        self.count += 1;
+        try self.pushOp(.{ .raise = win });
     }
 
     pub fn execute(self: *Batch) void {
@@ -105,7 +100,6 @@ pub const Batch = struct {
                 },
                 .set_border => |sb| _ = xcb.xcb_change_window_attributes(conn, sb.win, xcb.XCB_CW_BORDER_PIXEL, &[_]u32{sb.color}),
                 .set_border_width => |sbw| _ = xcb.xcb_configure_window(conn, sbw.win, xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH, &[_]u32{sbw.width}),
-                // Note: set_focus is now called directly and not batched
                 .raise => |win| _ = xcb.xcb_configure_window(conn, win, xcb.XCB_CONFIG_WINDOW_STACK_MODE, &[_]u32{xcb.XCB_STACK_MODE_ABOVE}),
             }
         }
