@@ -1,4 +1,4 @@
-//! Core type definitions
+//! Core type definitions - Optimized version
 
 const std = @import("std");
 
@@ -7,6 +7,31 @@ pub const xcb = @cImport({
 });
 
 pub const xkbcommon = @import("xkbcommon");
+
+/// Generic compile-time enum <-> string conversion helper
+/// Automatically generates string mapping from enum fields at compile time
+pub fn EnumStringHelper(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        
+        const map = blk: {
+            const fields = @typeInfo(T).@"enum".fields;
+            var entries: [fields.len]struct { []const u8, T } = undefined;
+            for (fields, 0..) |field, i| {
+                entries[i] = .{ field.name, @enumFromInt(field.value) };
+            }
+            break :blk std.StaticStringMap(T).initComptime(entries);
+        };
+        
+        pub inline fn fromString(str: []const u8) ?T {
+            return map.get(str);
+        }
+        
+        pub inline fn toString(value: T) []const u8 {
+            return @tagName(value);
+        }
+    };
+}
 
 // Modifier masks
 pub const MOD_SHIFT: u16 = xcb.XCB_MOD_MASK_SHIFT;
@@ -77,41 +102,29 @@ pub const MasterSide = enum {
     left,
     right,
 
-    pub fn fromString(str: []const u8) ?MasterSide {
-        if (std.mem.eql(u8, str, "left")) return .left;
-        if (std.mem.eql(u8, str, "right")) return .right;
-        return null;
-    }
-
-    pub fn toString(self: MasterSide) []const u8 {
-        return switch (self) {
-            .left => "left",
-            .right => "right",
-        };
-    }
+    const Helper = EnumStringHelper(MasterSide);
+    pub const fromString = Helper.fromString;
+    pub const toString = Helper.toString;
 };
 
 pub const TilingConfig = struct {
     enabled: bool = true,
     layout: []const u8 = "master_left",
     master_side: MasterSide = .left,
-    master_width_factor: f32 = 0.50,
+    master_width: f32 = 0.50,
     master_count: usize = 1,
     gaps: u16 = 10,
     border_width: u16 = 2,
     border_focused: u32 = 0x5294E2,
-    border_normal: u32 = 0x383C4A,
+    border_unfocused: u32 = 0x383C4A,
 };
 
 pub const BarVerticalPosition = enum {
     top,
     bottom,
 
-    pub fn fromString(str: []const u8) ?BarVerticalPosition {
-        if (std.mem.eql(u8, str, "top")) return .top;
-        if (std.mem.eql(u8, str, "bottom")) return .bottom;
-        return null;
-    }
+    const Helper = EnumStringHelper(BarVerticalPosition);
+    pub const fromString = Helper.fromString;
 };
 
 pub const BarPosition = enum {
@@ -119,12 +132,8 @@ pub const BarPosition = enum {
     center,
     right,
 
-    pub fn fromString(str: []const u8) ?BarPosition {
-        if (std.mem.eql(u8, str, "left")) return .left;
-        if (std.mem.eql(u8, str, "center")) return .center;
-        if (std.mem.eql(u8, str, "right")) return .right;
-        return null;
-    }
+    const Helper = EnumStringHelper(BarPosition);
+    pub const fromString = Helper.fromString;
 };
 
 pub const BarSegment = enum {
@@ -133,13 +142,8 @@ pub const BarSegment = enum {
     clock,
     layout,
 
-    pub fn fromString(str: []const u8) ?BarSegment {
-        if (std.mem.eql(u8, str, "workspaces")) return .workspaces;
-        if (std.mem.eql(u8, str, "title")) return .title;
-        if (std.mem.eql(u8, str, "clock")) return .clock;
-        if (std.mem.eql(u8, str, "layout")) return .layout;
-        return null;
-    }
+    const Helper = EnumStringHelper(BarSegment);
+    pub const fromString = Helper.fromString;
 };
 
 pub const BarLayout = struct {
@@ -199,15 +203,15 @@ pub const BarConfig = struct {
         self.layout.deinit(allocator);
     }
 
-    pub fn getWorkspaceAccent(self: *const BarConfig) u32 {
+    pub inline fn getWorkspaceAccent(self: *const BarConfig) u32 {
         return self.workspaces_accent orelse self.accent_color;
     }
 
-    pub fn getTitleAccent(self: *const BarConfig) u32 {
+    pub inline fn getTitleAccent(self: *const BarConfig) u32 {
         return self.title_accent_color orelse self.accent_color;
     }
 
-    pub fn getClockAccent(self: *const BarConfig) u32 {
+    pub inline fn getClockAccent(self: *const BarConfig) u32 {
         return self.clock_accent orelse self.accent_color;
     }
 };
@@ -280,45 +284,52 @@ pub const FullscreenInfo = struct {
     },
 };
 
-/// Fullscreen state tracking - supports one fullscreen window per workspace
+/// OPTIMIZATION: Improved fullscreen state with reverse lookup for O(1) window checks
 pub const FullscreenState = struct {
     // Map workspace index -> fullscreen info
     per_workspace: std.AutoHashMap(usize, FullscreenInfo),
+    // OPTIMIZATION: Reverse map for O(1) window -> workspace lookup
+    window_to_workspace: std.AutoHashMap(u32, usize),
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) FullscreenState {
         return .{
             .per_workspace = std.AutoHashMap(usize, FullscreenInfo).init(allocator),
+            .window_to_workspace = std.AutoHashMap(u32, usize).init(allocator),
             .allocator = allocator,
         };
     }
 
     pub fn deinit(self: *FullscreenState) void {
         self.per_workspace.deinit();
+        self.window_to_workspace.deinit();
     }
 
-    pub fn isFullscreen(self: *const FullscreenState, win: u32) bool {
-        var it = self.per_workspace.valueIterator();
-        while (it.next()) |info| {
-            if (info.window == win) return true;
-        }
-        return false;
+    // OPTIMIZATION: O(1) lookup instead of O(n) iteration
+    pub inline fn isFullscreen(self: *const FullscreenState, win: u32) bool {
+        return self.window_to_workspace.contains(win);
     }
 
-    pub fn getForWorkspace(self: *const FullscreenState, ws: usize) ?FullscreenInfo {
+    pub inline fn getForWorkspace(self: *const FullscreenState, ws: usize) ?FullscreenInfo {
         return self.per_workspace.get(ws);
     }
 
     pub fn setForWorkspace(self: *FullscreenState, ws: usize, info: FullscreenInfo) !void {
         try self.per_workspace.put(ws, info);
+        try self.window_to_workspace.put(info.window, ws);
     }
 
     pub fn removeForWorkspace(self: *FullscreenState, ws: usize) void {
+        // Remove from both maps
+        if (self.per_workspace.get(ws)) |info| {
+            _ = self.window_to_workspace.remove(info.window);
+        }
         _ = self.per_workspace.remove(ws);
     }
 
     pub fn clear(self: *FullscreenState) void {
         self.per_workspace.clearRetainingCapacity();
+        self.window_to_workspace.clearRetainingCapacity();
     }
 };
 
@@ -355,7 +366,7 @@ pub const WM = struct {
         self.config.deinit(self.allocator);
     }
 
-    pub fn hasWindow(self: *WM, window_id: u32) bool {
+    pub inline fn hasWindow(self: *WM, window_id: u32) bool {
         return self.windows.contains(window_id);
     }
 

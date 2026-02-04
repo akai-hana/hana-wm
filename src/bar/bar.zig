@@ -40,20 +40,10 @@ const State = struct {
     fn init(allocator: std.mem.Allocator, conn: *xcb.xcb_connection_t, window: u32, width: u16, height: u16,
             dc: *drawing.DrawContext, config: defs.BarConfig) !*State {
         const s = try allocator.create(State);
-        s.* = .{
-            .window = window,
-            .width = width,
-            .height = height,
-            .dc = dc,
-            .conn = conn,
-            .config = config,
-            .status_text = std.ArrayList(u8){},
-            .cached_title = std.ArrayList(u8){},
-            .cached_title_window = null,
-            .dirty = false,
-            .dirty_clock = false,
-            .last_second = 0,
-            .alive = true,
+        s.* = State{
+            .window = window, .width = width, .height = height, .dc = dc, .conn = conn,
+            .config = config, .status_text = .{}, .cached_title = .{}, .cached_title_window = null,
+            .dirty = false, .dirty_clock = false, .last_second = 0, .alive = true,
             .allocator = allocator,
             .cached_clock_width = dc.textWidth("0000-00-00 00:00:00") + 2 * config.padding,
         };
@@ -62,7 +52,6 @@ const State = struct {
     }
 
     fn deinit(self: *State) void {
-        self.alive = false;
         self.status_text.deinit(self.allocator);
         self.cached_title.deinit(self.allocator);
         self.allocator.destroy(self);
@@ -72,72 +61,57 @@ const State = struct {
     inline fn markClockDirty(self: *State) void { self.dirty_clock = true; }
     inline fn clearDirty(self: *State) void { self.dirty = false; self.dirty_clock = false; }
     inline fn isDirty(self: *State) bool { return self.dirty or self.dirty_clock; }
-    inline fn isAlive(self: *State) bool { return self.alive; }
 };
 
 var state: ?*State = null;
 
-fn loadBarFonts(dc: *drawing.DrawContext, wm: *defs.WM) !void {
-    if (wm.config.bar.fonts.items.len > 0) {
-        var sized_fonts = std.ArrayList([]const u8){};
-        defer {
-            for (sized_fonts.items) |s| wm.allocator.free(s);
-            sized_fonts.deinit(wm.allocator);
-        }
-        for (wm.config.bar.fonts.items) |font_name| {
-            const sized = if (wm.config.bar.font_size > 0)
-                try std.fmt.allocPrint(wm.allocator, "{s}:size={}", .{ font_name, wm.config.bar.font_size })
-            else
-                try wm.allocator.dupe(u8, font_name);
-            try sized_fonts.append(wm.allocator, sized);
-        }
-        try dc.loadFonts(sized_fonts.items);
-    } else {
-        const font_str = if (wm.config.bar.font_size > 0)
-            try std.fmt.allocPrint(wm.allocator, "{s}:size={}", .{ wm.config.bar.font, wm.config.bar.font_size })
-        else
-            wm.config.bar.font;
-        defer if (wm.config.bar.font_size > 0) wm.allocator.free(font_str);
-        try dc.loadFont(font_str);
+inline fn updateClockIfNeeded(s: *State) void {
+    const ts = std.posix.clock_gettime(std.posix.CLOCK.REALTIME) catch return;
+    if (ts.sec != s.last_second) {
+        s.last_second = ts.sec;
+        s.markClockDirty();
     }
 }
 
-pub fn init(wm: *defs.WM) !void {
-    if (!wm.config.bar.show) return error.BarDisabled;
+inline fn sizeFont(alloc: std.mem.Allocator, font: []const u8, size: u16) ![]const u8 {
+    return if (size > 0) try std.fmt.allocPrint(alloc, "{s}:size={}", .{font, size}) else font;
+}
 
-    utils.flush(wm.conn);
-    std.posix.nanosleep(0, 50 * std.time.ns_per_ms);
+fn loadBarFonts(dc: *drawing.DrawContext, wm: *defs.WM) !void {
+    const cfg = wm.config.bar;
+    const alloc = wm.allocator;
+    
+    if (cfg.fonts.items.len > 0) {
+        var sized = std.ArrayList([]const u8){};
+        defer {
+            for (sized.items) |s| if (cfg.font_size > 0) alloc.free(s);
+            sized.deinit(alloc);
+        }
+        for (cfg.fonts.items) |f| try sized.append(alloc, try sizeFont(alloc, f, cfg.font_size));
+        return dc.loadFonts(sized.items);
+    }
+    
+    const font_str = try sizeFont(alloc, cfg.font, cfg.font_size);
+    defer if (cfg.font_size > 0) alloc.free(font_str);
+    try dc.loadFont(font_str);
+}
 
-    const screen = wm.screen;
-    const width = screen.width_in_pixels;
-    const height = try calculateBarHeight(wm);
-    const y_pos: i16 = if (wm.config.bar.vertical_position == .bottom)
-        @as(i16, @intCast(screen.height_in_pixels)) - @as(i16, @intCast(height))
-    else 0;
+inline fn setProp(conn: *xcb.xcb_connection_t, win: u32, name: []const u8, type_: u32, data: anytype) !void {
+    _ = xcb.xcb_change_property(conn, xcb.XCB_PROP_MODE_REPLACE, win,
+        try utils.getAtom(conn, name), type_, 32, data.len, data);
+}
 
-    const window = xcb.xcb_generate_id(wm.conn);
-    _ = xcb.xcb_create_window(
-        wm.conn, xcb.XCB_COPY_FROM_PARENT, window, screen.root,
-        0, y_pos, width, height, 0,
-        xcb.XCB_WINDOW_CLASS_INPUT_OUTPUT, screen.root_visual,
-        xcb.XCB_CW_BACK_PIXEL | xcb.XCB_CW_EVENT_MASK,
-        &[_]u32{ wm.config.bar.bg, xcb.XCB_EVENT_MASK_EXPOSURE | xcb.XCB_EVENT_MASK_BUTTON_PRESS },
-    );
+fn setWindowProperties(wm: *defs.WM, window: u32, height: u16) !void {
+    const strut: [12]u32 = if (wm.config.bar.vertical_position == .bottom)
+        .{ 0, 0, 0, height, 0, 0, 0, 0, 0, 0, 0, wm.screen.width_in_pixels }
+    else
+        .{ 0, 0, height, 0, 0, 0, 0, 0, 0, wm.screen.width_in_pixels, 0, 0 };
 
-    utils.flush(wm.conn);
-    try setWindowProperties(wm, window, height);
-    utils.flush(wm.conn);
-    _ = xcb.xcb_map_window(wm.conn, window);
-    utils.flush(wm.conn);
-
-    const dc = try drawing.DrawContext.init(wm.allocator, window, width, height);
-    errdefer dc.deinit();
-    try loadBarFonts(dc, wm);
-
-    const s = try State.init(wm.allocator, wm.conn, window, width, height, dc, wm.config.bar);
-    try draw(s, wm);
-    utils.flush(wm.conn);
-    state = s;
+    try setProp(wm.conn, window, "_NET_WM_STRUT_PARTIAL", xcb.XCB_ATOM_CARDINAL, &strut);
+    try setProp(wm.conn, window, "_NET_WM_WINDOW_TYPE", xcb.XCB_ATOM_ATOM, 
+        &[_]u32{try utils.getAtom(wm.conn, "_NET_WM_WINDOW_TYPE_DOCK")});
+    try setProp(wm.conn, window, "_NET_WM_STATE", xcb.XCB_ATOM_ATOM,
+        &[_]u32{try utils.getAtom(wm.conn, "_NET_WM_STATE_ABOVE"), try utils.getAtom(wm.conn, "_NET_WM_STATE_STICKY")});
 }
 
 fn calculateBarHeight(wm: *defs.WM) !u16 {
@@ -156,6 +130,39 @@ fn calculateBarHeight(wm: *defs.WM) !u16 {
     return @intCast(std.math.clamp(font_height + 2 * wm.config.bar.padding, 20, 100));
 }
 
+pub fn init(wm: *defs.WM) !void {
+    if (!wm.config.bar.show) return error.BarDisabled;
+
+    const screen = wm.screen;
+    const width = screen.width_in_pixels;
+    const height = try calculateBarHeight(wm);
+    const y_pos: i16 = if (wm.config.bar.vertical_position == .bottom)
+        @as(i16, @intCast(screen.height_in_pixels)) - @as(i16, @intCast(height))
+    else 0;
+
+    const window = xcb.xcb_generate_id(wm.conn);
+    _ = xcb.xcb_create_window(
+        wm.conn, xcb.XCB_COPY_FROM_PARENT, window, screen.root,
+        0, y_pos, width, height, 0,
+        xcb.XCB_WINDOW_CLASS_INPUT_OUTPUT, screen.root_visual,
+        xcb.XCB_CW_BACK_PIXEL | xcb.XCB_CW_EVENT_MASK,
+        &[_]u32{ wm.config.bar.bg, xcb.XCB_EVENT_MASK_EXPOSURE | xcb.XCB_EVENT_MASK_BUTTON_PRESS },
+    );
+
+    try setWindowProperties(wm, window, height);
+    _ = xcb.xcb_map_window(wm.conn, window);
+    utils.flush(wm.conn);
+
+    const dc = try drawing.DrawContext.init(wm.allocator, window, width, height);
+    errdefer dc.deinit();
+    try loadBarFonts(dc, wm);
+
+    const s = try State.init(wm.allocator, wm.conn, window, width, height, dc, wm.config.bar);
+    try draw(s, wm);
+    utils.flush(wm.conn);
+    state = s;
+}
+
 pub fn deinit() void {
     if (state) |s| {
         const conn, const window = .{ s.conn, s.window };
@@ -166,22 +173,20 @@ pub fn deinit() void {
     }
 }
 
-fn setWindowProperties(wm: *defs.WM, window: u32, height: u16) !void {
-    const strut: [12]u32 = if (wm.config.bar.vertical_position == .bottom)
-        .{ 0, 0, 0, height, 0, 0, 0, 0, 0, 0, 0, wm.screen.width_in_pixels }
-    else
-        .{ 0, 0, height, 0, 0, 0, 0, 0, 0, wm.screen.width_in_pixels, 0, 0 };
-
-    _ = xcb.xcb_change_property(wm.conn, xcb.XCB_PROP_MODE_REPLACE, window,
-        try utils.getAtom(wm.conn, "_NET_WM_STRUT_PARTIAL"), xcb.XCB_ATOM_CARDINAL, 32, 12, &strut);
-
-    _ = xcb.xcb_change_property(wm.conn, xcb.XCB_PROP_MODE_REPLACE, window,
-        try utils.getAtom(wm.conn, "_NET_WM_WINDOW_TYPE"), xcb.XCB_ATOM_ATOM, 32, 1,
-        &[_]u32{try utils.getAtom(wm.conn, "_NET_WM_WINDOW_TYPE_DOCK")});
-
-    _ = xcb.xcb_change_property(wm.conn, xcb.XCB_PROP_MODE_REPLACE, window,
-        try utils.getAtom(wm.conn, "_NET_WM_STATE"), xcb.XCB_ATOM_ATOM, 32, 2,
-        &[_]u32{ try utils.getAtom(wm.conn, "_NET_WM_STATE_ABOVE"), try utils.getAtom(wm.conn, "_NET_WM_STATE_STICKY") });
+fn setBarVisibility(wm: *defs.WM, visible: bool, reason: []const u8) void {
+    if (state) |s| {
+        if (visible) {
+            _ = xcb.xcb_map_window(s.conn, s.window);
+            utils.flush(wm.conn);
+            _ = c.XSync(@ptrCast(s.dc.display), 0);
+            draw(s, wm) catch {};
+        } else {
+            _ = xcb.xcb_unmap_window(s.conn, s.window);
+        }
+        utils.flush(wm.conn);
+        std.log.info("[bar] Bar {s} ({s})", .{ if (visible) "shown" else "hidden", reason });
+        tiling.retileCurrentWorkspace(wm);
+    }
 }
 
 pub inline fn getBarWindow() u32 { return if (state) |s| s.window else 0; }
@@ -191,53 +196,30 @@ pub inline fn raiseBar() void {
     if (state) |s| _ = xcb.xcb_configure_window(s.conn, s.window,
         xcb.XCB_CONFIG_WINDOW_STACK_MODE, &[_]u32{xcb.XCB_STACK_MODE_ABOVE});
 }
+pub inline fn getBarHeight() u16 { return if (state) |s| s.height else 0; }
+pub inline fn isBarVisible() bool { return state != null; }
 
-pub fn toggleBar(wm: *defs.WM) void {
-    if (state) |s| {
-        wm.config.bar.show = !wm.config.bar.show;
-        
-        if (wm.config.bar.show) {
-            _ = xcb.xcb_map_window(s.conn, s.window);
-            utils.flush(wm.conn);
-            _ = c.XSync(@ptrCast(s.dc.display), 0);
-            draw(s, wm) catch {};
-            std.log.info("[bar] Bar shown", .{});
-        } else {
-            _ = xcb.xcb_unmap_window(s.conn, s.window);
-            std.log.info("[bar] Bar hidden", .{});
-        }
-        
-        utils.flush(wm.conn);
-        @import("tiling").retileCurrentWorkspace(wm);
-    }
-}
+pub const BarAction = enum { toggle, hide_fullscreen, show_fullscreen };
 
-pub fn isBarVisible() bool { return state != null; }
-
-pub fn hideForFullscreen(wm: *defs.WM) void {
-    if (state) |s| {
-        _ = xcb.xcb_unmap_window(s.conn, s.window);
-        utils.flush(wm.conn);
-        std.log.info("[bar] Bar hidden (fullscreen)", .{});
-        @import("tiling").retileCurrentWorkspace(wm);
-    }
-}
-
-pub fn showForFullscreen(wm: *defs.WM) void {
-    if (state) |s| if (wm.config.bar.show) {
-        _ = xcb.xcb_map_window(s.conn, s.window);
-        draw(s, wm) catch {};
-        utils.flush(wm.conn);
-        std.log.info("[bar] Bar shown (exit fullscreen)", .{});
-        @import("tiling").retileCurrentWorkspace(wm);
+pub fn setBarState(wm: *defs.WM, action: BarAction) void {
+    const show = switch (action) {
+        .toggle => blk: { wm.config.bar.show = !wm.config.bar.show; break :blk wm.config.bar.show; },
+        .hide_fullscreen => false,
+        .show_fullscreen => wm.config.bar.show,
     };
+    const reason = switch (action) {
+        .toggle => "toggle",
+        .hide_fullscreen => "fullscreen",
+        .show_fullscreen => "exit fullscreen",
+    };
+    if (action != .show_fullscreen or wm.config.bar.show) {
+        setBarVisibility(wm, show, reason);
+    }
 }
-
-pub fn getBarHeight() u16 { return if (state) |s| s.height else 0; }
 
 pub fn updateIfDirty(wm: *defs.WM) !void {
     if (state) |s| {
-        checkClockUpdateInternal(s);
+        updateClockIfNeeded(s);
         if (s.isDirty()) {
             if (s.dirty) try draw(s, wm) else if (s.dirty_clock) try drawClockOnly(s, wm);
             s.clearDirty();
@@ -245,39 +227,30 @@ pub fn updateIfDirty(wm: *defs.WM) !void {
     }
 }
 
-fn checkClockUpdateInternal(s: *State) void {
-    const ts = std.posix.clock_gettime(std.posix.CLOCK.REALTIME) catch return;
-    if (ts.sec != s.last_second) {
-        s.last_second = ts.sec;
-        s.markClockDirty();
-    }
-}
-
 pub fn checkClockUpdate() !void {
-    if (state) |s| checkClockUpdateInternal(s);
+    if (state) |s| updateClockIfNeeded(s);
 }
 
 fn drawClockOnly(s: *State, wm: *defs.WM) !void {
     for (s.config.layout.items) |layout| {
-        if (layout.position == .right) {
-            var right_x: u16 = s.width;
-            var i = layout.segments.items.len;
-            while (i > 0) : (i -= 1) {
-                const segment = layout.segments.items[i - 1];
-                right_x -= calculateSegmentWidth(s, wm, segment);
-                if (segment == .clock) {
-                    _ = try clock_segment.draw(s.dc, s.config, s.height, right_x);
-                    s.dc.flush();
-                    return;
-                }
-                if (i > 1) right_x -= s.config.spacing;
+        if (layout.position != .right) continue;
+        
+        var right_x: u16 = s.width;
+        var i = layout.segments.items.len;
+        while (i > 0) : (i -= 1) {
+            const segment = layout.segments.items[i - 1];
+            right_x -= calculateSegmentWidth(s, segment);
+            
+            if (segment == .clock) {
+                _ = try clock_segment.draw(s.dc, s.config, s.height, right_x);
+                s.dc.flush();
+                return;
             }
+            if (i > 1) right_x -= s.config.spacing;
         }
     }
     try draw(s, wm);
 }
-
-pub inline fn getHeight() u16 { return if (state) |s| s.height else 0; }
 
 pub fn handleExpose(event: *const xcb.xcb_expose_event_t, wm: *defs.WM) void {
     if (state) |s| if (event.window == s.window and event.count == 0) draw(s, wm) catch {};
@@ -291,72 +264,17 @@ pub fn handlePropertyNotify(event: *const xcb.xcb_property_notify_event_t, wm: *
 }
 
 pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t, wm: *defs.WM) void {
-    if (state) |s| if (event.event == s.window) handleClick(s, wm, event.event_x);
-}
-
-fn handleClick(s: *State, wm: *defs.WM, x: i16) void {
-    const ws_state = workspaces.getState() orelse return;
-    const clicked_ws: usize = @intCast(@max(0, @divFloor(x, WORKSPACE_WIDTH)));
-    if (clicked_ws < ws_state.workspaces.len) {
-        workspaces.switchTo(wm, clicked_ws);
-        s.markDirty();
-    }
-}
-
-fn draw(s: *State, wm: *defs.WM) !void {
-    if (!s.isAlive()) return error.BarNotAlive;
-    s.dc.fillRect(0, 0, s.width, s.height, s.config.bg);
-
-    var left_width: u16 = 0;
-    var right_width: u16 = 0;
-    
-    for (s.config.layout.items) |layout| {
-        const width_ptr = switch (layout.position) {
-            .left => &left_width,
-            .right => &right_width,
-            .center => continue,
-        };
-        for (layout.segments.items) |segment| width_ptr.* += calculateSegmentWidth(s, wm, segment) + s.config.spacing;
-        if (layout.segments.items.len > 0) width_ptr.* -= s.config.spacing;
-    }
-
-    var x: u16 = 0;
-    for (s.config.layout.items) |layout| {
-        switch (layout.position) {
-            .left => for (layout.segments.items) |segment| {
-                x = try drawSegment(s, wm, segment, x, s.config.getWorkspaceAccent(), null);
-                x += s.config.spacing;
-            },
-            .center => {
-                const remaining = if (s.width > x + right_width + s.config.spacing)
-                    s.width - x - right_width - s.config.spacing else 100;
-                for (layout.segments.items) |segment| {
-                    if (segment == .title) {
-                        _ = try drawSegment(s, wm, segment, x, s.config.getTitleAccent(), remaining);
-                    } else {
-                        const w = calculateSegmentWidth(s, wm, segment);
-                        x = try drawSegment(s, wm, segment, x, s.config.getTitleAccent(), w);
-                        x += s.config.spacing;
-                    }
-                }
-            },
-            .right => {
-                var right_x: u16 = s.width;
-                var i = layout.segments.items.len;
-                while (i > 0) : (i -= 1) {
-                    const w = calculateSegmentWidth(s, wm, layout.segments.items[i - 1]);
-                    right_x -= w;
-                    _ = try drawSegment(s, wm, layout.segments.items[i - 1], right_x, s.config.getClockAccent(), w);
-                    if (i > 1) right_x -= s.config.spacing;
-                }
-            },
+    if (state) |s| if (event.event == s.window) {
+        const ws_state = workspaces.getState() orelse return;
+        const clicked_ws: usize = @intCast(@max(0, @divFloor(event.event_x, WORKSPACE_WIDTH)));
+        if (clicked_ws < ws_state.workspaces.len) {
+            workspaces.switchTo(wm, clicked_ws);
+            s.markDirty();
         }
-    }
-    s.dc.flush();
+    };
 }
 
-fn calculateSegmentWidth(s: *State, wm: *defs.WM, segment: defs.BarSegment) u16 {
-    _ = wm;
+fn calculateSegmentWidth(s: *State, segment: defs.BarSegment) u16 {
     return switch (segment) {
         .workspaces => if (workspaces.getState()) |ws| @intCast(ws.workspaces.len * WORKSPACE_WIDTH) else 270,
         .layout => 60,
@@ -365,12 +283,57 @@ fn calculateSegmentWidth(s: *State, wm: *defs.WM, segment: defs.BarSegment) u16 
     };
 }
 
-fn drawSegment(s: *State, wm: *defs.WM, segment: defs.BarSegment, x: u16, accent: u32, width: ?u16) !u16 {
-    _ = accent;
+fn drawRightSegments(s: *State, wm: *defs.WM, segments: []const defs.BarSegment) !void {
+    var right_x: u16 = s.width;
+    for (0..segments.len) |i| {
+        const idx = segments.len - 1 - i;
+        right_x -= calculateSegmentWidth(s, segments[idx]);
+        _ = try drawSegment(s, wm, segments[idx], right_x, null);
+        if (i < segments.len - 1) right_x -= s.config.spacing;
+    }
+}
+
+fn draw(s: *State, wm: *defs.WM) !void {
+    s.dc.fillRect(0, 0, s.width, s.height, s.config.bg);
+
+    // Pre-calculate widths
+    var widths = [_]u16{0} ** 2; // [left, right]
+    for (s.config.layout.items) |layout| {
+        const idx: usize = switch (layout.position) {
+            .left => 0,
+            .right => 1,
+            .center => continue,
+        };
+        for (layout.segments.items) |segment| widths[idx] += calculateSegmentWidth(s, segment) + s.config.spacing;
+        if (layout.segments.items.len > 0) widths[idx] -= s.config.spacing;
+    }
+
+    var x: u16 = 0;
+    for (s.config.layout.items) |layout| {
+        switch (layout.position) {
+            .left => for (layout.segments.items) |segment| {
+                x = try drawSegment(s, wm, segment, x, null);
+                x += s.config.spacing;
+            },
+            .center => {
+                const remaining = @max(100, s.width -| x -| widths[1] -| s.config.spacing);
+                for (layout.segments.items) |segment| {
+                    const w = if (segment == .title) remaining else calculateSegmentWidth(s, segment);
+                    x = try drawSegment(s, wm, segment, x, w);
+                    if (segment != .title) x += s.config.spacing;
+                }
+            },
+            .right => try drawRightSegments(s, wm, layout.segments.items),
+        }
+    }
+    s.dc.flush();
+}
+
+fn drawSegment(s: *State, wm: *defs.WM, segment: defs.BarSegment, x: u16, width: ?u16) !u16 {
     return switch (segment) {
         .workspaces => try workspaces_segment.draw(s.dc, s.config, s.height, x),
         .layout => try layout_segment.draw(s.dc, s.config, s.height, x),
-        .title => try title_segment.draw(s.dc, s.config, s.height, x, width orelse calculateSegmentWidth(s, wm, segment), wm, &s.cached_title, &s.cached_title_window, s.allocator),
+        .title => try title_segment.draw(s.dc, s.config, s.height, x, width orelse 100, wm, &s.cached_title, &s.cached_title_window, s.allocator),
         .clock => try clock_segment.draw(s.dc, s.config, s.height, x),
     };
 }
