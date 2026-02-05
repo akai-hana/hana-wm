@@ -1,4 +1,4 @@
-// Workspace management - Optimized with batch operations
+// Workspace management - OPTIMIZED with batch operations
 
 const std = @import("std");
 const defs = @import("defs");
@@ -7,8 +7,10 @@ const WM = defs.WM;
 const utils = @import("utils");
 const focus = @import("focus");
 const bar = @import("bar");
+const batch = @import("batch");
 const tracking = @import("tracking").tracking;
-const ModuleState = @import("module_state").ModuleState;
+const createModule = @import("module").module;
+const debug = @import("debug");
 
 pub const Workspace = struct {
     id: usize,
@@ -48,7 +50,7 @@ pub const State = struct {
     wm: *WM,
 };
 
-const StateManager = ModuleState(State);
+const StateManager = createModule(State);
 
 inline fn cleanupWorkspaces(workspaces: []Workspace, allocator: std.mem.Allocator) void {
     for (workspaces) |*ws| {
@@ -61,7 +63,7 @@ inline fn cleanupWorkspaces(workspaces: []Workspace, allocator: std.mem.Allocato
 pub fn init(wm: *WM) void {
     const count = wm.config.workspaces.count;
     const workspaces_array = wm.allocator.alloc(Workspace, count) catch {
-        std.log.err("[workspaces] Failed to allocate workspaces", .{});
+        debug.err("Failed to allocate workspaces", .{});
         return;
     };
     
@@ -69,7 +71,7 @@ pub fn init(wm: *WM) void {
     for (workspaces_array, 0..) |*ws, i| {
         const name = std.fmt.allocPrint(wm.allocator, "{}", .{i + 1}) catch "?";
         ws.* = Workspace.init(wm.allocator, i, name) catch {
-            std.log.err("[workspaces] Failed to init workspace {}", .{i});
+            debug.err("Failed to init workspace {}", .{i});
             cleanupWorkspaces(workspaces_array[0..i], wm.allocator);
             return;
         };
@@ -84,13 +86,13 @@ pub fn init(wm: *WM) void {
     };
     
     StateManager.init(wm.allocator, initial_state) catch |err| {
-        std.log.err("[workspaces] Failed to initialize state: {}", .{err});
+        debug.err("Failed to initialize state: {}", .{err});
         cleanupWorkspaces(workspaces_array, wm.allocator);
     };
 }
 
 pub fn deinit(wm: *WM) void {
-    if (StateManager.getMut()) |s| {
+    if (StateManager.get(true)) |s| {
         for (s.workspaces) |*ws| {
             ws.deinit();
             wm.allocator.free(ws.name);
@@ -102,21 +104,21 @@ pub fn deinit(wm: *WM) void {
 }
 
 pub fn addWindowToCurrentWorkspace(_: *WM, win: u32) void {
-    const s = StateManager.getMut() orelse return;
+    const s = StateManager.get(true) orelse return;
     if (@import("bar").isBarWindow(win)) return;
 
     const ws = &s.workspaces[s.current];
     ws.add(win) catch |err| {
-        std.log.err("[workspaces] Failed to add window {x}: {}", .{ win, err });
+        debug.err("Failed to add window {x}: {}", .{ win, err });
         return;
     };
     s.window_to_workspace.put(win, s.current) catch |err| {
-        std.log.warn("[workspaces] Failed to update window map for {x}: {}", .{ win, err });
+        debug.warn("Failed to update window map for {x}: {}", .{ win, err });
     };
 }
 
 pub fn removeWindow(win: u32) void {
-    const s = StateManager.getMut() orelse return;
+    const s = StateManager.get(true) orelse return;
     if (s.window_to_workspace.fetchRemove(win)) |entry| {
         const ws_idx = entry.value;
         if (ws_idx < s.workspaces.len) {
@@ -126,17 +128,17 @@ pub fn removeWindow(win: u32) void {
 }
 
 pub fn moveWindowTo(wm: *WM, win: u32, target_ws: usize) void {
-    const s = StateManager.getMut() orelse return;
+    const s = StateManager.get(true) orelse return;
 
     if (target_ws >= s.workspaces.len) {
-        std.log.err("[workspaces] Invalid target workspace: {}", .{target_ws});
+        debug.err("Invalid target workspace: {}", .{target_ws});
         return;
     }
 
     const from_ws = s.window_to_workspace.get(win) orelse {
         // Window not tracked, just add to target
         s.workspaces[target_ws].add(win) catch |err| {
-            std.log.err("[workspaces] Failed to add window to workspace {}: {}", .{ target_ws, err });
+            debug.err("Failed to add window to workspace {}: {}", .{ target_ws, err });
         };
         s.window_to_workspace.put(win, target_ws) catch {};
         return;
@@ -147,22 +149,24 @@ pub fn moveWindowTo(wm: *WM, win: u32, target_ws: usize) void {
     // Move window between workspaces
     _ = s.workspaces[from_ws].remove(win);
     s.workspaces[target_ws].add(win) catch |err| {
-        std.log.err("[workspaces] Failed to add window to workspace {}: {}", .{ target_ws, err });
+        debug.err("Failed to add window to workspace {}: {}", .{ target_ws, err });
         s.workspaces[from_ws].add(win) catch {};
         return;
     };
     s.window_to_workspace.put(win, target_ws) catch {};
 
-    // OPTIMIZATION: Simplified visibility handling
+    // OPTIMIZATION: Simplified visibility handling using dwm approach
     const is_tiling = wm.config.tiling.enabled;
     if (from_ws == s.current) {
-        _ = xcb.xcb_unmap_window(wm.conn, win);
+        // Move window off-screen instead of unmapping
+        hideWindow(wm, win);
         if (wm.focused_window == win) {
             focus.clearFocus(wm);
         }
         if (is_tiling) markTilingDirty();
-    } else if (target_ws == s.current and is_tiling) {
-        markTilingDirty();
+    } else if (target_ws == s.current) {
+        // Window moving to current workspace - will be shown on next retile
+        if (is_tiling) markTilingDirty();
     }
 }
 
@@ -173,15 +177,16 @@ inline fn markTilingDirty() void {
 }
 
 pub fn switchTo(wm: *WM, ws_id: usize) void {
-    const s = StateManager.getMut() orelse return;
+    const s = StateManager.get(true) orelse return;
     if (ws_id >= s.workspaces.len or ws_id == s.current) return;
     const old_ws = s.current;
     s.current = ws_id;
     executeSwitch(wm, old_ws, ws_id);
 }
 
+// DWM-STYLE: Move windows off-screen instead of unmapping for flicker-free switching
 fn executeSwitch(wm: *WM, old_ws: usize, new_ws: usize) void {
-    const s = StateManager.getMut() orelse return;
+    const s = StateManager.get(true) orelse return;
 
     const old_workspace = &s.workspaces[old_ws];
     const new_workspace = &s.workspaces[new_ws];
@@ -195,17 +200,24 @@ fn executeSwitch(wm: *WM, old_ws: usize, new_ws: usize) void {
 
     const fs_info = wm.fullscreen.getForWorkspace(new_ws);
 
-    // OPTIMIZATION: Batch all XCB operations
-    // Move old windows off-screen
+    // CRITICAL: Grab server to make switching truly atomic (no intermediate frames)
+    _ = xcb.xcb_grab_server(wm.conn);
+    defer _ = xcb.xcb_ungrab_server(wm.conn);
+
+    // CRITICAL FIX: Do ALL position changes BEFORE any flush for true atomicity
+    // Step 1: Move old workspace windows off-screen (but don't flush yet!)
     for (old_workspace.windows.items()) |win| {
-        _ = xcb.xcb_configure_window(wm.conn, win, xcb.XCB_CONFIG_WINDOW_X,
-            &[_]u32{@intCast(screen.width_in_pixels)});
+        const off_screen_x: i32 = -4000;
+        const values = [_]u32{@bitCast(off_screen_x)};
+        _ = xcb.xcb_configure_window(wm.conn, win, xcb.XCB_CONFIG_WINDOW_X, &values);
     }
-    // Map new windows
-    for (new_workspace.windows.items()) |win| {
-        _ = xcb.xcb_map_window(wm.conn, win);
+
+    // Step 2: Position new workspace windows on-screen (but don't flush yet!)
+    if (wm.config.tiling.enabled) {
+        @import("tiling").retileCurrentWorkspaceNoFlush(wm);
     }
-    // Restore fullscreen window if present
+
+    // Step 3: Configure fullscreen window if present (but don't flush yet!)
     if (fs_info) |info| {
         const values = [_]u32{
             0, // x
@@ -222,14 +234,11 @@ fn executeSwitch(wm: *WM, old_ws: usize, new_ws: usize) void {
             xcb.XCB_CONFIG_WINDOW_STACK_MODE, &[_]u32{xcb.XCB_STACK_MODE_ABOVE});
     }
 
-    // Retile and flush
-    if (wm.config.tiling.enabled) {
-        @import("tiling").retileCurrentWorkspace(wm);
-    } else {
-        utils.flush(wm.conn);
-    }
+    // Step 4: NOW flush everything atomically in one go
+    // This ensures X server processes all position changes simultaneously
+    _ = xcb.xcb_flush(wm.conn);
 
-    // OPTIMIZATION: Combined bar state management
+    // Bar state management (after everything is positioned)
     if (fs_info != null) {
         bar.setBarState(wm, .hide_fullscreen);
         bar.raiseBar();
@@ -244,26 +253,74 @@ fn executeSwitch(wm: *WM, old_ws: usize, new_ws: usize) void {
     bar.markDirty();
 }
 
+// OPTIMIZATION: Direct fallback when batch unavailable
+fn executeSwitchDirect(wm: *WM, old_workspace: *Workspace, screen: *xcb.xcb_screen_t, fs_info: ?defs.FullscreenInfo) void {
+    const conn = wm.conn;
+    
+    // CRITICAL: Grab server for atomic switching
+    _ = xcb.xcb_grab_server(conn);
+    defer _ = xcb.xcb_ungrab_server(conn);
+    
+    // Step 1: Move old windows off-screen (no flush)
+    for (old_workspace.windows.items()) |win| {
+        const off_screen_x: i32 = -4000;
+        const values = [_]u32{@bitCast(off_screen_x)};
+        _ = xcb.xcb_configure_window(conn, win, xcb.XCB_CONFIG_WINDOW_X, &values);
+    }
+    
+    // Step 2: Position new windows on-screen (ideally no flush)
+    if (wm.config.tiling.enabled) {
+        @import("tiling").retileCurrentWorkspaceNoFlush(wm);
+    }
+    
+    // Step 3: Configure fullscreen window if present (no flush)
+    if (fs_info) |info| {
+        const values = [_]u32{
+            0, // x
+            0, // y
+            @intCast(screen.width_in_pixels), // width
+            @intCast(screen.height_in_pixels), // height
+            0, // border_width
+        };
+        _ = xcb.xcb_configure_window(conn, info.window,
+            xcb.XCB_CONFIG_WINDOW_X | xcb.XCB_CONFIG_WINDOW_Y |
+            xcb.XCB_CONFIG_WINDOW_WIDTH | xcb.XCB_CONFIG_WINDOW_HEIGHT |
+            xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH, &values);
+        _ = xcb.xcb_configure_window(conn, info.window,
+            xcb.XCB_CONFIG_WINDOW_STACK_MODE, &[_]u32{xcb.XCB_STACK_MODE_ABOVE});
+    }
+
+    // Step 4: Atomic flush
+    utils.flush(conn);
+}
+
+// DWM-STYLE: Hide window by moving it off-screen (keeps it mapped)
+inline fn hideWindow(wm: *WM, win: u32) void {
+    const off_screen_x: i32 = -4000;
+    const values = [_]u32{@bitCast(off_screen_x)};
+    _ = xcb.xcb_configure_window(wm.conn, win, xcb.XCB_CONFIG_WINDOW_X, &values);
+}
+
 pub inline fn getCurrentWindowsView() ?[]const u32 {
-    const s = StateManager.getMut() orelse return null;
+    const s = StateManager.get(true) orelse return null;
     return s.workspaces[s.current].windows.items();
 }
 
 pub inline fn getCurrentWorkspace() ?usize {
-    const s = StateManager.getMut() orelse return null;
+    const s = StateManager.get(true) orelse return null;
     return s.current;
 }
 
 pub inline fn isOnCurrentWorkspace(win: u32) bool {
-    const s = StateManager.getMut() orelse return false;
+    const s = StateManager.get(true) orelse return false;
     return s.workspaces[s.current].contains(win);
 }
 
 pub inline fn getState() ?*State {
-    return StateManager.getMut();
+    return StateManager.get(true);
 }
 
 pub inline fn getCurrentWorkspaceObject() ?*Workspace {
-    const s = StateManager.getMut() orelse return null;
+    const s = StateManager.get(true) orelse return null;
     return &s.workspaces[s.current];
 }

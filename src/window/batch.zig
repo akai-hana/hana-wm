@@ -6,6 +6,7 @@ const xcb = defs.xcb;
 const WM = defs.WM;
 const utils = @import("utils");
 const focus = @import("focus");
+const debug = @import("debug");
 
 const XcbOp = union(enum) {
     map: u32,
@@ -16,49 +17,33 @@ const XcbOp = union(enum) {
     raise: u32,
 };
 
-const MAX_BATCH_OPS = 256;
 const AUTO_FLUSH_THRESHOLD = 200;
 
 pub const Batch = struct {
     wm: *WM,
-    ops: [MAX_BATCH_OPS]XcbOp,
-    count: usize,
-    auto_flushed: usize = 0,
+    ops: std.ArrayList(XcbOp),
 
     pub fn begin(wm: *WM) !Batch {
         return .{
             .wm = wm,
-            .ops = undefined,
-            .count = 0,
-            .auto_flushed = 0,
+            .ops = .empty,
         };
     }
 
     pub inline fn deinit(self: *Batch) void {
-        // OPTIMIZATION: Skip log call when no operations were performed
-        if (self.count > 0 and self.auto_flushed > 0) {
-            std.log.debug("[batch] Stats: {} operations, {} auto-flush(es)", 
-                .{ self.count, self.auto_flushed });
-        }
+        self.ops.deinit(self.wm.allocator);
     }
 
     inline fn pushOp(self: *Batch, op: XcbOp) !void {
-        // OPTIMIZATION: Single branch for capacity check
-        if (self.count >= AUTO_FLUSH_THRESHOLD) {
-            if (self.count >= MAX_BATCH_OPS) {
-                std.log.err("[batch] Batch overflow! Consider increasing MAX_BATCH_OPS", .{});
-                return error.BatchFull;
-            }
-            std.log.warn("[batch] Auto-flushing at {} ops (capacity: {})", 
-                .{ self.count, MAX_BATCH_OPS });
+        // OPTIMIZATION: Auto-flush at threshold to keep batches reasonable
+        if (self.ops.items.len >= AUTO_FLUSH_THRESHOLD) {
+            debug.warn("Auto-flushing at {} ops", .{self.ops.items.len});
             self.executeNoFlush();
             _ = xcb.xcb_flush(self.wm.conn);
-            self.count = 0;
-            self.auto_flushed += 1;
+            self.ops.clearRetainingCapacity();
         }
         
-        self.ops[self.count] = op;
-        self.count += 1;
+        try self.ops.append(self.wm.allocator, op);
     }
 
     pub inline fn map(self: *Batch, win: u32) !void {
@@ -96,14 +81,25 @@ pub const Batch = struct {
 
     pub fn executeNoFlush(self: *Batch) void {
         const conn = self.wm.conn;
-        const ops = self.ops[0..self.count];
-
-        // OPTIMIZATION: Separate functions enable better inlining
-        for (ops) |op| {
+        
+        // OPTIMIZATION: Direct slice access
+        for (self.ops.items) |op| {
             switch (op) {
                 .map => |win| _ = xcb.xcb_map_window(conn, win),
                 .unmap => |win| _ = xcb.xcb_unmap_window(conn, win),
-                .configure => |cfg| executeConfigureOp(conn, cfg),
+                .configure => |cfg| {
+                    // OPTIMIZATION: Inline configure to avoid function call overhead
+                    const values = [_]u32{
+                        @bitCast(@as(i32, cfg.rect.x)),
+                        @bitCast(@as(i32, cfg.rect.y)),
+                        cfg.rect.width,
+                        cfg.rect.height,
+                    };
+                    _ = xcb.xcb_configure_window(conn, cfg.win,
+                        xcb.XCB_CONFIG_WINDOW_X | xcb.XCB_CONFIG_WINDOW_Y |
+                            xcb.XCB_CONFIG_WINDOW_WIDTH | xcb.XCB_CONFIG_WINDOW_HEIGHT,
+                        &values);
+                },
                 .set_border => |sb| _ = xcb.xcb_change_window_attributes(conn, sb.win, xcb.XCB_CW_BORDER_PIXEL, &[_]u32{sb.color}),
                 .set_border_width => |sbw| _ = xcb.xcb_configure_window(conn, sbw.win, xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH, &[_]u32{sbw.width}),
                 .raise => |win| _ = xcb.xcb_configure_window(conn, win, xcb.XCB_CONFIG_WINDOW_STACK_MODE, &[_]u32{xcb.XCB_STACK_MODE_ABOVE}),
@@ -111,18 +107,3 @@ pub const Batch = struct {
         }
     }
 };
-
-// OPTIMIZATION: Separate inline function for complex configure operation
-inline fn executeConfigureOp(conn: *xcb.xcb_connection_t, cfg: anytype) void {
-    const r = cfg.rect.clamp();
-    const values = [_]u32{
-        @bitCast(@as(i32, r.x)),
-        @bitCast(@as(i32, r.y)),
-        r.width,
-        r.height,
-    };
-    _ = xcb.xcb_configure_window(conn, cfg.win,
-        xcb.XCB_CONFIG_WINDOW_X | xcb.XCB_CONFIG_WINDOW_Y |
-            xcb.XCB_CONFIG_WINDOW_WIDTH | xcb.XCB_CONFIG_WINDOW_HEIGHT,
-        &values);
-}

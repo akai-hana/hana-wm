@@ -1,4 +1,4 @@
-//! Window dragging and resizing
+///! Window dragging and resizing
 
 const std = @import("std");
 const defs = @import("defs");
@@ -40,7 +40,6 @@ pub fn updateDrag(wm: *WM, x: i16, y: i16) void {
     const dx = x - drag.start_x;
     const dy = y - drag.start_y;
 
-    // OPTIMIZATION: Build rect inline to avoid duplication
     const rect = switch (drag.mode) {
         .move => utils.Rect{
             .x = drag.start_win_x + dx,
@@ -66,4 +65,9 @@ pub inline fn stopDrag(wm: *WM) void {
 
 pub inline fn isDragging(wm: *WM) bool {
     return wm.drag_state.active;
+}
+
+pub inline fn flushPendingUpdate(wm: *WM) void {
+    // No-op: throttling removed, no pending updates to flush
+    _ = wm;
 }
