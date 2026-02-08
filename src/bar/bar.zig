@@ -11,6 +11,7 @@ const dpi     = @import("dpi");
 const drawing = @import("drawing");
 const tiling  = @import("tiling");
 const debug   = @import("debug");
+const timer   = @import("timer");
 
 const workspaces             = @import("workspaces");
     const workspaces_segment = @import("tags");
@@ -58,6 +59,7 @@ const State = struct {
     dirty_clock: bool,
     last_second: i64,
     alive: bool,
+    visible: bool,  // OPTIMIZATION: Track actual visibility for timer control
     allocator: std.mem.Allocator,
     cached_clock_width: u16,
 
@@ -72,6 +74,7 @@ const State = struct {
             .cached_title = .{},
             .cached_title_window = null,
             .dirty = false, .dirty_clock = false, .last_second = 0, .alive = true,
+            .visible = true,  // OPTIMIZATION: Start visible, setBarState will update
             .allocator = allocator,
             .cached_clock_width = dc.textWidth("0000-00-00 00:00:00") + 2 * scaled_padding,
         };
@@ -85,15 +88,18 @@ const State = struct {
         self.allocator.destroy(self);
     }
 
-    inline fn markDirty(self: *State) void { self.dirty = true; }
-    inline fn markClockDirty(self: *State) void { self.dirty_clock = true; }
-    inline fn clearDirty(self: *State) void { self.dirty = false; self.dirty_clock = false; }
-    inline fn isDirty(self: *State) bool { return self.dirty or self.dirty_clock; }
+    fn markDirty(self: *State) void { self.dirty = true; }
+    fn markClockDirty(self: *State) void { self.dirty_clock = true; }
+    fn clearDirty(self: *State) void { self.dirty = false; self.dirty_clock = false; }
+    fn isDirty(self: *State) bool { return self.dirty or self.dirty_clock; }
 };
 
 var state: ?*State = null;
 
-inline fn updateClockIfNeeded(s: *State) void {
+fn updateClockIfNeeded(s: *State) void {
+    // OPTIMIZATION: Skip clock update if bar is hidden (idle CPU reduction)
+    if (!s.visible) return;
+    
     const ts = std.posix.clock_gettime(std.posix.CLOCK.REALTIME) catch return;
     if (ts.sec != s.last_second) {
         s.last_second = ts.sec;
@@ -101,7 +107,7 @@ inline fn updateClockIfNeeded(s: *State) void {
     }
 }
 
-inline fn sizeFont(alloc: std.mem.Allocator, font: []const u8, size: u16) ![]const u8 {
+fn sizeFont(alloc: std.mem.Allocator, font: []const u8, size: u16) ![]const u8 {
     return if (size > 0) try std.fmt.allocPrint(alloc, "{s}:size={}", .{font, size}) else font;
 }
 
@@ -164,7 +170,8 @@ fn calculateBarHeight(wm: *defs.WM) !u16 {
     defer temp_dc.deinit();
     loadBarFonts(temp_dc, wm) catch return 24;
     
-    const font_height: u32 = @intCast(temp_dc.getAscender() - temp_dc.getDescender());
+    const asc, const desc = temp_dc.getMetrics();
+    const font_height: u32 = @intCast(asc - desc);
     const scaled_padding = wm.config.bar.scaledPadding();
     return @intCast(std.math.clamp(font_height + 2 * scaled_padding, 20, 200));
 }
@@ -282,6 +289,9 @@ pub fn deinit() void {
 
 fn setBarVisibility(wm: *defs.WM, visible: bool, reason: []const u8) void {
     if (state) |s| {
+        // OPTIMIZATION: Update visibility state for timer control
+        s.visible = visible;
+        
         if (visible) {
             _ = xcb.xcb_map_window(s.conn, s.window);
             utils.flush(wm.conn);
@@ -291,6 +301,10 @@ fn setBarVisibility(wm: *defs.WM, visible: bool, reason: []const u8) void {
         }
         utils.flush(wm.conn);
         debug.info("Bar {s} ({s})", .{ if (visible) "shown" else "hidden", reason });
+        
+        // OPTIMIZATION: Update timer state when visibility changes
+        timer.updateTimerState(wm);
+        
         tiling.retileCurrentWorkspace(wm);
     }
 }
@@ -325,15 +339,21 @@ pub fn toggleBarPosition(wm: *defs.WM) !void {
     }
 }
 
-pub inline fn getBarWindow() u32 { return if (state) |s| s.window else 0; }
-pub inline fn isBarWindow(win: u32) bool { return if (state) |s| s.window == win else false; }
-pub inline fn markDirty() void { if (state) |s| s.markDirty(); }
-pub inline fn raiseBar() void {
+pub fn getBarWindow() u32 { return if (state) |s| s.window else 0; }
+pub fn isBarWindow(win: u32) bool { return if (state) |s| s.window == win else false; }
+pub fn markDirty() void { if (state) |s| s.markDirty(); }
+pub fn raiseBar() void {
     if (state) |s| _ = xcb.xcb_configure_window(s.conn, s.window,
         xcb.XCB_CONFIG_WINDOW_STACK_MODE, &[_]u32{xcb.XCB_STACK_MODE_ABOVE});
 }
-pub inline fn getBarHeight() u16 { return if (state) |s| s.height else 0; }
-pub inline fn isBarVisible() bool { return state != null; }
+pub fn getBarHeight() u16 { return if (state) |s| s.height else 0; }
+pub fn isBarVisible() bool { return state != null; }
+
+// OPTIMIZATION: Check if bar is actually visible (not just created)
+pub fn isVisible() bool {
+    if (state) |s| return s.visible;
+    return false;
+}
 
 pub const BarAction = enum { toggle, hide_fullscreen, show_fullscreen };
 
