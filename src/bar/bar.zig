@@ -60,11 +60,12 @@ const State = struct {
     last_second: i64,
     alive: bool,
     visible: bool,  // OPTIMIZATION: Track actual visibility for timer control
+    has_transparency: bool,  // Track if transparency is enabled
     allocator: std.mem.Allocator,
     cached_clock_width: u16,
 
     fn init(allocator: std.mem.Allocator, conn: *xcb.xcb_connection_t, window: u32, width: u16, height: u16,
-            dc: *drawing.DrawContext, config: defs.BarConfig) !*State {
+            dc: *drawing.DrawContext, config: defs.BarConfig, has_transparency: bool) !*State {
         const s = try allocator.create(State);
         const scaled_padding = config.scaledPadding();
         s.* = State{
@@ -75,6 +76,7 @@ const State = struct {
             .cached_title_window = null,
             .dirty = false, .dirty_clock = false, .last_second = 0, .alive = true,
             .visible = true,  // OPTIMIZATION: Start visible, setBarState will update
+            .has_transparency = has_transparency,
             .allocator = allocator,
             .cached_clock_width = dc.textWidth("0000-00-00 00:00:00") + 2 * scaled_padding,
         };
@@ -136,7 +138,10 @@ inline fn setProp(conn: *xcb.xcb_connection_t, win: u32, name: []const u8, type_
         try utils.getAtom(conn, name), type_, 32, data.len, data);
 }
 
-fn setWindowProperties(wm: *defs.WM, window: u32, height: u16) !void {
+fn setWindowProperties(wm: *defs.WM, window: u32, height: u16, want_transparency: bool, alpha: u16) !void {
+    _ = want_transparency;
+    _ = alpha;
+    
     const strut: [12]u32 = if (wm.config.bar.vertical_position == .bottom)
         .{ 0, 0, 0, height, 0, 0, 0, 0, 0, 0, 0, wm.screen.width_in_pixels }
     else
@@ -147,6 +152,9 @@ fn setWindowProperties(wm: *defs.WM, window: u32, height: u16) !void {
         &[_]u32{try utils.getAtom(wm.conn, "_NET_WM_WINDOW_TYPE_DOCK")});
     try setProp(wm.conn, window, "_NET_WM_STATE", xcb.XCB_ATOM_ATOM,
         &[_]u32{try utils.getAtom(wm.conn, "_NET_WM_STATE_ABOVE"), try utils.getAtom(wm.conn, "_NET_WM_STATE_STICKY")});
+    
+    // DON'T set _NET_WM_WINDOW_OPACITY - let picom handle transparency like it does for borders
+    // This ensures the bar and borders render the same way
     
     // CRITICAL: Prevent bar from being moved or resized
     // Set allowed actions to only allow closing (for shutdown), but not move/resize
@@ -171,7 +179,7 @@ fn calculateBarHeight(wm: *defs.WM) !u16 {
     loadBarFonts(temp_dc, wm) catch return 24;
     
     const asc, const desc = temp_dc.getMetrics();
-    const font_height: u32 = @intCast(asc - desc);
+    const font_height: u32 = @intCast(asc + desc);  // Both are positive, add them
     const scaled_padding = wm.config.bar.scaledPadding();
     return @intCast(std.math.clamp(font_height + 2 * scaled_padding, 20, 200));
 }
@@ -195,83 +203,97 @@ pub fn init(wm: *defs.WM) !void {
     const alpha = wm.config.bar.getAlpha16();
     const want_transparency = alpha < 0xFFFF;
     
-    // Find 32-bit ARGB visual for transparency support
-    const visual_info = if (want_transparency) findVisualByDepth(screen, 32) else VisualInfo{ .visual_type = null, .visual_id = screen.root_visual };
-    const has_argb_visual = visual_info.visual_type != null;
+    if (want_transparency) {
+        debug.info("Bar transparency: {d:.2}% (handled by compositor, not window opacity)", 
+            .{wm.config.bar.transparency * 100.0});
+    } else {
+        debug.info("Bar transparency: disabled (fully opaque)", .{});
+    }
     
+    // Find appropriate visual and depth for transparency
+    const visual_info = if (want_transparency) 
+        findVisualByDepth(screen, 32)  // Use 32-bit depth for transparency
+    else 
+        VisualInfo{ .visual_type = null, .visual_id = screen.root_visual };
+    
+    const depth: u8 = if (want_transparency) 32 else xcb.XCB_COPY_FROM_PARENT;
+    
+    // Create colormap for ARGB visual if needed
+    const colormap = if (want_transparency) blk: {
+        const cmap = xcb.xcb_generate_id(wm.conn);
+        _ = xcb.xcb_create_colormap(wm.conn, xcb.XCB_COLORMAP_ALLOC_NONE, cmap, screen.root, visual_info.visual_id);
+        break :blk cmap;
+    } else 0;
+    
+    // Create window with appropriate depth/visual for transparency
     const window = xcb.xcb_generate_id(wm.conn);
     
-    // Declare colormap outside the if block so it's available for DrawContext
-    var colormap: u32 = 0;
-    
-    // Create window with ARGB visual if transparency is enabled and available
-    if (want_transparency and has_argb_visual) {
-        // Create colormap for ARGB visual
-        colormap = xcb.xcb_generate_id(wm.conn);
-        _ = xcb.xcb_create_colormap(wm.conn, xcb.XCB_COLORMAP_ALLOC_NONE, 
-            colormap, screen.root, visual_info.visual_id);
-        
-        // For transparent windows, don't set a background pixel
-        // We'll draw everything ourselves with Cairo for proper alpha
-        const value_mask = xcb.XCB_CW_BORDER_PIXEL | 
-                           xcb.XCB_CW_EVENT_MASK | xcb.XCB_CW_COLORMAP;
-        const value_list = [_]u32{ 
-            0,  // border pixel
-            xcb.XCB_EVENT_MASK_EXPOSURE | xcb.XCB_EVENT_MASK_BUTTON_PRESS,
-            colormap,
+    if (want_transparency) {
+        const bg_color = 0xFF000000 | wm.config.bar.bg;  // Add alpha channel (opaque)
+        const values = [_]u32{ 
+            bg_color, 
+            0, 
+            xcb.XCB_EVENT_MASK_EXPOSURE | xcb.XCB_EVENT_MASK_BUTTON_PRESS, 
+            colormap 
         };
-        
         _ = xcb.xcb_create_window(
             wm.conn, 
-            32,  // 32-bit depth for ARGB
+            depth,
             window, 
             screen.root,
             0, y_pos, width, height, 0,
             xcb.XCB_WINDOW_CLASS_INPUT_OUTPUT, 
             visual_info.visual_id,
-            value_mask,
-            &value_list,
+            xcb.XCB_CW_BACK_PIXEL | xcb.XCB_CW_BORDER_PIXEL | xcb.XCB_CW_EVENT_MASK | xcb.XCB_CW_COLORMAP,
+            &values,
         );
-        
-        debug.info("Bar transparency: enabled at {d:.2}% (alpha: 0x{x:0>4})", 
-            .{wm.config.bar.transparency * 100.0, alpha});
     } else {
-        // Fallback: create window with default visual (no transparency)
+        const values = [_]u32{ 
+            wm.config.bar.bg, 
+            xcb.XCB_EVENT_MASK_EXPOSURE | xcb.XCB_EVENT_MASK_BUTTON_PRESS 
+        };
         _ = xcb.xcb_create_window(
             wm.conn, 
-            xcb.XCB_COPY_FROM_PARENT,
+            depth,
             window, 
             screen.root,
             0, y_pos, width, height, 0,
             xcb.XCB_WINDOW_CLASS_INPUT_OUTPUT, 
-            screen.root_visual,
+            visual_info.visual_id,
             xcb.XCB_CW_BACK_PIXEL | xcb.XCB_CW_EVENT_MASK,
-            &[_]u32{ wm.config.bar.bg, xcb.XCB_EVENT_MASK_EXPOSURE | xcb.XCB_EVENT_MASK_BUTTON_PRESS },
+            &values,
         );
-        
-        if (want_transparency) {
-            debug.warn("32-bit ARGB visual not available, transparency disabled", .{});
-        }
+    }
+    
+    if (want_transparency) {
+        debug.info("Created 32-bit ARGB window for transparency (handled by compositor like borders)", .{});
+    } else {
+        debug.info("Created RGB window (fully opaque)", .{});
     }
 
-    try setWindowProperties(wm, window, height);
+    try setWindowProperties(wm, window, height, want_transparency, alpha);
     _ = xcb.xcb_map_window(wm.conn, window);
     utils.flush(wm.conn);
 
-    // Create DrawContext with ARGB visual if transparency is enabled
-    const dc = if (want_transparency and has_argb_visual)
-        try drawing.DrawContext.initWithVisual(wm.allocator, wm.conn, window, width, height, visual_info.visual_id, colormap, wm.dpi_info.dpi)
-    else
-        try drawing.DrawContext.init(wm.allocator, wm.conn, window, width, height, wm.dpi_info.dpi);
+    // Create DrawContext with ARGB awareness
+    const dc = try drawing.DrawContext.initWithVisual(
+        wm.allocator, 
+        wm.conn, 
+        window, 
+        width, 
+        height, 
+        visual_info.visual_id,
+        colormap,
+        wm.dpi_info.dpi,
+        want_transparency,  // is_argb flag
+        wm.config.bar.transparency  // transparency value
+    );
     errdefer dc.deinit();
     try loadBarFonts(dc, wm);
     
-    // Set transparency on the draw context if enabled
-    if (want_transparency and has_argb_visual) {
-        dc.setAlphaOverride(alpha);
-    }
+    debug.info("Bar uses XCB rendering for backgrounds (like borders), Pango for text", .{});
 
-    const s = try State.init(wm.allocator, wm.conn, window, width, height, dc, wm.config.bar);
+    const s = try State.init(wm.allocator, wm.conn, window, width, height, dc, wm.config.bar, want_transparency);
     try draw(s, wm);
     utils.flush(wm.conn);
     state = s;
@@ -305,7 +327,7 @@ fn setBarVisibility(wm: *defs.WM, visible: bool, reason: []const u8) void {
         // OPTIMIZATION: Update timer state when visibility changes
         timer.updateTimerState(wm);
         
-        tiling.retileCurrentWorkspace(wm);
+        tiling.retileCurrentWorkspace(wm, true);
     }
 }
 
@@ -329,13 +351,15 @@ pub fn toggleBarPosition(wm: *defs.WM) !void {
             xcb.XCB_CONFIG_WINDOW_Y, &values);
         
         // Update window properties for new position
-        try setWindowProperties(wm, s.window, s.height);
+        const alpha = wm.config.bar.getAlpha16();
+        const want_transparency = alpha < 0xFFFF;
+        try setWindowProperties(wm, s.window, s.height, want_transparency, alpha);
         
         utils.flush(wm.conn);
         debug.info("Bar position toggled to: {s}", .{@tagName(wm.config.bar.vertical_position)});
         
         // Retile workspace to adjust for new bar position
-        tiling.retileCurrentWorkspace(wm);
+        tiling.retileCurrentWorkspace(wm, true);
     }
 }
 
@@ -452,6 +476,12 @@ fn drawRightSegments(s: *State, wm: *defs.WM, segments: []const defs.BarSegment)
 }
 
 fn draw(s: *State, wm: *defs.WM) !void {
+    // For ARGB windows, clear to transparent first (critical for proper rendering)
+    if (s.has_transparency) {
+        s.dc.clearTransparent();
+    }
+    
+    // Draw background (fillRect automatically adds proper alpha for ARGB windows)
     s.dc.fillRect(0, 0, s.width, s.height, s.config.bg);
 
     // Pre-calculate widths

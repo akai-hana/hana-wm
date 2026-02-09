@@ -14,16 +14,25 @@ pub const DrawContext = struct {
     width: u16,
     height: u16,
     
-    // Cairo structures
+    // Cairo structures (for text rendering only)
     surface: *c.cairo_surface_t,
     ctx: *c.cairo_t,
+    
+    // XCB graphics context (for background rectangles - like window borders)
+    gc: u32,
     
     // Pango for text rendering
     pango_layout: *c.PangoLayout,
     current_font_desc: ?*c.PangoFontDescription = null,
     
-    // Alpha override for bar transparency (0xFFFF = opaque, 0x0000 = fully transparent)
+    // Alpha override for window opacity (not used for Cairo anymore)
     alpha_override: ?u16 = null,
+    
+    // Track if this is an ARGB window (32-bit with alpha channel)
+    is_argb: bool = false,
+    
+    // Transparency value for ARGB windows (0.0 = transparent, 1.0 = opaque)
+    transparency: f32 = 1.0,
     
     // OPTIMIZATION: Cache font metrics to avoid repeated Pango calls
     cached_metrics: ?struct {
@@ -38,12 +47,12 @@ pub const DrawContext = struct {
     } = null,
     
     pub fn init(allocator: std.mem.Allocator, conn: *c.xcb_connection_t, drawable: u32, width: u16, height: u16, dpi: f32) !*DrawContext {
-        return initWithVisual(allocator, conn, drawable, width, height, null, 0, dpi);
+        return initWithVisual(allocator, conn, drawable, width, height, null, 0, dpi, false, 1.0);
     }
     
     pub fn initWithVisual(allocator: std.mem.Allocator, conn: *c.xcb_connection_t, 
                           drawable: u32, width: u16, height: u16, 
-                          visual_id: ?u32, colormap_id: u32, dpi: f32) !*DrawContext {
+                          visual_id: ?u32, colormap_id: u32, dpi: f32, is_argb: bool, transparency: f32) !*DrawContext {
         _ = colormap_id; // Not needed for Cairo XCB
         
         const dc = try allocator.create(DrawContext);
@@ -94,7 +103,14 @@ pub const DrawContext = struct {
             .surface = surface,
             .ctx = ctx,
             .pango_layout = layout,
+            .gc = 0, // Will be created below
+            .is_argb = is_argb,
+            .transparency = transparency,
         };
+        
+        // Create XCB graphics context for direct rectangle drawing (like window borders)
+        dc.gc = defs.xcb.xcb_generate_id(conn);
+        _ = defs.xcb.xcb_create_gc(conn, dc.gc, drawable, 0, null);
         
         return dc;
     }
@@ -103,6 +119,9 @@ pub const DrawContext = struct {
         if (self.current_font_desc) |desc| {
             c.pango_font_description_free(desc);
         }
+        // Free XCB graphics context
+        _ = defs.xcb.xcb_free_gc(self.conn, self.gc);
+        
         c.g_object_unref(self.pango_layout);
         c.cairo_destroy(self.ctx);
         c.cairo_surface_destroy(self.surface);
@@ -166,8 +185,8 @@ pub const DrawContext = struct {
         return .{ r, g, b, a };
     }
     
-    /// OPTIMIZATION: Set color only if changed
-    inline fn setColorIfChanged(self: *DrawContext, color: u32) void {
+    /// OPTIMIZATION: Set color only if changed (for backgrounds, uses alpha_override)
+    inline fn setColorForBackground(self: *DrawContext, color: u32) void {
         if (self.last_color) |last| {
             if (last.color == color and last.alpha == self.alpha_override) {
                 return; // Color unchanged, skip Cairo call
@@ -179,16 +198,68 @@ pub const DrawContext = struct {
         self.last_color = .{ .color = color, .alpha = self.alpha_override };
     }
     
-    pub fn fillRect(self: *DrawContext, x: u16, y: u16, width: u16, height: u16, color: u32) void {
-        self.setColorIfChanged(color);
+    /// OPTIMIZATION: Set color for text (ALWAYS opaque, ignores alpha_override)
+    inline fn setColorForText(self: *DrawContext, color: u32) void {
+        if (self.last_color) |last| {
+            if (last.color == color and last.alpha == null) {
+                return; // Color unchanged, skip Cairo call
+            }
+        }
         
-        c.cairo_rectangle(self.ctx, @floatFromInt(x), @floatFromInt(y), 
-                         @floatFromInt(width), @floatFromInt(height));
-        c.cairo_fill(self.ctx);
+        const r, const g, const b, const a = rgbToRGBA(color, null); // Force opaque
+        c.cairo_set_source_rgba(self.ctx, r, g, b, a);
+        self.last_color = .{ .color = color, .alpha = null };
+    }
+    
+    /// Clear the entire surface to fully transparent (for ARGB windows)
+    /// This must be called before drawing when using transparency to properly
+    /// initialize the alpha channel. Without this, the window will be opaque
+    /// regardless of the alpha values used in drawing operations.
+    pub fn clearTransparent(self: *DrawContext) void {
+        c.cairo_save(self.ctx);
+        c.cairo_set_operator(self.ctx, c.CAIRO_OPERATOR_CLEAR);
+        c.cairo_paint(self.ctx);
+        c.cairo_restore(self.ctx);
+        
+        // CRITICAL: Explicitly set operator to OVER for proper alpha blending
+        // Without this, subsequent drawing operations may not blend correctly
+        c.cairo_set_operator(self.ctx, c.CAIRO_OPERATOR_OVER);
+        
+        // OPTIMIZATION: Invalidate color cache after clearing
+        self.last_color = null;
+    }
+    
+    pub fn fillRect(self: *DrawContext, x: u16, y: u16, width: u16, height: u16, color: u32) void {
+        // CRITICAL: Use XCB to draw rectangles directly (like window borders)
+        // This avoids Cairo's premultiplied alpha - we use raw RGB pixel values
+        // The compositor will apply transparency, just like with window borders
+        
+        // For ARGB windows, automatically add alpha channel based on transparency setting
+        const final_color = if (self.is_argb) blk: {
+            // Convert transparency (0.0-1.0) to alpha byte (0-255)
+            const alpha_f32 = std.math.clamp(self.transparency, 0.0, 1.0);
+            const alpha_byte: u32 = @intFromFloat(@round(alpha_f32 * 255.0));
+            break :blk (alpha_byte << 24) | (color & 0xFFFFFF);
+        } else color;
+        
+        // Set the foreground color in the graphics context
+        _ = defs.xcb.xcb_change_gc(self.conn, self.gc, defs.xcb.XCB_GC_FOREGROUND, &[_]u32{final_color});
+        
+        // Draw the rectangle using XCB (not Cairo)
+        const rect = defs.xcb.xcb_rectangle_t{
+            .x = @intCast(x),
+            .y = @intCast(y),
+            .width = width,
+            .height = height,
+        };
+        _ = defs.xcb.xcb_poly_fill_rectangle(self.conn, self.drawable, self.gc, 1, &rect);
+        
+        // Flush to ensure the rectangle is drawn
+        _ = defs.xcb.xcb_flush(self.conn);
     }
     
     pub fn drawText(self: *DrawContext, x: u16, y: u16, text: []const u8, color: u32) !void {
-        self.setColorIfChanged(color);
+        self.setColorForText(color);  // Text is ALWAYS opaque
         
         // Set text in Pango layout
         c.pango_layout_set_text(self.pango_layout, text.ptr, @intCast(text.len));
@@ -210,7 +281,7 @@ pub const DrawContext = struct {
         c.pango_layout_set_width(self.pango_layout, @intCast(@as(i32, max_width) * c.PANGO_SCALE));
         c.pango_layout_set_ellipsize(self.pango_layout, c.PANGO_ELLIPSIZE_END);
         
-        self.setColorIfChanged(color);
+        self.setColorForText(color);  // Text is ALWAYS opaque
         
         // OPTIMIZATION: Use cached metrics instead of querying Pango
         const asc, _ = self.getMetrics();
@@ -235,7 +306,7 @@ pub const DrawContext = struct {
     }
     
     /// OPTIMIZATION: Get cached metrics or query and cache them
-    fn getMetrics(self: *DrawContext) struct { i16, i16 } {
+    pub fn getMetrics(self: *DrawContext) struct { i16, i16 } {
         if (self.cached_metrics) |m| {
             return .{ m.ascent, m.descent };
         }
@@ -365,3 +436,4 @@ fn convertFontName(allocator: std.mem.Allocator, xft_name: []const u8) ![]const 
     
     return result.toOwnedSlice(allocator);
 }
+
