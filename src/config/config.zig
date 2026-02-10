@@ -189,6 +189,12 @@ fn loadFallbackConfig(allocator: std.mem.Allocator) !defs.Config {
 
 fn getDefaultConfig(allocator: std.mem.Allocator) defs.Config {
     var cfg = defs.Config.init(allocator);
+    
+    // Add default tiling layout
+    const default_layout = allocator.dupe(u8, "master_left") catch "master_left";
+    cfg.tiling.layouts.append(allocator, default_layout) catch {};
+    cfg.tiling.layout = if (cfg.tiling.layouts.items.len > 0) cfg.tiling.layouts.items[0] else "master_left";
+    
     for (0..9) |i| {
         const icon = std.fmt.allocPrint(allocator, "{}", .{i + 1}) catch continue;
         cfg.bar.workspace_icons.append(allocator, icon) catch {};
@@ -219,6 +225,7 @@ const MOD_MAP = std.StaticStringMap(u16).initComptime(.{
 
 const ACTION_MAP = std.StaticStringMap(defs.Action).initComptime(.{
     .{ "close", .close_window },
+    .{ "close_window", .close_window },
     .{ "kill", .close_window },
     .{ "reload", .reload_config },
     .{ "reload_config", .reload_config },
@@ -233,34 +240,46 @@ const ACTION_MAP = std.StaticStringMap(defs.Action).initComptime(.{
     .{ "toggle_tiling", .toggle_tiling },
     .{ "toggle_fullscreen", .toggle_fullscreen },
     .{ "fullscreen", .toggle_fullscreen },
+    .{ "swap_master", .swap_master },
     .{ "dump_state", .dump_state },
     .{ "emergency_recover", .emergency_recover },
 });
 
 fn parseKeybindings(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *defs.Config) !void {
-    const section = doc.getSection("Keybindings") orelse return;
-    const mod_substitute = section.getString("Mod");
+    // Support both [binds] (new) and [Keybindings] (legacy) section names
+    const section = doc.getSection("binds") orelse doc.getSection("Keybindings") orelse return;
+    const mod_placeholder = section.getString("Mod");
+    const kill_placeholder = section.getString("kill") orelse return;
 
     var iter = section.pairs.iterator();
     while (iter.next()) |entry| {
         if (std.mem.eql(u8, entry.key_ptr.*, "Mod")) continue;
+        if (std.mem.eql(u8, entry.key_ptr.*, "kill")) continue;
+        
         const command = entry.value_ptr.*.asString() orelse continue;
 
-        const keybind_str = if (mod_substitute) |mod|
+        const keybind_str = if (mod_placeholder) |mod|
             try substituteModVariable(allocator, entry.key_ptr.*, mod)
         else
             entry.key_ptr.*;
-        defer if (mod_substitute != null) allocator.free(keybind_str);
+        defer if (mod_placeholder != null) allocator.free(keybind_str);
 
         const parts = parseKeybindString(keybind_str) catch |err| {
             debug.warn("Failed to parse keybind '{s}': {}", .{ keybind_str, err });
             continue;
         };
 
+        // Substitute {kill} placeholder in commands
+        const final_command = if (std.mem.indexOf(u8, command, "{kill}")) |_|
+            try std.mem.replaceOwned(u8, allocator, command, "{kill}", kill_placeholder)
+        else
+            command;
+        defer if (final_command.ptr != command.ptr) allocator.free(final_command);
+
         try cfg.keybindings.append(allocator, .{
             .modifiers = parts.modifiers,
             .keysym = parts.keysym,
-            .action = try parseAction(allocator, command),
+            .action = try parseAction(allocator, final_command),
         });
     }
 }
@@ -357,20 +376,60 @@ fn parseTiling(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *
     const section = doc.getSection("tiling") orelse return;
     cfg.tiling.enabled = get(bool, section, "enabled", true, null, null);
 
-    const layout_str = get([]const u8, section, "layout", "master_left", null, null);
-    cfg.allocated_layout = try allocator.dupe(u8, layout_str);
-    cfg.tiling.layout = cfg.allocated_layout.?;
-
-    if (section.getString("master_side")) |side_str| {
-        cfg.tiling.master_side = defs.MasterSide.fromString(side_str) orelse .left;
+    // Parse layouts array (new structure)
+    if (section.get("layouts")) |layouts_value| {
+        if (layouts_value.asArray()) |layouts_arr| {
+            for (cfg.tiling.layouts.items) |layout| allocator.free(layout);
+            cfg.tiling.layouts.clearRetainingCapacity();
+            
+            for (layouts_arr) |layout_item| {
+                if (layout_item.asString()) |layout_str| {
+                    const layout_copy = try allocator.dupe(u8, layout_str);
+                    try cfg.tiling.layouts.append(allocator, layout_copy);
+                }
+            }
+            
+            // Set current layout to first in array if available
+            if (cfg.tiling.layouts.items.len > 0) {
+                cfg.tiling.layout = cfg.tiling.layouts.items[0];
+            }
+        }
+    } else {
+        // Fallback to old "layout" field if layouts array not present
+        const layout_str = get([]const u8, section, "layout", "master_left", null, null);
+        cfg.allocated_layout = try allocator.dupe(u8, layout_str);
+        cfg.tiling.layout = cfg.allocated_layout.?;
+        
+        // Also add to layouts array for consistency
+        const layout_copy = try allocator.dupe(u8, layout_str);
+        try cfg.tiling.layouts.append(allocator, layout_copy);
     }
 
-    cfg.tiling.master_count = get(u8, section, "master_count", 1, 1, null);
-    cfg.tiling.master_width = getScalable(section, "master_width", parser.ScalableValue.percentage(50.0));
-    cfg.tiling.gaps = getScalable(section, "gaps", parser.ScalableValue.absolute(10.0));
-    cfg.tiling.border_width = getScalable(section, "border_width", parser.ScalableValue.absolute(2.0));
-    cfg.tiling.border_focused = getColor(section, "border_focused", 0x5294E2);
-    cfg.tiling.border_unfocused = getColor(section, "border_unfocused", 0x383C4A);
+    // Try parsing from new [tiling.aesthetics] section first
+    const aesthetics_section = doc.getSection("tiling.aesthetics");
+    const aesthetic_src = aesthetics_section orelse section;
+    
+    cfg.tiling.gaps = getScalable(aesthetic_src, "gaps", parser.ScalableValue.absolute(10.0));
+    cfg.tiling.border_width = getScalable(aesthetic_src, "border_width", parser.ScalableValue.absolute(2.0));
+    cfg.tiling.border_focused = getColor(aesthetic_src, "border_focused", 0x5294E2);
+    cfg.tiling.border_unfocused = getColor(aesthetic_src, "border_unfocused", 0x383C4A);
+
+    // Try parsing from new [tiling.layouts.master-stack] section
+    const master_stack_section = doc.getSection("tiling.layouts.master-stack");
+    const master_src = master_stack_section orelse section;
+    
+    // Use new names if in master-stack section, old names otherwise
+    const count_key = if (master_stack_section != null) "count" else "master_count";
+    const side_key = if (master_stack_section != null) "side" else "master_side";
+    const width_key = if (master_stack_section != null) "width" else "master_width";
+    
+    cfg.tiling.master_count = get(u8, master_src, count_key, 1, 1, null);
+    
+    if (master_src.getString(side_key)) |side_str| {
+        cfg.tiling.master_side = defs.MasterSide.fromStringWithAlias(side_str) orelse .left;
+    }
+    
+    cfg.tiling.master_width = getScalable(master_src, width_key, parser.ScalableValue.percentage(50.0));
 }
 
 // OPTIMIZATION: Table-driven bar color parsing
@@ -393,7 +452,7 @@ const BAR_COLOR_FIELDS = [_]BarColorField{
 
 fn parseBar(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *defs.Config) !void {
     const section = doc.getSection("bar") orelse return;
-    cfg.bar.show = get(bool, section, "show", true, null, null);
+    cfg.bar.enabled = get(bool, section, "enabled", true, null, null);
     
     if (section.getString("position")) |pos_str| {
         cfg.bar.vertical_position = defs.BarVerticalPosition.fromString(pos_str) orelse .top;
@@ -438,8 +497,8 @@ fn parseBar(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *def
     cfg.allocated_clock_format = try allocator.dupe(u8, clock_fmt);
     cfg.bar.clock_format = cfg.allocated_clock_format.?;
 
-    cfg.bar.indicator_size = get(u8, section, "indicator_size", 4, 2, 10);
-    cfg.bar.title_accent = get(bool, section, "title_accent", true, null, null);
+    cfg.bar.indicator_size = getScalable(section, "indicator_size", parser.ScalableValue.percentage(100.0));
+    cfg.bar.workspace_width = getScalable(section, "workspace_width", parser.ScalableValue.percentage(100.0));
     
     // Parse transparency value - supports multiple formats:
     // - Bare decimals: 0.5, 0.75
@@ -608,11 +667,53 @@ fn parseBarLayout(allocator: std.mem.Allocator, section: *const parser.Section, 
 }
 
 fn parseWorkspaces(doc: *const parser.Document, cfg: *defs.Config) void {
-    const section = doc.getSection("workspaces") orelse return;
+    // Support both [bar.modules.workspaces] (new) and [workspaces] (legacy)
+    const section = doc.getSection("bar.modules.workspaces") orelse doc.getSection("workspaces") orelse return;
     cfg.workspaces.count = get(u8, section, "count", 9, 1, null); // Minimum 1 workspace required
 }
 
 fn parseRules(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *defs.Config) !void {
+    // Support alternative array format: [workspace.rules] with numbered arrays
+    // e.g., 1 = ["Navigator", "Firefox"]
+    if (doc.getSection("workspace.rules")) |rules_section| {
+        var iter = rules_section.pairs.iterator();
+        while (iter.next()) |entry| {
+            const ws_num = std.fmt.parseInt(usize, entry.key_ptr.*, 10) catch {
+                // Not a number, try old format
+                const ws = entry.value_ptr.*.asInt() orelse continue;
+                if (ws < 1 or ws > cfg.workspaces.count) {
+                    debug.warn("Rule workspace {} for '{s}' exceeds count {}, skipping", .{ ws, entry.key_ptr.*, cfg.workspaces.count });
+                    continue;
+                }
+                const rule = defs.Rule{
+                    .class_name = try allocator.dupe(u8, entry.key_ptr.*),
+                    .workspace = @intCast(ws - 1),
+                };
+                try cfg.workspaces.rules.append(allocator, rule);
+                continue;
+            };
+            
+            // New array format: key is workspace number, value is array of class names
+            if (ws_num < 1 or ws_num > cfg.workspaces.count) {
+                debug.warn("Rule workspace {} exceeds count {}, skipping", .{ ws_num, cfg.workspaces.count });
+                continue;
+            }
+            
+            if (entry.value_ptr.*.asArray()) |arr| {
+                for (arr) |item| {
+                    if (item.asString()) |class_name| {
+                        const rule = defs.Rule{
+                            .class_name = try allocator.dupe(u8, class_name),
+                            .workspace = @intCast(ws_num - 1),
+                        };
+                        try cfg.workspaces.rules.append(allocator, rule);
+                    }
+                }
+            }
+        }
+    }
+    
+    // Legacy format support: [rules] section
     if (doc.getSection("rules")) |section| {
         var iter = section.pairs.iterator();
         while (iter.next()) |entry| {
@@ -629,6 +730,7 @@ fn parseRules(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *d
         }
     }
 
+    // Per-workspace sections: [workspace.rules.N]
     var section_iter = doc.sections.iterator();
     while (section_iter.next()) |entry| {
         const name = entry.key_ptr.*;

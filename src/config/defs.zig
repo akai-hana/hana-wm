@@ -98,11 +98,24 @@ pub const MasterSide = enum {
     const Helper = EnumStringHelper(MasterSide);
     pub const fromString = Helper.fromString;
     pub const toString = Helper.toString;
+    
+    // Support 'L'/'R' aliases in addition to full names
+    pub fn fromStringWithAlias(str: []const u8) ?MasterSide {
+        var buf: [16]u8 = undefined;
+        if (str.len > buf.len) return null;
+        
+        const lower = std.ascii.lowerString(&buf, str);
+        
+        if (std.mem.eql(u8, lower, "l") or std.mem.eql(u8, lower, "left")) return .left;
+        if (std.mem.eql(u8, lower, "r") or std.mem.eql(u8, lower, "right")) return .right;
+        return null;
+    }
 };
 
 pub const TilingConfig = struct {
     enabled: bool = true,
     layout: []const u8 = "master_left",
+    layouts: std.ArrayList([]const u8),  // Available layouts in cycle order
     master_side: MasterSide = .left,
     master_width: parser.ScalableValue = parser.ScalableValue.percentage(50.0),
     // OPTIMIZED: u8 for master count - max 255 windows is plenty
@@ -111,6 +124,13 @@ pub const TilingConfig = struct {
     border_width: parser.ScalableValue = parser.ScalableValue.absolute(2.0),
     border_focused: u32 = 0x5294E2,    // RGB color - must be u32
     border_unfocused: u32 = 0x383C4A,  // RGB color - must be u32
+    
+    pub fn deinit(self: *TilingConfig, allocator: std.mem.Allocator) void {
+        for (self.layouts.items) |layout| {
+            allocator.free(layout);
+        }
+        self.layouts.deinit(allocator);
+    }
 };
 
 pub const BarVerticalPosition = enum {
@@ -150,7 +170,7 @@ pub const BarLayout = struct {
 };
 
 pub const BarConfig = struct {
-    show: bool = true,
+    enabled: bool = true,
     vertical_position: BarVerticalPosition = .top,
     height: ?u16 = null,
     font: []const u8 = "monospace:size=10",
@@ -176,9 +196,10 @@ pub const BarConfig = struct {
     clock_accent: ?u32 = null,
 
     workspace_icons: std.ArrayList([]const u8),
-    // OPTIMIZED: u8 for indicator size - max 255 pixels
-    indicator_size: u8 = 4,
-    title_accent: bool = true,
+    // Workspace indicator size - ScalableValue (100% = 4px base)
+    indicator_size: parser.ScalableValue = parser.ScalableValue.percentage(100.0),
+    // Workspace width - ScalableValue (100% = 40px base)
+    workspace_width: parser.ScalableValue = parser.ScalableValue.percentage(100.0),
 
     clock_format: []const u8 = "%Y-%m-%d %H:%M:%S",
 
@@ -233,14 +254,23 @@ pub const BarConfig = struct {
     }
     
     pub inline fn scaledIndicatorSize(self: *const BarConfig) u16 {
-        const scaled: f32 = @as(f32, @floatFromInt(self.indicator_size)) * self.scale_factor;
-        return @max(2, @as(u16, @intFromFloat(@round(scaled))));
+        // Base indicator size is 4px when percentage is 100%
+        const base_size: f32 = 4.0;
+        const size: f32 = if (self.indicator_size.is_percentage)
+            base_size * (self.indicator_size.value / 100.0) * self.scale_factor
+        else
+            self.indicator_size.value * self.scale_factor;
+        return @max(2, @as(u16, @intFromFloat(@round(size))));
     }
     
     pub inline fn scaledWorkspaceWidth(self: *const BarConfig) u16 {
-        // Base workspace width (50 from bar.zig, reduced to 40 for tighter spacing)
+        // Base workspace width is 40px when percentage is 100%
         const base_width: f32 = 40.0;
-        return @intFromFloat(@round(base_width * self.scale_factor));
+        const width: f32 = if (self.workspace_width.is_percentage)
+            base_width * (self.workspace_width.value / 100.0) * self.scale_factor
+        else
+            self.workspace_width.value * self.scale_factor;
+        return @intFromFloat(@round(width));
     }
     
     // Get alpha value in 16-bit format (0x0000-0xFFFF)
@@ -268,7 +298,7 @@ pub const WorkspaceConfig = struct {
 
 pub const Config = struct {
     keybindings: std.ArrayListUnmanaged(Keybind) = .{},
-    tiling: TilingConfig = .{},
+    tiling: TilingConfig,
     workspaces: WorkspaceConfig = .{},
     bar: BarConfig,
     allocator: std.mem.Allocator,
@@ -279,6 +309,18 @@ pub const Config = struct {
 
     pub fn init(allocator: std.mem.Allocator) Config {
         return .{
+            .tiling = TilingConfig{
+                .layouts = std.ArrayList([]const u8){},
+                .layout = undefined,  // Will be set after layouts are loaded
+                .master_side = .left,
+                .master_width = parser.ScalableValue.percentage(50.0),
+                .master_count = 1,
+                .gaps = parser.ScalableValue.absolute(10.0),
+                .border_width = parser.ScalableValue.absolute(2.0),
+                .border_focused = 0x5294E2,
+                .border_unfocused = 0x383C4A,
+                .enabled = true,
+            },
             .bar = BarConfig{
                 .workspace_icons = std.ArrayList([]const u8){},
                 .fonts = std.ArrayList([]const u8){},
@@ -300,6 +342,7 @@ pub const Config = struct {
         self.workspaces.rules.deinit(allocator);
 
         self.bar.deinit(allocator);
+        self.tiling.deinit(allocator);
 
         if (self.allocated_font) |f| allocator.free(f);
         if (self.allocated_layout) |l| allocator.free(l);
