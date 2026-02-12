@@ -33,6 +33,7 @@ const defs = @import("defs");
 const xcb = defs.xcb;
 const WM = defs.WM;
 const utils = @import("utils");
+const constants = @import("constants");
 const focus = @import("focus");
 const workspaces = @import("workspaces");
 const bar = @import("bar");
@@ -43,27 +44,81 @@ const debug = @import("debug");
 const master_layout = @import("master");
 const monocle_layout = @import("monocle");
 const grid_layout = @import("grid");
+const fibonacci_layout = @import("fibonacci");
 const dpi = @import("dpi");
 
-pub const Layout = enum { master, monocle, grid };
+// Maximum master window width ratio (95%)
+const MAX_MASTER_WIDTH: f32 = 0.95;
 
-const WINDOW_EVENT_MASK = xcb.XCB_EVENT_MASK_ENTER_WINDOW | xcb.XCB_EVENT_MASK_LEAVE_WINDOW;
+pub const Layout = enum { master, monocle, grid, fibonacci };
 
-// FIXED: Magic numbers replaced with named constants (shared with window.zig)
-/// Minimum X coordinate threshold for detecting off-screen windows
-const OFFSCREEN_THRESHOLD_MIN: i32 = -1000;
+const WINDOW_EVENT_MASK = constants.EventMasks.MANAGED_WINDOW;
 
-/// Maximum X coordinate threshold for detecting off-screen windows  
-const OFFSCREEN_THRESHOLD_MAX: i32 = 10000;
-
-// OPTIMIZATION: Merged error handling directly into this module
-inline fn logError(err: anyerror, window: ?u32) void {
-    if (window) |win| {
-        debug.err("Failed: {} (window: 0x{x})", .{ err, win });
-    } else {
-        debug.err("Failed: {}", .{err});
+/// Simplified circular buffer for focus history (Phase 3 refactor)
+const FocusRing = struct {
+    buffer: [16]u32 = [_]u32{0} ** 16,
+    head: u8 = 0,
+    len: u8 = 0,
+    
+    pub fn push(self: *FocusRing, win: u32) void {
+        // Check if already at head
+        if (self.len > 0 and self.buffer[self.head] == win) return;
+        
+        // Remove from elsewhere if exists
+        self.removeWindow(win);
+        
+        // Add to front
+        self.head = if (self.head == 0) 15 else self.head - 1;
+        self.buffer[self.head] = win;
+        if (self.len < 16) self.len += 1;
     }
-}
+    
+    pub fn remove(self: *FocusRing, win: u32) void {
+        self.removeWindow(win);
+    }
+    
+    fn removeWindow(self: *FocusRing, win: u32) void {
+        var i: u8 = 0;
+        while (i < self.len) : (i += 1) {
+            const idx = (self.head + i) % 16;
+            if (self.buffer[idx] == win) {
+                // Shift remaining elements
+                var j = i;
+                while (j + 1 < self.len) : (j += 1) {
+                    const curr = (self.head + j) % 16;
+                    const next = (self.head + j + 1) % 16;
+                    self.buffer[curr] = self.buffer[next];
+                }
+                self.len -= 1;
+                return;
+            }
+        }
+    }
+    
+    pub fn iter(self: *const FocusRing) FocusHistoryIterator {
+        return FocusHistoryIterator{
+            .ring = &self.buffer,
+            .head = self.head,
+            .len = self.len,
+            .pos = 0,
+        };
+    }
+};
+
+/// Iterator for circular focus history buffer
+const FocusHistoryIterator = struct {
+    ring: *const [16]u32,
+    head: u8,
+    len: u8,
+    pos: u8,
+    
+    pub fn next(self: *FocusHistoryIterator) ?u32 {
+        if (self.pos >= self.len) return null;
+        const idx = (self.head + self.pos) % 16;
+        self.pos += 1;
+        return self.ring[idx];
+    }
+};
 
 pub const State = struct {
     enabled: bool,
@@ -79,6 +134,10 @@ pub const State = struct {
     dirty: bool,
     // OPTIMIZATION: Cache window geometries to reduce X11 queries
     geometry_cache: std.AutoHashMap(u32, utils.Rect),
+    // OPTIMIZATION: Simplified circular buffer for focus history (Phase 3 refactor)
+    focus_ring: FocusRing,
+    // OPTIMIZATION: Reusable buffer for workspace windows to avoid repeated allocations
+    workspace_windows_buffer: std.ArrayListUnmanaged(u32),
     allocator: std.mem.Allocator,
 
     pub inline fn margins(self: *const State) utils.Margins {
@@ -112,7 +171,7 @@ pub const State = struct {
         
         // Cache miss - query X11 and cache result
         if (utils.getGeometry(conn, win)) |rect| {
-            self.geometry_cache.put(win, rect) catch {};  // Best-effort caching
+            self.geometry_cache.put(win, rect) catch |e| debug.warnOnErr(e, "geometry cache put"); // best-effort
             return rect;
         }
         
@@ -129,57 +188,114 @@ pub const State = struct {
         self.geometry_cache.clearRetainingCapacity();
     }
     
+    // ============================================================================
+    // PHASE 2 IMPROVEMENT: Geometry Cache Cleanup
+    // ============================================================================
+    
+    /// Clean up stale geometry cache entries for windows that no longer exist
+    /// This prevents the cache from growing unbounded over time
+    /// Call this periodically (e.g., after workspace switches or major layout changes)
+    pub fn cleanupStaleGeometryCache(self: *State, wm: *const WM) void {
+        // Collect keys to remove
+        var to_remove: std.ArrayListUnmanaged(u32) = .{};
+        defer to_remove.deinit(self.allocator);
+        
+        var iter = self.geometry_cache.keyIterator();
+        while (iter.next()) |win_ptr| {
+            // Remove cache entries for windows that:
+            // 1. No longer exist in the WM's window tracking
+            // 2. Are not in the tiling system
+            if (!wm.hasWindow(win_ptr.*) or !self.windows.contains(win_ptr.*)) {
+                to_remove.append(self.allocator, win_ptr.*) catch continue;
+            }
+        }
+        
+        // Remove all stale entries
+        for (to_remove.items) |win| {
+            _ = self.geometry_cache.remove(win);
+        }
+        
+        // Optionally shrink the hashmap if it's much larger than needed
+        // This helps prevent memory fragmentation over time
+        const current_capacity = self.geometry_cache.capacity();
+        const active_windows = self.windows.count();
+        
+        // If capacity is more than 4x the number of active windows, consider shrinking
+        // This threshold prevents too-frequent reallocations while reclaiming memory
+        if (current_capacity > active_windows * 4 and current_capacity > 32) {
+            // Note: std.AutoHashMap doesn't have a shrink method, but we can
+            // clear and re-add entries if needed. For now, just clearing old entries
+            // is sufficient as the allocator will handle fragmentation.
+        }
+    }
+    
+    /// Update focus history using simplified FocusRing (Phase 3 refactor)
+    pub fn updateFocusHistory(self: *State, win: u32) void {
+        self.focus_ring.push(win);
+    }
+    
+    /// Remove window from focus history
+    pub fn removeFocusHistory(self: *State, win: u32) void {
+        self.focus_ring.remove(win);
+    }
+    
+    /// Get focus history iterator (most recent first)
+    pub fn focusHistoryIter(self: *const State) FocusHistoryIterator {
+        return self.focus_ring.iter();
+    }
+    
     pub fn deinit(self: *State) void {
         self.windows.deinit();
         self.geometry_cache.deinit();
+        self.workspace_windows_buffer.deinit(self.allocator);
     }
 };
 
 const StateManager = createModule(State);
 
-pub fn init(wm: *WM) void {
-    // Scale border widths and gaps based on DPI
-    // For percentage values, use screen height as reference dimension
+/// Extract scaled config values from wm and apply them to an existing state.
+/// Used by both init() and reloadConfig() to avoid duplication.
+fn applyConfigToState(wm: *WM, s: *State) void {
     const screen_height = wm.screen.height_in_pixels;
-    const scaled_border_width = dpi.scaleBorderWidth(wm.config.tiling.border_width, wm.dpi_info.scale_factor, screen_height);
-    const scaled_gaps = dpi.scaleGaps(wm.config.tiling.gaps, wm.dpi_info.scale_factor, screen_height);
-    
-    // Handle master_width (can be percentage or absolute pixels)
-    const master_width_value = dpi.scaleMasterWidth(wm.config.tiling.master_width);
-    const master_width: f32 = if (master_width_value < 0) blk: {
-        // Negative means it's absolute pixels - convert to ratio
-        const abs_pixels = -master_width_value;
-        const screen_width_f: f32 = @floatFromInt(wm.screen.width_in_pixels);
-        const ratio = abs_pixels / screen_width_f;
-        break :blk @min(0.95, @max(defs.MIN_MASTER_WIDTH, ratio));
-    } else master_width_value;
-    
-    debug.info("DPI-scaled tiling: border {}px{s}, gaps {}px{s}, master_width {d:.2}", .{
-        scaled_border_width, 
-        if (wm.config.tiling.border_width.is_percentage) "%" else "",
-        scaled_gaps,
-        if (wm.config.tiling.gaps.is_percentage) "%" else "",
-        master_width,
-    });
-    
-    const initial_state = State{
-        .enabled = wm.config.tiling.enabled,
-        .layout = parseLayout(wm.config.tiling.layout),
-        .master_side = wm.config.tiling.master_side,
-        .master_width = master_width,
-        .master_count = wm.config.tiling.master_count,
-        .gaps = scaled_gaps,
-        .border_width = scaled_border_width,
-        .border_focused = wm.config.tiling.border_focused,
-        .border_unfocused = wm.config.tiling.border_unfocused,
-        .windows = tracking.init(wm.allocator),
-        .dirty = false,
-        .geometry_cache = std.AutoHashMap(u32, utils.Rect).init(wm.allocator),
-        .allocator = wm.allocator,
-    };
+    s.border_width = dpi.scaleBorderWidth(wm.config.tiling.border_width, wm.dpi_info.scale_factor, screen_height);
+    s.gaps        = dpi.scaleGaps(wm.config.tiling.gaps, wm.dpi_info.scale_factor, screen_height);
 
-    StateManager.init(wm.allocator, initial_state) catch |err| {
-        logError(err, null);
+    const mw = dpi.scaleMasterWidth(wm.config.tiling.master_width);
+    s.master_width = if (mw < 0) blk: {
+        const ratio = -mw / @as(f32, @floatFromInt(wm.screen.width_in_pixels));
+        break :blk @min(MAX_MASTER_WIDTH, @max(defs.MIN_MASTER_WIDTH, ratio));
+    } else mw;
+
+    s.enabled         = wm.config.tiling.enabled;
+    s.layout          = parseLayout(wm.config.tiling.layout);
+    s.master_side     = wm.config.tiling.master_side;
+    s.master_count    = wm.config.tiling.master_count;
+    s.border_focused  = wm.config.tiling.border_focused;
+    s.border_unfocused = wm.config.tiling.border_unfocused;
+}
+
+pub fn init(wm: *WM) void {
+    var initial: State = undefined;
+    applyConfigToState(wm, &initial);
+    StateManager.init(wm.allocator, .{
+        .enabled         = initial.enabled,
+        .layout          = initial.layout,
+        .master_side     = initial.master_side,
+        .master_width    = initial.master_width,
+        .master_count    = initial.master_count,
+        .gaps            = initial.gaps,
+        .border_width    = initial.border_width,
+        .border_focused  = initial.border_focused,
+        .border_unfocused = initial.border_unfocused,
+        .windows         = tracking.init(wm.allocator),
+        .dirty           = false,
+        .geometry_cache  = std.AutoHashMap(u32, utils.Rect).init(wm.allocator),
+        .focus_ring      = FocusRing{},
+        .workspace_windows_buffer = std.ArrayListUnmanaged(u32){},
+        .allocator       = wm.allocator,
+    }) catch |err| {
+        debug.err("Failed to initialize tiling state: {}", .{err});
+        return;
     };
 }
 
@@ -190,391 +306,489 @@ pub fn deinit(wm: *WM) void {
     StateManager.deinit(wm.allocator);
 }
 
-fn parseLayout(name: []const u8) Layout {
-    const map = std.StaticStringMap(Layout).initComptime(.{
-        .{ "master", .master },
-        .{ "monocle", .monocle },
-        .{ "grid", .grid },
-    });
-    return map.get(name) orelse .master;
+fn parseLayout(layout_str: []const u8) Layout {
+    if (std.mem.eql(u8, layout_str, "monocle")) {
+        return .monocle;
+    } else if (std.mem.eql(u8, layout_str, "grid")) {
+        return .grid;
+    } else if (std.mem.eql(u8, layout_str, "fibonacci")) {
+        return .fibonacci;
+    } else {
+        return .master;
+    }
 }
 
-inline fn isTileable(s: *const State, wm: *const WM, win: u32) bool {
-    return !wm.fullscreen.isFullscreen(win) and s.windows.contains(win);
-}
-
-/// Adds a window to the tiling system.
-/// 
-/// If the window is already tiled or in fullscreen mode, only marks
-/// the layout as dirty. Otherwise, prepends the window to the tiled
-/// list and applies initial border/focus setup for windows on the current workspace.
-///
-/// Side effects: May retile workspace if dirty flag is set later
-pub fn addWindow(wm: *WM, win: u32) void {
+pub fn addWindow(wm: *WM, window_id: u32) void {
+    std.debug.assert(window_id != 0);  // Window ID should never be 0
     const s = StateManager.get(true) orelse return;
     if (!s.enabled) return;
 
-    if (wm.fullscreen.isFullscreen(win) or s.windows.contains(win)) {
-        s.markDirty();
-        return;
-    }
-
-    // Add to tiled windows (prepend for focus ordering)
-    s.windows.addFront(win) catch |err| {
-        logError(err, win);
+    s.windows.add(window_id) catch |err| {
+        debug.logError(err, window_id);
         return;
     };
-
-    // Skip border/focus setup if not on current workspace
-    if (!workspaces.isOnCurrentWorkspace(win)) {
-        s.markDirty();
-        return;
-    }
-
-    // Direct XCB calls - no batch overhead
-    utils.configureBorder(wm.conn, win, s.border_width, s.borderColor(wm, win));
-    _ = xcb.xcb_change_window_attributes(wm.conn, win, xcb.XCB_CW_EVENT_MASK, &[_]u32{WINDOW_EVENT_MASK});
-    focus.setFocus(wm, win, .tiling_operation);
-    wm.focused_window = win;
+    
     s.markDirty();
+    s.invalidateGeometry(window_id);
+    
+    // Register window events
+    const values = [_]u32{WINDOW_EVENT_MASK};
+    _ = xcb.xcb_change_window_attributes(wm.conn, window_id, xcb.XCB_CW_EVENT_MASK, &values);
+    
+    // Apply initial border
+    const border_color = s.borderColor(wm, window_id);
+    _ = xcb.xcb_change_window_attributes(wm.conn, window_id, xcb.XCB_CW_BORDER_PIXEL, &border_color);
+    _ = xcb.xcb_configure_window(wm.conn, window_id, xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH, &s.border_width);
+    
+    debug.info("Added window 0x{x} to tiling", .{window_id});
 }
 
-/// Removes a window from the tiling system.
-/// 
-/// If the removed window was focused, focuses the next window in the tiled list.
-/// Marks the layout as dirty to trigger retiling.
-///
-/// Side effects: May change focused window, triggers retiling
-pub fn removeWindow(wm: *WM, win: u32) void {
+pub fn removeWindow(wm: *WM, window_id: u32) void {
     const s = StateManager.get(true) orelse return;
-
-    if (s.windows.remove(win)) {
-        if (s.windows.count() > 0 and wm.focused_window == win) {
-            const next = s.windows.items()[0];
-            focus.setFocus(wm, next, .tiling_operation);
-        }
+    if (s.windows.remove(window_id)) {
         s.markDirty();
+        s.invalidateGeometry(window_id);
+        s.removeFocusHistory(window_id);
+        debug.info("Removed window 0x{x} from tiling", .{window_id});
     }
+    _ = wm;
 }
 
-pub fn updateWindowFocus(wm: *WM, old_focused: ?u32, new_focused: ?u32) void {
-    const s = StateManager.get(true) orelse return;
-    if (!s.enabled) return;
-
-    // Direct XCB calls - no batch overhead
-    if (old_focused) |old_win| {
-        if (isTileable(s, wm, old_win)) {
-            utils.setBorder(wm.conn, old_win, s.borderColor(wm, old_win));
-        }
-    }
-    if (new_focused) |new_win| {
-        if (isTileable(s, wm, new_win)) {
-            utils.setBorder(wm.conn, new_win, s.borderColor(wm, new_win));
-        }
-    }
-    utils.flush(wm.conn);
+pub inline fn isWindowTiled(window_id: u32) bool {
+    const s = StateManager.get(true) orelse return false;
+    return s.windows.contains(window_id);
 }
 
-pub const updateWindowFocusFast = updateWindowFocus;
-
-pub inline fn isWindowTiled(win: u32) bool {
-    const s = StateManager.get(false) orelse return false;
-    return s.enabled and s.windows.contains(win);
+// Helper function to calculate screen area available for tiling
+fn calculateScreenArea(wm: *WM) utils.Rect {
+    const bar_height = bar.getBarHeight();
+    const bar_at_bottom = wm.config.bar.vertical_position == .bottom;
+    
+    return .{
+        .x = 0,
+        .y = if (bar_at_bottom) 0 else @intCast(bar_height),
+        .width = wm.screen.width_in_pixels,
+        .height = wm.screen.height_in_pixels - bar_height,
+    };
 }
 
 pub fn retileIfDirty(wm: *WM) void {
     const s = StateManager.get(true) orelse return;
-    if (!s.isDirty()) return;
+    if (!s.enabled or !s.dirty) return;
+
+    const screen_area = calculateScreenArea(wm);
+    retile(wm, screen_area);
     s.clearDirty();
-    retileCurrentWorkspaceWithState(wm, s, true);
 }
 
-/// Retile the current workspace with optional flush control
-/// flush: true = flush XCB connection after retiling (default for most operations)
-///        false = skip flush (used for atomic workspace switching)
-pub fn retileCurrentWorkspace(wm: *WM, flush: bool) void {
-    retileCurrentWorkspaceInternal(wm, flush, null);
-}
-
-/// OPTIMIZATION: Accept state to avoid redundant StateManager.get() calls
-inline fn retileCurrentWorkspaceWithState(wm: *WM, s: *State, flush: bool) void {
-    retileCurrentWorkspaceInternal(wm, flush, s);
-}
-
-/// OPTIMIZATION: Accept optional state parameter to reduce redundant StateManager.get() calls
-/// Internal implementation - use public API functions instead
-fn retileCurrentWorkspaceInternal(wm: *WM, should_flush: bool, state_opt: ?*State) void {
-    const s = state_opt orelse StateManager.get(true) orelse return;
-    if (!s.enabled or s.windows.count() == 0) return;
-
-    const ws_state = workspaces.getState() orelse return;
-    const current_ws = &ws_state.workspaces[ws_state.current];
-
-    // Stack-allocated buffer for visible windows (typical max is ~20-30)
-    var visible_buf: [128]u32 = undefined;
-    var visible_count: usize = 0;
-
-    // OPTIMIZATION: Direct iteration without redundant checks
-    for (s.windows.items()) |win| {
-        if (wm.fullscreen.isFullscreen(win)) continue;
-        if (current_ws.contains(win)) {
-            if (visible_count < visible_buf.len) {
-                visible_buf[visible_count] = win;
-                visible_count += 1;
-            }
+fn retile(wm: *WM, screen: utils.Rect) void {
+    const s = StateManager.get(true) orelse return;
+    
+    // Don't retile if there's a fullscreen window on current workspace
+    const current_ws = workspaces.getCurrentWorkspace() orelse return;
+    if (wm.fullscreen.getForWorkspace(current_ws)) |_| {
+        return; // Fullscreen window present - don't retile anything
+    }
+    
+    // OPTIMIZATION: Reuse existing buffer instead of allocating new one each time
+    s.workspace_windows_buffer.clearRetainingCapacity();
+    
+    const all_windows = s.windows.items();
+    for (all_windows) |win| {
+        if (workspaces.isOnCurrentWorkspace(win)) {
+            s.workspace_windows_buffer.append(wm.allocator, win) catch continue;
         }
     }
-
-    if (visible_count == 0) return;
-
-    const visible = visible_buf[0..visible_count];
-    const screen = wm.screen;
-
-    // Calculate available space accounting for bar
-    const bar_height = if (wm.config.bar.enabled) bar.getBarHeight() else 0;
-    const available_height = screen.height_in_pixels - bar_height;
-    const y_offset: u16 = if (wm.config.bar.enabled and wm.config.bar.vertical_position == .top)
-        bar_height
-    else
-        0;
-
-    // Direct XCB calls - delegate to layout module
-    // XCB buffers internally, so no need for batch wrapper
+    
+    const ws_windows = s.workspace_windows_buffer.items;
+    if (ws_windows.len == 0) return;
+    
+    // Clear geometry cache for current workspace windows
+    for (ws_windows) |win| {
+        s.invalidateGeometry(win);
+    }
+    
+    const w = screen.width;
+    const h = screen.height;
+    const y: u16 = @intCast(screen.y);
     switch (s.layout) {
-        .master => master_layout.tileWithOffset(wm.conn, s, visible, screen.width_in_pixels, available_height, y_offset),
-        .monocle => monocle_layout.tileWithOffset(wm.conn, s, visible, screen.width_in_pixels, available_height, y_offset),
-        .grid => grid_layout.tileWithOffset(wm.conn, s, visible, screen.width_in_pixels, available_height, y_offset),
+        .master    => master_layout.tileWithOffset(wm.conn, s, ws_windows, w, h, y),
+        .monocle   => monocle_layout.tileWithOffset(wm.conn, s, ws_windows, w, h, y),
+        .grid      => grid_layout.tileWithOffset(wm.conn, s, ws_windows, w, h, y),
+        .fibonacci => fibonacci_layout.tileWithOffset(wm.conn, s, ws_windows, w, h, y),
     }
-
-    // Set borders in single pass
-    for (visible) |win| {
-        const color = s.borderColor(wm, win);
-        utils.setBorderWidth(wm.conn, win, s.border_width);
-        utils.setBorder(wm.conn, win, color);
-    }
-    
-    recoverOffscreenWindows(wm, current_ws, visible, screen, y_offset);
-    
-    // Flush if requested (for atomic workspace switching, caller will flush)
-    if (should_flush) {
-        utils.flush(wm.conn);
-    }
-    
-    // Clear tiling suppression after retile completes
-    // This allows focus-follows-mouse to work during normal operation
-    // but preserves .window_spawn suppression set during window creation
-    if (wm.suppress_focus_reason == .tiling_operation) {
-        wm.suppress_focus_reason = .none;
-    }
+    updateWindowBorders(wm);
 }
 
-// OPTIMIZATION: Extracted window recovery to reduce retile() size
-fn recoverOffscreenWindows(wm: *WM, current_ws: *workspaces.Workspace, visible: []const u32,
-                           screen: *xcb.xcb_screen_t, y_offset: u16) void {
-    // CRITICAL FIX: Safety check for windows that might be in workspace but not in tiling list
-    // This prevents windows from being stuck off-screen at x=-4000
-    const available_height = if (bar.isBarVisible()) screen.height_in_pixels - bar.getBarHeight() else screen.height_in_pixels;
+pub fn retileCurrentWorkspace(wm: *WM, force: bool) void {
+    const s = StateManager.get(true) orelse return;
+    if (!s.enabled) return;
+
+    if (force) {
+        s.markDirty();
+        s.clearGeometryCache();
+    }
+
+    const screen_area = calculateScreenArea(wm);
+    retile(wm, screen_area);
+    s.clearDirty();
+}
+
+fn updateWindowBorders(wm: *WM) void {
+    const s = StateManager.get(true) orelse return;
     
-    for (current_ws.windows.items()) |ws_win| {
-        // Skip if already in visible list or fullscreen
-        var found = false;
-        for (visible) |v_win| {
-            if (v_win == ws_win) {
-                found = true;
-                break;
-            }
-        }
-        if (found or wm.fullscreen.isFullscreen(ws_win)) continue;
-        
-        // This window is in workspace but wasn't retiled - check if it's off-screen
-        const check_geom = utils.getGeometry(wm.conn, ws_win) orelse continue;
-        if (check_geom.x < OFFSCREEN_THRESHOLD_MIN or check_geom.x > OFFSCREEN_THRESHOLD_MAX) {
-            // Window is off-screen! Position it at a default location
-            debug.warn("Recovering window 0x{x} from off-screen position", .{ws_win});
-            const default_x: i16 = @divTrunc(@as(i16, @intCast(screen.width_in_pixels)), 4);
-            const default_y: i16 = @divTrunc(@as(i16, @intCast(available_height)), 4) + @as(i16, @intCast(y_offset));
-            const default_w: u16 = @divTrunc(screen.width_in_pixels, 2);
-            const default_h: u16 = @divTrunc(available_height, 2);
-            const default_rect = utils.Rect{ .x = default_x, .y = default_y, .width = default_w, .height = default_h };
-            utils.configureWindow(wm.conn, ws_win, default_rect);
+    // OPTIMIZATION: Use already-filtered workspace windows from retile()
+    // No need to check isOnCurrentWorkspace() for every window
+    const ws_windows = s.workspace_windows_buffer.items;
+    
+    for (ws_windows) |win| {
+        const border_color = s.borderColor(wm, win);
+        _ = xcb.xcb_change_window_attributes(wm.conn, win, xcb.XCB_CW_BORDER_PIXEL, &border_color);
+    }
+    
+    _ = xcb.xcb_flush(wm.conn);
+}
+
+pub fn updateWindowFocus(wm: *WM, old_focused: ?u32, new_focused: ?u32) void {
+    updateWindowFocusFast(wm, old_focused, new_focused);
+    _ = xcb.xcb_flush(wm.conn);
+}
+
+// Fast version without flush - for use in focus management
+pub fn updateWindowFocusFast(wm: *WM, old_focused: ?u32, new_focused: ?u32) void {
+    const s = StateManager.get(true) orelse return;
+    
+    if (old_focused) |old_win| {
+        if (s.windows.contains(old_win)) {
+            const border_color = s.borderColor(wm, old_win);
+            _ = xcb.xcb_change_window_attributes(wm.conn, old_win, xcb.XCB_CW_BORDER_PIXEL, &border_color);
         }
     }
-}
-
-fn cycleLayout(wm: *WM, forward: bool) void {
-    const s = StateManager.get(true) orelse return;
-    s.layout = if (forward) switch (s.layout) {
-        .master => .monocle,
-        .monocle => .grid,
-        .grid => .master,
-    } else switch (s.layout) {
-        .master => .grid,
-        .grid => .monocle,
-        .monocle => .master,
-    };
-    bar.markDirty();
-    retileCurrentWorkspaceWithState(wm, s, true); // OPTIMIZATION: Pass state to avoid redundant fetch
-}
-
-pub fn toggleLayout(wm: *WM) void { cycleLayout(wm, true); }
-pub fn toggleLayoutReverse(wm: *WM) void { cycleLayout(wm, false); }
-
-fn adjustMasterWidth(wm: *WM, delta: f32) void {
-    const s = StateManager.get(true) orelse return;
-    s.master_width = @max(s.master_width + delta, defs.MIN_MASTER_WIDTH);
-    retileCurrentWorkspaceWithState(wm, s, true); // OPTIMIZATION: Pass state to avoid redundant fetch
-}
-
-pub fn increaseMasterWidth(wm: *WM) void { adjustMasterWidth(wm, 0.05); }
-pub fn decreaseMasterWidth(wm: *WM) void { adjustMasterWidth(wm, -0.05); }
-
-// FIXED: Changed delta type from isize to i8 to prevent overflow issues
-// Only ever called with 1 or -1, so i8 is sufficient and safer
-fn adjustMasterCount(wm: *WM, delta: i8) void {
-    const s = StateManager.get(true) orelse return;
-    const win_count: u8 = @intCast(@min(255, s.windows.count()));
-    const new_count: u8 = if (delta > 0)
-        @min(win_count, s.master_count +| @as(u8, @intCast(delta)))
-    else
-        @max(1, s.master_count -| @as(u8, @intCast(-delta)));
-    if (new_count != s.master_count) {
-        s.master_count = new_count;
-        bar.markDirty();
-        retileCurrentWorkspaceWithState(wm, s, true); // OPTIMIZATION: Pass state to avoid redundant fetch
+    
+    if (new_focused) |new_win| {
+        if (s.windows.contains(new_win)) {
+            const border_color = s.borderColor(wm, new_win);
+            _ = xcb.xcb_change_window_attributes(wm.conn, new_win, xcb.XCB_CW_BORDER_PIXEL, &border_color);
+        }
     }
 }
 
-pub fn increaseMasterCount(wm: *WM) void { adjustMasterCount(wm, 1); }
-pub fn decreaseMasterCount(wm: *WM) void { adjustMasterCount(wm, -1); }
+pub fn onFocusChange(wm: *WM, window_id: u32) void {
+    const s = StateManager.get(true) orelse return;
+    const old_focused = wm.focused_window;
+    
+    s.updateFocusHistory(window_id);
+    updateWindowFocus(wm, old_focused, window_id);
+}
+
+pub fn adjustMasterCount(wm: *WM, delta: i8) void {
+    const s = StateManager.get(true) orelse return;
+    
+    const new_count: i16 = @as(i16, s.master_count) + delta;
+    if (new_count < 0) return;
+    
+    s.master_count = @intCast(@min(new_count, 10));
+    s.markDirty();
+    retileCurrentWorkspace(wm, false);
+}
+
+pub inline fn increaseMasterCount(wm: *WM) void {
+    adjustMasterCount(wm, 1);
+}
+
+pub inline fn decreaseMasterCount(wm: *WM) void {
+    adjustMasterCount(wm, -1);
+}
+
+pub fn adjustMasterWidth(wm: *WM, delta: f32) void {
+    const s = StateManager.get(true) orelse return;
+    
+    const new_width = s.master_width + delta;
+    s.master_width = @max(defs.MIN_MASTER_WIDTH, @min(MAX_MASTER_WIDTH, new_width));
+    std.debug.assert(s.master_width > 0 and s.master_width <= 1.0);  // Master width must be valid ratio
+    s.markDirty();
+    retileCurrentWorkspace(wm, false);
+}
+
+pub inline fn increaseMasterWidth(wm: *WM) void {
+    adjustMasterWidth(wm, 0.05);
+}
+
+pub inline fn decreaseMasterWidth(wm: *WM) void {
+    adjustMasterWidth(wm, -0.05);
+}
 
 pub fn toggleTiling(wm: *WM) void {
     const s = StateManager.get(true) orelse return;
     s.enabled = !s.enabled;
-    bar.markDirty();
+    
     if (s.enabled) {
-        retileCurrentWorkspaceWithState(wm, s, true); // OPTIMIZATION: Pass state to avoid redundant fetch
+        retileCurrentWorkspace(wm, true);
     }
+    
+    debug.info("Tiling {s}", .{if (s.enabled) "enabled" else "disabled"});
 }
 
-// NEW: Swap focused window with master or move slave to master
+pub fn cycleLayout(wm: *WM) void {
+    const s = StateManager.get(true) orelse return;
+    
+    s.layout = switch (s.layout) {
+        .master => .monocle,
+        .monocle => .grid,
+        .grid => .fibonacci,
+        .fibonacci => .master,
+    };
+    
+    s.markDirty();
+    retileCurrentWorkspace(wm, false);
+    debug.info("Cycled to layout: {s}", .{@tagName(s.layout)});
+}
+
+pub fn toggleLayout(wm: *WM) void {
+    cycleLayout(wm);
+}
+
+pub fn toggleLayoutReverse(wm: *WM) void {
+    const s = StateManager.get(true) orelse return;
+    
+    s.layout = switch (s.layout) {
+        .master => .fibonacci,
+        .fibonacci => .grid,
+        .grid => .monocle,
+        .monocle => .master,
+    };
+    
+    s.markDirty();
+    retileCurrentWorkspace(wm, false);
+    debug.info("Cycled to layout (reverse): {s}", .{@tagName(s.layout)});
+}
+
 pub fn swapWithMaster(wm: *WM) void {
     const s = StateManager.get(true) orelse return;
-    if (!s.enabled or s.windows.count() < 2) return;
-    
     const focused = wm.focused_window orelse return;
+    
     if (!s.windows.contains(focused)) return;
+    if (!workspaces.isOnCurrentWorkspace(focused)) return;
     
-    const windows = s.windows.items();
-    const master_count: usize = @intCast(s.master_count);
+    // Get ALL tiled windows (global list that determines tiling order)
+    const all_windows = s.windows.items();
+    if (all_windows.len < 2) return;
     
-    // Find position of focused window
-    var focused_idx: ?usize = null;
-    for (windows, 0..) |win, i| {
-        if (win == focused) {
-            focused_idx = i;
+    // OPTIMIZATION: Use helper to find focused window index
+    const focused_pos = findWindowIndex(all_windows, focused) orelse return;
+    
+    // Find first window on current workspace (this is the "master" for this workspace)
+    var master_idx: ?usize = null;
+    for (all_windows, 0..) |win, i| {
+        if (workspaces.isOnCurrentWorkspace(win)) {
+            master_idx = i;
             break;
         }
     }
+    const master_pos = master_idx orelse return;
     
-    const idx = focused_idx orelse return;
-    
-    // Suppress focus to prevent mouse from stealing it during the swap
-    wm.suppress_focus_reason = .tiling_operation;
-    
-    if (idx < master_count) {
-        // Focused window is in master area
-        // Swap with the first window after master area (if it exists)
-        if (windows.len > master_count) {
-            // Swap master with first slave
-            swapWindows(s, idx, master_count);
-            s.markDirty();
-            retileCurrentWorkspaceWithState(wm, s, true); // OPTIMIZATION: Pass state to avoid redundant fetch
-            // Keep focus on the window (it's now in slave position)
-            focus.setFocus(wm, focused, .tiling_operation);
+    // If focused is already master, find second window on workspace to swap with
+    if (focused_pos == master_pos) {
+        var second_idx: ?usize = null;
+        for (all_windows, 0..) |win, i| {
+            if (i == master_pos) continue;
+            if (workspaces.isOnCurrentWorkspace(win)) {
+                second_idx = i;
+                break;
+            }
         }
+        const second_pos = second_idx orelse return;
+        
+        // Swap master with second window
+        moveWindowToIndex(s, second_pos, master_pos);
     } else {
-        // Focused window is in slave area
-        // Move it to first master position (pushing previous master to slaves)
-        moveToFront(s, idx);
-        s.markDirty();
-        retileCurrentWorkspaceWithState(wm, s, true); // OPTIMIZATION: Pass state to avoid redundant fetch
-        // Keep focus on the window (it's now in master position)
-        focus.setFocus(wm, focused, .tiling_operation);
+        // Swap focused with master
+        moveWindowToIndex(s, focused_pos, master_pos);
     }
-}
-
-// Helper: Swap two windows in the tracking list
-inline fn swapWindows(s: *State, idx1: usize, idx2: usize) void {
-    // FIXED: Add bounds checking to prevent out-of-bounds access
-    if (s.windows.small) |*small| {
-        std.debug.assert(idx1 < small.len);
-        std.debug.assert(idx2 < small.len);
-        const temp = small.items[idx1];
-        small.items[idx1] = small.items[idx2];
-        small.items[idx2] = temp;
-    } else if (s.windows.large) |*large| {
-        std.debug.assert(idx1 < large.list.items.len);
-        std.debug.assert(idx2 < large.list.items.len);
-        const temp = large.list.items[idx1];
-        large.list.items[idx1] = large.list.items[idx2];
-        large.list.items[idx2] = temp;
-    }
-}
-
-// Helper: Move window from idx to front (index 0)
-inline fn moveToFront(s: *State, from_idx: usize) void {
-    if (from_idx == 0) return;
     
-    // FIXED: Add bounds checking to prevent out-of-bounds access
-    if (s.windows.small) |*small| {
-        std.debug.assert(from_idx < small.len);
-        const window = small.items[from_idx];
-        // Shift everything from 0..from_idx one position right
-        var i = from_idx;
-        while (i > 0) : (i -= 1) {
-            small.items[i] = small.items[i - 1];
+    s.markDirty();
+    retileCurrentWorkspace(wm, true);
+}
+
+pub fn promoteToMaster(wm: *WM) void {
+    const s = StateManager.get(true) orelse return;
+    const focused = wm.focused_window orelse return;
+    if (!s.windows.contains(focused)) return;
+
+    const windows = s.windows.items();
+    const from_idx = findWindowIndex(windows, focused) orelse return;
+    if (from_idx == 0) return;
+
+    moveWindowToIndex(s, from_idx, 0);
+    s.markDirty();
+    retileCurrentWorkspace(wm, false);
+}
+
+fn moveWindowToIndex(s: *State, from_idx: usize, to_idx: usize) void {
+    if (from_idx == to_idx) return;
+    
+    const items = s.windows.items();
+    const window = items[from_idx];
+    const len = items.len;
+    var temp: [256]u32 = undefined;
+    
+    var j: usize = 0;
+    for (items, 0..) |win, i| {
+        if (i == from_idx) continue;
+        if (j == to_idx) {
+            temp[j] = window;
+            j += 1;
         }
-        small.items[0] = window;
-    } else if (s.windows.large) |*large| {
-        std.debug.assert(from_idx < large.list.items.len);
-        const window = large.list.items[from_idx];
-        // Shift everything from 0..from_idx one position right
-        var i = from_idx;
-        while (i > 0) : (i -= 1) {
-            large.list.items[i] = large.list.items[i - 1];
-        }
-        large.list.items[0] = window;
+        temp[j] = win;
+        j += 1;
     }
+    if (to_idx >= j) temp[j] = window;
+    
+    for (items) |win| _ = s.windows.remove(win);
+    for (temp[0..len]) |win| s.windows.add(win) catch |e| debug.warnOnErr(e, "moveWindowToIndex re-add");
+}
+
+pub fn moveToIndex(from_idx: usize) void {
+    const s = StateManager.get(true) orelse return;
+    moveWindowToIndex(s, from_idx, 0);
 }
 
 pub fn reloadConfig(wm: *WM) void {
     const s = StateManager.get(true) orelse return;
-    
-    // Scale border widths and gaps based on DPI
-    const screen_height = wm.screen.height_in_pixels;
-    const scaled_border_width = dpi.scaleBorderWidth(wm.config.tiling.border_width, wm.dpi_info.scale_factor, screen_height);
-    const scaled_gaps = dpi.scaleGaps(wm.config.tiling.gaps, wm.dpi_info.scale_factor, screen_height);
-    
-    // Handle master_width (can be percentage or absolute pixels)
-    const master_width_value = dpi.scaleMasterWidth(wm.config.tiling.master_width);
-    const master_width: f32 = if (master_width_value < 0) blk: {
-        // Negative means it's absolute pixels - convert to ratio
-        const abs_pixels = -master_width_value;
-        const screen_width_f: f32 = @floatFromInt(wm.screen.width_in_pixels);
-        const ratio = abs_pixels / screen_width_f;
-        break :blk @min(0.95, @max(defs.MIN_MASTER_WIDTH, ratio));
-    } else master_width_value;
-    
-    s.enabled = wm.config.tiling.enabled;
-    s.layout = parseLayout(wm.config.tiling.layout);
-    s.master_side = wm.config.tiling.master_side;
-    s.master_width = master_width;
-    s.master_count = wm.config.tiling.master_count;
-    s.gaps = scaled_gaps;
-    s.border_width = scaled_border_width;
-    s.border_focused = wm.config.tiling.border_focused;
-    s.border_unfocused = wm.config.tiling.border_unfocused;
+    applyConfigToState(wm, s);
     if (s.enabled) retileCurrentWorkspace(wm, true);
+}
+
+/// Helper: complete a focus switch in tiling context.
+inline fn switchFocus(wm: *WM, s: *State, from: ?u32, to: u32) void {
+    std.debug.assert(to != 0 and wm.hasWindow(to));  // Focus target must be valid and tracked
+    focus.setFocus(wm, to, .tiling_operation);
+    wm.focused_window = to;
+    s.updateFocusHistory(to);
+    updateWindowFocus(wm, from, to);
+}
+
+/// OPTIMIZATION: Helper to filter windows on current workspace
+/// Reduces code duplication in focusPrevious and focusSecondLast
+/// Returns the number of windows copied to the buffer
+fn filterWorkspaceWindows(s: *State, buf: []u32) usize {
+    var count: usize = 0;
+    const all_windows = s.windows.items();
+    for (all_windows) |win| {
+        if (count >= buf.len) break;
+        if (workspaces.isOnCurrentWorkspace(win)) {
+            buf[count] = win;
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// OPTIMIZATION: Get effective master count for current workspace
+inline fn getMasterCount(s: *const State, window_count: usize) u8 {
+    return @min(s.master_count, @as(u8, @intCast(window_count)));
+}
+
+/// OPTIMIZATION: Helper to find window index in a slice
+inline fn findWindowIndex(windows: []const u32, target: u32) ?usize {
+    for (windows, 0..) |win, i| {
+        if (win == target) return i;
+    }
+    return null;
+}
+
+/// Focus the previously focused window (alt+tab functionality)
+/// Fallback: if previous window is on another workspace, focus the first slave if current is master
+pub fn focusPrevious(wm: *WM) void {
+    const s = StateManager.get(true) orelse return;
+    const current_focused = wm.focused_window orelse return;
+    
+    // OPTIMIZATION: Use circular buffer iterator instead of slice
+    var iter = s.focusHistoryIter();
+    while (iter.next()) |hist_win| {
+        if (hist_win == current_focused) continue;
+        if (workspaces.isOnCurrentWorkspace(hist_win) and s.windows.contains(hist_win)) {
+            switchFocus(wm, s, current_focused, hist_win);
+            return;
+        }
+    }
+    
+    // Fallback: No valid window in history on current workspace
+    const windows = s.windows.items();
+    if (windows.len < 2) return;
+    
+    const idx = findWindowIndex(windows, current_focused) orelse return;
+    const master_count = getMasterCount(s, windows.len);
+    
+    if (idx < master_count and windows.len > master_count) {
+        switchFocus(wm, s, current_focused, windows[master_count]);
+    } else if (idx >= master_count) {
+        switchFocus(wm, s, current_focused, windows[if (idx + 1 < windows.len) idx + 1 else 0]);
+    }
+}
+
+/// Focus the second-last focused window (mod+shift+tab functionality)
+/// With intelligent fallback and carousel behavior
+pub fn focusSecondLast(wm: *WM) void {
+    const s = StateManager.get(true) orelse return;
+    const current_focused = wm.focused_window;
+    
+    const windows = s.windows.items();
+    if (windows.len < 2) return;
+    
+    // OPTIMIZATION: Use circular buffer iterator
+    var found_current = false;
+    var iter = s.focusHistoryIter();
+    while (iter.next()) |hist_win| {
+        if (hist_win == current_focused.?) {
+            found_current = true;
+            continue;
+        }
+        if (found_current and workspaces.isOnCurrentWorkspace(hist_win) and s.windows.contains(hist_win)) {
+            switchFocus(wm, s, current_focused, hist_win);
+            return;
+        }
+    }
+    
+    // Fallback: second-last is on another workspace
+    // Stack-allocated buffer for workspace windows (max 64 windows)
+    var ws_windows_buffer: [64]u32 = undefined;
+    const ws_win_count = filterWorkspaceWindows(s, &ws_windows_buffer);
+    
+    if (ws_win_count < 2) return;
+    
+    const current_ws_windows = ws_windows_buffer[0..ws_win_count];
+    
+    if (ws_win_count == 2) {
+        const other_win = if (current_ws_windows[0] == current_focused.?) 
+            current_ws_windows[1] else current_ws_windows[0];
+        switchFocus(wm, s, current_focused, other_win);
+        return;
+    }
+    
+    // 3+ windows: carousel or swap behavior
+    const master_count = getMasterCount(s, ws_win_count);
+    
+    // Find current focused window index
+    const idx = if (current_focused) |cf|
+        findWindowIndex(current_ws_windows, cf) orelse 0
+    else
+        0;
+    
+    if (idx < master_count) {
+        if (master_count == 1) {
+            switchFocus(wm, s, current_focused, current_ws_windows[ws_win_count - 1]);
+        } else {
+            const next_master_idx = if (idx + 1 < master_count) idx + 1 else 0;
+            switchFocus(wm, s, current_focused, current_ws_windows[next_master_idx]);
+        }
+    } else {
+        const slave_start = master_count;
+        const slave_count = ws_win_count - master_count;
+        const slave_idx = idx - slave_start;
+        const next_slave_idx = if (slave_idx + 1 < slave_count) slave_idx + 1 else 0;
+        switchFocus(wm, s, current_focused, current_ws_windows[slave_start + next_slave_idx]);
+    }
 }
 
 pub inline fn getState() ?*State {

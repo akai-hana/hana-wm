@@ -1,5 +1,5 @@
 //! DPI detection and scaling utilities
-//! Provides DPI-aware scaling for consistent bar appearance across different displays
+//! DPI-aware scaling for consistent bar appearance across different display resolutions
 
 const std = @import("std");
 const defs = @import("defs");
@@ -185,12 +185,8 @@ pub fn scaleBorderWidth(value: @import("parser").ScalableValue, scale_factor: f3
     }
 }
 
-/// Scale a gap value  
-/// For absolute values: use the value as-is (DPI-independent)
-/// For percentage values: same logic as border width
-pub fn scaleGaps(value: @import("parser").ScalableValue, scale_factor: f32, reference_dimension: u16) u16 {
-    return scaleBorderWidth(value, scale_factor, reference_dimension);
-}
+/// Scale gap value between tiled windows (same semantics as scaleBorderWidth)
+pub const scaleGaps = scaleBorderWidth;
 
 /// Scale master width value
 /// For absolute values: use the value as-is in pixels

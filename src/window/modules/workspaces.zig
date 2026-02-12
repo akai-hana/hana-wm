@@ -154,7 +154,7 @@ pub fn moveWindowTo(wm: *WM, win: u32, target_ws: u8) void {
             }
             return;
         };
-        s.window_to_workspace.put(win, target_ws) catch {};
+        s.window_to_workspace.put(win, target_ws) catch |e| debug.warnOnErr(e, "window_to_workspace after untracked add");
         return;
     };
 
@@ -165,14 +165,14 @@ pub fn moveWindowTo(wm: *WM, win: u32, target_ws: u8) void {
     s.workspaces[target_ws].add(win) catch |err| {
         debug.err("Failed to add window to workspace {}: {}", .{ target_ws, err });
         // CRITICAL: Rollback - add back to original workspace to maintain consistency
-        s.workspaces[from_ws].add(win) catch {};
+        s.workspaces[from_ws].add(win) catch |e| debug.warnOnErr(e, "workspace rollback re-add");
         // Also ensure it's removed from tiling if add failed
         if (tiling_state) |ts| {
             _ = ts.windows.remove(win);
         }
         return;
     };
-    s.window_to_workspace.put(win, target_ws) catch {};
+    s.window_to_workspace.put(win, target_ws) catch |e| debug.warnOnErr(e, "window_to_workspace after move");
 
     // OPTIMIZATION: Simplified visibility handling using dwm approach
     if (from_ws == s.current) {
@@ -195,6 +195,7 @@ pub fn switchTo(wm: *WM, ws_id: u8) void {
     if (ws_id >= s.workspaces.len or ws_id == s.current) return;
     const old_ws = s.current;
     s.current = ws_id;
+    std.debug.assert(s.current < s.workspaces.len);  // Current workspace must be valid index
     executeSwitch(wm, old_ws, ws_id);
 }
 
@@ -228,28 +229,60 @@ fn executeSwitch(wm: *WM, old_ws: u8, new_ws: u8) void {
     const old_workspace = &s.workspaces[old_ws];
     const new_workspace = &s.workspaces[new_ws];
 
+    const fs_info = wm.fullscreen.getForWorkspace(new_ws);
+
     // Pre-set focused_window for correct border colors
     wm.focused_window = if (new_workspace.windows.items().len > 0)
         new_workspace.windows.items()[0] else null;
-
-    const fs_info = wm.fullscreen.getForWorkspace(new_ws);
+    std.debug.assert(wm.focused_window == null or wm.hasWindow(wm.focused_window.?));  // Focused window must be valid if set
 
     // CRITICAL: Grab server for atomic switching (no intermediate frames)
     _ = xcb.xcb_grab_server(wm.conn);
     defer _ = xcb.xcb_ungrab_server(wm.conn);
 
-    // Step 1: Hide old workspace windows (no flush yet!)
-    for (old_workspace.windows.items()) |win| hideWindow(wm, win);
-
-    // Step 2: Position new workspace windows (no flush yet!)
-    if (wm.config.tiling.enabled) {
-        tiling.retileCurrentWorkspace(wm, false); // No flush - atomic operation
+    // Step 1: Hide ALL old workspace windows
+    for (old_workspace.windows.items()) |win| {
+        hideWindow(wm, win);
     }
 
-    // Step 3: Configure fullscreen if present (no flush yet!)
-    if (fs_info) |info| configureFullscreen(wm, info);
+    // Step 2: If there's a fullscreen window, configure it FIRST and ONLY
+    // Don't position any other windows - they should stay hidden
+    if (fs_info) |info| {
+        configureFullscreen(wm, info);
+    } else {
+        // No fullscreen - position windows based on RUNTIME tiling state
+        // CRITICAL FIX: Check tiling.State.enabled, not config.tiling.enabled!
+        // When user toggles tiling with Mod+N, it changes State.enabled, not config
+        const tiling_state = tiling.getState();
+        const tiling_enabled = if (tiling_state) |ts| ts.enabled else false;
+        
+        if (tiling_enabled) {
+            // Tiling enabled - let tiling system position windows
+            tiling.retileCurrentWorkspace(wm, false);
+        } else {
+            // Tiling disabled - manually position windows to visible locations
+            for (new_workspace.windows.items()) |win| {
+                const geom_cookie = xcb.xcb_get_geometry(wm.conn, win);
+                const geom_reply = xcb.xcb_get_geometry_reply(wm.conn, geom_cookie, null);
+                
+                if (geom_reply) |reply| {
+                    defer std.c.free(reply);
+                    
+                    const x: i16 = @divTrunc(@as(i16, @intCast(wm.screen.width_in_pixels)), 4);
+                    const y: i16 = @divTrunc(@as(i16, @intCast(wm.screen.height_in_pixels)), 4);
+                    
+                    const values = [_]u32{
+                        @bitCast(@as(i32, x)),
+                        @bitCast(@as(i32, y)),
+                    };
+                    _ = xcb.xcb_configure_window(wm.conn, win,
+                        xcb.XCB_CONFIG_WINDOW_X | xcb.XCB_CONFIG_WINDOW_Y, &values);
+                }
+            }
+        }
+    }
 
-    // Step 4: NOW flush everything atomically
+    // Step 3: NOW flush everything atomically
     utils.flush(wm.conn);
 
     // Bar state management (after positioning complete)
