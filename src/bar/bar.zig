@@ -10,6 +10,7 @@ const utils   = @import("utils");
 const drawing = @import("drawing");
 const tiling  = @import("tiling");
 const debug   = @import("debug");
+const cache   = @import("cache");
 
 const workspaces             = @import("workspaces");
     const workspaces_segment = @import("tags");
@@ -20,6 +21,9 @@ const workspaces             = @import("workspaces");
 
 // TODO: make adjustable through config.toml, adjust workspace width based off of monitor DPI
 pub const WORKSPACE_WIDTH: u8 = 50;
+
+// Clock format string constant for width calculation
+const CLOCK_FORMAT = "0000-00-00 00:00:00";
 
 // FIXED: Magic numbers replaced with named constants
 /// Minimum allowed bar height in pixels
@@ -43,42 +47,80 @@ const State = struct {
     cached_title_window: ?u32,
     dirty: bool,
     dirty_clock: bool,
-    last_second: i64,
-    visible: bool,  // OPTIMIZATION: Track actual visibility for timer control
+    visible: bool,
     has_transparency: bool,  // Track if transparency is enabled
     allocator: std.mem.Allocator,
     cached_clock_width: u16,
+    cached_clock_x: ?u16,  // FIXED 2.2: Cache clock X position to skip width calculation
+    cached_ws_width: u16,
+    cached_workspace_x: u16,  // FIXED 2.7: Cache workspace segment X offset for click handling
+    cached_indicator_size: u16,
+    has_clock_segment: bool,
+    cache_manager: *cache.CacheManager,  // Unified caching layer
 
     fn init(allocator: std.mem.Allocator, conn: *xcb.xcb_connection_t, window: u32, width: u16, height: u16,
             dc: *drawing.DrawContext, config: defs.BarConfig, has_transparency: bool) !*State {
         const s = try allocator.create(State);
         const scaled_padding = config.scaledPadding();
+        
+        // Create cache manager
+        const cache_mgr = try cache.CacheManager.init(allocator);
+        errdefer cache_mgr.deinit();
+        
         s.* = State{
             .window = window, .width = width, .height = height, .dc = dc, .conn = conn,
             .config = config,
-            .status_text = .{},
-            .cached_title = .{},
+            .status_text = std.ArrayList(u8).empty,
+            .cached_title = std.ArrayList(u8).empty,
             .cached_title_window = null,
-            .dirty = false, .dirty_clock = false, .last_second = 0,
-            .visible = true,  // OPTIMIZATION: Start visible, setBarState will update
+            .dirty = false, .dirty_clock = false,
+            .visible = true,
             .has_transparency = has_transparency,
             .allocator = allocator,
-            .cached_clock_width = dc.textWidth("0000-00-00 00:00:00") + 2 * scaled_padding,
+            .cached_clock_width = dc.textWidth(CLOCK_FORMAT) + 2 * scaled_padding,
+            .cached_clock_x = null,  // FIXED 2.2: Populated on first full draw
+            .cached_ws_width = config.scaledWorkspaceWidth(),
+            .cached_workspace_x = 0,  // FIXED 2.7: Populated during draw
+            .cached_indicator_size = config.scaledIndicatorSize(),
+            .has_clock_segment = State.detectClockSegment(&config),  // TODO 3.8: Needs updating on config reload
+            .cache_manager = cache_mgr,
         };
-        try s.status_text.appendSlice(allocator, "hana");
+        
+        // Pre-allocate capacity for performance
+        try s.status_text.ensureTotalCapacity(allocator, 256);
+        try s.cached_title.ensureTotalCapacity(allocator, 256);
+        
+        // FIXED 3.21: Removed "hana" debug leftover - start with empty status
+        
+        // Initialize workspace label cache
+        try s.cache_manager.updateWorkspaceLabels(dc, &config);
+        
         return s;
     }
 
     fn deinit(self: *State) void {
+        self.cache_manager.deinit();
         self.status_text.deinit(self.allocator);
         self.cached_title.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
-    fn markDirty(self: *State) void { self.dirty = true; }
+    fn markDirty(self: *State) void { 
+        self.dirty = true; 
+        self.cached_clock_x = null;  // FIXED 2.2: Invalidate clock position cache
+    }
     fn markClockDirty(self: *State) void { self.dirty_clock = true; }
     fn clearDirty(self: *State) void { self.dirty = false; self.dirty_clock = false; }
     fn isDirty(self: *State) bool { return self.dirty or self.dirty_clock; }
+    
+    fn detectClockSegment(config: *const defs.BarConfig) bool {
+        for (config.layout.items) |layout| {
+            for (layout.segments.items) |seg| {
+                if (seg == .clock) return true;
+            }
+        }
+        return false;
+    }
 };
 
 // FIXED: Document thread safety - single-threaded access only
@@ -86,31 +128,9 @@ const State = struct {
 /// NOT thread-safe: Do not access from signal handlers or other threads
 var state: ?*State = null;
 
-fn updateClockIfNeeded(s: *State) void {
-    // OPTIMIZATION: Skip clock update if bar is hidden (idle CPU reduction)
-    if (!s.visible) return;
-    
-    const ts = std.posix.clock_gettime(std.posix.CLOCK.REALTIME) catch |e| {
-        debug.warnOnErr(e, "clock_gettime in updateClockIfNeeded");
-        return;
-    };
-    if (ts.sec != s.last_second) {
-        s.last_second = ts.sec;
-        s.markClockDirty();
-    }
-}
-
-// FIXED: Use stack buffer for common case to avoid heap allocation
 fn sizeFont(alloc: std.mem.Allocator, font: []const u8, size: u16) ![]const u8 {
     if (size == 0) return font;
-    
-    // Try stack buffer first (most font strings with size fit in 256 bytes)
-    var buf: [256]u8 = undefined;
-    const result = std.fmt.bufPrint(&buf, "{s}:size={}", .{font, size}) catch {
-        // Fall back to heap allocation for very long font names
-        return std.fmt.allocPrint(alloc, "{s}:size={}", .{font, size});
-    };
-    return try alloc.dupe(u8, result);
+    return std.fmt.allocPrint(alloc, "{s}:size={}", .{font, size});
 }
 
 fn loadBarFonts(dc: *drawing.DrawContext, wm: *defs.WM) !void {
@@ -138,9 +158,7 @@ inline fn setProp(conn: *xcb.xcb_connection_t, win: u32, name: []const u8, type_
         try utils.getAtom(conn, name), type_, 32, data.len, data);
 }
 
-fn setWindowProperties(wm: *defs.WM, window: u32, height: u16, want_transparency: bool, alpha: u16) !void {
-    _ = want_transparency;
-    _ = alpha;
+fn setWindowProperties(wm: *defs.WM, window: u32, height: u16) !void {
     
     const strut: [12]u32 = if (wm.config.bar.vertical_position == .bottom)
         .{ 0, 0, 0, height, 0, 0, 0, 0, 0, 0, 0, wm.screen.width_in_pixels }
@@ -169,6 +187,9 @@ fn setWindowProperties(wm: *defs.WM, window: u32, height: u16, want_transparency
 fn calculateBarHeight(wm: *defs.WM) !u16 {
     if (wm.config.bar.height) |h| return h;
     
+    // TODO 2.3: Optimization opportunity - create real bar window first with provisional
+    // height, load fonts on real DrawContext, measure, then resize if needed
+    // This would eliminate temporary window creation + 2 extra X11 roundtrips
     const temp_win = xcb.xcb_generate_id(wm.conn);
     _ = xcb.xcb_create_window(wm.conn, xcb.XCB_COPY_FROM_PARENT, temp_win, wm.screen.root,
         0, 0, 1, 1, 0, xcb.XCB_WINDOW_CLASS_INPUT_OUTPUT, wm.screen.root_visual, 0, null);
@@ -191,114 +212,118 @@ fn calculateBarHeight(wm: *defs.WM) !u16 {
     return @intCast(std.math.clamp(font_height + 2 * scaled_padding, MIN_BAR_HEIGHT, MAX_BAR_HEIGHT));
 }
 
-pub fn init(wm: *defs.WM) !void {
-    if (!wm.config.bar.enabled) return error.BarDisabled;
+const VisualSetup = struct {
+    depth: u8,
+    visual_id: u32,
+    has_transparency: bool,
+    colormap: u32,
+};
 
-    // Use DPI info already detected in main() — no need to detect again
-    wm.config.bar.scale_factor = wm.dpi_info.scale_factor;
-    debug.info("DPI: {d:.1}, Scale factor: {d:.2}x", .{wm.dpi_info.dpi, wm.dpi_info.scale_factor});
-
-    const screen = wm.screen;
-    const width = screen.width_in_pixels;
-    const height = try calculateBarHeight(wm);
-    const y_pos: i16 = if (wm.config.bar.vertical_position == .bottom)
-        @as(i16, @intCast(screen.height_in_pixels)) - @as(i16, @intCast(height))
-    else 0;
-
-    // Get alpha value for transparency
+fn setupVisual(wm: *defs.WM) VisualSetup {
     const alpha = wm.config.bar.getAlpha16();
     const want_transparency = alpha < 0xFFFF;
     
-    if (want_transparency) {
-        debug.info("Bar transparency: {d:.2}% (handled by compositor, not window opacity)", 
-            .{wm.config.bar.transparency * 100.0});
-    } else {
-        debug.info("Bar transparency: disabled (fully opaque)", .{});
-    }
+    debug.info("Bar transparency: {s}", .{if (want_transparency) "enabled (ARGB, compositor-driven)" else "disabled (opaque)"});
     
     // Find appropriate visual and depth for transparency
     const visual_info = if (want_transparency) 
-        drawing.findVisualByDepth(screen, 32)  // Use 32-bit depth for transparency
+        drawing.findVisualByDepth(wm.screen, 32)
     else 
-        drawing.VisualInfo{ .visual_type = null, .visual_id = screen.root_visual };
+        drawing.VisualInfo{ .visual_type = null, .visual_id = wm.screen.root_visual };
     
     const depth: u8 = if (want_transparency) 32 else xcb.XCB_COPY_FROM_PARENT;
     
     // Create colormap for ARGB visual if needed
     const colormap = if (want_transparency) blk: {
         const cmap = xcb.xcb_generate_id(wm.conn);
-        _ = xcb.xcb_create_colormap(wm.conn, xcb.XCB_COLORMAP_ALLOC_NONE, cmap, screen.root, visual_info.visual_id);
+        _ = xcb.xcb_create_colormap(wm.conn, xcb.XCB_COLORMAP_ALLOC_NONE, cmap, wm.screen.root, visual_info.visual_id);
         break :blk cmap;
     } else 0;
     
-    // Create window with appropriate depth/visual for transparency
-    const window = xcb.xcb_generate_id(wm.conn);
     
-    if (want_transparency) {
-        const bg_color = 0xFF000000 | wm.config.bar.bg;  // Add alpha channel (opaque)
-        const values = [_]u32{ 
-            bg_color, 
-            0, 
-            xcb.XCB_EVENT_MASK_EXPOSURE | xcb.XCB_EVENT_MASK_BUTTON_PRESS, 
-            colormap 
-        };
-        _ = xcb.xcb_create_window(
-            wm.conn, 
-            depth,
-            window, 
-            screen.root,
-            0, y_pos, width, height, 0,
-            xcb.XCB_WINDOW_CLASS_INPUT_OUTPUT, 
-            visual_info.visual_id,
-            xcb.XCB_CW_BACK_PIXEL | xcb.XCB_CW_BORDER_PIXEL | xcb.XCB_CW_EVENT_MASK | xcb.XCB_CW_COLORMAP,
-            &values,
-        );
-    } else {
-        const values = [_]u32{ 
-            wm.config.bar.bg, 
-            xcb.XCB_EVENT_MASK_EXPOSURE | xcb.XCB_EVENT_MASK_BUTTON_PRESS 
-        };
-        _ = xcb.xcb_create_window(
-            wm.conn, 
-            depth,
-            window, 
-            screen.root,
-            0, y_pos, width, height, 0,
-            xcb.XCB_WINDOW_CLASS_INPUT_OUTPUT, 
-            visual_info.visual_id,
-            xcb.XCB_CW_BACK_PIXEL | xcb.XCB_CW_EVENT_MASK,
-            &values,
-        );
-    }
-    
-    if (want_transparency) {
-        debug.info("Created 32-bit ARGB window for transparency (handled by compositor like borders)", .{});
-    } else {
-        debug.info("Created RGB window (fully opaque)", .{});
-    }
+    return .{
+        .depth = depth,
+        .visual_id = visual_info.visual_id,
+        .has_transparency = want_transparency,
+        .colormap = colormap,
+    };
+}
 
-    try setWindowProperties(wm, window, height, want_transparency, alpha);
+fn createBarWindow(wm: *defs.WM, height: u16, visual_setup: VisualSetup) u32 {
+    const screen = wm.screen;
+    const width = screen.width_in_pixels;
+    const y_pos: i16 = if (wm.config.bar.vertical_position == .bottom)
+        @as(i16, @intCast(screen.height_in_pixels)) - @as(i16, @intCast(height))
+    else 0;
+    
+    const window = xcb.xcb_generate_id(wm.conn);
+    const event_mask = xcb.XCB_EVENT_MASK_EXPOSURE | xcb.XCB_EVENT_MASK_BUTTON_PRESS;
+    
+    var values: [4]u32 = undefined;
+    var value_mask: u32 = xcb.XCB_CW_BACK_PIXEL | xcb.XCB_CW_EVENT_MASK;
+    var value_count: usize = 2;
+    
+    if (visual_setup.has_transparency) {
+        values[0] = 0xFF000000 | wm.config.bar.bg;
+        values[1] = 0;  // border pixel
+        values[2] = event_mask;
+        values[3] = visual_setup.colormap;
+        value_mask |= xcb.XCB_CW_BORDER_PIXEL | xcb.XCB_CW_COLORMAP;
+        value_count = 4;
+    } else {
+        values[0] = wm.config.bar.bg;
+        values[1] = event_mask;
+    }
+    
+    _ = xcb.xcb_create_window(
+        wm.conn, 
+        visual_setup.depth,
+        window, 
+        screen.root,
+        0, y_pos, width, height, 0,
+        xcb.XCB_WINDOW_CLASS_INPUT_OUTPUT, 
+        visual_setup.visual_id,
+        value_mask,
+        @as(?*const anyopaque, @ptrCast(values[0..value_count].ptr)),
+    );
+    
+    return window;
+}
+
+
+pub fn init(wm: *defs.WM) !void {
+    if (!wm.config.bar.enabled) return error.BarDisabled;
+
+    wm.config.bar.scale_factor = wm.dpi_info.scale_factor;
+
+    // Step 2: Calculate bar height
+    const height = try calculateBarHeight(wm);
+    
+    // Step 3: Setup visual for transparency
+    const visual_setup = setupVisual(wm);
+
+    // Step 4: Create bar window
+    const window = createBarWindow(wm, height, visual_setup);
+    
+    // Step 5: Set window properties
+    try setWindowProperties(wm, window, height);
     _ = xcb.xcb_map_window(wm.conn, window);
     utils.flush(wm.conn);
 
-    // Create DrawContext with ARGB awareness
+    // Step 6: Initialize draw context
     const dc = try drawing.DrawContext.initWithVisual(
-        wm.allocator, 
-        wm.conn, 
-        window, 
-        width, 
-        height, 
-        visual_info.visual_id,
-        wm.dpi_info.dpi,
-        want_transparency,  // is_argb flag
-        wm.config.bar.transparency  // transparency value
+        wm.allocator, wm.conn, window, wm.screen.width_in_pixels, height,
+        visual_setup.visual_id, wm.dpi_info.dpi,
+        visual_setup.has_transparency, wm.config.bar.transparency,
     );
     errdefer dc.deinit();
-    try loadBarFonts(dc, wm);
     
+    // Step 7: Load fonts
+    try loadBarFonts(dc, wm);
     debug.info("Bar uses XCB rendering for backgrounds (like borders), Pango for text", .{});
 
-    const s = try State.init(wm.allocator, wm.conn, window, width, height, dc, wm.config.bar, want_transparency);
+    // Step 8: Create state and perform initial draw
+    const s = try State.init(wm.allocator, wm.conn, window, wm.screen.width_in_pixels, height, dc, wm.config.bar, visual_setup.has_transparency);
     try draw(s, wm);
     utils.flush(wm.conn);
     state = s;
@@ -321,7 +346,6 @@ fn setBarVisibility(wm: *defs.WM, visible: bool, reason: []const u8) void {
         
         if (visible) {
             _ = xcb.xcb_map_window(s.conn, s.window);
-            utils.flush(wm.conn);
             draw(s, wm) catch |e| debug.warnOnErr(e, "draw in setVisibility");
         } else {
             _ = xcb.xcb_unmap_window(s.conn, s.window);
@@ -356,9 +380,7 @@ pub fn toggleBarPosition(wm: *defs.WM) !void {
             xcb.XCB_CONFIG_WINDOW_Y, &values);
         
         // Update window properties for new position
-        const alpha = wm.config.bar.getAlpha16();
-        const want_transparency = alpha < 0xFFFF;
-        try setWindowProperties(wm, s.window, s.height, want_transparency, alpha);
+        try setWindowProperties(wm, s.window, s.height);
         
         utils.flush(wm.conn);
         debug.info("Bar position toggled to: {s}", .{@tagName(wm.config.bar.vertical_position)});
@@ -381,7 +403,25 @@ pub fn raiseBar() void {
         xcb.XCB_CONFIG_WINDOW_STACK_MODE, &[_]u32{xcb.XCB_STACK_MODE_ABOVE});
 }
 pub fn getBarHeight() u16 { return if (state) |s| s.height else 0; }
-pub fn isBarVisible() bool { return state != null; }
+/// Returns true if the bar was successfully initialised (not necessarily visible on screen).
+/// Use isVisible() to check whether the bar is currently shown.
+pub fn isBarInitialized() bool { return state != null; }
+
+// OPTIMIZATION: Cached workspace dimensions for fast access
+pub fn getCachedWorkspaceWidth() u16 { return if (state) |s| s.cached_ws_width else 50; }
+pub fn getCachedIndicatorSize() u16 { return if (state) |s| s.cached_indicator_size else 5; }
+
+// OPTIMIZATION: Cached workspace label width
+pub fn getCachedLabelWidth(index: usize) ?u16 {
+    if (state) |s| {
+        const width = s.cache_manager.getWorkspaceLabelWidth(index);
+        return if (width > 0) width else null;
+    }
+    return null;
+}
+
+// OPTIMIZATION: Cached clock segment detection
+pub fn hasClockSegment() bool { return if (state) |s| s.has_clock_segment else false; }
 
 // OPTIMIZATION: Check if bar is actually visible (not just created)
 pub fn isVisible() bool {
@@ -392,24 +432,19 @@ pub fn isVisible() bool {
 pub const BarAction = enum { toggle, hide_fullscreen, show_fullscreen };
 
 pub fn setBarState(wm: *defs.WM, action: BarAction) void {
-    const show = switch (action) {
-        .toggle => blk: { wm.config.bar.enabled = !wm.config.bar.enabled; break :blk wm.config.bar.enabled; },
-        .hide_fullscreen => false,
-        .show_fullscreen => wm.config.bar.enabled,
+    if (action == .show_fullscreen and !wm.config.bar.enabled) return;
+    if (action == .toggle) wm.config.bar.enabled = !wm.config.bar.enabled;
+    const show, const reason = switch (action) {
+        .toggle          => .{ wm.config.bar.enabled, "toggle" },
+        .hide_fullscreen => .{ false,                 "fullscreen" },
+        .show_fullscreen => .{ true,                  "exit fullscreen" },
     };
-    const reason = switch (action) {
-        .toggle => "toggle",
-        .hide_fullscreen => "fullscreen",
-        .show_fullscreen => "exit fullscreen",
-    };
-    if (action != .show_fullscreen or wm.config.bar.enabled) {
-        setBarVisibility(wm, show, reason);
-    }
+    setBarVisibility(wm, show, reason);
 }
 
 pub fn updateIfDirty(wm: *defs.WM) !void {
     if (state) |s| {
-        updateClockIfNeeded(s);
+        // FIXED 2.11: Clock updates driven by timerfd (fires once/sec), not polling
         if (s.isDirty()) {
             if (s.dirty) try draw(s, wm) else if (s.dirty_clock) try drawClockOnly(s, wm);
             s.clearDirty();
@@ -417,11 +452,19 @@ pub fn updateIfDirty(wm: *defs.WM) !void {
     }
 }
 
-pub fn checkClockUpdate() !void {
-    if (state) |s| updateClockIfNeeded(s);
+pub fn checkClockUpdate() void {
+    if (state) |s| if (s.visible) s.markClockDirty();
 }
 
 fn drawClockOnly(s: *State, wm: *defs.WM) !void {
+    // FIXED 2.2: Use cached clock position instead of recalculating
+    if (s.cached_clock_x) |clock_x| {
+        _ = try clock_segment.draw(s.dc, s.config, s.height, clock_x);
+        s.dc.flush();
+        return;
+    }
+    
+    // Fallback if cache not populated yet (shouldn't happen normally)
     for (s.config.layout.items) |layout| {
         if (layout.position != .right) continue;
         
@@ -432,6 +475,7 @@ fn drawClockOnly(s: *State, wm: *defs.WM) !void {
             right_x -= calculateSegmentWidth(s, segment);
             
             if (segment == .clock) {
+                s.cached_clock_x = right_x;  // Cache for next time
                 _ = try clock_segment.draw(s.dc, s.config, s.height, right_x);
                 s.dc.flush();
                 return;
@@ -474,7 +518,9 @@ pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t, wm: *defs.W
     if (state) |s| if (event.event == s.window) {
         const ws_state = workspaces.getState() orelse return;
         const scaled_ws_width = s.config.scaledWorkspaceWidth();
-        const clicked_ws: usize = @intCast(@max(0, @divFloor(event.event_x, scaled_ws_width)));
+        // FIXED 2.7: Account for left-side segments before workspace segment
+        const click_x = @max(0, event.event_x - s.cached_workspace_x);
+        const clicked_ws: usize = @intCast(@divFloor(click_x, scaled_ws_width));
         if (clicked_ws < ws_state.workspaces.len) {
             workspaces.switchTo(wm, clicked_ws);
             s.markDirty();
@@ -484,7 +530,7 @@ pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t, wm: *defs.W
 
 fn calculateSegmentWidth(s: *State, segment: defs.BarSegment) u16 {
     return switch (segment) {
-        .workspaces => if (workspaces.getState()) |ws| @intCast(ws.workspaces.len * s.config.scaledWorkspaceWidth()) else 270,
+        .workspaces => if (workspaces.getState()) |ws| @intCast(ws.workspaces.len * s.cached_ws_width) else 270,
         .layout => 60,
         .title => 100,
         .clock => s.cached_clock_width,
@@ -497,6 +543,10 @@ fn drawRightSegments(s: *State, wm: *defs.WM, segments: []const defs.BarSegment)
     for (0..segments.len) |i| {
         const idx = segments.len - 1 - i;
         right_x -= calculateSegmentWidth(s, segments[idx]);
+        // FIXED 2.2: Cache clock position for drawClockOnly optimization
+        if (segments[idx] == .clock) {
+            s.cached_clock_x = right_x;
+        }
         _ = try drawSegment(s, wm, segments[idx], right_x, null);
         if (i < segments.len - 1) right_x -= scaled_spacing;
     }
@@ -546,6 +596,10 @@ fn draw(s: *State, wm: *defs.WM) !void {
 }
 
 fn drawSegment(s: *State, wm: *defs.WM, segment: defs.BarSegment, x: u16, width: ?u16) !u16 {
+    // FIXED 2.7: Cache workspace segment X offset for click handling
+    if (segment == .workspaces) {
+        s.cached_workspace_x = x;
+    }
     return switch (segment) {
         .workspaces => try workspaces_segment.draw(s.dc, s.config, s.height, x),
         .layout => try layout_segment.draw(s.dc, s.config, s.height, x),

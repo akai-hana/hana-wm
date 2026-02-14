@@ -8,9 +8,16 @@ const utils = @import("utils");
 const focus = @import("focus");
 const bar = @import("bar");
 const tiling = @import("tiling");
-const tracking = @import("tracking").tracking;
+const tracking = @import("tracking").Tracking;
 const createModule = @import("module").module;
 const debug = @import("debug");
+
+// OPTIMIZATION: Static workspace names (no heap allocation)
+const WORKSPACE_NAMES = blk: {
+    var names: [20][]const u8 = undefined;
+    for (&names, 1..) |*name, i| name.* = std.fmt.comptimePrint("{d}", .{i});
+    break :blk names;
+};
 
 pub const Workspace = struct {
     id: u8,  // OPTIMIZED: u8 instead of usize
@@ -55,7 +62,7 @@ const StateManager = createModule(State);
 inline fn cleanupWorkspaces(workspaces: []Workspace, allocator: std.mem.Allocator) void {
     for (workspaces) |*ws| {
         ws.deinit();
-        allocator.free(ws.name);
+        // Note: workspace names are now static (WORKSPACE_NAMES), no need to free
     }
     allocator.free(workspaces);
 }
@@ -67,10 +74,10 @@ pub fn init(wm: *WM) void {
         return;
     };
     
-    // OPTIMIZATION: Single loop for initialization
+    // OPTIMIZATION: Single loop for initialization with static names
     for (workspaces_array, 0..) |*ws, i| {
         const ws_id: u8 = @intCast(i);
-        const name = std.fmt.allocPrint(wm.allocator, "{}", .{i + 1}) catch "?";
+        const name = if (i < WORKSPACE_NAMES.len) WORKSPACE_NAMES[i] else "?";
         ws.* = Workspace.init(wm.allocator, ws_id, name) catch {
             debug.err("Failed to init workspace {}", .{i});
             cleanupWorkspaces(workspaces_array[0..i], wm.allocator);
@@ -98,33 +105,18 @@ pub fn init(wm: *WM) void {
 }
 
 pub fn deinit(wm: *WM) void {
-    if (StateManager.get(true)) |s| {
-        for (s.workspaces) |*ws| {
-            ws.deinit();
-            wm.allocator.free(ws.name);
-        }
+    if (StateManager.get()) |s| {
+        for (s.workspaces) |*ws| ws.deinit();
         wm.allocator.free(s.workspaces);
         s.window_to_workspace.deinit();
     }
     StateManager.deinit(wm.allocator);
 }
 
-pub fn addWindowToCurrentWorkspace(_: *WM, win: u32) void {
-    const s = StateManager.get(true) orelse return;
-    if (@import("bar").isBarWindow(win)) return;
-
-    const ws = &s.workspaces[s.current];
-    ws.add(win) catch |err| {
-        debug.err("Failed to add window {x}: {}", .{ win, err });
-        return;
-    };
-    s.window_to_workspace.put(win, s.current) catch |err| {
-        debug.warn("Failed to update window map for {x}: {}", .{ win, err });
-    };
-}
+// FIXED 3.12: Removed dead addWindowToCurrentWorkspace function (no callers)
 
 pub fn removeWindow(win: u32) void {
-    const s = StateManager.get(true) orelse return;
+    const s = StateManager.get() orelse return;
     if (s.window_to_workspace.fetchRemove(win)) |entry| {
         const ws_idx = entry.value;
         if (ws_idx < s.workspaces.len) {
@@ -134,7 +126,7 @@ pub fn removeWindow(win: u32) void {
 }
 
 pub fn moveWindowTo(wm: *WM, win: u32, target_ws: u8) void {
-    const s = StateManager.get(true) orelse return;
+    const s = StateManager.get() orelse return;
 
     if (target_ws >= s.workspaces.len) {
         debug.err("Invalid target workspace: {}", .{target_ws});
@@ -183,7 +175,10 @@ pub fn moveWindowTo(wm: *WM, win: u32, target_ws: u8) void {
         }
         if (tiling_state) |ts| ts.markDirty();
     } else if (target_ws == s.current) {
-        // Window moving to current workspace - will be shown on next retile
+        // Window moving to current workspace — map it in case it was deferred
+        // (workspace-bound windows that spawned while this workspace was inactive
+        // are kept unmapped until shown).
+        _ = xcb.xcb_map_window(s.wm.conn, win);
         if (tiling_state) |ts| ts.markDirty();
     }
 }
@@ -191,7 +186,7 @@ pub fn moveWindowTo(wm: *WM, win: u32, target_ws: u8) void {
 // OPTIMIZATION: Removed markTilingDirty() - inlined to reduce function call overhead
 
 pub fn switchTo(wm: *WM, ws_id: u8) void {
-    const s = StateManager.get(true) orelse return;
+    const s = StateManager.get() orelse return;
     if (ws_id >= s.workspaces.len or ws_id == s.current) return;
     const old_ws = s.current;
     s.current = ws_id;
@@ -225,7 +220,7 @@ inline fn configureFullscreen(wm: *WM, info: defs.FullscreenInfo) void {
 
 // DWM-STYLE: Atomic workspace switching with server grab
 fn executeSwitch(wm: *WM, old_ws: u8, new_ws: u8) void {
-    const s = StateManager.get(true).?; // Must exist if we got here
+    const s = StateManager.get().?; // Must exist if we got here
     const old_workspace = &s.workspaces[old_ws];
     const new_workspace = &s.workspaces[new_ws];
 
@@ -250,6 +245,14 @@ fn executeSwitch(wm: *WM, old_ws: u8, new_ws: u8) void {
     if (fs_info) |info| {
         configureFullscreen(wm, info);
     } else {
+        // Map any windows that were deferred (workspace-bound windows that spawned
+        // while this workspace was inactive are kept unmapped to avoid the
+        // compositor allocating a cold off-screen buffer).  xcb_map_window is a
+        // no-op for already-mapped windows, so this is always safe.
+        for (new_workspace.windows.items()) |win| {
+            _ = xcb.xcb_map_window(wm.conn, win);
+        }
+
         // No fullscreen - position windows based on RUNTIME tiling state
         // CRITICAL FIX: Check tiling.State.enabled, not config.tiling.enabled!
         // When user toggles tiling with Mod+N, it changes State.enabled, not config
@@ -257,25 +260,36 @@ fn executeSwitch(wm: *WM, old_ws: u8, new_ws: u8) void {
         const tiling_enabled = if (tiling_state) |ts| ts.enabled else false;
         
         if (tiling_enabled) {
-            // Tiling enabled - let tiling system position windows
-            tiling.retileCurrentWorkspace(wm, false);
+            // Force retile so windows always reflect the current bar visibility
+            // and screen area, regardless of what changed on other workspaces.
+            tiling.retileCurrentWorkspace(wm, true);
         } else {
-            // Tiling disabled - manually position windows to visible locations
+            // FIXED 2.6: Pre-batch geometry cookies BEFORE positioning
+            // Prevents blocking geometry queries during server grab
+            const GeometryInfo = struct { cookie: xcb.xcb_get_geometry_cookie_t, win: u32 };
+            var geom_infos = std.ArrayList(GeometryInfo).empty;
+            defer geom_infos.deinit(wm.allocator);
+            
+            // Send all geometry requests first (non-blocking)
             for (new_workspace.windows.items()) |win| {
-                const geom_cookie = xcb.xcb_get_geometry(wm.conn, win);
-                const geom_reply = xcb.xcb_get_geometry_reply(wm.conn, geom_cookie, null);
-                
+                const cookie = xcb.xcb_get_geometry(wm.conn, win);
+                geom_infos.append(wm.allocator, .{ .cookie = cookie, .win = win }) catch continue;
+            }
+            
+            // Tiling disabled - manually position windows to visible locations
+            const x: i16 = @divTrunc(@as(i16, @intCast(wm.screen.width_in_pixels)), 4);
+            const y: i16 = @divTrunc(@as(i16, @intCast(wm.screen.height_in_pixels)), 4);
+            
+            for (geom_infos.items) |info| {
+                const geom_reply = xcb.xcb_get_geometry_reply(wm.conn, info.cookie, null);
                 if (geom_reply) |reply| {
                     defer std.c.free(reply);
-                    
-                    const x: i16 = @divTrunc(@as(i16, @intCast(wm.screen.width_in_pixels)), 4);
-                    const y: i16 = @divTrunc(@as(i16, @intCast(wm.screen.height_in_pixels)), 4);
                     
                     const values = [_]u32{
                         @bitCast(@as(i32, x)),
                         @bitCast(@as(i32, y)),
                     };
-                    _ = xcb.xcb_configure_window(wm.conn, win,
+                    _ = xcb.xcb_configure_window(wm.conn, info.win,
                         xcb.XCB_CONFIG_WINDOW_X | xcb.XCB_CONFIG_WINDOW_Y, &values);
                 }
             }
@@ -301,25 +315,27 @@ fn executeSwitch(wm: *WM, old_ws: u8, new_ws: u8) void {
 }
 
 pub inline fn getCurrentWindowsView() ?[]const u32 {
-    const s = StateManager.get(true) orelse return null;
+    const s = StateManager.get() orelse return null;
     return s.workspaces[s.current].windows.items();
 }
 
 pub inline fn getCurrentWorkspace() ?u8 {
-    const s = StateManager.get(true) orelse return null;
+    const s = StateManager.get() orelse return null;
     return s.current;
 }
 
 pub inline fn isOnCurrentWorkspace(win: u32) bool {
-    const s = StateManager.get(true) orelse return false;
-    return s.workspaces[s.current].contains(win);
+    const s = StateManager.get() orelse return false;
+    // FIXED 2.13: O(1) hashmap lookup instead of O(n) linear scan
+    const ws_idx = s.window_to_workspace.get(win) orelse return false;
+    return ws_idx == s.current;
 }
 
 pub inline fn getState() ?*State {
-    return StateManager.get(true);
+    return StateManager.get();
 }
 
 pub inline fn getCurrentWorkspaceObject() ?*Workspace {
-    const s = StateManager.get(true) orelse return null;
+    const s = StateManager.get() orelse return null;
     return &s.workspaces[s.current];
 }
