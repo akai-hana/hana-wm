@@ -7,9 +7,11 @@ const utils = @import("utils");
 const focus = @import("focus");
 const tiling = @import("tiling");
 const workspaces = @import("workspaces");
+const filters = @import("filters");
 const drag = @import("drag");
 const fullscreen = @import("fullscreen");
 const bar = @import("bar");
+const window = @import("window");
 const debug = @import("debug");
 const xcb = defs.xcb;
 const WM = defs.WM;
@@ -127,13 +129,23 @@ pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t, wm: *WM) vo
         return;
     }
     
+    // Resolve child windows to their managed parent (for Electron apps etc.)
+    const managed_window = utils.findManagedWindow(wm.conn, clicked_window, wm);
+    
+    // Skip if we couldn't find a managed window
+    if (managed_window == 0 or managed_window == wm.root or !wm.hasWindow(managed_window)) {
+        _ = xcb.xcb_allow_events(wm.conn, xcb.XCB_ALLOW_REPLAY_POINTER, xcb.XCB_CURRENT_TIME);
+        utils.flush(wm.conn);
+        return;
+    }
+    
     const has_super = (event.state & defs.MOD_SUPER) != 0;
     if (has_super and (event.detail == MOUSE_BUTTON_LEFT or event.detail == MOUSE_BUTTON_RIGHT)) {
         // Super+Button drag operation
-        drag.startDrag(wm, clicked_window, event.detail, event.root_x, event.root_y);
+        drag.startDrag(wm, managed_window, event.detail, event.root_x, event.root_y);
     } else {
         // Normal click-to-focus operation
-        focus.setFocus(wm, clicked_window, .mouse_click);
+        focus.setFocus(wm, managed_window, .mouse_click);
     }
     
     // CRITICAL: Always release SYNC grabs to prevent permanent input freeze
@@ -152,10 +164,42 @@ pub fn handleButtonRelease(_: *const xcb.xcb_button_release_event_t, wm: *WM) vo
 pub fn handleMotionNotify(event: *const xcb.xcb_motion_notify_event_t, wm: *WM) void {
     if (drag.isDragging(wm)) {
         drag.updateDrag(wm, event.root_x, event.root_y);
+        return;
     }
-    // Pointer position tracking removed - only update on EnterNotify
-    // This prevents MotionNotify from "racing" EnterNotify and making it think
-    // the pointer didn't move when hovering between windows
+
+    // A real mouse movement after a window spawn clears the enter-notify
+    // suppression.  We return immediately so this motion doesn't itself cause
+    // a focus change — the next EnterNotify (once the cursor enters a window
+    // through genuine movement) will handle that.
+    if (wm.suppress_focus_reason == .window_spawn) {
+        wm.suppress_focus_reason = .none;
+        return;
+    }
+
+    // Throttle to every 20th event to reduce overhead
+    const static = struct { var counter: u8 = 0; };
+    static.counter +%= 1;
+    if (static.counter % 5 != 0) return;
+    
+    // Query which window pointer is over
+    const reply = xcb.xcb_query_pointer_reply(
+        wm.conn,
+        xcb.xcb_query_pointer(wm.conn, wm.root),
+        null,
+    ) orelse return;
+    defer std.c.free(reply);
+    
+    const child = reply.*.child;
+    if (child == 0 or child == wm.root) return;
+    
+    const managed = utils.findManagedWindow(wm.conn, child, wm);
+    if (managed == 0) return;
+    if (filters.isSystemWindow(wm, managed)) return;
+    if (!wm.hasWindow(managed)) return;
+    if (!workspaces.isOnCurrentWorkspace(managed)) return;
+    if (wm.focused_window == managed) return;
+    
+    focus.setFocus(wm, managed, .mouse_enter);
 }
 
 fn closeWindow(wm: *WM, win: u32) void {
