@@ -1,14 +1,12 @@
-//! Core utilities — X11 geometry helpers, atom caching, WM_TAKE_FOCUS support.
+//! Core utilities — X11 geometry helpers, atom caching, InputModel caching.
 
 const std  = @import("std");
 const defs = @import("defs");
 const xcb  = defs.xcb;
 const debug = @import("debug");
 
-// Internal constants (not part of the public API)
-const MAX_PROPERTY_LENGTH: u32  = 256;
-const PROPERTY_NO_DELETE:  u8   = 0;
-const PROPERTY_MAX_VALUE:  usize = 1024;
+const MAX_PROPERTY_LENGTH: u32 = 256; // long-words requested from the X server
+const PROPERTY_NO_DELETE:  u8  = 0;
 
 pub inline fn flush(conn: *xcb.xcb_connection_t) void {
     _ = xcb.xcb_flush(conn);
@@ -75,17 +73,41 @@ const AtomCache = struct {
     wm_take_focus: u32,
     net_wm_name:   u32,
     utf8_string:   u32,
+    wm_class:      u32,
 };
 
 var atom_cache: ?AtomCache = null;
 
 pub fn initAtomCache(conn: *xcb.xcb_connection_t) !void {
+    // Fire all intern_atom requests before waiting for any reply — one round-trip
+    // instead of six sequential ones.
+    const c_protocols  = xcb.xcb_intern_atom(conn, 0, 12, "WM_PROTOCOLS");
+    const c_delete     = xcb.xcb_intern_atom(conn, 0, 16, "WM_DELETE_WINDOW");
+    const c_take_focus = xcb.xcb_intern_atom(conn, 0, 13, "WM_TAKE_FOCUS");
+    const c_net_name   = xcb.xcb_intern_atom(conn, 0, 12, "_NET_WM_NAME");
+    const c_utf8       = xcb.xcb_intern_atom(conn, 0, 11, "UTF8_STRING");
+    const c_class      = xcb.xcb_intern_atom(conn, 0, 8,  "WM_CLASS");
+
+    const r_protocols  = xcb.xcb_intern_atom_reply(conn, c_protocols,  null) orelse return error.AtomFailed;
+    defer std.c.free(r_protocols);
+    const r_delete     = xcb.xcb_intern_atom_reply(conn, c_delete,     null) orelse return error.AtomFailed;
+    defer std.c.free(r_delete);
+    const r_take_focus = xcb.xcb_intern_atom_reply(conn, c_take_focus, null) orelse return error.AtomFailed;
+    defer std.c.free(r_take_focus);
+    const r_net_name   = xcb.xcb_intern_atom_reply(conn, c_net_name,   null) orelse return error.AtomFailed;
+    defer std.c.free(r_net_name);
+    const r_utf8       = xcb.xcb_intern_atom_reply(conn, c_utf8,       null) orelse return error.AtomFailed;
+    defer std.c.free(r_utf8);
+    const r_class      = xcb.xcb_intern_atom_reply(conn, c_class,      null) orelse return error.AtomFailed;
+    defer std.c.free(r_class);
+
     atom_cache = .{
-        .wm_protocols  = try getAtom(conn, "WM_PROTOCOLS"),
-        .wm_delete     = try getAtom(conn, "WM_DELETE_WINDOW"),
-        .wm_take_focus = try getAtom(conn, "WM_TAKE_FOCUS"),
-        .net_wm_name   = try getAtom(conn, "_NET_WM_NAME"),
-        .utf8_string   = try getAtom(conn, "UTF8_STRING"),
+        .wm_protocols  = r_protocols.*.atom,
+        .wm_delete     = r_delete.*.atom,
+        .wm_take_focus = r_take_focus.*.atom,
+        .net_wm_name   = r_net_name.*.atom,
+        .utf8_string   = r_utf8.*.atom,
+        .wm_class      = r_class.*.atom,
     };
 }
 
@@ -102,31 +124,34 @@ pub fn getAtom(conn: *xcb.xcb_connection_t, name: []const u8) !u32 {
     return reply.*.atom;
 }
 
-pub fn getAtomCached(name: []const u8) !u32 {
+pub fn getAtomCached(comptime name: []const u8) error{AtomCacheNotInitialized}!u32 {
     const cache = atom_cache orelse return error.AtomCacheNotInitialized;
-    // Map atom name to its cached field.  Using an enum + stringToEnum keeps
-    // this exhaustive and avoids a chain of string comparisons.
+    // All callers pass string literals; the switch resolves at compile time.
+    // An unknown name produces a build error rather than a silent runtime failure.
     const AtomName = enum {
         @"WM_PROTOCOLS", @"WM_DELETE_WINDOW", @"WM_TAKE_FOCUS",
-        @"_NET_WM_NAME", @"UTF8_STRING",
+        @"_NET_WM_NAME", @"UTF8_STRING", @"WM_CLASS",
     };
-    return switch (std.meta.stringToEnum(AtomName, name) orelse return error.AtomNotInCache) {
-        .@"WM_PROTOCOLS"    => cache.wm_protocols,
-        .@"WM_DELETE_WINDOW"=> cache.wm_delete,
-        .@"WM_TAKE_FOCUS"   => cache.wm_take_focus,
-        .@"_NET_WM_NAME"    => cache.net_wm_name,
-        .@"UTF8_STRING"     => cache.utf8_string,
+    const field = comptime (std.meta.stringToEnum(AtomName, name) orelse
+        @compileError("atom not in cache: " ++ name));
+    return switch (field) {
+        .@"WM_PROTOCOLS"     => cache.wm_protocols,
+        .@"WM_DELETE_WINDOW" => cache.wm_delete,
+        .@"WM_TAKE_FOCUS"    => cache.wm_take_focus,
+        .@"_NET_WM_NAME"     => cache.net_wm_name,
+        .@"UTF8_STRING"      => cache.utf8_string,
+        .@"WM_CLASS"         => cache.wm_class,
     };
 }
 
-// Property helpers ─────────────────────────────────────────────────────────
+// Property helpers
 
 pub fn fetchPropertyToBuffer(
     conn:      *xcb.xcb_connection_t,
     window:    u32,
     atom:      u32,
     atom_type: u32,
-    buffer:    *std.ArrayList(u8),
+    buffer:    *std.ArrayListUnmanaged(u8),
     allocator: std.mem.Allocator,
 ) ![]const u8 {
     const reply = xcb.xcb_get_property_reply(conn,
@@ -136,48 +161,123 @@ pub fn fetchPropertyToBuffer(
     defer std.c.free(reply);
     if (reply.*.format != 8 or reply.*.value_len == 0) return "";
 
+    // value_len is already bounded by MAX_PROPERTY_LENGTH from the request.
     buffer.clearRetainingCapacity();
-    const actual_len = @min(@as(usize, @intCast(reply.*.value_len)), PROPERTY_MAX_VALUE);
     const value_ptr: [*]const u8 = @ptrCast(xcb.xcb_get_property_value(reply));
-    try buffer.appendSlice(allocator, value_ptr[0..actual_len]);
+    try buffer.appendSlice(allocator, value_ptr[0..@intCast(reply.*.value_len)]);
     return buffer.items;
 }
 
-// WM_TAKE_FOCUS caching ────────────────────────────────────────────────────
+// InputModel cache
+//
+// Keyed by window ID; populated at map time via populateFocusCacheFromCookies.
+// Invalidated on WM_PROTOCOLS / WM_HINTS PropertyNotify and on window destruction.
+// Keeps the setFocus hot path free of blocking X11 round-trips for seen windows.
+//
+// A previous design also maintained a wm_take_focus_cache so that a WM_HINTS
+// PropertyNotify could recompute InputModel without re-querying WM_PROTOCOLS.
+// That saves one round-trip on an event that is effectively never seen in
+// practice, at the cost of a second HashMap, a second init/deinit pair, and
+// tangled invalidation logic across six functions. The intermediate cache has
+// been removed; both properties are queried when the model needs recomputation.
 
-var wm_take_focus_cache: ?std.AutoHashMap(u32, bool) = null;
+pub const InputModel = enum {
+    no_input,        // input=False, no WM_TAKE_FOCUS — window doesn't want focus
+    passive,         // input=True,  no WM_TAKE_FOCUS — set focus via XSetInputFocus
+    locally_active,  // input=True,  WM_TAKE_FOCUS    — set focus + send protocol
+    globally_active, // input=False, WM_TAKE_FOCUS    — only send protocol
+};
 
-pub fn initWMTakeFocusCache(allocator: std.mem.Allocator) void {
-    wm_take_focus_cache = std.AutoHashMap(u32, bool).init(allocator);
+var input_model_cache: ?std.AutoHashMap(u32, InputModel) = null;
+
+pub fn initInputModelCache(allocator: std.mem.Allocator) void {
+    input_model_cache = std.AutoHashMap(u32, InputModel).init(allocator);
 }
 
-pub fn deinitWMTakeFocusCache() void {
-    if (wm_take_focus_cache) |*cache| {
+pub fn deinitInputModelCache() void {
+    if (input_model_cache) |*cache| {
         cache.deinit();
-        wm_take_focus_cache = null;
+        input_model_cache = null;
     }
 }
 
-pub fn cacheWMTakeFocus(conn: *xcb.xcb_connection_t, win: u32) void {
-    if (wm_take_focus_cache) |*cache| {
-        cache.put(win, queryWMTakeFocusSupport(conn, win)) catch {};
+/// Consume pre-fired WM_PROTOCOLS and WM_HINTS cookies and store the resulting
+/// InputModel.  The caller fires the cookies before calling this — typically
+/// right after xcb_map_window + flush so the server processes the property
+/// requests in parallel with the map.
+pub fn populateFocusCacheFromCookies(
+    conn: *xcb.xcb_connection_t,
+    win:  u32,
+    c_protocols: xcb.xcb_get_property_cookie_t,
+    c_hints:     xcb.xcb_get_property_cookie_t,
+) void {
+    const take_focus_atom = getAtomCached("WM_TAKE_FOCUS") catch return;
+    var supports = false;
+    if (xcb.xcb_get_property_reply(conn, c_protocols, null)) |r| {
+        defer std.c.free(r);
+        if (r.*.format == 32 and r.*.value_len > 0) {
+            const atoms: [*]const u32 = @ptrCast(@alignCast(xcb.xcb_get_property_value(r)));
+            for (atoms[0..@intCast(r.*.value_len)]) |atom| {
+                if (atom == take_focus_atom) { supports = true; break; }
+            }
+        }
     }
-}
 
-pub fn uncacheWMTakeFocus(win: u32) void {
-    if (wm_take_focus_cache) |*cache| _ = cache.remove(win);
-}
-
-pub fn supportsWMTakeFocusCached(conn: *xcb.xcb_connection_t, win: u32) bool {
-    if (wm_take_focus_cache) |*cache| {
-        if (cache.get(win)) |cached| return cached;
+    var accepts = true;
+    if (xcb.xcb_get_property_reply(conn, c_hints, null)) |r| {
+        defer std.c.free(r);
+        if (r.*.format == 32 and r.*.value_len >= 1) {
+            const hints: [*]const u32 = @ptrCast(@alignCast(xcb.xcb_get_property_value(r)));
+            const INPUT_HINT_FLAG: u32 = 1 << 0;
+            if ((hints[0] & INPUT_HINT_FLAG) != 0 and r.*.value_len >= 2) {
+                accepts = hints[1] != 0;
+            }
+        }
     }
-    const supports = queryWMTakeFocusSupport(conn, win);
-    if (wm_take_focus_cache) |*cache| cache.put(win, supports) catch {};
-    return supports;
+
+    storeInputModel(win, inputModelFrom(supports, accepts));
 }
 
-// WM_CLASS──
+/// Recompute and cache the InputModel after a WM_PROTOCOLS or WM_HINTS change.
+/// Two round-trips; called only on rare PropertyNotify events.
+pub fn recacheInputModel(conn: *xcb.xcb_connection_t, win: u32) void {
+    storeInputModel(win, inputModelFrom(
+        queryWMTakeFocusSupport(conn, win),
+        queryWMHintsInput(conn, win),
+    ));
+}
+
+pub fn uncacheWindowFocusProps(win: u32) void {
+    if (input_model_cache) |*c| _ = c.remove(win);
+}
+
+/// Return the cached InputModel, falling back to a live query if not cached.
+/// For the hover focus hot path this should always be a cache hit.
+pub fn getInputModelCached(conn: *xcb.xcb_connection_t, win: u32) InputModel {
+    if (input_model_cache) |*c| {
+        if (c.get(win)) |model| return model;
+    }
+    // Cache miss — compute live and store for next time.
+    const model = inputModelFrom(
+        queryWMTakeFocusSupport(conn, win),
+        queryWMHintsInput(conn, win),
+    );
+    storeInputModel(win, model);
+    return model;
+}
+
+inline fn inputModelFrom(supports_take_focus: bool, accepts_input: bool) InputModel {
+    return if (supports_take_focus)
+        (if (accepts_input) .locally_active else .globally_active)
+    else
+        (if (accepts_input) .passive else .no_input);
+}
+
+inline fn storeInputModel(win: u32, model: InputModel) void {
+    if (input_model_cache) |*c| c.put(win, model) catch {};
+}
+
+// WM_CLASS
 
 pub const WMClass = struct {
     instance: []const u8,
@@ -190,7 +290,7 @@ pub const WMClass = struct {
 };
 
 pub fn getWMClass(conn: *xcb.xcb_connection_t, win: u32, allocator: std.mem.Allocator) ?WMClass {
-    const class_atom = getAtom(conn, "WM_CLASS") catch return null;
+    const class_atom = getAtomCached("WM_CLASS") catch return null;
     const reply = xcb.xcb_get_property_reply(conn,
         xcb.xcb_get_property(conn, 0, win, class_atom, xcb.XCB_ATOM_STRING, 0, MAX_PROPERTY_LENGTH), null,
     ) orelse return null;
@@ -212,7 +312,7 @@ pub fn getWMClass(conn: *xcb.xcb_connection_t, win: u32, allocator: std.mem.Allo
     return .{ .instance = instance, .class = class };
 }
 
-// Private helpers ──────────────────────────────────────────────────────────
+// Private helpers
 
 fn queryWMTakeFocusSupport(conn: *xcb.xcb_connection_t, win: u32) bool {
     const protocols_atom  = getAtomCached("WM_PROTOCOLS")  catch return false;
@@ -230,7 +330,11 @@ fn queryWMTakeFocusSupport(conn: *xcb.xcb_connection_t, win: u32) bool {
     return false;
 }
 
-pub fn sendWMTakeFocus(conn: *xcb.xcb_connection_t, win: u32) void {
+/// Send a WM_TAKE_FOCUS client message (ICCCM §4.1.7).
+/// `time` must be the timestamp of the triggering event — globally_active
+/// windows (e.g. Electron/Chromium) validate this and silently ignore the
+/// message when it is XCB_CURRENT_TIME (0).
+pub fn sendWMTakeFocus(conn: *xcb.xcb_connection_t, win: u32, time: u32) void {
     const protocols_atom  = getAtomCached("WM_PROTOCOLS")  catch return;
     const take_focus_atom = getAtomCached("WM_TAKE_FOCUS") catch return;
 
@@ -240,57 +344,32 @@ pub fn sendWMTakeFocus(conn: *xcb.xcb_connection_t, win: u32) void {
     event.type           = protocols_atom;
     event.format         = 32;
     event.data.data32[0] = take_focus_atom;
-    event.data.data32[1] = xcb.XCB_CURRENT_TIME;
+    event.data.data32[1] = time;
 
     _ = xcb.xcb_send_event(conn, 0, win, xcb.XCB_EVENT_MASK_NO_EVENT, @ptrCast(&event));
 }
 
-// WM_HINTS input checking ──────────────────────────────────────────────────
-
-pub const InputModel = enum {
-    no_input,        // input=False, no WM_TAKE_FOCUS - window doesn't want focus
-    passive,         // input=True,  no WM_TAKE_FOCUS - set focus via XSetInputFocus
-    locally_active,  // input=True,  WM_TAKE_FOCUS    - set focus + send protocol
-    globally_active, // input=False, WM_TAKE_FOCUS    - only send protocol
-};
-
 /// Query WM_HINTS to determine if window accepts input via XSetInputFocus.
-/// Returns true if input field is absent (assume True) or explicitly True.
+/// Returns true if the input field is absent (assume True) or explicitly True.
 fn queryWMHintsInput(conn: *xcb.xcb_connection_t, win: u32) bool {
     const reply = xcb.xcb_get_property_reply(conn,
         xcb.xcb_get_property(conn, 0, win, xcb.XCB_ATOM_WM_HINTS, xcb.XCB_ATOM_WM_HINTS, 0, 9),
         null,
-    ) orelse return true; // Default to true if WM_HINTS absent
+    ) orelse return true;
     defer std.c.free(reply);
-    
+
     if (reply.*.format != 32 or reply.*.value_len < 1) return true;
-    
+
     const hints: [*]const u32 = @ptrCast(@alignCast(xcb.xcb_get_property_value(reply)));
-    const flags = hints[0];
-    const INPUT_HINT_FLAG: u32 = (1 << 0);
-    
-    // If InputHint flag is set, check the input field (hints[1])
-    if ((flags & INPUT_HINT_FLAG) != 0 and reply.*.value_len >= 2) {
+    const INPUT_HINT_FLAG: u32 = 1 << 0;
+
+    if ((hints[0] & INPUT_HINT_FLAG) != 0 and reply.*.value_len >= 2) {
         return hints[1] != 0;
     }
-    
-    // InputHint not set - assume window accepts input
     return true;
 }
 
-/// Determine the ICCCM input model for a window.
-pub fn getInputModel(conn: *xcb.xcb_connection_t, win: u32) InputModel {
-    const accepts_input = queryWMHintsInput(conn, win);
-    const supports_take_focus = supportsWMTakeFocusCached(conn, win);
-    
-    if (supports_take_focus) {
-        return if (accepts_input) .locally_active else .globally_active;
-    } else {
-        return if (accepts_input) .passive else .no_input;
-    }
-}
-
-// Child window resolution ──────────────────────────────────────────────────
+// Child window resolution
 
 /// Find the top-level window that the WM manages, starting from a potentially
 /// child window. Electron apps and other toolkits often use child windows for
@@ -298,28 +377,25 @@ pub fn getInputModel(conn: *xcb.xcb_connection_t, win: u32) InputModel {
 pub fn findManagedWindow(conn: *xcb.xcb_connection_t, win: u32, wm: anytype) u32 {
     var current = win;
     var depth: u8 = 0;
-    const MAX_DEPTH = 10; // Prevent infinite loops
-    
+    const MAX_DEPTH = 10;
+
     while (depth < MAX_DEPTH) : (depth += 1) {
-        // If this window is managed by the WM, we're done
         if (wm.hasWindow(current)) return current;
-        
-        // Query parent window
+
         const tree_reply = xcb.xcb_query_tree_reply(
             conn,
             xcb.xcb_query_tree(conn, current),
             null,
-        ) orelse return win; // Failed to query - return original
+        ) orelse return win;
         defer std.c.free(tree_reply);
-        
+
         const parent = tree_reply.*.parent;
-        const root = tree_reply.*.root;
-        
-        // If parent is root, we've gone too far
+        const root   = tree_reply.*.root;
+
         if (parent == root or parent == 0) return win;
-        
+
         current = parent;
     }
-    
-    return win; // Exceeded max depth - return original
+
+    return win;
 }
