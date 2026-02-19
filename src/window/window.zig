@@ -12,6 +12,7 @@ const tiling     = @import("tiling");
 const bar        = @import("bar");
 const workspaces = @import("workspaces");
 const debug      = @import("debug");
+const minimize   = @import("minimize");
 
 const WINDOW_EVENT_MASK = constants.EventMasks.MANAGED_WINDOW;
 
@@ -148,6 +149,22 @@ pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t, wm: *WM) void
 
     if (is_current) {
         focus.setFocus(wm, win, .window_spawn);
+
+        // The flush above has already delivered all configure_window calls to
+        // the X server, so its hit-testing reflects the post-retile layout.
+        // If the cursor is now inside a tiled window (child != 0) it means it
+        // was previously sitting in a gap that the retile just covered.  The
+        // X server will fire two crossing events — LeaveNotify on root and
+        // EnterNotify on the newly covering window — both of which would
+        // otherwise steal focus away from the just-spawned window.  Bump the
+        // suppression counter so both are absorbed rather than just the first.
+        if (wm.suppress_focus_reason == .window_spawn) {
+            const ptr_cookie = xcb.xcb_query_pointer(wm.conn, wm.root);
+            if (xcb.xcb_query_pointer_reply(wm.conn, ptr_cookie, null)) |ptr| {
+                defer std.c.free(ptr);
+                if (ptr.*.child != 0) wm.suppress_focus_count = 2;
+            }
+        }
     } else {
         grabButtons(wm, win, false);
     }
@@ -197,18 +214,32 @@ pub fn handleEnterNotify(event: *const xcb.xcb_enter_notify_event_t, wm: *WM) vo
     if (event.mode == xcb.XCB_NOTIFY_MODE_GRAB or
         event.mode == xcb.XCB_NOTIFY_MODE_UNGRAB) return;
     if (wm.drag_state.active) return;
-    // A crossing event with mode NORMAL means the pointer has genuinely moved.
-    // That is sufficient signal to lift window-spawn suppression — the user is
-    // no longer in the brief window immediately after a window appeared.
-    if (wm.suppress_focus_reason == .window_spawn) wm.suppress_focus_reason = .none;
+    // If a window was just spawned, the cursor may be sitting still over a gap
+    // that is now covered by a newly tiled window.  The resulting EnterNotify
+    // is not genuine user movement — absorb it.  When the cursor was in a gap
+    // before the retile, the X server fires both a LeaveNotify on root AND an
+    // EnterNotify on the newly covering window; suppress_focus_count tracks how
+    // many of those paired events remain to be absorbed (normally 1, set to 2
+    // by handleMapRequest when the post-retile pointer query finds the cursor
+    // over a tiled window).  Once the count reaches zero, normal focus
+    // behaviour resumes.
+    if (wm.suppress_focus_reason == .window_spawn) {
+        if (wm.suppress_focus_count > 1) {
+            wm.suppress_focus_count -= 1;
+        } else {
+            wm.suppress_focus_reason = .none;
+            wm.suppress_focus_count = 1;
+        }
+        return;
+    }
 
     const win = if (event.event == wm.root and event.child != 0)
         event.child
     else
         event.event;
 
-    if (!filters.isValidManagedWindow(wm, win)) return;
-    if (!workspaces.isOnCurrentWorkspace(win)) return;
+    if (!filters.isOnCurrentWorkspace(wm, win)) return;
+    if (minimize.isMinimized(win)) return;
     if (wm.focused_window == win) return;
 
     focus.setFocus(wm, win, .mouse_enter);
@@ -223,7 +254,20 @@ pub fn handleLeaveNotify(event: *const xcb.xcb_leave_notify_event_t, wm: *WM) vo
     if (event.event != wm.root) return;
     if (event.mode != xcb.XCB_NOTIFY_MODE_NORMAL) return;
     if (wm.drag_state.active) return;
-    if (wm.suppress_focus_reason == .window_spawn) wm.suppress_focus_reason = .none;
+    // Same suppression logic as handleEnterNotify — retiling after a spawn
+    // can push a window under the stationary cursor, generating a spurious
+    // LeaveNotify on root.  Decrement the event counter rather than clearing
+    // the reason outright: when the cursor was in a gap, both this LeaveNotify
+    // and the paired EnterNotify on the newly covering window must be absorbed.
+    if (wm.suppress_focus_reason == .window_spawn) {
+        if (wm.suppress_focus_count > 1) {
+            wm.suppress_focus_count -= 1;
+        } else {
+            wm.suppress_focus_reason = .none;
+            wm.suppress_focus_count = 1;
+        }
+        return;
+    }
 
     // event.child is the direct child of root being entered.
     const target: u32 = if (event.child != 0) event.child else blk: {
@@ -235,8 +279,8 @@ pub fn handleLeaveNotify(event: *const xcb.xcb_leave_notify_event_t, wm: *WM) vo
     };
     if (target == 0 or target == wm.root) return;
 
-    if (!filters.isValidManagedWindow(wm, target)) return;
-    if (!workspaces.isOnCurrentWorkspace(target)) return;
+    if (!filters.isOnCurrentWorkspace(wm, target)) return;
+    if (minimize.isMinimized(target)) return;
     if (wm.focused_window == target) return;
 
     focus.setFocus(wm, target, .mouse_enter);
@@ -260,29 +304,53 @@ pub fn handlePropertyNotify(event: *const xcb.xcb_property_notify_event_t, wm: *
 // Unmap / destroy 
 
 fn unmanageWindow(wm: *WM, win: u32) void {
-    if (wm.fullscreen.isFullscreen(win)) {
-        // window_to_workspace is the reverse index — O(1) lookup rather than
-        // iterating per_workspace to find which workspace holds this window.
+    const was_fullscreen = wm.fullscreen.isFullscreen(win);
+    if (was_fullscreen) {
+        // Clear fullscreen state BEFORE the grab so setBarState (called inside
+        // the grab) doesn't see the workspace as still-fullscreen and bail.
         if (wm.fullscreen.window_to_workspace.get(win)) |ws| {
             wm.fullscreen.removeForWorkspace(ws);
         }
-        bar.setBarState(wm, .show_fullscreen);
     }
 
     const was_focused = (wm.focused_window == win);
 
+    // Update all bookkeeping state before the grab — no XCB calls here.
     if (wm.config.tiling.enabled) tiling.removeWindow(win);
     utils.uncacheWindowFocusProps(win);
     workspaces.removeWindow(win);
     wm.removeWindow(win);
 
+    // Wrap all visual changes in a single server grab so picom never composites
+    // an intermediate state where the destroyed window's slot is empty but the
+    // remaining windows have not yet been repositioned, or where the bar has
+    // reappeared but the layout still reflects the old (fullscreen) geometry.
+    _ = xcb.xcb_grab_server(wm.conn);
+
+    if (was_fullscreen) {
+        // setBarState(.show_fullscreen) restores bar visibility and retiles.
+        // Its internal flush is harmless — picom is frozen during our grab.
+        bar.setBarState(wm, .show_fullscreen);
+    }
+
     if (was_focused) {
+        // retileIfDirty is a no-op when was_fullscreen (setBarState already
+        // retiled and cleared the dirty flag).  For non-fullscreen focused
+        // windows, removeWindow set dirty and this call retiles the workspace.
         if (wm.config.tiling.enabled) tiling.retileIfDirty(wm);
         focus.clearFocus(wm);
+        // focusWindowUnderPointer does a round-trip (xcb_query_pointer).
+        // Round-trips from our own connection are safe inside a server grab —
+        // the server responds normally; only other connections are frozen.
         focusWindowUnderPointer(wm);
     }
 
-    bar.markDirty();
+    // Redraw the bar inside the grab so the updated title and focus state are
+    // composited atomically with the window removal and layout change.  The bar
+    // is redrawn whether or not the window was focused: the workspace indicator
+    // and window count change regardless.
+    bar.redrawImmediate(wm);
+    _ = xcb.xcb_ungrab_server(wm.conn);
     utils.flush(wm.conn);
 }
 
@@ -307,18 +375,18 @@ fn focusWindowUnderPointer(wm: *WM) void {
     defer std.c.free(reply);
 
     const child = reply.*.child;
-    if (filters.isValidManagedWindow(wm, child) and workspaces.isOnCurrentWorkspace(child)) {
+    if (filters.isOnCurrentWorkspace(wm, child) and !minimize.isMinimized(child)) {
         focus.setFocus(wm, child, .mouse_enter);
         return;
     }
     focusFallback(wm);
 }
 
-/// Focus the first visible window in the current workspace (last-resort fallback).
+/// Focus the first visible, non-minimized window in the current workspace (last-resort fallback).
 fn focusFallback(wm: *WM) void {
     const ws = workspaces.getCurrentWorkspaceObject() orelse return;
     for (ws.windows.items()) |win| {
-        if (filters.isValidManagedWindow(wm, win)) {
+        if (filters.isValidManagedWindow(wm, win) and !minimize.isMinimized(win)) {
             focus.setFocus(wm, win, .window_destroyed);
             return;
         }
