@@ -10,6 +10,7 @@ const tiling     = @import("tiling");
 const debug      = @import("debug");
 const cache      = @import("cache");
 const workspaces = @import("workspaces");
+const constants  = @import("constants");
 
 const workspaces_segment = @import("tags");
 const layout_segment     = @import("layout");
@@ -212,34 +213,37 @@ fn loadBarFonts(dc: *drawing.DrawContext, wm: *defs.WM) !void {
 
 // X11 property helpers ──────────────────────────────────────────────────────
 
-/// Sets an XCB window property from an array.
-inline fn setProp(conn: *xcb.xcb_connection_t, win: u32, name: []const u8, type_: u32, data: anytype) !void {
+/// Sets an XCB window property from a pre-resolved atom.
+inline fn setPropAtom(conn: *xcb.xcb_connection_t, win: u32, prop: u32, type_: u32, data: anytype) void {
     _ = xcb.xcb_change_property(conn, xcb.XCB_PROP_MODE_REPLACE, win,
-        try utils.getAtom(conn, name), type_, 32, data.len, data);
+        prop, type_, 32, data.len, data);
 }
 
 /// Applies dock/strut/state properties so the bar is treated correctly by compositors.
-/// Transparency is handled by picom, not via _NET_WM_WINDOW_OPACITY, keeping consistent
-/// rendering between the bar and window borders.
+/// All atoms are resolved from the pre-populated cache — zero X round-trips.
 fn setWindowProperties(wm: *defs.WM, window: u32, height: u16) !void {
     const strut: [12]u32 = if (wm.config.bar.vertical_position == .bottom)
         .{ 0, 0, 0, height, 0, 0, 0, 0, 0, 0, 0, wm.screen.width_in_pixels }
     else
         .{ 0, 0, height, 0, 0, 0, 0, 0, 0, wm.screen.width_in_pixels, 0, 0 };
 
-    try setProp(wm.conn, window, "_NET_WM_STRUT_PARTIAL", xcb.XCB_ATOM_CARDINAL, &strut);
-    try setProp(wm.conn, window, "_NET_WM_WINDOW_TYPE",   xcb.XCB_ATOM_ATOM,
-        &[_]u32{try utils.getAtom(wm.conn, "_NET_WM_WINDOW_TYPE_DOCK")});
-    try setProp(wm.conn, window, "_NET_WM_STATE",         xcb.XCB_ATOM_ATOM,
+    setPropAtom(wm.conn, window,
+        try utils.getAtomCached("_NET_WM_STRUT_PARTIAL"), xcb.XCB_ATOM_CARDINAL, &strut);
+    setPropAtom(wm.conn, window,
+        try utils.getAtomCached("_NET_WM_WINDOW_TYPE"), xcb.XCB_ATOM_ATOM,
+        &[_]u32{try utils.getAtomCached("_NET_WM_WINDOW_TYPE_DOCK")});
+    setPropAtom(wm.conn, window,
+        try utils.getAtomCached("_NET_WM_STATE"), xcb.XCB_ATOM_ATOM,
         &[_]u32{
-            try utils.getAtom(wm.conn, "_NET_WM_STATE_ABOVE"),
-            try utils.getAtom(wm.conn, "_NET_WM_STATE_STICKY"),
+            try utils.getAtomCached("_NET_WM_STATE_ABOVE"),
+            try utils.getAtomCached("_NET_WM_STATE_STICKY"),
         });
-    try setProp(wm.conn, window, "_NET_WM_ALLOWED_ACTIONS", xcb.XCB_ATOM_ATOM,
+    setPropAtom(wm.conn, window,
+        try utils.getAtomCached("_NET_WM_ALLOWED_ACTIONS"), xcb.XCB_ATOM_ATOM,
         &[_]u32{
-            try utils.getAtom(wm.conn, "_NET_WM_ACTION_CLOSE"),
-            try utils.getAtom(wm.conn, "_NET_WM_ACTION_ABOVE"),
-            try utils.getAtom(wm.conn, "_NET_WM_ACTION_STICK"),
+            try utils.getAtomCached("_NET_WM_ACTION_CLOSE"),
+            try utils.getAtomCached("_NET_WM_ACTION_ABOVE"),
+            try utils.getAtomCached("_NET_WM_ACTION_STICK"),
         });
 }
 
@@ -472,17 +476,23 @@ pub const BarAction = enum { toggle, hide_fullscreen, show_fullscreen };
 ///   - `.hide_fullscreen`: hides without changing global state.
 ///   - `.show_fullscreen`: restores global state when exiting fullscreen.
 pub fn setBarState(wm: *defs.WM, action: BarAction) void {
-    const s          = state orelse return;
-    const current_ws = workspaces.getCurrentWorkspace() orelse 0;
-    const is_fullscreen = wm.fullscreen.getForWorkspace(current_ws) != null;
+    const s = state orelse return;
 
+    // is_fullscreen is only meaningful for .toggle and .show_fullscreen; it is
+    // computed lazily inside each branch so .hide_fullscreen pays no cost.
     const show = switch (action) {
         .toggle => blk: {
             s.global_visible = !s.global_visible;
+            const current_ws    = workspaces.getCurrentWorkspace() orelse 0;
+            const is_fullscreen = wm.fullscreen.getForWorkspace(current_ws) != null;
             break :blk if (is_fullscreen) false else s.global_visible;
         },
         .hide_fullscreen => false,
-        .show_fullscreen => if (is_fullscreen) false else s.global_visible,
+        .show_fullscreen => blk: {
+            const current_ws    = workspaces.getCurrentWorkspace() orelse 0;
+            const is_fullscreen = wm.fullscreen.getForWorkspace(current_ws) != null;
+            break :blk if (is_fullscreen) false else s.global_visible;
+        },
     };
 
     if (s.visible == show and action != .toggle) return;
@@ -505,7 +515,28 @@ pub fn setBarState(wm: *defs.WM, action: BarAction) void {
         _ = xcb.xcb_grab_server(wm.conn);
         if (show) _ = xcb.xcb_map_window(s.conn, s.window)
         else      _ = xcb.xcb_unmap_window(s.conn, s.window);
+
+        // When toggling while fullscreened, s.visible stays false (bar is
+        // physically hidden by fullscreen), but inactive workspaces must be
+        // retiled using the *intended* future bar height — the height that will
+        // apply the moment they become active.  calculateScreenArea reads
+        // bar.isVisible() (i.e. s.visible), so we briefly expose global_visible
+        // through it for the duration of the retile, then restore the true value.
+        //
+        // Without this, toggling hidden→shown while fullscreened retiles other
+        // workspaces with bar_height=0 geometry.  On switch, the bar appears and
+        // the screen rect no longer matches last_retile_screen, forcing a full
+        // retile at switch time and causing the exact flicker we want to avoid.
+        // When toggling while fullscreened, re-read is_fullscreen since the
+        // .toggle branch above already computed it but it went out of scope.
+        // This is a cheap HashMap lookup on a rarely-taken path.
+        const toggle_current_ws    = workspaces.getCurrentWorkspace() orelse 0;
+        const toggle_is_fullscreen = wm.fullscreen.getForWorkspace(toggle_current_ws) != null;
+        const retile_visible_save  = s.visible;
+        if (toggle_is_fullscreen) s.visible = s.global_visible;
         retileAllWorkspacesNoGrab(wm);
+        if (toggle_is_fullscreen) s.visible = retile_visible_save;
+
         _ = xcb.xcb_ungrab_server(wm.conn);
         utils.flush(wm.conn);
     } else {
@@ -734,10 +765,15 @@ fn retileAllWorkspacesNoGrab(wm: *defs.WM) void {
         // holds a position that matches what the next retile will compute →
         // configureSafe gets a hit → skips configure_window → window stays
         // offscreen when the user switches back (if the fallback retile path runs).
+        //
+        // The current workspace is NOT pushed off-screen — its windows stay at
+        // their freshly-retiled on-screen positions.  Fullscreen workspaces are
+        // skipped entirely (above) because their geometry is managed by the
+        // fullscreen module; retiling them here would clobber the fullscreen rect.
         if (@as(u8, @intCast(idx)) != original_ws) {
             for (ws.windows.items()) |win| {
                 _ = xcb.xcb_configure_window(wm.conn, win,
-                    xcb.XCB_CONFIG_WINDOW_X, &[_]u32{@bitCast(@as(i32, -4000))});
+                    xcb.XCB_CONFIG_WINDOW_X, &[_]u32{@bitCast(@as(i32, constants.OFFSCREEN_X_POSITION))});
                 tiling.invalidateGeomCache(win);
             }
         }
@@ -746,19 +782,4 @@ fn retileAllWorkspacesNoGrab(wm: *defs.WM) void {
 
     ws_state.current = original_ws;
     // No grab/ungrab/flush — caller owns those.
-}
-
-/// Retiles all workspaces when the bar is toggled, keeping off-screen workspaces
-/// off-screen after the geometry update. This prevents geometry staleness and
-/// visual flicker when switching workspaces after a bar show/hide.
-fn retileAllWorkspaces(wm: *defs.WM) void {
-    // Grab → retile all workspaces → ungrab → single flush.
-    // Queuing the ungrab before the flush is critical: it ensures that
-    // grab + all retile commands + ungrab all land on the X server in one
-    // write, so picom is frozen for the entire batch and composites only the
-    // fully-retiled final state.
-    _ = xcb.xcb_grab_server(wm.conn);
-    retileAllWorkspacesNoGrab(wm);
-    _ = xcb.xcb_ungrab_server(wm.conn);
-    utils.flush(wm.conn);
 }

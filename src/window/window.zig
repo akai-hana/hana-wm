@@ -13,6 +13,7 @@ const bar        = @import("bar");
 const workspaces = @import("workspaces");
 const debug      = @import("debug");
 const minimize   = @import("minimize");
+const layouts    = @import("layouts");
 
 const WINDOW_EVENT_MASK = constants.EventMasks.MANAGED_WINDOW;
 
@@ -78,6 +79,57 @@ inline fn setupTiling(wm: *WM, win: u32, on_current: bool) void {
     if (on_current) tiling.retileCurrentWorkspace(wm);
 }
 
+// Spawn workspace recovery 
+
+// Spawn workspace queue
+//
+// When the user presses an exec keybind, input.executeShellCommand calls
+// registerSpawn() with the active workspace before forking.  handleMapRequest
+// pops the oldest non-expired entry and uses it as the workspace assignment.
+//
+// This replaces the _NET_WM_PID + /proc/pid/environ approach, which fails for
+// daemon-mode terminals (kitty, wezterm, foot --server): those terminals
+// re-use a long-lived daemon process whose /proc/pid/environ still reflects
+// the workspace that was active when the daemon was first started, not now.
+// The queue is purely in-process — no X round-trips, no filesystem reads.
+
+const SPAWN_TIMEOUT_NS: u64 = 15 * std.time.ns_per_s;
+const SPAWN_QUEUE_CAP:  u8  = 16;
+
+const SpawnEntry = struct { workspace: u8, time: std.time.Instant };
+
+var spawn_buf:  [SPAWN_QUEUE_CAP]SpawnEntry = undefined;
+var spawn_head: u8 = 0;
+var spawn_len:  u8 = 0;
+
+/// Called by input.executeShellCommand immediately after a successful fork.
+/// Records the workspace the user was on when they pressed the exec keybind.
+pub fn registerSpawn(workspace: u8) void {
+    const now = std.time.Instant.now() catch return;
+    const tail = (spawn_head + spawn_len) % SPAWN_QUEUE_CAP;
+    spawn_buf[tail] = .{ .workspace = workspace, .time = now };
+    if (spawn_len < SPAWN_QUEUE_CAP) {
+        spawn_len += 1;
+    } else {
+        // Queue full — silently discard oldest entry.
+        spawn_head = (spawn_head + 1) % SPAWN_QUEUE_CAP;
+    }
+}
+
+/// Pop the oldest non-expired entry.  Expired entries are silently discarded.
+/// Returns null when the queue is empty or all entries have timed out.
+fn popSpawnWorkspace() ?u8 {
+    const now = std.time.Instant.now() catch return null;
+    while (spawn_len > 0) {
+        const entry = spawn_buf[spawn_head];
+        spawn_head = (spawn_head + 1) % SPAWN_QUEUE_CAP;
+        spawn_len -= 1;
+        if (now.since(entry.time) <= SPAWN_TIMEOUT_NS) return entry.workspace;
+        // Expired — discard and try the next entry.
+    }
+    return null;
+}
+
 // Map request 
 
 pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t, wm: *WM) void {
@@ -99,21 +151,44 @@ pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t, wm: *WM) void
     const c_hints = xcb.xcb_get_property(
         wm.conn, 0, win, xcb.XCB_ATOM_WM_HINTS, xcb.XCB_ATOM_WM_HINTS, 0, 9,
     );
-
+    // WM_NORMAL_HINTS: used to clamp tiled geometry to the window's declared
+    // minimum size.  Terminals set min_height = one character row; without this
+    // clamp they can receive invalid geometry.  Fired here with the other
+    // cookies — no extra round-trip cost.
+    const c_normal_hints = xcb.xcb_get_property(
+        wm.conn, 0, win,
+        xcb.XCB_ATOM_WM_NORMAL_HINTS, xcb.XCB_ATOM_ANY, 0, 18,
+    );
     // Determine target workspace.
-    // No-rules (common path): purely local — zero round-trips.
-    // With rules: one WM_CLASS round-trip; xcb_get_property_reply flushes
-    //             the output buffer implicitly before blocking, so the focus
-    //             cookies above also land at the server during that wait.
+    // Priority: workspace rules > exec spawn workspace > current workspace.
+    //
+    // Workspace rules (WM_CLASS): one round-trip; xcb_get_property_reply
+    //   flushes the output buffer implicitly, so all cookies above also land.
+    // Spawn workspace (queue): zero round-trips — registerSpawn() was called
+    //   at fork time; popSpawnWorkspace() is a pure in-process ring-buffer pop.
+    // Current workspace: zero round-trips (fast path for unmanaged windows).
     const validated_ws: u8 = blk: {
-        if (wm.config.workspaces.rules.items.len == 0) break :blk current_ws;
-        const c_class = xcb.xcb_get_property(
-            wm.conn, 0, win,
-            utils.getAtomCached("WM_CLASS") catch 0,
-            xcb.XCB_ATOM_STRING, 0, 256,
-        );
-        const target = collectWorkspaceRule(wm, c_class);
-        break :blk validateWorkspace(target, current_ws);
+        // 1. Workspace rules — explicit class-based assignment, highest priority.
+        if (wm.config.workspaces.rules.items.len > 0) {
+            const c_class = xcb.xcb_get_property(
+                wm.conn, 0, win,
+                utils.getAtomCached("WM_CLASS") catch 0,
+                xcb.XCB_ATOM_STRING, 0, 256,
+            );
+            if (collectWorkspaceRule(wm, c_class)) |target| {
+                break :blk validateWorkspace(target, current_ws);
+            }
+            // No rule matched; fall through and try the spawn workspace.
+        }
+        // 2. Exec spawn workspace — window was launched via a keybind exec action.
+        //    executeShellCommand called registerSpawn() before forking, recording
+        //    the active workspace in the spawn queue.  Pop the oldest non-expired
+        //    entry so the window lands on the workspace where the bind was pressed,
+        //    even when the terminal reuses a long-lived daemon process.
+        if (popSpawnWorkspace()) |spawn_ws|
+            break :blk validateWorkspace(spawn_ws, current_ws);
+        // 3. Default: whichever workspace is active at map time.
+        break :blk current_ws;
     };
     const is_current = (validated_ws == current_ws);
 
@@ -130,12 +205,36 @@ pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t, wm: *WM) void
         // guarantees in-order processing within a connection, so the server
         // applies the geometry first — the window appears at its correct
         // tiled position with no intermediate geometry flash.
+        //
+        // Cache WM_NORMAL_HINTS before the first retile so configureSafe
+        // can clamp the geometry immediately.
+        collectAndCacheSizeHints(wm, win, c_normal_hints);
         setupTiling(wm, win, true);
         _ = xcb.xcb_map_window(wm.conn, win);
+    } else {
+        // Window belongs to a different workspace — do not map it yet.
+        // executeSwitch() maps it inside a server grab when its workspace is
+        // activated, so the compositor never allocates a buffer for it early.
+        //
+        // We MUST still register it with the tiling system (addWindow), even
+        // though it won't be retiled now.  Without this:
+        //   - s.windows never contains the window, so filterWorkspaceWindows
+        //     skips it on every subsequent retileCurrentWorkspace call.
+        //   - No border width or colour is ever set on it.
+        //   - On the first visit the window appears at server-default geometry
+        //     with no border; after the first hide-to-offscreen in executeSwitch
+        //     step 1 it is stranded off-screen permanently.
+        //
+        // setupTiling with on_current=false calls addWindow (registering the
+        // window in s.windows, setting its border, marking dirty) but does NOT
+        // call retileCurrentWorkspace — the current workspace is unaffected.
+        // Consume the WM_NORMAL_HINTS reply now so the reply queue stays
+        // clean.  The hints are cached and will be used when this workspace
+        // is first visited and retiled.
+        collectAndCacheSizeHints(wm, win, c_normal_hints);
+        setupTiling(wm, win, false);
+        grabButtons(wm, win, false);
     }
-    // Off-screen windows are intentionally never mapped here.
-    // executeSwitch() maps them inside the server grab when their workspace
-    // is activated, so the compositor never allocates a buffer for them.
 
     // Single flush covers: change_window_attributes + focus cookies +
     // (for is_current) all configure_window calls + map_window.
@@ -158,15 +257,21 @@ pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t, wm: *WM) void
         // EnterNotify on the newly covering window — both of which would
         // otherwise steal focus away from the just-spawned window.  Bump the
         // suppression counter so both are absorbed rather than just the first.
+        // Record where the cursor is the moment the window spawns.
+        // handleEnterNotify / handleLeaveNotify compare incoming events against
+        // this position: events with matching coords are retile side-effects
+        // (the window layout shifted under a stationary cursor) and are silently
+        // dropped.  The first crossing event whose coords differ means the cursor
+        // genuinely moved, so suppression lifts automatically — regardless of how
+        // many spurious events the X server generates before then.
         if (wm.suppress_focus_reason == .window_spawn) {
             const ptr_cookie = xcb.xcb_query_pointer(wm.conn, wm.root);
             if (xcb.xcb_query_pointer_reply(wm.conn, ptr_cookie, null)) |ptr| {
                 defer std.c.free(ptr);
-                if (ptr.*.child != 0) wm.suppress_focus_count = 2;
+                wm.spawn_cursor_x = ptr.*.root_x;
+                wm.spawn_cursor_y = ptr.*.root_y;
             }
         }
-    } else {
-        grabButtons(wm, win, false);
     }
 
     bar.markDirty();
@@ -174,10 +279,84 @@ pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t, wm: *WM) void
 
 // Configure request 
 
+/// Send a synthetic ConfigureNotify to `win` reporting its current geometry.
+/// Required by ICCCM §4.1.5 whenever a WM silently ignores a ConfigureRequest:
+/// the client must be told what geometry it actually has, or it may block
+/// waiting for an acknowledgement that never arrives.
+fn sendSyntheticConfigureNotify(wm: *WM, win: u32) void {
+    // Fast path: serve the geometry from the tiling cache — zero round-trips.
+    // Tiled windows always have a cache entry written by the last retile.
+    // Fullscreen windows are never in the geom cache, so they fall through to
+    // the live get_geometry query below (one blocking round-trip, rare).
+    if (tiling.getCachedGeom(win)) |rect| {
+        const border: u16 = if (tiling.getState()) |s| s.border_width else 0;
+        const ev = xcb.xcb_configure_notify_event_t{
+            .response_type     = xcb.XCB_CONFIGURE_NOTIFY,
+            .pad0              = 0,
+            .sequence          = 0,
+            .event             = win,
+            .window            = win,
+            .above_sibling     = xcb.XCB_NONE,
+            .x                 = rect.x,
+            .y                 = rect.y,
+            .width             = rect.width,
+            .height            = rect.height,
+            .border_width      = border,
+            .override_redirect = 0,
+            .pad1              = 0,
+        };
+        _ = xcb.xcb_send_event(
+            wm.conn, 0, win,
+            xcb.XCB_EVENT_MASK_STRUCTURE_NOTIFY,
+            @ptrCast(&ev),
+        );
+        return;
+    }
+
+    // Slow path: fullscreen windows (or a cache miss on a newly-tiled window
+    // before the first retile).  One blocking round-trip.
+    const reply = xcb.xcb_get_geometry_reply(
+        wm.conn, xcb.xcb_get_geometry(wm.conn, win), null,
+    ) orelse return;
+    defer std.c.free(reply);
+
+    const ev = xcb.xcb_configure_notify_event_t{
+        .response_type     = xcb.XCB_CONFIGURE_NOTIFY,
+        .pad0              = 0,
+        .sequence          = 0,
+        .event             = win,
+        .window            = win,
+        .above_sibling     = xcb.XCB_NONE,
+        .x                 = reply.*.x,
+        .y                 = reply.*.y,
+        .width             = reply.*.width,
+        .height            = reply.*.height,
+        .border_width      = reply.*.border_width,
+        .override_redirect = 0,
+        .pad1              = 0,
+    };
+    _ = xcb.xcb_send_event(
+        wm.conn, 0, win,
+        xcb.XCB_EVENT_MASK_STRUCTURE_NOTIFY,
+        @ptrCast(&ev),
+    );
+    // No flush here — the caller (event loop) flushes after each event batch.
+}
+
 pub fn handleConfigureRequest(event: *const xcb.xcb_configure_request_event_t, wm: *WM) void {
     const win = event.window;
     if ((wm.config.tiling.enabled and tiling.isWindowTiled(win)) or
-        wm.fullscreen.isFullscreen(win)) return;
+        wm.fullscreen.isFullscreen(win))
+    {
+        // ICCCM §4.1.5: when a WM ignores a ConfigureRequest it must send the
+        // client a synthetic ConfigureNotify with the window's actual current
+        // geometry.  Without this, clients that block on ConfigureNotify to
+        // finish initialising (most terminals) stall indefinitely — visible as
+        // a frozen window that only wakes up when a subsequent retile happens
+        // to send a real configure_window for unrelated reasons.
+        sendSyntheticConfigureNotify(wm, win);
+        return;
+    }
 
     // Honour only the geometry bits we provide values for.  Passing the raw
     // value_mask unmodified would cause XCB to read past our value array if
@@ -214,23 +393,22 @@ pub fn handleEnterNotify(event: *const xcb.xcb_enter_notify_event_t, wm: *WM) vo
     if (event.mode == xcb.XCB_NOTIFY_MODE_GRAB or
         event.mode == xcb.XCB_NOTIFY_MODE_UNGRAB) return;
     if (wm.drag_state.active) return;
-    // If a window was just spawned, the cursor may be sitting still over a gap
-    // that is now covered by a newly tiled window.  The resulting EnterNotify
-    // is not genuine user movement — absorb it.  When the cursor was in a gap
-    // before the retile, the X server fires both a LeaveNotify on root AND an
-    // EnterNotify on the newly covering window; suppress_focus_count tracks how
-    // many of those paired events remain to be absorbed (normally 1, set to 2
-    // by handleMapRequest when the post-retile pointer query finds the cursor
-    // over a tiled window).  Once the count reaches zero, normal focus
-    // behaviour resumes.
+    // Suppress crossing events that are retile side-effects rather than genuine
+    // cursor movement.  When a new window spawns we record the cursor position;
+    // any EnterNotify whose root coordinates still match means the pointer has
+    // not moved — the X server generated the event because the layout shifted
+    // under a stationary cursor.  The first event with different coordinates
+    // signals real movement and lifts the suppression unconditionally.
+    // This is strictly stronger than the old counter approach: it absorbs any
+    // number of spurious events with no timing dependency, so it works correctly
+    // on slow hardware that generates more crossing events than the counter could
+    // anticipate.
     if (wm.suppress_focus_reason == .window_spawn) {
-        if (wm.suppress_focus_count > 1) {
-            wm.suppress_focus_count -= 1;
-        } else {
-            wm.suppress_focus_reason = .none;
-            wm.suppress_focus_count = 1;
+        if (event.root_x == wm.spawn_cursor_x and event.root_y == wm.spawn_cursor_y) {
+            return; // cursor hasn't moved — suppress this retile-induced crossing
         }
-        return;
+        // Cursor moved: genuine user intent, lift suppression and fall through.
+        wm.suppress_focus_reason = .none;
     }
 
     const win = if (event.event == wm.root and event.child != 0)
@@ -254,19 +432,16 @@ pub fn handleLeaveNotify(event: *const xcb.xcb_leave_notify_event_t, wm: *WM) vo
     if (event.event != wm.root) return;
     if (event.mode != xcb.XCB_NOTIFY_MODE_NORMAL) return;
     if (wm.drag_state.active) return;
-    // Same suppression logic as handleEnterNotify — retiling after a spawn
-    // can push a window under the stationary cursor, generating a spurious
-    // LeaveNotify on root.  Decrement the event counter rather than clearing
-    // the reason outright: when the cursor was in a gap, both this LeaveNotify
-    // and the paired EnterNotify on the newly covering window must be absorbed.
+    // Same position-based suppression as handleEnterNotify — see comment there.
+    // A retile after spawn can push a window under the stationary cursor, which
+    // generates a LeaveNotify on root.  If the cursor coordinates in the event
+    // still match the position recorded at spawn time the pointer has not moved,
+    // so this event is spurious and is silently dropped.
     if (wm.suppress_focus_reason == .window_spawn) {
-        if (wm.suppress_focus_count > 1) {
-            wm.suppress_focus_count -= 1;
-        } else {
-            wm.suppress_focus_reason = .none;
-            wm.suppress_focus_count = 1;
+        if (event.root_x == wm.spawn_cursor_x and event.root_y == wm.spawn_cursor_y) {
+            return;
         }
-        return;
+        wm.suppress_focus_reason = .none;
     }
 
     // event.child is the direct child of root being entered.
@@ -318,6 +493,7 @@ fn unmanageWindow(wm: *WM, win: u32) void {
     // Update all bookkeeping state before the grab — no XCB calls here.
     if (wm.config.tiling.enabled) tiling.removeWindow(win);
     utils.uncacheWindowFocusProps(win);
+    layouts.evictSizeHints(win);
     workspaces.removeWindow(win);
     wm.removeWindow(win);
 
@@ -391,4 +567,54 @@ fn focusFallback(wm: *WM) void {
             return;
         }
     }
+}
+
+// WM_NORMAL_HINTS ─────────────────────────────────────────────────────────
+
+/// Parse a WM_NORMAL_HINTS reply and populate the layouts size-hints cache.
+/// XSizeHints wire layout (each field is one 32-bit CARD32):
+///   [0]       flags
+///   [1..4]    x, y, width, height  (deprecated USPosition/USSize — ignored)
+///   [5..6]    min_width, min_height          (PMinSize  = 0x010)
+///   [7..8]    max_width, max_height          (PMaxSize  = 0x020)
+///   [9..10]   width_inc, height_inc          (PResizeInc = 0x040)
+///   [11..14]  min/max aspect numerator/denom (PAspect  = 0x080)
+///   [15..16]  base_width, base_height        (PBaseSize = 0x100)
+///   [17]      win_gravity                    (PWinGravity = 0x200)
+///
+/// We cache min_width / min_height (and base_* as a fallback lower bound)
+/// so that configureSafe can clamp tiled rects to the window's minimums.
+fn collectAndCacheSizeHints(
+    wm:     *WM,
+    win:    u32,
+    cookie: xcb.xcb_get_property_cookie_t,
+) void {
+    const reply = xcb.xcb_get_property_reply(wm.conn, cookie, null) orelse return;
+    defer std.c.free(reply);
+    if (reply.*.format != 32 or reply.*.value_len < 5) return;
+
+    const vals: [*]const u32 = @ptrCast(@alignCast(xcb.xcb_get_property_value(reply)));
+    const len   = reply.*.value_len;
+    const flags = vals[0];
+
+    const P_MIN_SIZE:  u32 = 0x10;
+    const P_BASE_SIZE: u32 = 0x100;
+
+    var min_w: u16 = 0;
+    var min_h: u16 = 0;
+
+    if (flags & P_MIN_SIZE != 0 and len >= 7) {
+        min_w = @intCast(@min(vals[5], std.math.maxInt(u16)));
+        min_h = @intCast(@min(vals[6], std.math.maxInt(u16)));
+    }
+    // PBaseSize gives the zero-increment base; use it as an additional lower
+    // bound — some apps set base > min for character-cell sizing reasons.
+    if (flags & P_BASE_SIZE != 0 and len >= 17) {
+        const bw: u16 = @intCast(@min(vals[15], std.math.maxInt(u16)));
+        const bh: u16 = @intCast(@min(vals[16], std.math.maxInt(u16)));
+        if (bw > 0) min_w = @max(min_w, bw);
+        if (bh > 0) min_h = @max(min_h, bh);
+    }
+
+    layouts.cacheSizeHints(wm.allocator, win, .{ .min_width = min_w, .min_height = min_h });
 }
