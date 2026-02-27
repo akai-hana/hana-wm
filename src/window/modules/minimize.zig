@@ -29,13 +29,7 @@ const debug      = @import("debug");
 // MinimizeState and MinimizedEntry are defined in defs.zig so WM can own them
 // without circular imports. deinit is handled by WM.deinit.
 
-/// Returns a pointer to the minimize state, or null when uninitialized.
 inline fn getMinState(wm: *WM) ?*defs.MinimizeState {
-    return if (wm.minimize) |*s| s else null;
-}
-
-/// Read-only variant for functions that take *const WM (e.g. isMinimized).
-inline fn getMinStateConst(wm: *const WM) ?*const defs.MinimizeState {
     return if (wm.minimize) |*s| s else null;
 }
 
@@ -48,8 +42,6 @@ fn removeFromList(list: *std.ArrayListUnmanaged(u32), win: u32) void {
     }
 }
 
-/// Initialise the minimize subsystem and store state in wm.minimize.
-/// Called by events.initModules before the event loop starts.
 pub fn init(wm: *WM) void {
     const lists = wm.allocator.alloc(std.ArrayListUnmanaged(u32), wm.config.workspaces.count) catch {
         debug.err("minimize: failed to allocate per-workspace lists", .{});
@@ -68,23 +60,23 @@ pub fn init(wm: *WM) void {
 }
 
 pub fn isMinimized(wm: *const WM, win: u32) bool {
-    const s = getMinStateConst(wm) orelse return false;
+    const s = if (wm.minimize) |*m| m else return false;
     return s.minimized_info.contains(win);
 }
 
-// Record win as minimized in the per-workspace list and the info map.
-// Returns false on allocation failure; caller must roll back any side-effects.
 fn trackMinimized(s: *defs.MinimizeState, ws_idx: u8, win: u32, saved_fs: ?defs.WindowGeometry) bool {
     s.per_workspace[ws_idx].append(s.allocator, win) catch return false;
     s.minimized_info.put(win, .{ .saved_fs = saved_fs, .workspace = ws_idx }) catch {
+        // The rollback assumes `win` is the last element.  Assert here so a
+        // future refactor that inserts multiple entries before the put does
+        // not silently corrupt the list instead of triggering a visible failure.
+        std.debug.assert(s.per_workspace[ws_idx].items[s.per_workspace[ws_idx].items.len - 1] == win);
         _ = s.per_workspace[ws_idx].pop();
         return false;
     };
     return true;
 }
 
-// Move win offscreen using the same technique as workspace switching:
-// no unmap/remap, so the compositor never frees the buffer.
 inline fn hideWindow(wm: *WM, win: u32) void {
     _ = xcb.xcb_configure_window(
         wm.conn, win,
@@ -93,15 +85,19 @@ inline fn hideWindow(wm: *WM, win: u32) void {
     );
 }
 
-// Focus the best available non-minimized window on the current workspace,
-// or clear focus if none exists. Used by the minimize path and window.zig.
 pub fn focusBestAvailable(wm: *WM) void {
     const ws = workspaces.getCurrentWorkspaceObject() orelse {
         focus.clearFocus(wm);
         return;
     };
     if (workspaces.firstNonMinimized(wm, ws.windows.items())) |win| {
-        focus.setFocus(wm, win, .window_destroyed);
+        // Use .tiling_operation rather than .window_destroyed:
+        //  - tiling_operation skips the blocking xcb_get_window_attributes
+        //    mapped-check (windows in the tiling set are guaranteed mapped).
+        //  - window_destroyed would trigger the check unnecessarily and also
+        //    set the wrong suppress_focus_reason, potentially interfering with
+        //    crossing-event suppression logic.
+        focus.setFocus(wm, win, .tiling_operation);
     } else {
         focus.clearFocus(wm);
     }
@@ -114,12 +110,12 @@ pub fn minimizeWindow(wm: *WM) void {
 
     if (isMinimized(wm, win)) return;
 
-    // Exit fullscreen if active, saving geometry for restoration.
-    // Single map lookup covers both the "is fullscreen?" check and the ws lookup.
     var saved_fs: ?defs.WindowGeometry = null;
+    var fs_ws_for_rollback: ?u8 = null;
     if (wm.fullscreen.window_to_workspace.get(win)) |fs_ws| {
         if (wm.fullscreen.getForWorkspace(fs_ws)) |info| {
             saved_fs = info.saved_geometry;
+            fs_ws_for_rollback = fs_ws;
             wm.fullscreen.removeForWorkspace(fs_ws);
         }
     }
@@ -127,57 +123,59 @@ pub fn minimizeWindow(wm: *WM) void {
 
     if (wm.config.tiling.enabled) tiling.removeWindow(win);
 
-    // Track before entering the grab so we can abort cleanly on allocation
-    // failure without having to handle a partial grab state.
     if (!trackMinimized(s, ws_idx, win, saved_fs)) {
         debug.err("minimize: allocation failure tracking window 0x{x} -- rolling back", .{win});
+        // Roll back tiling removal so the window remains in the layout.
         if (wm.config.tiling.enabled) {
             tiling.addWindow(wm, win);
             tiling.retileCurrentWorkspace(wm);
         }
+        // Roll back fullscreen removal: the window is still visually fullscreen
+        // (it was never hidden), but without this the WM has no record of it.
+        // Re-inserting restores coherent state so toggleFullscreen still works.
+        if (was_fullscreen) {
+            wm.fullscreen.setForWorkspace(fs_ws_for_rollback.?, .{
+                .window         = win,
+                .saved_geometry = saved_fs.?,
+            }) catch {
+                // setForWorkspace itself failed under OOM — log and accept the
+                // incoherent state rather than panicking.
+                debug.err("minimize rollback: failed to re-insert fullscreen state for 0x{x}", .{win});
+            };
+        }
         return;
     }
 
-    // Wrap hide + focus + retile in a single grab so picom never composites
-    // an intermediate state.
     _ = xcb.xcb_grab_server(wm.conn);
     hideWindow(wm, win);
     focusBestAvailable(wm);
     if (was_fullscreen) {
-        // setBarState(.show_fullscreen) restores the bar and triggers a retile.
-        // The minimized window is not in tiling so it gets no tile position.
         bar.setBarState(wm, .show_fullscreen);
     } else if (wm.config.tiling.enabled) {
         tiling.retileCurrentWorkspace(wm);
     }
-    // Redraw inside the grab so the bar update is composited atomically with
-    // the window hide; otherwise picom shows one stale frame first.
     bar.redrawImmediate(wm);
     _ = xcb.xcb_ungrab_server(wm.conn);
     utils.flush(wm.conn);
 }
 
-// Bring win back onscreen and re-enter fullscreen if it was fullscreen when
-// minimized. The caller is responsible for removing win from the ordered
-// per-workspace list; this function only handles the info map and X11 state.
 fn restoreWindow(wm: *WM, win: u32) void {
     const s = getMinState(wm) orelse return;
 
     const entry = s.minimized_info.fetchRemove(win) orelse return;
 
     if (entry.value.saved_fs) |geom| {
-        // Pass saved geometry directly to enterFullscreenWithSavedGeom so the
-        // window goes from offscreen to fullscreen in a single atomic grab with
-        // no intermediate compositor frame at the small saved size.
-        wm.focused_window = win;
-        fullscreen.enterFullscreenWithSavedGeom(wm, win, geom);
+        // enterFullscreen does not set keyboard focus on its own; call setFocus
+        // first so grabButtons, xcb_set_input_focus, and tiling border state are
+        // all applied correctly before the window is raised to fullscreen size.
+        // .window_spawn skips the unnecessary isWindowMapped round-trip (the
+        // window is known-mapped: it was just offscreen, not unmapped).
+        focus.setFocus(wm, win, .window_spawn);
+        fullscreen.enterFullscreen(wm, win, geom);
         bar.markDirty();
         return;
     }
 
-    // Non-fullscreen: wrap addWindow + retile + focus in a single grab so picom
-    // never composites a frame where the window has appeared but neighbours have
-    // not yet been repositioned.
     _ = xcb.xcb_grab_server(wm.conn);
 
     if (wm.config.tiling.enabled) {
@@ -192,8 +190,6 @@ fn restoreWindow(wm: *WM, win: u32) void {
         );
     }
 
-    // .window_spawn skips the isWindowMapped round-trip, keeping the grab
-    // scope free of avoidable blocking calls.
     focus.setFocus(wm, win, .window_spawn);
     bar.redrawImmediate(wm);
     _ = xcb.xcb_ungrab_server(wm.conn);
@@ -202,34 +198,26 @@ fn restoreWindow(wm: *WM, win: u32) void {
 
 pub const RestoreOrder = enum { lifo, fifo };
 
-/// Restore one minimized window from the current workspace.
-/// .lifo pops the most recently minimized (stack); .fifo takes the oldest (queue).
 pub fn unminimize(wm: *WM, order: RestoreOrder) void {
     const s      = getMinState(wm)                  orelse return;
     const ws_idx = workspaces.getCurrentWorkspace() orelse return;
     const list   = &s.per_workspace[ws_idx];
-    const win = switch (order) {
-        .lifo => list.pop() orelse return,
-        .fifo => blk: {
-            if (list.items.len == 0) return;
-            break :blk list.orderedRemove(0);
-        },
+    if (list.items.len == 0) return;
+    const win: u32 = switch (order) {
+        .lifo => list.pop().?,
+        .fifo => list.orderedRemove(0),
     };
     restoreWindow(wm, win);
 }
 
-// Restore every minimized window on the current workspace.
 pub fn unminimizeAll(wm: *WM) void {
     const s      = getMinState(wm)                  orelse return;
     const ws_idx = workspaces.getCurrentWorkspace() orelse return;
     const list   = &s.per_workspace[ws_idx];
     if (list.items.len == 0) return;
 
-    // Snapshot then clear the ordered list before iterating.
-    // Pre-size before clearing: an OOM here leaves `list` intact so the windows
-    // remain minimized and the user can retry. The old appendSlice approach
-    // could clear the list first and then fail, leaving info_map entries with
-    // no corresponding per-workspace list entry.
+    // Snapshot and clear the ordered list before iterating.
+    // Pre-size before clearing so OOM leaves `list` intact and the user can retry.
     var snapshot: std.ArrayListUnmanaged(u32) = .{};
     defer snapshot.deinit(s.allocator);
     snapshot.ensureTotalCapacity(s.allocator, list.items.len) catch |err| {
@@ -239,51 +227,57 @@ pub fn unminimizeAll(wm: *WM) void {
     snapshot.appendSliceAssumeCapacity(list.items);
     list.clearRetainingCapacity();
 
-    // If any window was fullscreen when minimized, fall back to per-window
-    // restoreWindow. Re-entering fullscreen involves its own grab + bar hide +
-    // sibling offscreen, and this case is rare enough that N separate grabs is fine.
-    for (snapshot.items) |w| {
-        if (s.minimized_info.get(w).?.saved_fs != null) {
-            for (snapshot.items) |win| restoreWindow(wm, win);
-            return;
+    // In-place partition: plain (non-fullscreen) windows to the front, fullscreen
+    // windows to the back.  Single pass over the already-allocated snapshot slice —
+    // no extra allocation and no truncation (the previous fixed [64]/[128] buffers
+    // silently dropped any windows beyond those capacities).
+    var plain_count: usize = 0;
+    for (snapshot.items, 0..) |win, i| {
+        const is_fs = if (s.minimized_info.get(win)) |e| e.saved_fs != null else false;
+        if (!is_fs) {
+            std.mem.swap(u32, &snapshot.items[plain_count], &snapshot.items[i]);
+            plain_count += 1;
         }
     }
+    const plain_wins = snapshot.items[0..plain_count];
+    const fs_wins    = snapshot.items[plain_count..];
 
-    // Common case: no fullscreen windows. Batch all additions, retile, focus,
-    // and bar redraw into a single grab so picom composites exactly one frame
-    // with all windows at their correct positions.
-    _ = xcb.xcb_grab_server(wm.conn);
+    // Batch path: restore all non-fullscreen windows in a single server grab.
+    if (plain_wins.len > 0) {
+        _ = xcb.xcb_grab_server(wm.conn);
 
-    // tiling.enabled is loop-invariant: hoist the branch outside.
-    if (wm.config.tiling.enabled) {
-        for (snapshot.items) |win| {
-            _ = s.minimized_info.fetchRemove(win);
-            tiling.addWindow(wm, win);
+        if (wm.config.tiling.enabled) {
+            for (plain_wins) |win| {
+                _ = s.minimized_info.fetchRemove(win);
+                tiling.addWindow(wm, win);
+            }
+            tiling.retileCurrentWorkspace(wm);
+        } else {
+            const pos = utils.floatDefaultPos(wm);
+            for (plain_wins) |win| {
+                _ = s.minimized_info.fetchRemove(win);
+                _ = xcb.xcb_configure_window(wm.conn, win,
+                    xcb.XCB_CONFIG_WINDOW_X | xcb.XCB_CONFIG_WINDOW_Y,
+                    &[_]u32{ pos.x, pos.y });
+            }
         }
-        tiling.retileCurrentWorkspace(wm);
-    } else {
-        const pos = utils.floatDefaultPos(wm);
-        for (snapshot.items) |win| {
-            _ = s.minimized_info.fetchRemove(win);
-            _ = xcb.xcb_configure_window(wm.conn, win,
-                xcb.XCB_CONFIG_WINDOW_X | xcb.XCB_CONFIG_WINDOW_Y,
-                &[_]u32{ pos.x, pos.y });
-        }
+
+        // Focus the most-recently-minimized plain window (last in snapshot order
+        // that ended up in the plain partition).
+        focus.setFocus(wm, plain_wins[plain_wins.len - 1], .window_spawn);
+
+        bar.redrawImmediate(wm);
+        _ = xcb.xcb_ungrab_server(wm.conn);
+        utils.flush(wm.conn);
     }
 
-    // Focus the most-recently-minimized window (last in snapshot).
-    // .window_spawn skips the isWindowMapped round-trip inside the grab.
-    focus.setFocus(wm, snapshot.items[snapshot.items.len - 1], .window_spawn);
-
-    bar.redrawImmediate(wm);
-    _ = xcb.xcb_ungrab_server(wm.conn);
-    utils.flush(wm.conn);
+    // Per-window path: fullscreen windows each need their own grab because
+    // re-entering fullscreen involves bar hide + sibling offscreen + raise.
+    // This case is rare enough that N separate grabs is acceptable.
+    for (fs_wins) |win| restoreWindow(wm, win);
 }
 
 /// Called by window.zig on unmap/destroy to keep state coherent.
-/// O(n) in minimized windows on the specific workspace — workspace index comes
-/// from MinimizedEntry directly, so we never scan across all workspace lists.
-/// No-op if win is not minimized.
 pub fn forceUntrack(wm: *WM, win: u32) void {
     const s     = getMinState(wm) orelse return;
     const entry = s.minimized_info.fetchRemove(win) orelse return;
@@ -291,24 +285,31 @@ pub fn forceUntrack(wm: *WM, win: u32) void {
 }
 
 // Called by workspaces.zig when a minimized window is moved to another workspace.
-pub fn moveToWorkspace(wm: *WM, win: u32, old_ws: u8, new_ws: u8) void {
+// The old workspace is read from minimized_info directly — the caller no longer
+// needs to supply it, eliminating the class of bugs where the passed ws diverges
+// from the stored canonical value.
+pub fn moveToWorkspace(wm: *WM, win: u32, new_ws: u8) void {
     const s = getMinState(wm) orelse return;
-    if (!s.minimized_info.contains(win)) return;
+    // Read the canonical old workspace from the info map rather than trusting
+    // the caller-supplied value, which could be stale if the window was moved
+    // between workspaces before this call.
+    const entry = s.minimized_info.getPtr(win) orelse return;
+    const old_ws = entry.workspace;
+
+    if (old_ws == new_ws) return;
     if (old_ws >= s.per_workspace.len or new_ws >= s.per_workspace.len) return;
 
     removeFromList(&s.per_workspace[old_ws], win);
 
     s.per_workspace[new_ws].append(s.allocator, win) catch |err| {
-        // INVARIANT BREAK: win has been removed from per_workspace[old_ws] above
-        // but cannot be added to per_workspace[new_ws]. minimized_info still maps
-        // win -> old_ws, so forceUntrack will find a mismatched entry: it tries
-        // removeFromList(old_ws, win) (no-op, already gone) and then removes the
-        // info entry. The window silently disappears from the minimized list without
-        // being restored to screen — an acceptable loss under OOM.
+        // INVARIANT BREAK: win has been removed from per_workspace[old_ws] but
+        // cannot be added to per_workspace[new_ws]. minimized_info still maps
+        // win -> old_ws; forceUntrack will find a mismatched entry (no-op remove
+        // then info eviction). The window silently disappears from the minimized
+        // list — acceptable under OOM.
         debug.warnOnErr(err, "minimize.moveToWorkspace: failed to append, window lost from minimize list");
         return;
     };
 
-    // Update the cached workspace index so forceUntrack stays accurate after moves.
-    if (s.minimized_info.getPtr(win)) |e| e.workspace = new_ws;
+    entry.workspace = new_ws;
 }

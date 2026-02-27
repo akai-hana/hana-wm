@@ -59,11 +59,13 @@ pub const Section = struct {
 
     pub fn deinit(self: *Section) void { self.pairs.deinit(); }
 
-    pub fn get(self: *const Section, key: []const u8) ?Value         { return self.pairs.get(key); }
-    pub fn getInt(self: *const Section, key: []const u8) ?i64        { return if (self.get(key)) |v| v.asInt()      else null; }
-    pub fn getBool(self: *const Section, key: []const u8) ?bool      { return if (self.get(key)) |v| v.asBool()     else null; }
-    pub fn getString(self: *const Section, key: []const u8) ?[]const u8 { return if (self.get(key)) |v| v.asString() else null; }
-    pub fn getColor(self: *const Section, key: []const u8) ?u32      { return if (self.get(key)) |v| v.asColor()    else null; }
+    pub fn get(self: *const Section, key: []const u8) ?Value { return self.pairs.get(key); }
+
+    // Typed convenience getters — each delegates to the corresponding Value.asX().
+    pub fn getInt     (self: *const Section, key: []const u8) ?i64          { return if (self.get(key)) |v| v.asInt()      else null; }
+    pub fn getBool    (self: *const Section, key: []const u8) ?bool         { return if (self.get(key)) |v| v.asBool()     else null; }
+    pub fn getString  (self: *const Section, key: []const u8) ?[]const u8   { return if (self.get(key)) |v| v.asString()   else null; }
+    pub fn getColor   (self: *const Section, key: []const u8) ?u32          { return if (self.get(key)) |v| v.asColor()    else null; }
     pub fn getScalable(self: *const Section, key: []const u8) ?ScalableValue { return if (self.get(key)) |v| v.asScalable() else null; }
 };
 
@@ -136,8 +138,6 @@ fn cleanPairs(alloc: std.mem.Allocator, pairs: *std.StringHashMap(Value)) void {
     }
     pairs.deinit();
 }
-
-
 
 const Parser = struct {
     allocator: std.mem.Allocator,
@@ -313,12 +313,7 @@ const Parser = struct {
         // trying integer parsing, because hex digits overlap with base-10.
         const looks_like_color = raw[0] == '#' or
             (raw.len > 2 and raw[0] == '0' and (raw[1] == 'x' or raw[1] == 'X')) or
-            blk: {
-                for (raw) |ch| {
-                    if ((ch >= 'a' and ch <= 'f') or (ch >= 'A' and ch <= 'F')) break :blk true;
-                }
-                break :blk false;
-            };
+            std.mem.indexOfAny(u8, raw, "abcdefABCDEF") != null;
 
         if (looks_like_color) {
             if (parseColor(raw)) |color| return .{ .color = color } else |_| {
@@ -332,9 +327,10 @@ const Parser = struct {
         return .{ .integer = std.fmt.parseInt(i64, raw, 10) catch return ParseError.InvalidValue };
     }
 
-    /// Parses `key = value`. When `allow_bare` is true and no `=` follows the key,
-    /// returns `{ key, true }` (bare keyword shorthand).
-    fn parseKeyValuePair(self: *Parser, allocator: std.mem.Allocator, allow_bare: bool) ParseError!struct { []const u8, Value } {
+    // Iter 2: removed `allow_bare` parameter — the only call site always passes `true`,
+    // so the `else return ParseError.InvalidSyntax` branch was dead code.
+    // Bare keys (no `=`) now unconditionally produce `{ key, true }`.
+    fn parseKeyValuePair(self: *Parser, allocator: std.mem.Allocator) ParseError!struct { []const u8, Value } {
         const key = try self.parseKey();
         errdefer self.allocator.free(key);
         self.skipWhitespace();
@@ -346,12 +342,9 @@ const Parser = struct {
                 return err;
             };
             return .{ key, value };
-        } else if (allow_bare) {
-            return .{ key, Value{ .boolean = true } };
-        } else {
-            self.allocator.free(key);
-            return ParseError.InvalidSyntax;
         }
+        // Bare key shorthand — treat as `key = true`.
+        return .{ key, Value{ .boolean = true } };
     }
 };
 
@@ -394,7 +387,7 @@ pub fn parse(allocator: std.mem.Allocator, content: []const u8) !Document {
         }
 
         while (true) {
-            var kv = p.parseKeyValuePair(allocator, true) catch |err| {
+            var kv = p.parseKeyValuePair(allocator) catch |err| {
                 debug.warn("Invalid key-value at line {}: {}", .{ p.line, err });
                 p.skipToNewline();
                 break;

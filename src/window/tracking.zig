@@ -1,11 +1,11 @@
-// Efficient window tracking with small-array optimisation.
-//
-// Storage strategy:
-//   Small (<=small_cap windows): fixed inline array, cache-friendly, zero allocations.
-//   Large (>small_cap windows):  ArrayList + HashSet for O(1) contains/remove.
-//
-// A tagged union enforces that exactly one mode is active at all times.
-// Use the `Tracking` alias for the default 16-window capacity.
+//! Efficient window tracking with small-array optimisation.
+//!
+//! Storage strategy:
+//!   Small (<=small_cap windows): fixed inline array, cache-friendly, zero allocations.
+//!   Large (>small_cap windows):  ArrayList + HashSet for O(1) contains/remove.
+//!
+//! A tagged union enforces that exactly one mode is active at all times.
+//! Use the `Tracking` alias for the default 16-window capacity.
 
 const std = @import("std");
 
@@ -20,9 +20,14 @@ pub fn TrackingType(comptime small_cap: u8) type {
         len:   u8 = 0,
     };
 
+    // Both fields are now Unmanaged so ownership is uniform: every alloc/free
+    // goes through an explicit allocator parameter.  The previous LargeStore
+    // embedded the allocator inside AutoHashMap, which made deinit, promote,
+    // and demote inconsistent — some paths called set.deinit() with no
+    // argument while list.deinit required one.
     const LargeStore = struct {
         list: std.ArrayListUnmanaged(u32),
-        set:  std.AutoHashMap(u32, void),
+        set:  std.AutoHashMapUnmanaged(u32, void),
     };
 
     const Storage = union(enum) { small: SmallStore, large: LargeStore };
@@ -40,7 +45,7 @@ pub fn TrackingType(comptime small_cap: u8) type {
         pub fn deinit(self: *Self) void {
             if (self.storage == .large) {
                 self.storage.large.list.deinit(self.allocator);
-                self.storage.large.set.deinit();
+                self.storage.large.set.deinit(self.allocator); // uniform: allocator required
             }
         }
 
@@ -52,64 +57,68 @@ pub fn TrackingType(comptime small_cap: u8) type {
             };
         }
 
-        pub fn add(self: *Self, win: u32) !void {
+        // Shared implementation for add (front=false) and addFront (front=true).
+        // Every branch is identical except the list-mutation: append vs insert-at-0.
+        // Single getOrPut probe on the large path covers both duplicate check and
+        // insertion; set entry is rolled back if the list mutation fails.
+        fn addImpl(self: *Self, win: u32, comptime front: bool) !void {
             std.debug.assert(win != 0);
-            if (self.contains(win)) return;
             switch (self.storage) {
                 .small => |*s| {
+                    if (std.mem.indexOfScalar(u32, s.items[0..s.len], win) != null) return;
                     if (s.len < small_cap) {
-                        s.items[s.len] = win;
+                        if (front) {
+                            std.mem.copyBackwards(u32, s.items[1 .. s.len + 1], s.items[0..s.len]);
+                            s.items[0] = win;
+                        } else {
+                            s.items[s.len] = win;
+                        }
                         s.len += 1;
                     } else {
                         try self.promoteToLarge();
-                        // promoteToLarge reserves s.len+8 slots, so there is always room.
-                        self.storage.large.list.appendAssumeCapacity(win);
+                        // promoteToLarge reserves s.len+8 slots, so assumeCapacity is safe.
+                        if (front) {
+                            try self.storage.large.list.insert(self.allocator, 0, win);
+                        } else {
+                            self.storage.large.list.appendAssumeCapacity(win);
+                        }
                         self.storage.large.set.putAssumeCapacity(win, {});
                     }
                 },
                 .large => |*l| {
-                    try l.list.append(self.allocator, win);
-                    try l.set.put(win, {});
+                    const gop = try l.set.getOrPut(self.allocator, win);
+                    if (gop.found_existing) return;
+                    const list_err = if (front) l.list.insert(self.allocator, 0, win)
+                                    else        l.list.append(self.allocator, win);
+                    list_err catch |err| { _ = l.set.remove(win); return err; };
                 },
             }
         }
 
-        pub fn addFront(self: *Self, win: u32) !void {
-            std.debug.assert(win != 0);
-            if (self.contains(win)) return;
-            switch (self.storage) {
-                .small => |*s| {
-                    if (s.len < small_cap) {
-                        std.mem.copyBackwards(u32, s.items[1 .. s.len + 1], s.items[0..s.len]);
-                        s.items[0] = win;
-                        s.len += 1;
-                    } else {
-                        try self.promoteToLarge();
-                        // promoteToLarge reserves s.len+8 slots; insert re-checks capacity.
-                        try self.storage.large.list.insert(self.allocator, 0, win);
-                        self.storage.large.set.putAssumeCapacity(win, {});
-                    }
-                },
-                .large => |*l| {
-                    try l.list.insert(self.allocator, 0, win);
-                    try l.set.put(win, {});
-                },
-            }
-        }
+        pub fn add(self: *Self, win: u32) !void      { return self.addImpl(win, false); }
+        pub fn addFront(self: *Self, win: u32) !void { return self.addImpl(win, true);  }
 
         // Reorder in a single pass using a caller-provided permutation of current items.
         // For large storage, also rebuilds the hash set to stay consistent.
         pub fn reorder(self: *Self, new_order: []const u32) void {
             switch (self.storage) {
                 .small => |*s| {
+                    // Debug: verify the caller is passing a true permutation.
+                    std.debug.assert(new_order.len == s.len);
                     const len: u8 = @intCast(@min(new_order.len, small_cap));
                     @memcpy(s.items[0..len], new_order[0..len]);
                     s.len = len;
                 },
                 .large => |*l| {
-                    // new_order must be a permutation: same length, fits existing capacity.
+                    // Debug: verify length and that new_order is a permutation
+                    // of the current items.  A mismatch here means the caller
+                    // passed a stale or incorrect window list; catching it early
+                    // prevents silent list/set divergence.
+                    std.debug.assert(new_order.len == l.list.items.len);
                     std.debug.assert(new_order.len <= l.list.capacity);
-                    // clearRetainingCapacity keeps storage, making assumeCapacity safe below.
+                    if (std.debug.runtime_safety) {
+                        for (new_order) |win| std.debug.assert(l.set.contains(win));
+                    }
                     l.list.clearRetainingCapacity();
                     l.set.clearRetainingCapacity();
                     for (new_order) |win| {
@@ -133,12 +142,14 @@ pub fn TrackingType(comptime small_cap: u8) type {
                     return false;
                 },
                 .large => |*l| {
-                    // Find list index first; bail before touching the set if missing
-                    // so both structures stay in sync.
-                    const idx = std.mem.indexOfScalar(u32, l.list.items, win) orelse return false;
-                    _ = l.set.remove(win);
+                    // Check and remove from the set first (O(1)).  If absent we
+                    // bail before touching the list, keeping both structures in sync.
+                    // When present we know the list must also contain the entry, so
+                    // the subsequent indexOfScalar is guaranteed to succeed — the
+                    // .? is safe.
+                    if (!l.set.remove(win)) return false;
+                    const idx = std.mem.indexOfScalar(u32, l.list.items, win).?;
                     _ = l.list.orderedRemove(idx);
-                    // Capture len before demoteToSmall() invalidates `l`.
                     if (l.list.items.len <= demotion_threshold) self.demoteToSmall();
                     return true;
                 },
@@ -168,11 +179,11 @@ pub fn TrackingType(comptime small_cap: u8) type {
         fn promoteToLarge(self: *Self) !void {
             const s = self.storage.small;
             var list: std.ArrayListUnmanaged(u32) = .empty;
-            var set = std.AutoHashMap(u32, void).init(self.allocator);
+            var set:  std.AutoHashMapUnmanaged(u32, void) = .{};
             errdefer list.deinit(self.allocator);
-            errdefer set.deinit();
+            errdefer set.deinit(self.allocator); // unmanaged: explicit allocator
             try list.ensureTotalCapacity(self.allocator, s.len + 8);
-            try set.ensureTotalCapacity(s.len + 8);
+            try set.ensureTotalCapacity(self.allocator, s.len + 8); // unmanaged form
             for (s.items[0..s.len]) |win| {
                 list.appendAssumeCapacity(win);
                 set.putAssumeCapacity(win, {});
@@ -186,7 +197,7 @@ pub fn TrackingType(comptime small_cap: u8) type {
             small.len = @intCast(l.list.items.len);
             @memcpy(small.items[0..small.len], l.list.items);
             l.list.deinit(self.allocator);
-            l.set.deinit();
+            l.set.deinit(self.allocator); // unmanaged: explicit allocator
             self.storage = .{ .small = small };
         }
     };

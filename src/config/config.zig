@@ -1,10 +1,10 @@
 //! Configuration interpreter — loads, parses, and validates TOML config files.
 
-const std    = @import("std");
-const defs   = @import("defs");
-const debug  = @import("debug");
-const parser = @import("parser");
-const xkb    = @import("xkbcommon");
+const std       = @import("std");
+const defs      = @import("defs");
+const debug     = @import("debug");
+const parser    = @import("parser");
+const xkbcommon = @import("xkbcommon");
 
 const parseColor = parser.parseColor;
 
@@ -101,14 +101,14 @@ pub fn loadConfigDefault(allocator: std.mem.Allocator) !defs.Config {
         try std.fmt.allocPrint(allocator, "{s}/.config", .{home});
     defer if (xdg_config_home == null) allocator.free(config_home);
 
-    const xdg_path = try std.fs.path.join(allocator, &.{ config_home, "hana", "config.toml" });
+    const xdg_path = try std.Io.Dir.path.join(allocator, &.{ config_home, "hana", "config.toml" });
     defer allocator.free(xdg_path);
 
     if (loadConfig(allocator, xdg_path)) |cfg| return cfg else |_| {}
 
     const cwd   = try std.process.getCwdAlloc(allocator);
     defer allocator.free(cwd);
-    const local = try std.fs.path.join(allocator, &.{ cwd, "config.toml" });
+    const local = try std.Io.Dir.path.join(allocator, &.{ cwd, "config.toml" });
     defer allocator.free(local);
 
     if (loadConfig(allocator, local)) |cfg| return cfg else |_| {}
@@ -119,33 +119,30 @@ pub fn loadConfigDefault(allocator: std.mem.Allocator) !defs.Config {
 
 /// Reads, parses, and returns the config at `path`.
 pub fn loadConfig(allocator: std.mem.Allocator, path: []const u8) !defs.Config {
-    const path_z = try allocator.dupeZ(u8, path);
-    defer allocator.free(path_z);
-
-    const fd = std.posix.open(path_z, .{ .ACCMODE = .RDONLY }, 0) catch |err| {
+    // Config loading is synchronous and runs before the event loop, so
+    // std.options.debug_io (the global blocking Io instance) is appropriate here.
+    const io = std.Options.debug_io;
+    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| {
         if (err == error.FileNotFound) debug.info("Not found: {s}", .{path});
         return err;
     };
-    defer std.posix.close(fd);
+    defer file.close(io);
 
-    var content: std.ArrayListUnmanaged(u8) = .empty;
-    defer content.deinit(allocator);
-    try content.ensureTotalCapacity(allocator, 4096);
+    // Allocate max+1 bytes so readPositionalAll can detect oversized files without
+    // a streaming loop: if it fills the whole buffer the file exceeded the limit.
+    const max = 1024 * 1024;
+    const buf = try allocator.alloc(u8, max + 1);
+    defer allocator.free(buf);
+    const n = try file.readPositionalAll(io, buf, 0);
+    if (n > max) return error.FileTooLarge;
+    const content = buf[0..n];
 
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const n = try std.posix.read(fd, &buf);
-        if (n == 0) break;
-        try content.appendSlice(allocator, buf[0..n]);
-        if (content.items.len > 1024 * 1024) return error.FileTooLarge;
-    }
-
-    if (content.items.len == 0) {
+    if (content.len == 0) {
         debug.info("Empty config file: {s}, using fallback", .{path});
         return try loadFallbackConfig(allocator);
     }
 
-    var doc = try parser.parse(allocator, content.items);
+    var doc = try parser.parse(allocator, content);
     defer doc.deinit();
 
     var cfg = getDefaultConfig(allocator);
@@ -164,7 +161,8 @@ fn loadFallbackConfig(allocator: std.mem.Allocator) !defs.Config {
     var cfg = getDefaultConfig(allocator);
     try parseConfigSections(allocator, &doc, &cfg);
 
-    const terminal = try fallback.detectTerminal(allocator);
+    // Iter 3: detectTerminal no longer needs an allocator (pure PATH scan).
+    const terminal = try fallback.detectTerminal();
     for (cfg.keybindings.items) |*kb| {
         if (kb.action == .exec and std.mem.eql(u8, kb.action.exec, "auto_terminal")) {
             allocator.free(kb.action.exec);
@@ -319,8 +317,8 @@ fn keyNameToKeysym(name: []const u8) !u32 {
     var buf: [64]u8 = undefined;
     @memcpy(buf[0..name.len], name);
     buf[name.len] = 0;
-    const keysym = xkb.xkb_keysym_from_name(@ptrCast(&buf), xkb.XKB_KEYSYM_CASE_INSENSITIVE);
-    return if (keysym == xkb.XKB_KEY_NoSymbol) error.UnknownKeyName else keysym;
+    const keysym = xkbcommon.xkb_keysym_from_name(@ptrCast(&buf), xkbcommon.XKB_KEYSYM_CASE_INSENSITIVE);
+    return if (keysym == xkbcommon.XKB_KEY_NoSymbol) error.UnknownKeyName else keysym;
 }
 
 /// Extracts a workspace index from commands like `"workspace_3"` or `"move_to_workspace_2"`.
@@ -347,7 +345,7 @@ pub fn finalizeConfig(cfg: *defs.Config, screen: *defs.xcb.xcb_screen_t) void {
 }
 
 /// Resolves keysyms to keycodes and warns about duplicate bindings.
-pub fn resolveKeybindings(keybindings: anytype, xkb_state: *xkb.XkbState, allocator: std.mem.Allocator) void {
+pub fn resolveKeybindings(keybindings: anytype, xkb_state: *xkbcommon.XkbState, allocator: std.mem.Allocator) void {
     for (keybindings) |*kb| kb.keycode = xkb_state.keysymToKeycode(kb.keysym);
 
     var seen = std.AutoHashMap(u64, usize).init(allocator);
@@ -400,57 +398,63 @@ fn parseTiling(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *
     cfg.tiling.border_focused   = getColor(aesthetic_src, "border_focused",   0x5294E2);
     cfg.tiling.border_unfocused = getColor(aesthetic_src, "border_unfocused", 0x383C4A);
 
-    const master_section_opt = doc.getSection("tiling.layouts.master-stack");
-    const master_src         = master_section_opt orelse section;
-    const in_master_section  = master_section_opt != null;
+    const master_src = doc.getSection("tiling.layouts.master-stack") orelse section;
+    const dedicated  = master_src != section; // true when [tiling.layouts.master-stack] exists
 
-    cfg.tiling.master_count = get(u8, master_src, if (in_master_section) "count" else "master_count", 1, 1, null);
-
-    if (master_src.getString(if (in_master_section) "side" else "master_side")) |s|
-        cfg.tiling.master_side = defs.MasterSide.fromStringWithAlias(s) orelse .left;
-
-    cfg.tiling.master_width = master_src.getScalable(if (in_master_section) "width" else "master_width") orelse
-        parser.ScalableValue.percentage(50.0);
+    cfg.tiling.master_count = get(u8, master_src, if (dedicated) "count" else "master_count", 1, 1, null);
+    if (master_src.getString(if (dedicated) "side"  else "master_side"))  |s| cfg.tiling.master_side  = defs.MasterSide.fromStringWithAlias(s) orelse .left;
+    cfg.tiling.master_width = master_src.getScalable(if (dedicated) "width" else "master_width") orelse parser.ScalableValue.percentage(50.0);
 
     parseTilingVariations(doc, cfg);
 
     cfg.tiling.global_layout = get(bool, section, "global_layout", false, null, null);
 }
 
+// Iter 2: extracted shared variation-parse and indicator-parse helpers to
+// replace four near-identical copy-paste blocks in parseTilingVariations.
+
+/// Parses a `variation = "..."` key from `section` as type T.
+/// Leaves `field` unchanged and warns if the value is not a valid T tag.
+fn tryParseVariation(
+    comptime T:   type,
+    section:      *const parser.Section,
+    layout_name:  []const u8,
+    field:        *T,
+) void {
+    const v = section.getString("variation") orelse return;
+    field.* = std.meta.stringToEnum(T, v) orelse {
+        debug.warn("Unknown {s} variation '{s}', using default", .{ layout_name, v });
+        return;
+    };
+}
+
+/// Parses an `indicator = "..."` key from `section` into a ?[3]u8 field.
+fn tryParseIndicator(section: *const parser.Section, field: *?[3]u8) void {
+    if (section.getString("indicator")) |raw| field.* = parseIndicator(raw);
+}
+
 /// Parses per-layout variation and indicator settings from [tiling.layouts.*] sections.
 fn parseTilingVariations(doc: *const parser.Document, cfg: *defs.Config) void {
     if (doc.getSection("tiling.layouts.master-stack")) |ms| {
-        if (ms.getString("variation")) |v|
-            cfg.tiling.master_variation = std.meta.stringToEnum(defs.MasterVariation, v) orelse blk: {
-                debug.warn("Unknown master-stack variation '{s}', using default 'lifo'", .{v});
-                break :blk .lifo;
-            };
-        if (ms.getString("indicator")) |raw| cfg.tiling.master_indicator = parseIndicator(raw);
+        tryParseVariation(defs.MasterVariation,   ms, "master-stack", &cfg.tiling.master_variation);
+        tryParseIndicator(ms, &cfg.tiling.master_indicator);
     }
 
     if (doc.getSection("tiling.layouts.monocle")) |ms| {
-        if (ms.getString("variation")) |v|
-            cfg.tiling.monocle_variation = std.meta.stringToEnum(defs.MonocleVariation, v) orelse blk: {
-                debug.warn("Unknown monocle variation '{s}', using default 'gapless'", .{v});
-                break :blk .gapless;
-            };
-        if (ms.getString("indicator")) |raw| cfg.tiling.monocle_indicator = parseIndicator(raw);
+        tryParseVariation(defs.MonocleVariation,  ms, "monocle",      &cfg.tiling.monocle_variation);
+        tryParseIndicator(ms, &cfg.tiling.monocle_indicator);
     }
 
     if (doc.getSection("tiling.layouts.grid")) |ms| {
-        if (ms.getString("variation")) |v|
-            cfg.tiling.grid_variation = std.meta.stringToEnum(defs.GridVariation, v) orelse blk: {
-                debug.warn("Unknown grid variation '{s}', using default 'rigid'", .{v});
-                break :blk .rigid;
-            };
-        if (ms.getString("indicator")) |raw| cfg.tiling.grid_indicator = parseIndicator(raw);
+        tryParseVariation(defs.GridVariation,     ms, "grid",         &cfg.tiling.grid_variation);
+        tryParseIndicator(ms, &cfg.tiling.grid_indicator);
     }
 
     if (doc.getSection("tiling.layouts.fibonacci")) |ms| {
-        if (ms.getString("indicator")) |raw| cfg.tiling.fibonacci_indicator = parseIndicator(raw);
         if (ms.getString("variation")) |v|
             if (!std.mem.eql(u8, v, "default"))
                 debug.warn("fibonacci does not support variation '{s}' (ignored)", .{v});
+        if (ms.getString("indicator")) |raw| cfg.tiling.fibonacci_indicator = parseIndicator(raw);
     }
 }
 
@@ -464,20 +468,16 @@ fn parseIndicator(raw: []const u8) [3]u8 {
     return ind;
 }
 
-const KNOWN_LAYOUTS = [_][]const u8{
-    "master-stack", "master_stack", "master",
-    "monocle",
-    "grid",
-    "fibonacci",
-};
+const KNOWN_LAYOUT_SET = std.StaticStringMap(void).initComptime(.{
+    .{ "master-stack", {} }, .{ "master_stack", {} }, .{ "master", {} },
+    .{ "monocle", {} }, .{ "grid", {} }, .{ "fibonacci", {} },
+});
 
 /// Returns true if `name` (case-insensitive) is a recognised layout name.
 fn isKnownLayout(name: []const u8) bool {
     var buf: [32]u8 = undefined;
     if (name.len > buf.len) return false;
-    const lower = std.ascii.lowerString(&buf, name);
-    for (KNOWN_LAYOUTS) |kl| if (std.mem.eql(u8, lower, kl)) return true;
-    return false;
+    return KNOWN_LAYOUT_SET.has(std.ascii.lowerString(&buf, name));
 }
 
 /// Returns true if `s` looks like a workspace-number list: only digits, commas, spaces,
@@ -508,26 +508,19 @@ fn parseLayoutVariation(layout_name: []const u8, variation_str: []const u8) ?def
     if (layout_name.len > buf.len) return null;
     const lower_layout = std.ascii.lowerString(buf[0..layout_name.len], layout_name);
 
-    if (std.mem.eql(u8, lower_layout, "master-stack")) {
-        const v = std.meta.stringToEnum(defs.MasterVariation, variation_str) orelse {
-            debug.warn("Unknown master-stack variation '{s}' in layouts array, ignoring", .{variation_str});
-            return null;
-        };
-        return .{ .master = v };
-    }
-    if (std.mem.eql(u8, lower_layout, "monocle")) {
-        const v = std.meta.stringToEnum(defs.MonocleVariation, variation_str) orelse {
-            debug.warn("Unknown monocle variation '{s}' in layouts array, ignoring", .{variation_str});
-            return null;
-        };
-        return .{ .monocle = v };
-    }
-    if (std.mem.eql(u8, lower_layout, "grid")) {
-        const v = std.meta.stringToEnum(defs.GridVariation, variation_str) orelse {
-            debug.warn("Unknown grid variation '{s}' in layouts array, ignoring", .{variation_str});
-            return null;
-        };
-        return .{ .grid = v };
+    const typed_layouts = .{
+        .{ "master-stack", defs.MasterVariation,  "master"   },
+        .{ "monocle",      defs.MonocleVariation, "monocle"  },
+        .{ "grid",         defs.GridVariation,    "grid"     },
+    };
+    inline for (typed_layouts) |entry| {
+        if (std.mem.eql(u8, lower_layout, entry[0])) {
+            const v = std.meta.stringToEnum(entry[1], variation_str) orelse {
+                debug.warn("Unknown {s} variation '{s}' in layouts array, ignoring", .{ entry[0], variation_str });
+                return null;
+            };
+            return @unionInit(defs.LayoutVariationOverride, entry[2], v);
+        }
     }
     if (std.mem.eql(u8, lower_layout, "fibonacci")) {
         if (!std.mem.eql(u8, variation_str, "default"))
@@ -624,18 +617,20 @@ fn parseLayoutsArray(
     }
 }
 
-// Table-driven bar color parsing.
-const BarColorField = struct { name: []const u8, field_name: []const u8, default: u32 };
+// Iter 1: removed `field_name` from BarColorField — it was always equal to `name`,
+// so storing both was pure duplication. The inline for now uses `field.name` for both
+// the TOML key lookup and the struct field pointer.
+const BarColorField = struct { name: []const u8, default: u32 };
 
 const BAR_COLOR_FIELDS = [_]BarColorField{
-    .{ .name = "bg",           .field_name = "bg",           .default = 0x222222 },
-    .{ .name = "fg",           .field_name = "fg",           .default = 0xBBBBBB },
-    .{ .name = "selected_bg",  .field_name = "selected_bg",  .default = 0x005577 },
-    .{ .name = "selected_fg",  .field_name = "selected_fg",  .default = 0xEEEEEE },
-    .{ .name = "occupied_fg",  .field_name = "occupied_fg",  .default = 0xEEEEEE },
-    .{ .name = "urgent_bg",    .field_name = "urgent_bg",    .default = 0xFF0000 },
-    .{ .name = "urgent_fg",    .field_name = "urgent_fg",    .default = 0xFFFFFF },
-    .{ .name = "accent_color", .field_name = "accent_color", .default = 0x61AFEF },
+    .{ .name = "bg",           .default = 0x222222 },
+    .{ .name = "fg",           .default = 0xBBBBBB },
+    .{ .name = "selected_bg",  .default = 0x005577 },
+    .{ .name = "selected_fg",  .default = 0xEEEEEE },
+    .{ .name = "occupied_fg",  .default = 0xEEEEEE },
+    .{ .name = "urgent_bg",    .default = 0xFF0000 },
+    .{ .name = "urgent_fg",    .default = 0xFFFFFF },
+    .{ .name = "accent_color", .default = 0x61AFEF },
 };
 
 /// Parses bar transparency from integers (0–100), decimals (0.0–1.0),
@@ -694,8 +689,9 @@ fn parseBar(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *def
     cfg.bar.font_size     = section.getScalable("font_size") orelse parser.ScalableValue.percentage(10.0);
     cfg.bar.spacing       = section.getScalable("segment_spacing") orelse parser.ScalableValue.absolute(12.0);
 
+    // Iter 1: `field_name` removed from BarColorField; use `field.name` for both key and field.
     inline for (BAR_COLOR_FIELDS) |field|
-        @field(cfg.bar, field.field_name) = getColor(section, field.name, field.default);
+        @field(cfg.bar, field.name) = getColor(section, field.name, field.default);
 
     cfg.bar.workspaces_accent       = getColor(section, "workspaces_accent",       cfg.bar.accent_color);
     cfg.bar.title_accent_color      = getColor(section, "title_accent_color",      cfg.bar.accent_color);
@@ -728,17 +724,13 @@ fn parseBar(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *def
     }
 
     // indicator_focused / indicator_unfocused: if only one is set, the other mirrors it.
-    {
-        const raw_focused   = section.getString("indicator_focused");
-        const raw_unfocused = section.getString("indicator_unfocused");
-        if (raw_focused orelse raw_unfocused) |_| {
-            const resolved_focused   = raw_focused   orelse raw_unfocused.?;
-            const resolved_unfocused = raw_unfocused orelse raw_focused.?;
-            cfg.allocated_indicator_focused   = try allocator.dupe(u8, resolved_focused);
-            cfg.allocated_indicator_unfocused = try allocator.dupe(u8, resolved_unfocused);
-            cfg.bar.indicator_focused   = cfg.allocated_indicator_focused.?;
-            cfg.bar.indicator_unfocused = cfg.allocated_indicator_unfocused.?;
-        }
+    const raw_focused   = section.getString("indicator_focused");
+    const raw_unfocused = section.getString("indicator_unfocused");
+    if (raw_focused orelse raw_unfocused) |_| {
+        cfg.allocated_indicator_focused   = try allocator.dupe(u8, raw_focused   orelse raw_unfocused.?);
+        cfg.allocated_indicator_unfocused = try allocator.dupe(u8, raw_unfocused orelse raw_focused.?);
+        cfg.bar.indicator_focused   = cfg.allocated_indicator_focused.?;
+        cfg.bar.indicator_unfocused = cfg.allocated_indicator_unfocused.?;
     }
 
     // indicator_color (optional; null = inherit workspace fg)
@@ -751,13 +743,14 @@ fn parseBar(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *def
     try parseWorkspaceIcons(allocator, section, cfg);
     try parseBarLayout(allocator, doc, cfg);
 
-    // [bar.colors] overrides the per-module accent values set above.
+    // Iter 3: use BarConfig accessor methods as defaults instead of repeating
+    // the `orelse cfg.bar.accent_color` fallback that the accessors already encode.
     if (doc.getSection("bar.colors")) |colors| {
-        cfg.bar.workspaces_accent      = getColor(colors, "workspaces",       cfg.bar.workspaces_accent      orelse cfg.bar.accent_color);
-        cfg.bar.title_accent_color     = getColor(colors, "title",            cfg.bar.title_accent_color     orelse cfg.bar.accent_color);
-        cfg.bar.title_unfocused_accent = getColor(colors, "title_unfocused",  cfg.bar.title_unfocused_accent orelse cfg.bar.bg);
-        cfg.bar.title_minimized_accent = getColor(colors, "title_minimized",  cfg.bar.title_minimized_accent orelse cfg.bar.bg);
-        cfg.bar.clock_accent           = getColor(colors, "clock",            cfg.bar.clock_accent           orelse cfg.bar.accent_color);
+        cfg.bar.workspaces_accent      = getColor(colors, "workspaces",      cfg.bar.getWorkspaceAccent());
+        cfg.bar.title_accent_color     = getColor(colors, "title",           cfg.bar.getTitleAccent());
+        cfg.bar.title_unfocused_accent = getColor(colors, "title_unfocused", cfg.bar.getTitleUnfocusedAccent());
+        cfg.bar.title_minimized_accent = getColor(colors, "title_minimized", cfg.bar.getTitleMinimizedAccent());
+        cfg.bar.clock_accent           = getColor(colors, "clock",           cfg.bar.getClockAccent());
     }
 }
 
