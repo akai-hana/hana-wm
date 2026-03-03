@@ -46,20 +46,20 @@ fn get(
 }
 
 /// Resolves a color from a section key, accepting `#RRGGBB`, `0xRRGGBB`, or an integer.
-fn getColor(section: *const parser.Section, key: []const u8, default: u32) u32 {
+inline fn getColor(section: *const parser.Section, key: []const u8, default: u32) u32 {
     const value = section.get(key) orelse return default;
     if (value.asColor()) |c|   return c;
     if (value.asString()) |s|  return parseColor(s) catch {
         debug.warn("Invalid color for {s}: '{s}'", .{ key, s });
         return default;
     };
-    if (value.asInt()) |i| if (@as(u32, @intCast(@max(0, i))) <= 0xFFFFFF) return @intCast(i);
+    if (value.asInt()) |i| if (i >= 0 and i <= 0xFFFFFF) return @intCast(i);
     return default;
 }
 
 // Rule helpers
 
-fn validateWorkspace(ws_num: usize, max: usize, context: []const u8) bool {
+inline fn validateWorkspace(ws_num: usize, max: usize, context: []const u8) bool {
     if (ws_num < 1 or ws_num > max) {
         debug.warn("Rule workspace {} for '{s}' exceeds count {}, skipping", .{ ws_num, context, max });
         return false;
@@ -67,7 +67,7 @@ fn validateWorkspace(ws_num: usize, max: usize, context: []const u8) bool {
     return true;
 }
 
-fn addRule(allocator: std.mem.Allocator, cfg: *defs.Config, class_name: []const u8, ws_num: usize) !void {
+inline fn addRule(allocator: std.mem.Allocator, cfg: *defs.Config, class_name: []const u8, ws_num: usize) !void {
     try cfg.workspaces.rules.append(allocator, .{
         .class_name = try allocator.dupe(u8, class_name),
         .workspace  = @intCast(ws_num - 1),
@@ -172,8 +172,11 @@ fn loadFallbackConfig(allocator: std.mem.Allocator) !defs.Config {
 
     if (std.mem.eql(u8, cfg.bar.font, "auto")) {
         const detected_font  = try fallback.detectFont(allocator);
+        defer allocator.free(detected_font);
         const font_size_val: u16 = @intFromFloat(cfg.bar.font_size.value);
         const font_with_size = try std.fmt.allocPrint(allocator, "{s}:size={}", .{ detected_font, font_size_val });
+        if (cfg.allocated_font) |old| allocator.free(old);
+        cfg.allocated_font = font_with_size;
         cfg.bar.font = font_with_size;
     }
 
@@ -228,7 +231,7 @@ const MOUSE_BUTTON_MAP = std.StaticStringMap(u8).initComptime(.{
 });
 
 /// Returns the XCB button number for `name`, or null if it's not a mouse button token.
-fn mouseButtonFromName(name: []const u8) ?u8 {
+inline fn mouseButtonFromName(name: []const u8) ?u8 {
     var buf: [16]u8 = undefined;
     if (name.len > buf.len) return null;
     return MOUSE_BUTTON_MAP.get(std.ascii.lowerString(&buf, name));
@@ -288,11 +291,107 @@ const ACTION_MAP = std.StaticStringMap(defs.Action).initComptime(.{
     .{ "float",                  .toggle_float           },
 });
 
+// Glob expansion for keybind patterns
+//
+// Allows compact syntax like:
+//   Mod+{1-4,Q,W,E,R}       = "workspace"
+//   Mod+Shift+{1-4,Q,W,E,R} = "move_or_tag"
+//
+// The {…} portion is expanded into individual keys. Each expanded key is
+// assigned a 1-based workspace index by its position in the list, which is
+// automatically appended to bare workspace action names ("workspace" → "workspace_1",
+// "move_or_tag" → "move_or_tag_1", etc.).
+//
+// Non-workspace actions (exec commands, toggles, etc.) are passed through
+// unchanged for every expanded key — useful for launching multiple programs:
+//   Mod+D = ["ghostty", "firefox"]
+
+const GlobEntry = struct {
+    key:    []const u8,
+    ws_idx: u8,   // 1-based position in the expanded list; 0 when there is no glob
+    owned:  bool, // true when key was heap-allocated and must be freed by the caller
+};
+
+/// Expands a key pattern containing a `{…}` glob into individual key strings.
+/// Supports comma-separated tokens and single-character ranges (e.g. `1-4`, `A-Z`).
+/// Returns a single-entry slice (not owned) when no glob is present.
+fn expandGlobKeys(allocator: std.mem.Allocator, key_pattern: []const u8) ![]GlobEntry {
+    const lbrace = std.mem.indexOfScalar(u8, key_pattern, '{') orelse {
+        const entries = try allocator.alloc(GlobEntry, 1);
+        entries[0] = .{ .key = key_pattern, .ws_idx = 0, .owned = false };
+        return entries;
+    };
+    const rbrace = std.mem.indexOfScalarPos(u8, key_pattern, lbrace + 1, '}') orelse {
+        debug.warn("Keybind glob missing closing '}}' in '{s}', treating as literal", .{key_pattern});
+        const entries = try allocator.alloc(GlobEntry, 1);
+        entries[0] = .{ .key = key_pattern, .ws_idx = 0, .owned = false };
+        return entries;
+    };
+
+    const prefix = key_pattern[0..lbrace];
+    const suffix = key_pattern[rbrace + 1..];
+    const inner  = key_pattern[lbrace + 1..rbrace];
+
+    var keys: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (keys.items) |k| allocator.free(k);
+        keys.deinit(allocator);
+    }
+
+    var it = std.mem.splitScalar(u8, inner, ',');
+    while (it.next()) |token| {
+        const t = std.mem.trim(u8, token, " \t");
+        if (t.len == 0) continue;
+        // Single-character range: "X-Y"
+        if (t.len == 3 and t[1] == '-') {
+            var c = t[0];
+            const end = t[2];
+            while (c <= end) : (c += 1)
+                try keys.append(allocator, try std.fmt.allocPrint(allocator, "{s}{c}{s}", .{ prefix, c, suffix }));
+        } else {
+            try keys.append(allocator, try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ prefix, t, suffix }));
+        }
+    }
+
+    if (keys.items.len == 0) {
+        // Empty or unparseable glob — fall back to the original literal key.
+        keys.deinit(allocator);
+        const entries = try allocator.alloc(GlobEntry, 1);
+        entries[0] = .{ .key = key_pattern, .ws_idx = 0, .owned = false };
+        return entries;
+    }
+
+    const entries = try allocator.alloc(GlobEntry, keys.items.len);
+    for (keys.items, 0..) |k, i|
+        entries[i] = .{ .key = k, .ws_idx = @intCast(i + 1), .owned = true };
+    keys.deinit(allocator); // deinit the ArrayList struct; items are now owned by entries
+    return entries;
+}
+
+/// Returns true when `action` is a bare workspace-action name that should have
+/// `_<ws_idx>` appended when used inside a glob expansion.
+fn isWorkspaceActionBase(action: []const u8) bool {
+    const bases = [_][]const u8{
+        "workspace", "move_to_workspace", "tag_toggle", "tag_additive", "move_or_tag",
+    };
+    for (bases) |base| if (std.mem.eql(u8, action, base)) return true;
+    return false;
+}
+
+/// If `action` is a bare workspace-action base and `ws_idx > 0`, returns a new
+/// heap-allocated string with `_<ws_idx>` appended (.owned = true).
+/// Otherwise returns the original string unchanged (.owned = false).
+const ResolvedStr = struct { str: []const u8, owned: bool };
+fn resolveActionStr(allocator: std.mem.Allocator, action: []const u8, ws_idx: u8) !ResolvedStr {
+    if (ws_idx > 0 and isWorkspaceActionBase(action))
+        return .{ .str = try std.fmt.allocPrint(allocator, "{s}_{d}", .{ action, ws_idx }), .owned = true };
+    return .{ .str = action, .owned = false };
+}
+
 fn parseKeybindings(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *defs.Config) !void {
     // Support both [binds] (current) and [Keybindings] (legacy).
-    const section         = doc.getSection("binds") orelse doc.getSection("Keybindings") orelse return;
-    const mod_placeholder = section.getString("Mod");
-    // Optional: if set, `{kill}` in exec commands is replaced with this string.
+    const section          = doc.getSection("binds") orelse doc.getSection("Keybindings") orelse return;
+    const mod_placeholder  = section.getString("Mod");
     const kill_placeholder = section.getString("kill");
 
     var iter = section.pairs.iterator();
@@ -300,52 +399,90 @@ fn parseKeybindings(allocator: std.mem.Allocator, doc: *const parser.Document, c
         if (std.mem.eql(u8, entry.key_ptr.*, "Mod"))  continue;
         if (std.mem.eql(u8, entry.key_ptr.*, "kill")) continue;
 
-        const command = entry.value_ptr.*.asString() orelse continue;
-
-        const keybind_str = if (mod_placeholder) |mod|
-            try substituteModVariable(allocator, entry.key_ptr.*, mod)
-        else
-            entry.key_ptr.*;
-        defer if (mod_placeholder != null) allocator.free(keybind_str);
-
-        // Substitute {kill} only when the kill placeholder is defined in config.
-        const final_command: []const u8 = if (kill_placeholder) |kp|
-            if (std.mem.indexOf(u8, command, "{kill}") != null)
-                try std.mem.replaceOwned(u8, allocator, command, "{kill}", kp)
-            else
-                command
-        else
-            command;
-        defer if (final_command.ptr != command.ptr) allocator.free(final_command);
-
-        // Try mouse bind first (e.g. "Super+MiddleClick").  If the key string
-        // contains a known button token it cannot be a valid keysym, so we
-        // never fall through to parseKeybindString for it.
-        if (tryParseMouseBind(keybind_str)) |mb| {
-            try cfg.mouse_bindings.append(allocator, .{
-                .modifiers = mb.modifiers,
-                .button    = mb.button,
-                .action    = try parseAction(allocator, final_command),
-            });
-            continue;
+        // Expand glob patterns in the key (e.g. `Mod+{1-4,Q,W,E,R}` → 8 entries).
+        // Non-glob keys produce a single-entry slice with ws_idx = 0.
+        const glob_entries = try expandGlobKeys(allocator, entry.key_ptr.*);
+        defer {
+            for (glob_entries) |ge| if (ge.owned) allocator.free(ge.key);
+            allocator.free(glob_entries);
         }
 
-        const parts = parseKeybindString(keybind_str) catch |err| {
-            debug.warn("Failed to parse keybind '{s}': {}", .{ keybind_str, err });
-            continue;
-        };
+        for (glob_entries) |ge| {
+            const keybind_str = if (mod_placeholder) |mod|
+                try substituteModVariable(allocator, ge.key, mod)
+            else
+                ge.key;
+            defer if (keybind_str.ptr != ge.key.ptr) allocator.free(keybind_str);
 
-        try cfg.keybindings.append(allocator, .{
-            .modifiers = parts.modifiers,
-            .keysym    = parts.keysym,
-            .action    = try parseAction(allocator, final_command),
-        });
+            // Build the action — string or array, with ws_idx resolved into
+            // bare workspace-action names ("move_or_tag" → "move_or_tag_3", etc.).
+            const action: defs.Action = act: {
+                if (entry.value_ptr.*.asArray()) |arr| {
+                    var acts: std.ArrayList(defs.Action) = .empty;
+                    errdefer {
+                        for (acts.items) |*a| a.deinit(allocator);
+                        acts.deinit(allocator);
+                    }
+                    for (arr) |elem| {
+                        const cmd = elem.asString() orelse continue;
+                        const resolved = try resolveActionStr(allocator, cmd, ge.ws_idx);
+                        defer if (resolved.owned) allocator.free(resolved.str);
+                        const final = try applyPlaceholders(allocator, resolved.str, kill_placeholder);
+                        defer if (final.ptr != resolved.str.ptr) allocator.free(final);
+                        try acts.append(allocator, try parseAction(allocator, final));
+                    }
+                    if (acts.items.len == 0) { acts.deinit(allocator); continue; }
+                    if (acts.items.len == 1) {
+                        const only = acts.items[0];
+                        acts.deinit(allocator);
+                        break :act only;
+                    }
+                    break :act .{ .sequence = try acts.toOwnedSlice(allocator) };
+                } else if (entry.value_ptr.*.asString()) |command| {
+                    const resolved = try resolveActionStr(allocator, command, ge.ws_idx);
+                    defer if (resolved.owned) allocator.free(resolved.str);
+                    const final = try applyPlaceholders(allocator, resolved.str, kill_placeholder);
+                    defer if (final.ptr != resolved.str.ptr) allocator.free(final);
+                    break :act try parseAction(allocator, final);
+                } else continue;
+            };
+
+            // Try mouse bind first (e.g. "Super+MiddleClick").
+            if (tryParseMouseBind(keybind_str)) |mb| {
+                try cfg.mouse_bindings.append(allocator, .{
+                    .modifiers = mb.modifiers,
+                    .button    = mb.button,
+                    .action    = action,
+                });
+                continue;
+            }
+
+            const parts = parseKeybindString(keybind_str) catch |err| {
+                debug.warn("Failed to parse keybind '{s}': {}", .{ keybind_str, err });
+                continue;
+            };
+
+            try cfg.keybindings.append(allocator, .{
+                .modifiers = parts.modifiers,
+                .keysym    = parts.keysym,
+                .action    = action,
+            });
+        }
     }
 }
 
-fn substituteModVariable(allocator: std.mem.Allocator, keybind: []const u8, mod: []const u8) ![]const u8 {
+/// Applies the {kill} placeholder substitution when kill_placeholder is set.
+/// Returns the original slice unchanged (same pointer) when no substitution is needed.
+inline fn applyPlaceholders(allocator: std.mem.Allocator, cmd: []const u8, kill_placeholder: ?[]const u8) ![]const u8 {
+    if (kill_placeholder) |kp|
+        if (std.mem.indexOf(u8, cmd, "{kill}") != null)
+            return try std.mem.replaceOwned(u8, allocator, cmd, "{kill}", kp);
+    return cmd;
+}
+
+inline fn substituteModVariable(allocator: std.mem.Allocator, keybind: []const u8, mod: []const u8) ![]const u8 {
     if (std.mem.startsWith(u8, keybind, "Mod+"))
-        return try std.fmt.allocPrint(allocator, "{s}+{s}", .{ mod, keybind[4..] });
+        return try std.fmt.allocPrint(allocator, "{s}+{s}", .{ mod, keybind["Mod+".len..] });
     return try allocator.dupe(u8, keybind);
 }
 
@@ -376,10 +513,10 @@ fn keyNameToKeysym(name: []const u8) !u32 {
 }
 
 /// Extracts a workspace index from commands like `"workspace_3"` or `"move_to_workspace_2"`.
-fn tryParseWorkspace(command: []const u8, prefix: []const u8) ?u8 {
+inline fn tryParseWorkspace(command: []const u8, prefix: []const u8) ?u8 {
     if (!std.mem.startsWith(u8, command, prefix)) return null;
     const num = std.fmt.parseInt(usize, command[prefix.len..], 10) catch return null;
-    if (num < 1) return null;
+    if (num < 1 or num > 256) return null;
     return @intCast(num - 1);
 }
 
@@ -395,7 +532,7 @@ fn parseAction(allocator: std.mem.Allocator, cmd: []const u8) !defs.Action {
 // Public post-load helpers
 
 /// Scales font size and other DPI-dependent fields. Call once the screen is available.
-pub fn finalizeConfig(cfg: *defs.Config, screen: *defs.xcb.xcb_screen_t) void {
+pub inline fn finalizeConfig(cfg: *defs.Config, screen: *defs.xcb.xcb_screen_t) void {
     const dpi_module = @import("dpi");
     cfg.bar.scaled_font_size = dpi_module.scaleFontSize(cfg.bar.font_size, screen);
 }
@@ -415,7 +552,7 @@ pub fn resolveKeybindings(keybindings: anytype, xkb_state: *xkbcommon.XkbState, 
             debug.warn("Keybinding conflict: #{} and #{} share mods=0x{x:0>4} key={} — second wins",
                 .{ first + 1, i + 1, kb.modifiers, keycode });
         } else {
-            seen.put(key, i) catch {};
+            seen.put(key, i) catch |e| debug.warnOnErr(e, "keybind dedup");
         }
     }
 }
@@ -471,7 +608,7 @@ fn parseTiling(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *
 
 /// Parses a `variation = "..."` key from `section` as type T.
 /// Leaves `field` unchanged and warns if the value is not a valid T tag.
-fn tryParseVariation(
+inline fn tryParseVariation(
     comptime T:   type,
     section:      *const parser.Section,
     layout_name:  []const u8,
@@ -485,7 +622,7 @@ fn tryParseVariation(
 }
 
 /// Parses an `indicator = "..."` key from `section` into a ?[3]u8 field.
-fn tryParseIndicator(section: *const parser.Section, field: *?[3]u8) void {
+inline fn tryParseIndicator(section: *const parser.Section, field: *?[3]u8) void {
     if (section.getString("indicator")) |raw| field.* = parseIndicator(raw);
 }
 
@@ -517,7 +654,7 @@ fn parseTilingVariations(doc: *const parser.Document, cfg: *defs.Config) void {
 // Layout-array helpers
 
 /// Copies up to 3 bytes of `raw` into a fixed [3]u8, padding with spaces.
-fn parseIndicator(raw: []const u8) [3]u8 {
+inline fn parseIndicator(raw: []const u8) [3]u8 {
     var ind: [3]u8 = "   ".*;
     const n = @min(raw.len, 3);
     @memcpy(ind[0..n], raw[0..n]);
@@ -530,7 +667,7 @@ const KNOWN_LAYOUT_SET = std.StaticStringMap(void).initComptime(.{
 });
 
 /// Returns true if `name` (case-insensitive) is a recognised layout name.
-fn isKnownLayout(name: []const u8) bool {
+inline fn isKnownLayout(name: []const u8) bool {
     var buf: [32]u8 = undefined;
     if (name.len > buf.len) return false;
     return KNOWN_LAYOUT_SET.has(std.ascii.lowerString(&buf, name));
@@ -538,7 +675,7 @@ fn isKnownLayout(name: []const u8) bool {
 
 /// Returns true if `s` looks like a workspace-number list: only digits, commas, spaces,
 /// and contains at least one digit.
-fn isWorkspaceList(s: []const u8) bool {
+inline fn isWorkspaceList(s: []const u8) bool {
     if (s.len == 0) return false;
     var has_digit = false;
     for (s) |c| {
@@ -550,7 +687,7 @@ fn isWorkspaceList(s: []const u8) bool {
 
 /// Canonicalises a layout name to the plain lowercase form used in the layouts list.
 /// "master_stack" and "master" both become "master-stack".
-fn canonicalLayout(name: []const u8, buf: []u8) []const u8 {
+inline fn canonicalLayout(name: []const u8, buf: []u8) []const u8 {
     const lower = std.ascii.lowerString(buf[0..name.len], name);
     if (std.mem.eql(u8, lower, "master_stack") or std.mem.eql(u8, lower, "master"))
         return "master-stack";
@@ -914,9 +1051,9 @@ fn parseRules(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *d
     while (section_iter.next()) |entry| {
         const name   = entry.key_ptr.*;
         const ws_str = if (std.mem.startsWith(u8, name, "workspace.rules."))
-            name[16..]
+            name["workspace.rules.".len..]
         else if (std.mem.startsWith(u8, name, "rules."))
-            name[6..]
+            name["rules.".len..]
         else
             continue;
 
