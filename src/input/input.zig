@@ -1,6 +1,7 @@
 //! Input handling — keyboard, mouse buttons, pointer motion, drag operations.
 
 const std        = @import("std");
+const constants = @import("constants");
 const defs       = @import("defs");
 const xkbcommon  = @import("xkbcommon");
 const utils      = @import("utils");
@@ -13,7 +14,6 @@ const bar        = @import("bar");
 const window     = @import("window");
 const debug      = @import("debug");
 const minimize   = @import("minimize");
-const lifecycle  = @import("lifecycle");
 const drun       = @import("drun");
 const xcb        = defs.xcb;
 const WM         = defs.WM;
@@ -51,30 +51,20 @@ const KeybindState = struct {
     }
 };
 
-var keybind_state: ?KeybindState = null;
+var keybind_state: ?KeybindState     = null;
+var xkb_state:     ?*xkbcommon.XkbState = null;
 
-// Chord state for move_to_workspace + tag_toggle sequences.
-//
-// When a sequence pairs move_to_workspace_N and tag_toggle_N on the same bind,
-// the sequence executor uses this to distinguish the first keypress from
-// subsequent ones within the same Super hold:
-//   first press  → move only
-//   subsequent   → tag_toggle only
-//
-// Reset conditions:
-//   * Super is released      (handleKeyRelease)
-//   * Focused window changes (sequence executor checks .window)
-const MoveOrTagState = struct {
-    active: bool = false,
-    window: ?u32 = null,
-};
-var g_move_or_tag = MoveOrTagState{};
+/// Returns the XkbState pointer. Used by events.zig for config reload.
+pub fn getXkbState() *xkbcommon.XkbState {
+    return xkb_state.?;
+}
 
-pub fn init(wm: *WM) !void {
+pub fn init(wm: *WM, xkb: *xkbcommon.XkbState) !void {
     var state = KeybindState.init(wm.allocator);
     errdefer state.deinit();
     try state.rebuild(wm);
     keybind_state = state;
+    xkb_state     = xkb;
 }
 
 pub fn deinit() void {
@@ -96,38 +86,44 @@ inline fn makeHash(mods: u16, keysym: u32) u64 {
 
 // Grab setup
 
-/// Grabs Super+Button1 (move) and Super+Button3 (resize) on the root window.
+/// Grabs Super+Button1/2/3 on the root window.
+/// Button1 = move, Button3 = resize, Button2 = config-driven binds (e.g. toggle_float).
 pub fn setupGrabs(conn: *xcb.xcb_connection_t, root: u32) void {
     for (MOUSE_BUTTONS) |button| {
         _ = xcb.xcb_grab_button(
             conn, 0, root,
             xcb.XCB_EVENT_MASK_BUTTON_PRESS | xcb.XCB_EVENT_MASK_BUTTON_RELEASE | xcb.XCB_EVENT_MASK_POINTER_MOTION,
             xcb.XCB_GRAB_MODE_ASYNC, xcb.XCB_GRAB_MODE_ASYNC,
-            root, xcb.XCB_NONE, button, defs.MOD_SUPER,
+            root, xcb.XCB_NONE, button, constants.MOD_SUPER,
         );
     }
-    utils.flush(conn);
+    _ = xcb.xcb_flush(conn);
 }
 
 // Event handlers
 
 pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t, wm: *WM) void {
-    wm.last_event_time = event.time;
+    focus.setLastEventTime(event.time);
 
-    // While drun is active it owns all key input. Feed the event to it first;
-    // if it returns true the event was consumed and we must not fall through to
-    // the normal keybind dispatch (which would fire binds on top of typing).
-    if (drun.handleKeyPress(event, wm)) {
-        bar.redrawImmediate(wm);
+    const state  = &(keybind_state orelse return);
+    const mods   = utils.normalizeModifiers(event.state);
+    const keysym = xkb_state.?.keycodeToKeysym(event.detail);
+    const key    = makeHash(mods, keysym);
+
+    // When drun is active it owns all key input — with one exception: if the
+    // pressed key is bound to close_window, dismiss drun instead of either
+    // closing a window or swallowing the keystroke silently.
+    if (drun.isActive()) {
+        if (state.map.get(key)) |action| {
+            if (action.* == .close_window) {
+                drun.toggle(wm);
+                bar.scheduleRedraw();
+                return;
+            }
+        }
+        if (drun.handleKeyPress(event, wm)) bar.scheduleRedraw();
         return;
     }
-
-    var state = &(keybind_state orelse return);
-    const xkb_ptr: *xkbcommon.XkbState = @ptrCast(@alignCast(wm.xkb_state.?));
-
-    const mods   = utils.normalizeModifiers(event.state);
-    const keysym = xkb_ptr.keycodeToKeysym(event.detail);
-    const key    = makeHash(mods, keysym);
 
     debug.info("[KEY] keycode={} state=0x{x} mods=0x{x} keysym=0x{x} hash=0x{x}",
         .{ event.detail, event.state, mods, keysym, key });
@@ -140,19 +136,8 @@ pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t, wm: *WM) void {
     }
 }
 
-// XKB keysym values for the Super (Mod4) modifier keys.
-const XK_Super_L: u32 = 0xffeb;
-const XK_Super_R: u32 = 0xffec;
-
-pub fn handleKeyRelease(event: *const xcb.xcb_key_release_event_t, wm: *WM) void {
-    wm.last_event_time = event.time;
-    const xkb_ptr: *xkbcommon.XkbState = @ptrCast(@alignCast(wm.xkb_state orelse return));
-    const keysym = xkb_ptr.keycodeToKeysym(event.detail);
-    if (keysym == XK_Super_L or keysym == XK_Super_R) g_move_or_tag = .{};
-}
-
 pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t, wm: *WM) void {
-    wm.last_event_time = event.time;
+    focus.setLastEventTime(event.time);
     const clicked_window = if (event.child != 0) event.child else event.event;
 
     if (clicked_window == 0 or clicked_window == wm.root) {
@@ -170,7 +155,7 @@ pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t, wm: *WM) vo
     // Check config-driven mouse binds (e.g. Super+MiddleClick = "toggle_float").
     // These take priority over the default drag behaviour so a bind is never
     // swallowed by the drag handler.
-    if ((event.state & defs.MOD_SUPER) != 0) {
+    if ((event.state & constants.MOD_SUPER) != 0) {
         const mods = utils.normalizeModifiers(event.state);
         for (wm.config.mouse_bindings.items) |*mb| {
             if (mb.modifiers == mods and mb.button == event.detail) {
@@ -178,13 +163,13 @@ pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t, wm: *WM) vo
                     catch |err| debug.err("mouse bind error: {}", .{err});
                 _ = xcb.xcb_allow_events(wm.conn, xcb.XCB_ALLOW_REPLAY_POINTER,  event.time);
                 _ = xcb.xcb_allow_events(wm.conn, xcb.XCB_ALLOW_ASYNC_KEYBOARD, event.time);
-                utils.flush(wm.conn);
+                _ = xcb.xcb_flush(wm.conn);
                 return;
             }
         }
     }
 
-    if ((event.state & defs.MOD_SUPER) != 0 and
+    if ((event.state & constants.MOD_SUPER) != 0 and
         (event.detail == MOUSE_BUTTON_LEFT or event.detail == MOUSE_BUTTON_RIGHT)) {
         drag.startDrag(wm, managed_window, event.detail, event.root_x, event.root_y);
     } else {
@@ -194,22 +179,22 @@ pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t, wm: *WM) vo
     // Release the SYNC grab; use event.time not XCB_CURRENT_TIME to avoid silent drop.
     _ = xcb.xcb_allow_events(wm.conn, xcb.XCB_ALLOW_REPLAY_POINTER,  event.time);
     _ = xcb.xcb_allow_events(wm.conn, xcb.XCB_ALLOW_ASYNC_KEYBOARD, event.time);
-    utils.flush(wm.conn);
+    _ = xcb.xcb_flush(wm.conn);
 }
 
-pub fn handleButtonRelease(event: *const xcb.xcb_button_release_event_t, wm: *WM) void {
-    wm.last_event_time = event.time;
-    if (drag.isDragging(wm)) drag.stopDrag(wm);
+pub fn handleButtonRelease(event: *const xcb.xcb_button_release_event_t, _: *WM) void {
+    focus.setLastEventTime(event.time);
+    if (drag.isDragging()) drag.stopDrag();
 }
 
 pub fn handleMotionNotify(event: *const xcb.xcb_motion_notify_event_t, wm: *WM) void {
-    wm.last_event_time = event.time;
-    if (drag.isDragging(wm)) {
+    focus.setLastEventTime(event.time);
+    if (drag.isDragging()) {
         drag.updateDrag(wm, event.root_x, event.root_y);
         return;
     }
-    // Real movement lifts window-spawn focus suppression.
-    if (wm.suppress_focus_reason == .window_spawn) wm.suppress_focus_reason = .none;
+    // Real movement lifts any active focus suppression (window_spawn or tiling_operation).
+    if (focus.getSuppressReason() != .none) focus.setSuppressReason(.none);
     // POINTER_MOTION_HINT delivers one event per gesture; re-arm by querying pointer.
     //
     // We fire the request and immediately discard the reply — we don't use any
@@ -235,12 +220,12 @@ fn closeWindow(wm: *WM, win: u32) void {
         sendDeleteEvent(wm, win);
     } else {
         _ = xcb.xcb_destroy_window(wm.conn, win);
-        utils.flush(wm.conn);
+        _ = xcb.xcb_flush(wm.conn);
     }
 }
 
 /// Send a WM_DELETE_WINDOW client message (ICCCM §4.1.2.7).
-/// Uses wm.last_event_time as required by ICCCM §4.1.7.
+/// Uses focus.getLastEventTime() as required by ICCCM §4.1.7.
 fn sendDeleteEvent(wm: *WM, win: u32) void {
     const protocols_atom = utils.getAtomCached("WM_PROTOCOLS")    catch return;
     const delete_atom    = utils.getAtomCached("WM_DELETE_WINDOW") catch return;
@@ -250,9 +235,9 @@ fn sendDeleteEvent(wm: *WM, win: u32) void {
     event.window         = win;
     event.type           = protocols_atom;
     event.data.data32[0] = delete_atom;
-    event.data.data32[1] = wm.last_event_time;
+    event.data.data32[1] = focus.getLastEventTime();
     _ = xcb.xcb_send_event(wm.conn, 0, win, xcb.XCB_EVENT_MASK_NO_EVENT, @ptrCast(&event));
-    utils.flush(wm.conn);
+    _ = xcb.xcb_flush(wm.conn);
 }
 
 // Action dispatch
@@ -260,70 +245,36 @@ fn sendDeleteEvent(wm: *WM, win: u32) void {
 fn executeAction(action: *const defs.Action, wm: *WM) !void {
     switch (action.*) {
         .toggle_fullscreen      => fullscreen.toggleFullscreen(wm),
-        .close_window           => { if (wm.focused_window) |win| closeWindow(wm, win); },
+        .close_window           => { if (focus.getFocused()) |win| closeWindow(wm, win); },
         .reload_config          => {
-            debug.info("[RELOAD] flag set by keybinding", .{});
-            lifecycle.reload();
+            debug.info("[RELOAD] triggered config reloading...", .{});
+            utils.reload();
         },
-        .toggle_layout          => { tiling.toggleLayout(wm);        bar.redrawImmediate(wm); },
-        .toggle_layout_reverse  => { tiling.toggleLayoutReverse(wm); bar.redrawImmediate(wm); },
+        .toggle_layout          => { tiling.toggleLayout(wm);        bar.scheduleRedraw(); },
+        .toggle_layout_reverse  => { tiling.toggleLayoutReverse(wm); bar.scheduleRedraw(); },
         .toggle_bar_visibility  => bar.setBarState(wm, .toggle),
         .toggle_bar_position    => bar.toggleBarPosition(wm),
-        .increase_master        => tiling.increaseMasterWidth(),
-        .decrease_master        => tiling.decreaseMasterWidth(),
+        .increase_master        => tiling.increaseMasterWidth(wm),
+        .decrease_master        => tiling.decreaseMasterWidth(wm),
         .increase_master_count  => tiling.increaseMasterCount(wm),
         .decrease_master_count  => tiling.decreaseMasterCount(wm),
         .toggle_tiling          => tiling.toggleTiling(wm),
-        .swap_master            => tiling.swapWithMaster(wm),
+        .swap_master            => { tiling.swapWithMaster(wm);          bar.scheduleRedraw(); },
+        .swap_master_focus_swap => { tiling.swapWithMasterFocusSwap(wm); bar.scheduleRedraw(); },
         .cycle_layout_variation => tiling.cycleLayoutVariation(wm),
-        .drun_toggle            => { drun.toggle(wm); bar.redrawImmediate(wm); },
+        .drun_toggle            => { drun.toggle(wm); bar.scheduleRedraw(); },
         .dump_state             => dumpState(wm),
-        .emergency_recover      => emergencyRecover(wm),
         .minimize_window        => minimize.minimizeWindow(wm),
         .unminimize_lifo        => minimize.unminimize(wm, .lifo),
         .unminimize_fifo        => minimize.unminimize(wm, .fifo),
         .unminimize_all         => minimize.unminimizeAll(wm),
-        .toggle_float           => { if (wm.focused_window) |win| tiling.toggleWindowFloat(wm, win); },
-        .tag_toggle             => |ws| { if (wm.focused_window) |win| workspaces.tagToggle(wm, win, ws); },
-        .tag_additive           => |ws| { if (wm.focused_window) |win| workspaces.tagAdditive(wm, win, ws); },
-        .sequence               => |acts| {
-            // Detect a move_to_workspace_N + tag_toggle_N pair in this sequence.
-            // When found, apply chord logic so the two actions compose correctly:
-            //   first press  → move only  (tag_toggle skipped — bit just got set by move)
-            //   subsequent presses while Super held, same window → tag_toggle only
-            // Any other actions in the sequence always execute normally.
-            var move_ws: ?u8 = null;
-            var tag_ws:  ?u8 = null;
-            for (acts) |*a| switch (a.*) {
-                .move_to_workspace => |ws| move_ws = ws,
-                .tag_toggle        => |ws| tag_ws  = ws,
-                else               => {},
-            };
-
-            const is_move_tag_pair = move_ws != null and tag_ws != null and move_ws.? == tag_ws.?;
-
-            if (is_move_tag_pair) {
-                if (wm.focused_window) |win| {
-                    if (g_move_or_tag.active and g_move_or_tag.window == win) {
-                        workspaces.tagToggle(wm, win, tag_ws.?);
-                    } else {
-                        workspaces.moveWindowTo(wm, win, move_ws.?)
-                            catch |e| debug.warnOnErr(e, "move_to_workspace");
-                        g_move_or_tag = .{ .active = true, .window = win };
-                    }
-                }
-                // Still execute any other actions in the sequence (e.g. exec commands).
-                for (acts) |*a| switch (a.*) {
-                    .move_to_workspace, .tag_toggle => {},
-                    else => try executeAction(a, wm),
-                };
-            } else {
-                for (acts) |*a| try executeAction(a, wm);
-            }
-        },
+        .toggle_float           => { if (focus.getFocused()) |win| tiling.toggleWindowFloat(wm, win); },
+        .tag_toggle             => |ws| { if (focus.getFocused()) |win| workspaces.tagToggle(wm, win, ws, true); },
+        .sequence               => |acts| { for (acts) |*a| try executeAction(a, wm); },
         .exec                   => |cmd| try executeShellCommand(wm, cmd),
         .switch_workspace       => |ws| workspaces.switchTo(wm, ws),
-        .move_to_workspace      => |ws| { if (wm.focused_window) |win| workspaces.moveWindowTo(wm, win, ws) catch |e| debug.warnOnErr(e, "move_to_workspace"); },
+        .move_to_workspace      => |ws| { if (focus.getFocused()) |win| workspaces.moveWindowTo(wm, win, ws) catch |e| debug.warnOnErr(e, "move_to_workspace"); },
+        .move_window            => |ws| { if (focus.getFocused()) |win| workspaces.moveWindowExclusive(wm, win, ws); },
     }
 }
 
@@ -420,7 +371,7 @@ fn executeShellCommand(wm: *WM, cmd: []const u8) !void {
 
         if (workspaces.getCurrentWorkspace()) |ws| {
             const pid_u32: u32 = if (grandchild_pid > 0) @intCast(grandchild_pid) else 0;
-            window.registerSpawn(wm, ws, pid_u32);
+            window.registerSpawn(ws, pid_u32);
         }
     } else {
         closePipe(exec_pipe);
@@ -430,24 +381,23 @@ fn executeShellCommand(wm: *WM, cmd: []const u8) !void {
     }
 }
 
-// Diagnostics and recovery
-// TODO: consider migrating dumpState -> debug.zig, emergencyRecover -> lifecycle.zig.
+// Diagnostics
 
-fn dumpState(wm: *WM) void {
+fn dumpState(_: *WM) void {
     debug.info("========== STATE DUMP ==========", .{});
-    debug.info("Focused: {?x}",         .{wm.focused_window});
+    debug.info("Focused: {?x}",         .{focus.getFocused()});
     const win_count = if (workspaces.getState()) |s| s.window_to_workspaces.count() else 0;
     debug.info("Total windows: {}",     .{win_count});
-    debug.info("Suppress focus: {s}",   .{@tagName(wm.suppress_focus_reason)});
+    debug.info("Suppress focus: {s}",   .{@tagName(focus.getSuppressReason())});
 
-    var fs_it = wm.fullscreen.per_workspace.iterator();
+    var fs_opt_it = fullscreen.perWorkspaceIterator();
     var fs_count: u8 = 0;
-    while (fs_it.next()) |entry| {
+    if (fs_opt_it) |*fs_it| while (fs_it.next()) |entry| {
         debug.info("Fullscreen on workspace {}: {x}", .{ entry.key_ptr.*, entry.value_ptr.window });
         fs_count += 1;
-    }
+    };
     if (fs_count == 0) debug.info("Fullscreen: none", .{});
-    debug.info("Drag active: {}", .{wm.drag_state.active});
+    debug.info("Drag active: {}", .{drag.isDragging()});
 
     if (workspaces.getState()) |ws_state| {
         debug.info("Current workspace: {}", .{ws_state.current + 1});
@@ -456,7 +406,7 @@ fn dumpState(wm: *WM) void {
         }
     }
 
-    if (tiling.getState()) |t_state| {
+    if (tiling.getStateOpt()) |t_state| {
         debug.info("Tiling enabled: {}",  .{t_state.enabled});
         debug.info("Tiling layout: {s}", .{@tagName(t_state.layout)});
         debug.info("Tiled windows: {}",  .{t_state.windows.count()});
@@ -466,38 +416,12 @@ fn dumpState(wm: *WM) void {
     debug.info("================================", .{});
 }
 
-fn emergencyRecover(wm: *WM) void {
-    debug.warn("========== EMERGENCY RECOVERY ==========", .{});
-
-    if (workspaces.getState()) |ws_state| {
-        for (ws_state.workspaces) |*ws| {
-            for (ws.windows.items()) |win| _ = xcb.xcb_map_window(wm.conn, win);
-        }
-    }
-
-    if (tiling.getState()) |t_state| {
-        t_state.enabled = false;
-        debug.warn("Tiling disabled", .{});
-    }
-
-    wm.fullscreen.clear();
-    debug.warn("Fullscreen cleared", .{});
-
-    if (wm.drag_state.active) {
-        drag.stopDrag(wm);
-        debug.warn("Drag stopped", .{});
-    }
-
-    utils.flush(wm.conn);
-    debug.warn("Recovery complete — all windows mapped, special modes disabled", .{});
-}
-
 // Helpers
 
 /// Replays a frozen pointer event and flushes. Always pass `event.time`, never XCB_CURRENT_TIME.
 inline fn replayPointer(wm: *WM, time: u32) void {
     _ = xcb.xcb_allow_events(wm.conn, xcb.XCB_ALLOW_REPLAY_POINTER, time);
-    utils.flush(wm.conn);
+    _ = xcb.xcb_flush(wm.conn);
 }
 
 /// Closes both ends of a pipe pair.
