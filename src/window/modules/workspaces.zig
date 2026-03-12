@@ -267,12 +267,12 @@ pub fn moveWindowExclusive(wm: *WM, win: u32, target_ws: u8) void {
 /// without losing track of which window they're operating on.
 ///
 /// `protect_current` (Mod+Alt+N / tag_additive):
-///   When true, the current workspace bit can never be cleared, and adding a
-///   tag always keeps the current workspace set too. Use this to copy a window
-///   to other workspaces while keeping it visible where you are.
+///   When true, adding a tag always keeps the current workspace set too.
+///   Removing the current workspace tag is still allowed as long as the
+///   window remains tagged to at least one other workspace.
 ///
-/// • Bit N set   → clear it (window leaves N). If N == current and unprotected,
-///                 pushed offscreen. If protected, no-op.
+/// • Bit N set   → clear it (window leaves N). Allowed unless it is the
+///                 window's last tag. If N == current, pushed offscreen.
 /// • Bit N clear → set it  (window gains N). Silently added to inactive workspace.
 /// • Last workspace is always protected: cannot clear the final bit.
 pub fn tagToggle(wm: *WM, win: u32, target_ws: u8, protect_current: bool) void {
@@ -286,7 +286,6 @@ pub fn tagToggle(wm: *WM, win: u32, target_ws: u8, protect_current: bool) void {
 
     if (mask & tbit != 0) {
         // Remove tag N.
-        if (protect_current and target_ws == current) return;
         if (@popCount(mask) <= 1) return; // last workspace — protect
         setWindowMask(s, win, mask & ~tbit);
         if (target_ws == current) {
@@ -395,7 +394,7 @@ fn hideWorkspaceWindows(wm: *WM, ws: *const Workspace, new_ws: u8) void {
 
     for (ws.windows.items()) |win| {
         if (isWindowOnWorkspace(win, new_ws)) continue; // stays visible
-        if (!tiling.isWindowTiled(win) and !minimize.isMinimized(wm, win)) {
+        if (!tiling.isWindowActiveTiled(win) and !minimize.isMinimized(wm, win)) {
             if (float_n < MAX_FLOAT) {
                 float_wins[float_n]    = win;
                 float_cookies[float_n] = xcb.xcb_get_geometry(wm.conn, win);
@@ -421,7 +420,7 @@ fn hideWorkspaceWindows(wm: *WM, ws: *const Workspace, new_ws: u8) void {
             fi += 1;
         }
         pushOffscreen(wm.conn, win);
-        if (tiling.isWindowTiled(win)) tiling.invalidateGeomCache(win);
+        if (tiling.isWindowActiveTiled(win)) tiling.invalidateGeomCache(win);
     }
 }
 
@@ -453,7 +452,7 @@ fn restoreWorkspaceWindows(wm: *WM, ws: *const Workspace, old_ws: u8) void {
     const pos = utils.floatDefaultPos(wm);
     for (ws.windows.items()) |win| {
         _ = xcb.xcb_map_window(wm.conn, win);
-        if (!tiling.isWindowTiled(win) and !minimize.isMinimized(wm, win) and
+        if (!tiling.isWindowActiveTiled(win) and !minimize.isMinimized(wm, win) and
             !isWindowOnWorkspace(win, old_ws))
         {
             if (tiling.getWindowGeom(win)) |rect| {

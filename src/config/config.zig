@@ -79,11 +79,6 @@ fn initDefaultBarLayout(allocator: std.mem.Allocator, cfg: *defs.Config) !void {
 
 // Config loading
 
-// Config directory / multi-file loading
-
-/// Maximum include nesting depth — guards against circular includes.
-const MAX_INCLUDE_DEPTH = 8;
-
 /// Maximum bytes accepted from a single .toml file (1 MiB).
 const MAX_FILE_BYTES = 1024 * 1024;
 
@@ -106,85 +101,43 @@ fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return allocator.realloc(buf, n) catch buf[0..n];
 }
 
-/// Scans `content` line-by-line and replaces any standalone include directive
-///
-///     "sub/file.toml"   or   'sub/file.toml'
-///
-/// with the content of that file (resolved relative to `config_dir`).
-/// Include paths must point to a file inside a subdirectory of `config_dir`
-/// (they must contain at least one '/').  Direct files inside `config_dir`
-/// itself are loaded automatically and do not need explicit includes.
-/// Recursion is limited to `MAX_INCLUDE_DEPTH` levels.
-fn resolveIncludes(
-    allocator:  std.mem.Allocator,
-    content:    []const u8,
-    config_dir: []const u8,
-    depth:      u8,
-) ![]u8 {
-    if (depth > MAX_INCLUDE_DEPTH) {
-        debug.warn("Include depth exceeded {}, stopping recursion", .{MAX_INCLUDE_DEPTH});
-        return allocator.dupe(u8, content);
-    }
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-
-    var lines = std.mem.splitScalar(u8, content, '\n');
-    while (lines.next()) |raw_line| {
-        // Strip inline comment and surrounding whitespace for the pattern check,
-        // but preserve the original line otherwise.
-        const trimmed = blk: {
-            var s = std.mem.trim(u8, raw_line, " \t\r");
-            if (std.mem.indexOfScalar(u8, s, '#')) |ci| s = std.mem.trimEnd(u8, s[0..ci], " \t");
-            break :blk s;
-        };
-
-        // Match: ("path/to/file.toml") or ('path/to/file.toml')
-        const is_include = trimmed.len >= 4 and
-            (trimmed[0] == '"' or trimmed[0] == '\'') and
-            trimmed[trimmed.len - 1] == trimmed[0] and
-            (std.mem.endsWith(u8, trimmed, ".toml\"") or
-             std.mem.endsWith(u8, trimmed, ".toml'"));
-
-        // Re-derive the path string (content between the quotes).
-        const include_path: ?[]const u8 = if (is_include) blk: {
-            const inner = trimmed[1 .. trimmed.len - 1];
-            // Must reference a subdirectory (contain '/') to be an include;
-            // bare "file.toml" without a directory component is not valid.
-            break :blk if (std.mem.indexOfScalar(u8, inner, '/') != null and
-                           std.mem.endsWith(u8, inner, ".toml"))
-                inner
-            else
-                null;
-        } else null;
-
-        if (include_path) |rel| {
-            const abs = try std.fs.path.join(allocator, &.{ config_dir, rel });
-            defer allocator.free(abs);
-
-            const raw = readFileAlloc(allocator, abs) catch |err| {
-                debug.warn("Could not read include '{s}': {}", .{ abs, err });
-                try out.appendSlice(allocator, raw_line);
-                try out.append(allocator, '\n');
-                continue;
-            };
-            defer allocator.free(raw);
-
-            // Recursively resolve includes inside the included file.
-            const sub_dir = std.fs.path.dirname(abs) orelse config_dir;
-            const resolved = try resolveIncludes(allocator, raw, sub_dir, depth + 1);
-            defer allocator.free(resolved);
-
-            debug.info("Included: {s}", .{abs});
-            try out.appendSlice(allocator, resolved);
-            try out.append(allocator, '\n');
-        } else {
-            try out.appendSlice(allocator, raw_line);
-            try out.append(allocator, '\n');
+/// Processes `include = [...]` from `src_doc` and merges each listed file into `dst`.
+/// `dir_path` is the base directory for resolving relative paths.
+/// Include paths must contain a '/' — top-level files are auto-loaded and don't need listing.
+fn processIncludes(allocator: std.mem.Allocator, dst: *parser.Document, src_doc: *const parser.Document, dir_path: []const u8) !void {
+    const inc_val = src_doc.get("include") orelse return;
+    const includes = inc_val.asArray() orelse return;
+    for (includes) |item| {
+        const rel = item.asString() orelse continue;
+        if (std.mem.indexOfScalar(u8, rel, '/') == null) {
+            debug.warn("include '{s}': top-level files are auto-loaded, skipping", .{rel});
+            continue;
         }
-    }
+        if (!std.mem.endsWith(u8, rel, ".toml")) {
+            debug.warn("include '{s}': only .toml files are supported, skipping", .{rel});
+            continue;
+        }
 
-    return out.toOwnedSlice(allocator);
+        const abs = try std.fs.path.join(allocator, &.{ dir_path, rel });
+        defer allocator.free(abs);
+
+        const raw = readFileAlloc(allocator, abs) catch |err| {
+            debug.warn("include '{s}': could not read: {}", .{ abs, err });
+            continue;
+        };
+        defer allocator.free(raw);
+
+        if (raw.len == 0) { debug.info("include '{s}': empty, skipping", .{abs}); continue; }
+
+        var inc_doc = parser.parse(allocator, raw) catch |err| {
+            debug.warn("include '{s}': parse error: {}", .{ abs, err });
+            continue;
+        };
+        defer inc_doc.deinit();
+
+        try parser.mergeDocumentsInto(allocator, dst, &inc_doc);
+        debug.info("Merged (include): {s}", .{abs});
+    }
 }
 
 /// Loads and merges all `*.toml` files found directly inside `dir_path`
@@ -213,9 +166,10 @@ pub fn loadConfigFromDir(allocator: std.mem.Allocator, dir_path: []const u8) !de
 
         var it = dir.iterate();
         while (try it.next(io)) |entry| {
-            // Skip subdirectories and non-.toml files.
+            // Skip subdirectories, non-.toml files, and the embedded fallback.
             if (entry.kind == .directory) continue;
             if (!std.mem.endsWith(u8, entry.name, ".toml")) continue;
+            if (std.mem.eql(u8, entry.name, "fallback.toml")) continue;
             try names.append(allocator, try allocator.dupe(u8, entry.name));
         }
     }
@@ -232,7 +186,7 @@ pub fn loadConfigFromDir(allocator: std.mem.Allocator, dir_path: []const u8) !de
 
     // Parse each file into a Document, then fold all of them into `merged`.
     var merged = parser.Document.init(allocator);
-    errdefer merged.deinit();
+    defer merged.deinit();
 
     for (names.items) |name| {
         const path = try std.fs.path.join(allocator, &.{ dir_path, name });
@@ -246,11 +200,7 @@ pub fn loadConfigFromDir(allocator: std.mem.Allocator, dir_path: []const u8) !de
 
         if (raw.len == 0) { debug.info("Skipping empty file: {s}", .{path}); continue; }
 
-        // Resolve include directives before parsing.
-        const content = try resolveIncludes(allocator, raw, dir_path, 0);
-        defer allocator.free(content);
-
-        var doc = parser.parse(allocator, content) catch |err| {
+        var doc = parser.parse(allocator, raw) catch |err| {
             debug.warn("Parse error in '{s}': {}", .{ path, err });
             continue;
         };
@@ -258,10 +208,10 @@ pub fn loadConfigFromDir(allocator: std.mem.Allocator, dir_path: []const u8) !de
 
         try parser.mergeDocumentsInto(allocator, &merged, &doc);
         debug.info("Merged: {s}", .{path});
+        try processIncludes(allocator, &merged, &doc, dir_path);
     }
 
-    var cfg = getDefaultConfig(allocator);
-    try parseConfigSections(allocator, &merged, &cfg);
+    const cfg = try buildConfigFromDoc(allocator, &merged);
     debug.info("Loaded config from dir: {s} ({} file(s))", .{ dir_path, names.items.len });
     return cfg;
 }
@@ -275,7 +225,7 @@ pub fn loadConfigFromDir(allocator: std.mem.Allocator, dir_path: []const u8) !de
 ///   4. ./config.toml               — single-file legacy path
 ///   5. Embedded fallback
 pub fn loadConfigDefault(allocator: std.mem.Allocator) !defs.Config {
-    const home            = if (std.c.getenv("HOME")) |h| std.mem.span(h) else ".";
+    const home            = if (std.c.getenv("HOME")) |h| std.mem.span(h) else "./config";
     const xdg_config_home = std.c.getenv("XDG_CONFIG_HOME");
     const config_home     = if (xdg_config_home) |ch|
         std.mem.span(ch)
@@ -325,23 +275,25 @@ pub fn loadConfig(allocator: std.mem.Allocator, path: []const u8) !defs.Config {
         return try loadFallbackConfig(allocator);
     }
 
-    // Resolve any include directives relative to the file's own directory.
-    const dir     = std.fs.path.dirname(path) orelse ".";
-    const content = try resolveIncludes(allocator, raw, dir, 0);
-    defer allocator.free(content);
-
-    const cfg = try parseDocToConfig(allocator, content);
+    var doc = try parser.parse(allocator, raw);
+    defer doc.deinit();
+    var merged = parser.Document.init(allocator);
+    defer merged.deinit();
+    try parser.mergeDocumentsInto(allocator, &merged, &doc);
+    try processIncludes(allocator, &merged, &doc, std.fs.path.dirname(path) orelse ".");
+    const cfg = try buildConfigFromDoc(allocator, &merged);
     debug.info("Loaded: {s}", .{path});
     return cfg;
 }
 
 fn loadFallbackConfig(allocator: std.mem.Allocator) !defs.Config {
     const fallback      = @import("fallback");
-    const fallback_toml = fallback.getFallbackToml();
+    const fallback_toml = try fallback.getFallbackToml();
 
-    var cfg = try parseDocToConfig(allocator, fallback_toml);
+    var doc = try parser.parse(allocator, fallback_toml);
+    defer doc.deinit();
+    var cfg = try buildConfigFromDoc(allocator, &doc);
 
-    // Iter 3: detectTerminal no longer needs an allocator (pure PATH scan).
     const terminal = fallback.detectTerminal();
     for (cfg.keybindings.items) |*kb| {
         if (kb.action == .exec and std.mem.eql(u8, kb.action.exec, "auto_terminal")) {
@@ -380,20 +332,19 @@ fn getDefaultConfig(allocator: std.mem.Allocator) defs.Config {
     return cfg;
 }
 
-fn parseDocToConfig(allocator: std.mem.Allocator, content: []const u8) !defs.Config {
-    var doc = try parser.parse(allocator, content);
-    defer doc.deinit();
-    var cfg = getDefaultConfig(allocator);
-    try parseConfigSections(allocator, &doc, &cfg);
-    return cfg;
-}
-
 fn parseConfigSections(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *defs.Config) !void {
     parseWorkspaces(doc, cfg);
     try parseKeybindings(allocator, doc, cfg);
     try parseTiling(allocator, doc, cfg);
     try parseBar(allocator, doc, cfg);
     try parseRules(allocator, doc, cfg);
+}
+
+/// Builds a Config from a parsed Document: initialises defaults then applies all sections.
+fn buildConfigFromDoc(allocator: std.mem.Allocator, doc: *const parser.Document) !defs.Config {
+    var cfg = getDefaultConfig(allocator);
+    try parseConfigSections(allocator, doc, &cfg);
+    return cfg;
 }
 
 // Keybinding parsing
@@ -423,27 +374,6 @@ inline fn mouseButtonFromName(name: []const u8) ?u8 {
     var buf: [16]u8 = undefined;
     if (name.len > buf.len) return null;
     return MOUSE_BUTTON_MAP.get(std.ascii.lowerString(&buf, name));
-}
-
-/// If `str` is a valid `Mods+ButtonName` combination, returns the parsed
-/// modifiers and button number. Returns null when any token is unrecognised
-/// (caller should fall through to normal keybind parsing).
-fn tryParseMouseBind(str: []const u8) ?struct { modifiers: u16, button: u8 } {
-    var modifiers: u16 = 0;
-    var button:    ?u8 = null;
-    var parts = std.mem.splitScalar(u8, str, '+');
-    while (parts.next()) |part| {
-        const trimmed = std.mem.trim(u8, part, " \t");
-        if (MOD_MAP.get(trimmed)) |mod| {
-            modifiers |= mod;
-        } else if (mouseButtonFromName(trimmed)) |btn| {
-            if (button != null) return null; // refuse two buttons
-            button = btn;
-        } else {
-            return null; // unknown token → not a mouse bind
-        }
-    }
-    return if (button) |b| .{ .modifiers = modifiers, .button = b } else null;
 }
 
 const ACTION_MAP = std.StaticStringMap(defs.Action).initComptime(.{
@@ -498,22 +428,20 @@ const GlobEntry = struct {
     owned:  bool, // true when key was heap-allocated and must be freed by the caller
 };
 
-/// Returns a single-entry (not owned) slice for a literal key with no glob.
-fn literalEntry(allocator: std.mem.Allocator, key: []const u8) ![]GlobEntry {
-    const e = try allocator.alloc(GlobEntry, 1);
-    e[0] = .{ .key = key, .ws_idx = 0, .owned = false };
-    return e;
-}
-
 /// Expands a key pattern containing a `{…}` glob into individual key strings.
 /// Supports comma-separated tokens and single-character ranges (e.g. `1-4`, `A-Z`).
 /// Returns a single-entry slice (not owned) when no glob is present.
 fn expandGlobKeys(allocator: std.mem.Allocator, key_pattern: []const u8) ![]GlobEntry {
-    const lbrace = std.mem.indexOfScalar(u8, key_pattern, '{') orelse
-        return literalEntry(allocator, key_pattern);
+    const lbrace = std.mem.indexOfScalar(u8, key_pattern, '{') orelse {
+        const e = try allocator.alloc(GlobEntry, 1);
+        e[0] = .{ .key = key_pattern, .ws_idx = 0, .owned = false };
+        return e;
+    };
     const rbrace = std.mem.indexOfScalarPos(u8, key_pattern, lbrace + 1, '}') orelse {
-        debug.warn("Keybind glob missing closing '}}' in '{s}', treating as literal", .{key_pattern});
-        return literalEntry(allocator, key_pattern);
+        debug.warn("Keybind glob missing closing '}}\' in '{s}', treating as literal", .{key_pattern});
+        const e = try allocator.alloc(GlobEntry, 1);
+        e[0] = .{ .key = key_pattern, .ws_idx = 0, .owned = false };
+        return e;
     };
 
     const prefix = key_pattern[0..lbrace];
@@ -542,9 +470,10 @@ fn expandGlobKeys(allocator: std.mem.Allocator, key_pattern: []const u8) ![]Glob
     }
 
     if (keys.items.len == 0) {
-        // Empty or unparseable glob — fall back to the original literal key.
         keys.deinit(allocator);
-        return literalEntry(allocator, key_pattern);
+        const e = try allocator.alloc(GlobEntry, 1);
+        e[0] = .{ .key = key_pattern, .ws_idx = 0, .owned = false };
+        return e;
     }
 
     const entries = try allocator.alloc(GlobEntry, keys.items.len);
@@ -557,26 +486,25 @@ fn expandGlobKeys(allocator: std.mem.Allocator, key_pattern: []const u8) ![]Glob
 const WORKSPACE_ACTION_BASES = std.StaticStringMap(void).initComptime(.{
     .{ "workspace", {} }, .{ "move_to_workspace", {} }, .{ "tag_toggle", {} },
 });
-inline fn isWorkspaceActionBase(action: []const u8) bool {
-    return WORKSPACE_ACTION_BASES.has(action);
-}
-
-/// If `action` is a bare workspace-action base and `ws_idx > 0`, returns a new
-/// heap-allocated string with `_<ws_idx>` appended (.owned = true).
-/// Otherwise returns the original string unchanged (.owned = false).
-const ResolvedStr = struct { str: []const u8, owned: bool };
-fn resolveActionStr(allocator: std.mem.Allocator, action: []const u8, ws_idx: u8) !ResolvedStr {
-    if (ws_idx > 0 and isWorkspaceActionBase(action))
-        return .{ .str = try std.fmt.allocPrint(allocator, "{s}_{d}", .{ action, ws_idx }), .owned = true };
-    return .{ .str = action, .owned = false };
-}
 
 /// Resolves workspace index and kill placeholder, then parses to a defs.Action.
 fn resolveAndParseAction(allocator: std.mem.Allocator, cmd: []const u8, ws_idx: u8, kill_placeholder: ?[]const u8) !defs.Action {
-    const resolved = try resolveActionStr(allocator, cmd, ws_idx);
-    defer if (resolved.owned) allocator.free(resolved.str);
-    const final = try applyPlaceholders(allocator, resolved.str, kill_placeholder);
-    defer if (final.ptr != resolved.str.ptr) allocator.free(final);
+    const ws_str: ?[]u8 = if (ws_idx > 0 and WORKSPACE_ACTION_BASES.has(cmd))
+        try std.fmt.allocPrint(allocator, "{s}_{d}", .{ cmd, ws_idx })
+    else
+        null;
+    defer if (ws_str) |s| allocator.free(s);
+    const after_ws = ws_str orelse cmd;
+
+    // Apply {kill} placeholder substitution when set.
+    const final: []const u8 = if (kill_placeholder) |kp|
+        if (std.mem.indexOf(u8, after_ws, "{kill}") != null)
+            try std.mem.replaceOwned(u8, allocator, after_ws, "{kill}", kp)
+        else
+            after_ws
+    else
+        after_ws;
+    defer if (final.ptr != after_ws.ptr) allocator.free(final);
     return try parseAction(allocator, final);
 }
 
@@ -600,13 +528,16 @@ fn parseKeybindings(allocator: std.mem.Allocator, doc: *const parser.Document, c
         }
 
         for (glob_entries) |ge| {
-            const keybind_str = if (mod_placeholder) |mod|
-                try substituteModVariable(allocator, ge.key, mod)
+            const keybind_str: []const u8 = if (mod_placeholder) |mod|
+                if (std.mem.startsWith(u8, ge.key, "Mod+"))
+                    try std.fmt.allocPrint(allocator, "{s}+{s}", .{ mod, ge.key["Mod+".len..] })
+                else
+                    ge.key
             else
                 ge.key;
             defer if (keybind_str.ptr != ge.key.ptr) allocator.free(keybind_str);
 
-            // Build the action — string or array, with ws_idx resolved into
+            // Build the action from a string or array value, resolving ws_idx for workspace actions.
             const action: defs.Action = act: {
                 if (entry.value_ptr.*.asArray()) |arr| {
                     var acts: std.ArrayList(defs.Action) = .empty;
@@ -630,60 +561,57 @@ fn parseKeybindings(allocator: std.mem.Allocator, doc: *const parser.Document, c
                 } else continue;
             };
 
-            // Try mouse bind first (e.g. "Super+MiddleClick").
-            if (tryParseMouseBind(keybind_str)) |mb| {
-                try cfg.mouse_bindings.append(allocator, .{
-                    .modifiers = mb.modifiers,
-                    .button    = mb.button,
-                    .action    = action,
-                });
-                continue;
-            }
-
-            const parts = parseKeybindString(keybind_str) catch |err| {
+            // Try mouse bind first; fall through to keyboard on error.
+            const bind = parseBindString(keybind_str) catch |err| {
                 debug.warn("Failed to parse keybind '{s}': {}", .{ keybind_str, err });
                 continue;
             };
-
-            try cfg.keybindings.append(allocator, .{
-                .modifiers = parts.modifiers,
-                .keysym    = parts.keysym,
-                .action    = action,
-            });
+            switch (bind) {
+                .mouse => |mb| try cfg.mouse_bindings.append(allocator, .{
+                    .modifiers = mb.modifiers,
+                    .button    = mb.button,
+                    .action    = action,
+                }),
+                .keyboard => |kb| try cfg.keybindings.append(allocator, .{
+                    .modifiers = kb.modifiers,
+                    .keysym    = kb.keysym,
+                    .action    = action,
+                }),
+            }
         }
     }
 }
 
-/// Applies the {kill} placeholder substitution when kill_placeholder is set.
-/// Returns the original slice unchanged (same pointer) when no substitution is needed.
-inline fn applyPlaceholders(allocator: std.mem.Allocator, cmd: []const u8, kill_placeholder: ?[]const u8) ![]const u8 {
-    if (kill_placeholder) |kp|
-        if (std.mem.indexOf(u8, cmd, "{kill}") != null)
-            return try std.mem.replaceOwned(u8, allocator, cmd, "{kill}", kp);
-    return cmd;
-}
+const BindResult = union(enum) {
+    keyboard: struct { modifiers: u16, keysym: u32 },
+    mouse:    struct { modifiers: u16, button: u8  },
+};
 
-inline fn substituteModVariable(allocator: std.mem.Allocator, keybind: []const u8, mod: []const u8) ![]const u8 {
-    if (std.mem.startsWith(u8, keybind, "Mod+"))
-        return try std.fmt.allocPrint(allocator, "{s}+{s}", .{ mod, keybind["Mod+".len..] });
-    return keybind;
-}
-
-fn parseKeybindString(str: []const u8) !struct { modifiers: u16, keysym: u32 } {
+/// Parses a `Mods+Key` or `Mods+ButtonName` string into a typed BindResult.
+/// Returns an error when any token is unrecognised.
+fn parseBindString(str: []const u8) !BindResult {
     var modifiers: u16 = 0;
-    var keysym:   ?u32 = null;
-
+    var keysym:    ?u32 = null;
+    var button:    ?u8  = null;
     var parts = std.mem.splitScalar(u8, str, '+');
     while (parts.next()) |part| {
         const trimmed = std.mem.trim(u8, part, " \t");
         if (MOD_MAP.get(trimmed)) |mod| {
             modifiers |= mod;
+        } else if (mouseButtonFromName(trimmed)) |btn| {
+            if (button != null) return error.MultipleButtons;
+            button = btn;
         } else {
+            if (button != null) return error.AmbiguousBinding;
             if (keysym != null) return error.MultipleKeys;
             keysym = try keyNameToKeysym(trimmed);
         }
     }
-    return .{ .modifiers = modifiers, .keysym = keysym orelse return error.NoKeysym };
+    if (button) |b| {
+        if (keysym != null) return error.AmbiguousBinding;
+        return .{ .mouse    = .{ .modifiers = modifiers, .button = b } };
+    }
+    return          .{ .keyboard = .{ .modifiers = modifiers, .keysym = keysym orelse return error.NoKeysym } };
 }
 
 fn keyNameToKeysym(name: []const u8) !u32 {
@@ -785,9 +713,6 @@ fn parseTiling(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *
     cfg.tiling.global_layout = get(bool, section, "global_layout", false, null, null);
 }
 
-// Iter 2: extracted shared variation-parse and indicator-parse helpers to
-// replace four near-identical copy-paste blocks in parseTilingVariations.
-
 /// Parses a `variation = "..."` key from `section` as type T.
 /// Leaves `field` unchanged and warns if the value is not a valid T tag.
 inline fn tryParseVariation(
@@ -838,8 +763,7 @@ inline fn parseIndicator(raw: []const u8) [3]u8 {
 }
 
 const KNOWN_LAYOUT_SET = std.StaticStringMap(void).initComptime(.{
-    .{ "master-stack", {} }, .{ "master_stack", {} }, .{ "master", {} },
-    .{ "monocle", {} }, .{ "grid", {} }, .{ "fibonacci", {} },
+    .{ "master-stack", {} }, .{ "monocle", {} }, .{ "grid", {} }, .{ "fibonacci", {} },
 });
 
 /// Returns true if `name` (case-insensitive) is a recognised layout name.
@@ -924,13 +848,13 @@ fn parseLayoutsArray(
             continue;
         };
 
-        if (!isKnownLayout(name_str)) {
+        var name_buf: [32]u8 = undefined;
+        const canonical = canonicalLayout(name_str, &name_buf);
+        if (!isKnownLayout(canonical)) {
             debug.warn("layouts array: unknown layout name '{s}' at index {}, skipping", .{ name_str, i });
             continue;
         }
 
-        var name_buf: [32]u8 = undefined;
-        const canonical = canonicalLayout(name_str, &name_buf);
         const layout_idx: u8 = @intCast(cfg.tiling.layouts.items.len);
         try cfg.tiling.layouts.append(allocator, try allocator.dupe(u8, canonical));
 
@@ -980,12 +904,7 @@ fn parseLayoutsArray(
     }
 }
 
-// Iter 1: removed `field_name` from BarColorField — it was always equal to `name`,
-// so storing both was pure duplication. The inline for now uses `field.name` for both
-// the TOML key lookup and the struct field pointer.
-const BarColorField = struct { name: []const u8, default: u32 };
-
-const BAR_COLOR_FIELDS = [_]BarColorField{
+const BAR_COLOR_FIELDS = [_]struct { name: []const u8, default: u32 }{
     .{ .name = "bg",           .default = 0x222222 },
     .{ .name = "fg",           .default = 0xBBBBBB },
     .{ .name = "selected_bg",  .default = 0x005577 },
@@ -1001,9 +920,9 @@ const BAR_COLOR_FIELDS = [_]BarColorField{
 fn parseTransparency(value: parser.Value) f32 {
     if (value.asInt()) |i| {
         if (i == 0) return 0.0;
-        if (i == 1) { debug.info("Transparency set to 1 (fully opaque)", .{}); return 1.0; }
         if (i >= 2 and i <= 100) return @as(f32, @floatFromInt(i)) / 100.0;
-        debug.warn("Invalid transparency value {} (must be 0–100), using default", .{i});
+        if (i == 1) debug.info("Transparency set to 1 (fully opaque)", .{})
+        else        debug.warn("Invalid transparency value {} (must be 0–100), using default", .{i});
         return 1.0;
     }
     if (value.asScalable()) |s| return if (s.is_percentage) s.value / 100.0 else s.value;
@@ -1013,10 +932,10 @@ fn parseTransparency(value: parser.Value) f32 {
             debug.warn("Invalid transparency value '{s}', using default", .{trimmed});
             return 1.0;
         };
-        if (f == 1.0) { debug.info("Transparency set to 1.0 (fully opaque)", .{}); return 1.0; }
         if (f >= 0.0 and f < 1.0)   return f;
         if (f > 1.0 and f <= 100.0) return f / 100.0;
-        debug.warn("Invalid transparency value {d} (must be 0.0–1.0 or 0–100), using default", .{f});
+        if (f == 1.0) debug.info("Transparency set to 1.0 (fully opaque)", .{})
+        else          debug.warn("Invalid transparency value {d} (must be 0.0–1.0 or 0–100), using default", .{f});
         return 1.0;
     }
     return 1.0;
@@ -1047,14 +966,8 @@ fn parseBar(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *def
     cfg.bar.font_size     = section.getScalable("font_size") orelse parser.ScalableValue.percentage(10.0);
     cfg.bar.spacing       = section.getScalable("segment_spacing") orelse parser.ScalableValue.absolute(12.0);
 
-    // Iter 1: `field_name` removed from BarColorField; use `field.name` for both key and field.
     inline for (BAR_COLOR_FIELDS) |field|
         @field(cfg.bar, field.name) = getColor(section, field.name, field.default);
-
-    cfg.bar.workspaces_accent       = getColor(section, "workspaces_accent",       cfg.bar.accent_color);
-    cfg.bar.title_accent_color      = getColor(section, "title_accent_color",      cfg.bar.accent_color);
-    cfg.bar.title_unfocused_accent  = getColor(section, "title_unfocused_accent",  cfg.bar.bg);
-    cfg.bar.clock_accent            = getColor(section, "clock_accent",            cfg.bar.accent_color);
 
     cfg.allocated_clock_format = try allocator.dupe(u8, get([]const u8, section, "clock_format", "%Y-%m-%d %H:%M:%S", null, null));
     cfg.bar.clock_format       = cfg.allocated_clock_format.?;
@@ -1103,17 +1016,27 @@ fn parseBar(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *def
     try parseWorkspaceIcons(allocator, section, cfg);
     try parseBarLayout(allocator, doc, cfg);
 
-    // Iter 3: use BarConfig accessor methods as defaults instead of repeating
-    // the `orelse cfg.bar.accent_color` fallback that the accessors already encode.
-    if (doc.getSection("bar.colors")) |colors| {
-        cfg.bar.workspaces_accent      = getColor(colors, "workspaces",      cfg.bar.getWorkspaceAccent());
-        cfg.bar.title_accent_color     = getColor(colors, "title",           cfg.bar.getTitleAccent());
-        cfg.bar.title_unfocused_accent = getColor(colors, "title_unfocused", cfg.bar.getTitleUnfocusedAccent());
-        cfg.bar.title_minimized_accent = getColor(colors, "title_minimized", cfg.bar.getTitleMinimizedAccent());
-        cfg.bar.clock_accent           = getColor(colors, "clock",           cfg.bar.getClockAccent());
-        if (colors.get("drun_bg"))           |_| cfg.bar.drun_bg           = getColor(colors, "drun_bg",           cfg.bar.getDrunBg());
-        if (colors.get("drun_fg"))           |_| cfg.bar.drun_fg           = getColor(colors, "drun_fg",           cfg.bar.getDrunFg());
-        if (colors.get("drun_prompt_color")) |_| cfg.bar.drun_prompt_color = getColor(colors, "drun_prompt_color", cfg.bar.getDrunPromptColor());
+    // Segment accent colors — read from [bar.colors] if present, otherwise fall back to
+    // accent_color (or bg for unfocused). This is the single canonical place they are set.
+    const colors = doc.getSection("bar.colors");
+
+    const ACCENT_FIELDS = [_]struct { field: []const u8, key: []const u8, fallback: []const u8 }{
+        .{ .field = "workspaces_accent",      .key = "workspaces",      .fallback = "accent_color" },
+        .{ .field = "title_accent_color",     .key = "title",           .fallback = "accent_color" },
+        .{ .field = "title_unfocused_accent", .key = "title_unfocused", .fallback = "bg"           },
+        .{ .field = "title_minimized_accent", .key = "title_minimized", .fallback = "accent_color" },
+        .{ .field = "clock_accent",           .key = "clock",           .fallback = "accent_color" },
+    };
+    inline for (ACCENT_FIELDS) |f|
+        @field(cfg.bar, f.field) = if (colors) |c|
+            getColor(c, f.key, @field(cfg.bar, f.fallback))
+        else
+            @field(cfg.bar, f.fallback);
+
+    if (colors) |c| {
+        if (c.get("drun_bg"))           |_| cfg.bar.drun_bg           = getColor(c, "drun_bg",           cfg.bar.bg);
+        if (c.get("drun_fg"))           |_| cfg.bar.drun_fg           = getColor(c, "drun_fg",           cfg.bar.fg);
+        if (c.get("drun_prompt_color")) |_| cfg.bar.drun_prompt_color = getColor(c, "drun_prompt_color", cfg.bar.accent_color);
     }
 }
 
@@ -1176,7 +1099,7 @@ fn parseRules(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *d
         var iter = rules_section.pairs.iterator();
         while (iter.next()) |entry| {
             const ws_num = std.fmt.parseInt(usize, entry.key_ptr.*, 10) catch {
-                // Not a number — treat as a class name with the value as workspace index.
+                // Non-numeric key: class_name = workspace_num (same as [rules] format).
                 const ws = entry.value_ptr.*.asInt() orelse continue;
                 if (!validateWorkspace(@intCast(ws), cfg.workspaces.count, entry.key_ptr.*)) continue;
                 try addRule(allocator, cfg, entry.key_ptr.*, @intCast(ws));
@@ -1193,7 +1116,7 @@ fn parseRules(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *d
         }
     }
 
-    // Legacy [rules] section.
+    // Legacy [rules] section: flat class_name = workspace_num pairs.
     if (doc.getSection("rules")) |rules_section| {
         var iter = rules_section.pairs.iterator();
         while (iter.next()) |entry| {
