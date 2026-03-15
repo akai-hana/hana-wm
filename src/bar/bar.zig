@@ -38,9 +38,9 @@ const DrawOnlyStub = struct {
 const layout_segment     = if (bar_flags.has_layout)     @import("layout")     else DrawOnlyStub;
 const variations_segment = if (bar_flags.has_variations) @import("variations") else DrawOnlyStub;
 
-const prompt = @import("prompt");
+const prompt     = @import("prompt");
 const fullscreen = @import("fullscreen");
-const title_mod  = @import("title"); // fetches focused window title on the main thread
+const carousel   = @import("carousel");
 
 const title_segment = if (bar_flags.has_title) @import("title") else struct {
     pub fn draw(
@@ -91,6 +91,12 @@ const BarSnapshot = struct {
     ws_count:          u32                           = 0,
     status_text:       std.ArrayListUnmanaged(u8)    = .empty,
     title_invalidated: bool                          = false,
+    /// Per-segment dirty flags, computed during captureIntoSlot by comparing
+    /// against the previous snapshot. drawAll uses these to skip segments
+    /// whose inputs have not changed, avoiding unnecessary Pango layout passes.
+    dirty_all:   bool = true,  // ws_count changed or full-redraw forced
+    dirty_ws:    bool = true,  // workspace state changed
+    dirty_title: bool = true,  // title / focus / minimized state changed
 
     fn deinit(snap: *BarSnapshot, allocator: std.mem.Allocator) void {
         snap.focused_title.deinit(allocator);
@@ -117,12 +123,17 @@ const BarChannel = struct {
     done_cond:     std.Thread.Condition = .{},
     slots:         [2]BarSnapshot       = .{ .{}, .{} },
     write_idx:     u1                   = 0,
-    snap_ready:    bool                 = false,
-    clock_dirty:   bool                 = false,
-    quit:          bool                 = false,
-    draw_gen:      u64                  = 0,
-    focus_dirty:   bool                 = false,
-    focus_new_win: ?u32                 = null,
+    snap_ready:       bool  = false,
+    clock_dirty:      bool  = false,
+    quit:             bool  = false,
+    draw_gen:         u64   = 0,
+    focus_dirty:      bool  = false,
+    focus_new_win:    ?u32  = null,
+    /// Set by callers (main thread only) that require a full bar redraw
+    /// regardless of per-segment dirty state: expose events, bar show/hide,
+    /// config reload, bar position toggle.  Consumed and cleared by
+    /// captureIntoSlot on the next submitDraw.
+    force_dirty_all:  bool  = false,
 };
 
 var g_channel: BarChannel     = .{};
@@ -152,7 +163,7 @@ const State = struct {
     has_clock_segment:    bool,
     cached_title_x:       u16,
     cached_title_w:       u16,
-    cached_ws_wins:       []u32,
+    cached_ws_wins:       std.ArrayListUnmanaged(u32),
     cached_minimized_set: std.AutoHashMapUnmanaged(u32, void),
     /// Focused window ID cached from the last full draw; used for carousel
     /// partial redraws that need the current focus without a new snapshot.
@@ -202,7 +213,7 @@ const State = struct {
             },
             .cached_title_x       = 0,
             .cached_title_w       = 0,
-            .cached_ws_wins       = &.{},
+            .cached_ws_wins       = .empty,
             .cached_minimized_set = .{},
             .cached_focused_window = null,
             .title_layout_valid   = false,
@@ -225,7 +236,7 @@ const State = struct {
         self.status_text.deinit(self.allocator);
         self.cached_title.deinit(self.allocator);
         self.cached_minimized_set.deinit(self.allocator);
-        self.allocator.free(self.cached_ws_wins);
+        self.cached_ws_wins.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -295,9 +306,11 @@ const State = struct {
 
     fn drawAll(self: *State, snap: *const BarSnapshot) !void {
         if (snap.title_invalidated) self.cached_title_window = null;
-        // No clearTransparent needed: fillRect(0, 0, width, height) covers every pixel,
-        // so a preceding full CLEAR pass would be pure wasted server-side work.
-        self.dc.fillRect(0, 0, self.width, self.height, self.config.bg);
+        // Fill the whole bar background only on a full redraw.  Partial redraws
+        // skip this: non-dirty segments retain their previous pixels (which are
+        // correct since their inputs did not change), and every "always-draw"
+        // segment (layout, variations, clock, status) fills its own background.
+        if (snap.dirty_all) self.dc.fillRect(0, 0, self.width, self.height, self.config.bg);
 
         const scaled_spacing = self.config.scaledSpacing(self.height);
 
@@ -323,8 +336,14 @@ const State = struct {
         for (self.config.layout.items) |layout| {
             switch (layout.position) {
                 .left => for (layout.segments.items) |seg| {
-                    if (seg == .title) { title_seg_x = x; title_seg_w = self.calculateSegmentWidth(snap, seg); }
-                    x  = try self.drawSegment(snap, seg, x, null);
+                    const seg_w = self.calculateSegmentWidth(snap, seg);
+                    if (seg == .title) { title_seg_x = x; title_seg_w = seg_w; }
+                    const skip = !snap.dirty_all and switch (seg) {
+                        .workspaces => !snap.dirty_ws,
+                        .title      => !snap.dirty_title,
+                        else        => false,
+                    };
+                    if (skip) { x += seg_w; } else { x = try self.drawSegment(snap, seg, x, null); }
                     x += scaled_spacing;
                 },
                 .center => {
@@ -332,7 +351,12 @@ const State = struct {
                     for (layout.segments.items) |seg| {
                         const w = if (seg == .title) remaining else self.calculateSegmentWidth(snap, seg);
                         if (seg == .title) { title_seg_x = x; title_seg_w = w; }
-                        x = try self.drawSegment(snap, seg, x, w);
+                        const skip = !snap.dirty_all and switch (seg) {
+                            .workspaces => !snap.dirty_ws,
+                            .title      => !snap.dirty_title,
+                            else        => false,
+                        };
+                        if (skip) { x += w; } else { x = try self.drawSegment(snap, seg, x, w); }
                         if (seg != .title) x += scaled_spacing;
                     }
                 },
@@ -354,11 +378,26 @@ const State = struct {
         if (prompt.isActive()) return;
         if (!self.title_layout_valid or self.cached_title_w == 0) return;
 
-        // Fast path: if the carousel is active, skip the full title.draw() —
-        // no Pango, no cairo_surface_flush, no full-bar blit.
-        if (title_mod.isCarouselActive()) {
-            const accent = self.config.getTitleAccent();
-            if (title_mod.drawCarouselTick(self.dc, accent, self.height,
+        // Keep cached_focused_window current so that carousel ticks fired
+        // after a do_focus draw use the correct focused window.
+        // When called from the carousel tick path new_focused IS already
+        // cached_focused_window, so this is a no-op in the common case.
+        self.cached_focused_window = new_focused;
+
+        // Fast path: if the single-window carousel is active, skip the full
+        // title.draw() — no Pango, no cairo_surface_flush, no full-bar blit.
+        // carousel.drawCarouselTick includes its own targeted flushRect, so
+        // the outer dc.flush() at the end of this function is intentionally
+        // skipped when the fast path fires.
+        // Use the minimized accent when the sole workspace window is minimized
+        // so the gap area (filled by fillRect) matches the pixmap background.
+        if (carousel.isCarouselActive()) {
+            const accent: u32 = if (self.cached_ws_wins.items.len == 1 and
+                self.cached_minimized_set.contains(self.cached_ws_wins.items[0]))
+                self.config.getTitleMinimizedAccent()
+            else
+                self.config.getTitleAccent();
+            if (carousel.drawCarouselTick(self.dc, accent, self.height,
                     self.cached_title_x, self.cached_title_w)) return;
         }
 
@@ -367,20 +406,19 @@ const State = struct {
             self.cached_title_x, self.cached_title_w,
             self.conn, new_focused,
             self.cached_title.items,
-            self.cached_ws_wins, &self.cached_minimized_set,
+            self.cached_ws_wins.items, &self.cached_minimized_set,
             &self.cached_title, &self.cached_title_window,
             false, self.allocator,
         ) catch |e| { debug.warnOnErr(e, "drawTitleOnly"); return; };
         self.dc.flush();
     }
 
-    fn dupeIfChanged(allocator: std.mem.Allocator, cached: *[]u32, fresh: []const u32) void {
-        if (std.mem.eql(u32, cached.*, fresh)) return;
-        if (allocator.dupe(u32, fresh)) |d| { allocator.free(cached.*); cached.* = d; } else |_| {}
-    }
-
     fn updateTitleCache(self: *State, snap: *const BarSnapshot, x: u16, w: u16) void {
-        dupeIfChanged(self.allocator, &self.cached_ws_wins, snap.current_ws_wins.items);
+        // Sync the window list using clearRetainingCapacity + appendSlice so
+        // the buffer grows only when needed, matching the pattern used by all
+        // other cached collections on State.
+        self.cached_ws_wins.clearRetainingCapacity();
+        self.cached_ws_wins.appendSlice(self.allocator, snap.current_ws_wins.items) catch {};
         // Mirror the snapshot's minimized set so drawTitleOnly renders correct
         // segment order and colors without a full redraw.
         self.cached_minimized_set.clearRetainingCapacity();
@@ -412,7 +450,7 @@ fn barThreadFn(s: *State) void {
         while (!g_channel.quit and !g_channel.snap_ready and
                !g_channel.clock_dirty and !g_channel.focus_dirty)
         {
-            if (title_mod.isCarouselActive()) {
+            if (carousel.isCarouselActive()) {
                 // Compute remaining sleep to the next absolute deadline.
                 const now_ns = monoNowNs();
                 if (now_ns >= next_carousel_ns) {
@@ -449,7 +487,7 @@ fn barThreadFn(s: *State) void {
         } else {
             if (do_focus) {
                 s.drawTitleOnly(focus_new_win);
-            } else if (title_mod.isCarouselActive()) {
+            } else if (carousel.isCarouselActive()) {
                 s.drawTitleOnly(s.cached_focused_window);
                 // Advance deadline by exactly one frame interval so cadence is
                 // steady regardless of how long the draw + OS scheduling took.
@@ -492,7 +530,7 @@ fn stopBarThread() void {
 /// Populates a pre-allocated BarSnapshot slot in-place.
 /// All variable-length fields use ArrayListUnmanaged that grow only when
 /// their content exceeds the previously allocated capacity.
-fn captureIntoSlot(wm: *defs.WM, s: *State, snap: *BarSnapshot) !void {
+fn captureIntoSlot(wm: *defs.WM, s: *State, snap: *BarSnapshot, prev: *const BarSnapshot) !void {
     const allocator = s.allocator;
 
     // Status text.
@@ -531,8 +569,25 @@ fn captureIntoSlot(wm: *defs.WM, s: *State, snap: *BarSnapshot) !void {
     // only when the title exceeds the previously allocated capacity.
     snap.focused_title.clearRetainingCapacity();
     if (snap.focused_window) |fw| {
-        title_mod.fetchFocusedTitleInto(wm.conn, fw, &snap.focused_title, allocator) catch {};
+        title_segment.fetchFocusedTitleInto(wm.conn, fw, &snap.focused_title, allocator) catch {};
     }
+
+    // Compute per-segment dirty flags by comparing against the previous snapshot.
+    // force_dirty_all is set by callers that need a full redraw regardless of
+    // content changes (expose, show, reload, position toggle).
+    const forced = g_channel.force_dirty_all;
+    g_channel.force_dirty_all = false;
+
+    snap.dirty_all = forced or (snap.ws_count != prev.ws_count);
+    snap.dirty_ws  = snap.dirty_all or
+        snap.ws_current != prev.ws_current or
+        !std.mem.eql(bool, snap.ws_has_windows.items, prev.ws_has_windows.items);
+    snap.dirty_title =
+        snap.focused_window != prev.focused_window or
+        snap.title_invalidated or
+        !std.mem.eql(u8,  snap.focused_title.items,  prev.focused_title.items)   or
+        !std.mem.eql(u32, snap.current_ws_wins.items, prev.current_ws_wins.items) or
+        snap.minimized_set.count() != prev.minimized_set.count();
 }
 
 /// Posts a snapshot to the bar thread. `wait = true` blocks until the draw
@@ -545,7 +600,7 @@ pub fn submitDraw(wm: *defs.WM, wait: bool) void {
     if (!s.visible) return;
 
     const idx = g_channel.write_idx;
-    captureIntoSlot(wm, s, &g_channel.slots[idx]) catch |e| {
+    captureIntoSlot(wm, s, &g_channel.slots[idx], &g_channel.slots[1 - idx]) catch |e| {
         debug.warnOnErr(e, "bar captureIntoSlot");
         return;
     };
@@ -759,7 +814,7 @@ pub fn init(wm: *defs.WM) !void {
 pub fn deinit() void {
     stopBarThread();
     if (state) |s| {
-        title_mod.deinitCarousel();
+        carousel.deinitCarousel();
         // Free the buffers grown inside the double-buffer channel slots.
         for (&g_channel.slots) |*slot| slot.deinit(s.allocator);
         _ = xcb.xcb_destroy_window(s.conn, s.window);
@@ -808,6 +863,9 @@ fn reloadImpl(wm: *defs.WM, old: *State, setup: BarWindowSetup, height: u16) !vo
     stopBarThread();
     state = new_state;
     startBarThread(new_state);
+    // Config changed (fonts, colors, spacing) — force a full redraw so the
+    // new state is not compared against stale slot data from the old config.
+    g_channel.force_dirty_all = true;
     submitDraw(wm, true);
 
     _ = xcb.xcb_grab_server(wm.conn);
@@ -829,6 +887,8 @@ pub fn toggleBarPosition(wm: *defs.WM) void {
     };
     const new_y = barYPos(wm, s.height);
     setWindowProperties(wm, s.window, s.height);
+    // The bar window moves to a new y position — all pixels must be redrawn.
+    g_channel.force_dirty_all = true;
     s.invalidateLayout();
     _ = xcb.xcb_grab_server(wm.conn);
     _ = xcb.xcb_configure_window(wm.conn, s.window, xcb.XCB_CONFIG_WINDOW_Y,
@@ -911,6 +971,7 @@ pub fn setBarState(wm: *defs.WM, action: BarAction) void {
     s.visible = show;
 
     if (action == .toggle) {
+        if (show) g_channel.force_dirty_all = true;
         if (show) submitDraw(wm, true);
         _ = xcb.xcb_grab_server(wm.conn);
         if (show) _ = xcb.xcb_map_window(wm.conn, s.window)
@@ -923,6 +984,8 @@ pub fn setBarState(wm: *defs.WM, action: BarAction) void {
         _ = xcb.xcb_flush(wm.conn);
     } else {
         if (show) {
+            // Freshly mapped window has uninitialised pixels — force full redraw.
+            g_channel.force_dirty_all = true;
             submitDraw(wm, true);
             _ = xcb.xcb_map_window(wm.conn, s.window);
         } else {
@@ -959,6 +1022,8 @@ pub fn updateTimerState() void { clock_segment.updateTimerState(); }
 
 pub fn handleExpose(event: *const xcb.xcb_expose_event_t, wm: *defs.WM) void {
     if (state) |s| if (event.window == s.window and event.count == 0) {
+        // The bar was covered and is now exposed — all pixels must be redrawn.
+        g_channel.force_dirty_all = true;
         if (drag.isDragging()) s.setDirty() else submitDraw(wm, false);
     };
 }

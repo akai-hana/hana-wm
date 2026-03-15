@@ -35,12 +35,21 @@ const debug      = @import("debug");
 
 /// Per-window minimize record.
 const MinimizedEntry = struct {
-    saved_fs:       ?defs.WindowGeometry, // non-null iff the window was fullscreen when minimized
-    workspace_mask: u64,                  // bitmask of all workspaces this window belongs to
+    saved_fs:      ?defs.WindowGeometry, // non-null iff the window was fullscreen when minimized
+    /// The workspace this window belongs to.  A minimized window always lives
+    /// on exactly one workspace (multi-workspace tagging is handled by the
+    /// tagging system before minimize is called), so a simple index is clearer
+    /// and cheaper than a u64 bitmask that would only ever have one bit set.
+    workspace_idx: u8,
     /// Monotonic counter assigned at minimize time. Higher = more recently minimized.
     /// Used to implement LIFO (pop highest) and FIFO (pop lowest) without
     /// maintaining a separate ordered list per workspace.
-    timestamp:      u64,
+    timestamp:     u64,
+    /// Position of this window in the workspace-filtered tiling list at the
+    /// moment it was minimized (index 0 = master).  Null when tiling was
+    /// disabled or the window was not tracked.  Used by restoreWindowImpl to
+    /// reinsert the window at its original layout slot instead of appending it.
+    tiling_index:  ?usize,
 };
 
 const State = struct {
@@ -90,7 +99,7 @@ pub fn deinit() void {
 
 // Public queries 
 
-pub inline fn isMinimized(_: *const WM, win: u32) bool {
+pub inline fn isMinimized(win: u32) bool {
     if (!g_initialized) return false;
     return g_state.minimized_info.contains(win);
 }
@@ -105,7 +114,7 @@ inline fn hideWindow(wm: *WM, win: u32) void {
 
 pub fn focusBestAvailable(wm: *WM) void {
     if (workspaces.getCurrentWorkspaceObject()) |ws| {
-        if (workspaces.firstNonMinimized(wm, ws.windows.items())) |win| {
+        if (workspaces.firstNonMinimized(ws.windows.items())) |win| {
             focus.setFocus(wm, win, .tiling_operation);
             return;
         }
@@ -113,17 +122,38 @@ pub fn focusBestAvailable(wm: *WM) void {
     focus.clearFocus(wm);
 }
 
-// Minimize 
+// Minimize
+
+/// Undo a partially-completed minimizeWindow call.
+/// Called only on hash-map allocation failure; restores tiling and fullscreen
+/// state so the window remains visible and the WM stays consistent.
+inline fn rollbackMinimize(
+    wm:              *WM,
+    win:             u32,
+    was_fullscreen:  bool,
+    fs_ws:           ?u8,
+    saved_fs:        ?defs.WindowGeometry,
+) void {
+    if (wm.config.tiling.enabled) {
+        tiling.addWindow(wm, win);
+        tiling.retileCurrentWorkspace(wm);
+    }
+    if (was_fullscreen) {
+        fullscreen.setForWorkspace(fs_ws.?, .{
+            .window         = win,
+            .saved_geometry = saved_fs.?,
+        }) catch {
+            debug.err("minimize rollback: failed to re-insert fullscreen state for 0x{x}", .{win});
+        };
+    }
+}
 
 pub fn minimizeWindow(wm: *WM) void {
     const win    = focus.getFocused()               orelse return;
     const ws_idx = workspaces.getCurrentWorkspace() orelse return;
     const s      = getState();
 
-    if (isMinimized(wm, win)) return;
-
-    const ws_mask = workspaces.getWindowWorkspaceMask(win) orelse
-        (@as(u64, 1) << @intCast(ws_idx));
+    if (isMinimized(win)) return;
 
     // Tear down fullscreen state if needed, saving geometry for later restore.
     var saved_fs: ?defs.WindowGeometry = null;
@@ -137,27 +167,21 @@ pub fn minimizeWindow(wm: *WM) void {
     }
     const was_fullscreen = saved_fs != null;
 
+    // Capture the workspace-filtered position BEFORE removeWindow evicts the
+    // window, so restoreWindowImpl can put it back at the same master/stack slot.
+    const tiling_index = tiling.getWindowFilteredIndex(win);
+
     if (wm.config.tiling.enabled) tiling.removeWindow(win);
 
     const ts = s.next_timestamp;
     s.minimized_info.put(win, .{
-        .saved_fs       = saved_fs,
-        .workspace_mask = ws_mask,
-        .timestamp      = ts,
+        .saved_fs      = saved_fs,
+        .workspace_idx = ws_idx,
+        .timestamp     = ts,
+        .tiling_index  = tiling_index,
     }) catch {
         debug.err("minimize: allocation failure tracking window 0x{x} -- rolling back", .{win});
-        if (wm.config.tiling.enabled) {
-            tiling.addWindow(wm, win);
-            tiling.retileCurrentWorkspace(wm);
-        }
-        if (was_fullscreen) {
-            fullscreen.setForWorkspace(fs_ws_for_rollback.?, .{
-                .window         = win,
-                .saved_geometry = saved_fs.?,
-            }) catch {
-                debug.err("minimize rollback: failed to re-insert fullscreen state for 0x{x}", .{win});
-            };
-        }
+        rollbackMinimize(wm, win, was_fullscreen, fs_ws_for_rollback, saved_fs);
         return;
     };
     s.next_timestamp = ts + 1;
@@ -177,12 +201,13 @@ pub fn minimizeWindow(wm: *WM) void {
 
 // Restore helpers 
 
-fn restoreWindowImpl(wm: *WM, win: u32, saved_fs: ?defs.WindowGeometry) void {
+fn restoreWindowImpl(wm: *WM, win: u32, saved_fs: ?defs.WindowGeometry, tiling_index: ?usize) void {
     if (saved_fs) |geom| {
-        // setFocus first so grabButtons, xcb_set_input_focus, and tiling border
-        // state are all applied correctly before the window is raised to fullscreen.
-        // .window_spawn skips the isWindowMapped round-trip (window is mapped,
-        // just offscreen).
+        // Fullscreen restore path: enterFullscreen owns its own server grab
+        // internally, so there is no enclosing grab here.  redrawInsideGrab
+        // must not be called outside a grab; scheduleRedraw is the correct
+        // choice — it queues the redraw to the next event-loop iteration after
+        // the grab has been fully released.
         focus.setFocus(wm, win, .window_spawn);
         fullscreen.enterFullscreen(wm, win, geom);
         bar.scheduleRedraw();
@@ -192,7 +217,13 @@ fn restoreWindowImpl(wm: *WM, win: u32, saved_fs: ?defs.WindowGeometry) void {
     _ = xcb.xcb_grab_server(wm.conn);
 
     if (wm.config.tiling.enabled) {
-        tiling.addWindow(wm, win);
+        // Restore at the original layout slot so a former master window
+        // returns to master and a former stack window returns to its row,
+        // rather than always being appended to the end of the list.
+        if (tiling_index) |ti|
+            tiling.addWindowAtFilteredIndex(wm, win, ti)
+        else
+            tiling.addWindow(wm, win);
         tiling.retileCurrentWorkspace(wm);
     } else {
         const pos = utils.floatDefaultPos(wm);
@@ -213,7 +244,7 @@ fn restoreWindowImpl(wm: *WM, win: u32, saved_fs: ?defs.WindowGeometry) void {
 inline fn restoreWindow(wm: *WM, win: u32) void {
     const s = getState();
     const entry = s.minimized_info.fetchRemove(win) orelse return;
-    restoreWindowImpl(wm, win, entry.value.saved_fs);
+    restoreWindowImpl(wm, win, entry.value.saved_fs, entry.value.tiling_index);
 }
 
 // Unminimize 
@@ -223,7 +254,6 @@ pub const RestoreOrder = enum { lifo, fifo };
 pub fn unminimize(wm: *WM, order: RestoreOrder) void {
     const s      = getState();
     const ws_idx = workspaces.getCurrentWorkspace() orelse return;
-    const ws_bit: u64 = @as(u64, 1) << @intCast(ws_idx);
 
     // Single pass over minimized_info: find the window on the current workspace
     // with the highest (LIFO) or lowest (FIFO) timestamp.
@@ -231,7 +261,7 @@ pub fn unminimize(wm: *WM, order: RestoreOrder) void {
     var best_ts:  u64  = 0;
     var it = s.minimized_info.iterator();
     while (it.next()) |kv| {
-        if (kv.value_ptr.workspace_mask & ws_bit == 0) continue;
+        if (kv.value_ptr.workspace_idx != ws_idx) continue;
         const ts = kv.value_ptr.timestamp;
         const better = switch (order) {
             .lifo => best_win == null or ts > best_ts,
@@ -242,36 +272,36 @@ pub fn unminimize(wm: *WM, order: RestoreOrder) void {
 
     const win = best_win orelse return;
     const entry = s.minimized_info.fetchRemove(win) orelse return;
-    restoreWindowImpl(wm, win, entry.value.saved_fs);
+    restoreWindowImpl(wm, win, entry.value.saved_fs, entry.value.tiling_index);
 }
 
 pub fn unminimizeAll(wm: *WM) void {
     const s      = getState();
     const ws_idx = workspaces.getCurrentWorkspace() orelse return;
-    const ws_bit: u64 = @as(u64, 1) << @intCast(ws_idx);
 
     // Collect all windows minimized on the current workspace.
-    const Entry = struct { win: u32, ts: u64, is_fs: bool };
+    const Entry = struct { win: u32, ts: u64, is_fs: bool, tiling_index: ?usize };
     const MAX = 128;
     var entries: [MAX]Entry = undefined;
     var count: usize = 0;
 
     var it = s.minimized_info.iterator();
     while (it.next()) |kv| {
-        if (kv.value_ptr.workspace_mask & ws_bit == 0) continue;
+        if (kv.value_ptr.workspace_idx != ws_idx) continue;
         if (count < MAX) {
             entries[count] = .{
-                .win   = kv.key_ptr.*,
-                .ts    = kv.value_ptr.timestamp,
-                .is_fs = kv.value_ptr.saved_fs != null,
+                .win          = kv.key_ptr.*,
+                .ts           = kv.value_ptr.timestamp,
+                .is_fs        = kv.value_ptr.saved_fs != null,
+                .tiling_index = kv.value_ptr.tiling_index,
             };
             count += 1;
         }
     }
     if (count == 0) return;
 
-    // Sort by timestamp ascending; fullscreen windows sort after plain ones
-    // because each fullscreen restore needs its own server grab.
+    // Sort plain windows before fullscreen ones; each fullscreen restore needs
+    // its own server grab so they must be handled separately after the batch.
     std.sort.pdq(Entry, entries[0..count], {}, struct {
         fn lt(_: void, a: Entry, b: Entry) bool {
             if (a.is_fs != b.is_fs) return !a.is_fs; // plain before fullscreen
@@ -279,10 +309,11 @@ pub fn unminimizeAll(wm: *WM) void {
         }
     }.lt);
 
-    var plain_end: usize = count;
-    for (entries[0..count], 0..) |e, i| {
-        if (e.is_fs) { plain_end = i; break; }
-    }
+    // After sorting, all plain entries precede all fullscreen entries.
+    // Find the boundary using indexOfScalar on the is_fs field.
+    const plain_end: usize = for (entries[0..count], 0..) |e, i| {
+        if (e.is_fs) break i;
+    } else count;
     const plain_wins = entries[0..plain_end];
     const fs_wins    = entries[plain_end..count];
 
@@ -293,7 +324,10 @@ pub fn unminimizeAll(wm: *WM) void {
         if (wm.config.tiling.enabled) {
             for (plain_wins) |e| {
                 _ = s.minimized_info.remove(e.win);
-                tiling.addWindow(wm, e.win);
+                if (e.tiling_index) |ti|
+                    tiling.addWindowAtFilteredIndex(wm, e.win, ti)
+                else
+                    tiling.addWindow(wm, e.win);
             }
             tiling.retileCurrentWorkspace(wm);
         } else {
@@ -320,15 +354,15 @@ pub fn unminimizeAll(wm: *WM) void {
 // State maintenance 
 
 /// Called by window.zig on unmap/destroy to keep state coherent.
-pub fn forceUntrack(_: *WM, win: u32) void {
+pub fn forceUntrack(win: u32) void {
     const s = getState();
     _ = s.minimized_info.remove(win);
 }
 
 /// Called by workspaces.zig when a minimized window is moved to another workspace.
-pub fn moveToWorkspace(_: *WM, win: u32, new_ws: u8) void {
+pub fn moveToWorkspace(win: u32, new_ws: u8) void {
     const s = getState();
     const entry = s.minimized_info.getPtr(win) orelse return;
-    entry.workspace_mask = @as(u64, 1) << @intCast(new_ws);
+    entry.workspace_idx = new_ws;
 }
 
