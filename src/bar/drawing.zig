@@ -284,10 +284,7 @@ pub const DrawContext = struct {
     /// last_gc_color guards xcb_change_gc: skips the call when the color is
     /// unchanged, which is the common case when adjacent segments share a background.
     pub fn fillRect(self: *DrawContext, x: u16, y: u16, width: u16, height: u16, color: u32) void {
-        const final_color: u32 = if (self.is_argb)
-            (@as(u32, self.alpha_u8) << 24) | (color & 0x00FFFFFF)
-        else
-            color;
+        const final_color: u32 = self.applyTransparency(color);
         if (self.last_gc_color != final_color) {
             _ = core.xcb.xcb_change_gc(self.conn, self.gc, core.xcb.XCB_GC_FOREGROUND, &[_]u32{final_color});
             self.last_gc_color = final_color;
@@ -466,7 +463,7 @@ pub const MeasureContext = struct {
         c.cairo_surface_destroy(self.surface);
     }
 
-    pub fn loadFont(self: *MeasureContext,  font_names: []const u8)       !void          { return self.font.loadFont(font_names); }
+    pub fn loadFont(self: *MeasureContext,  font_name: []const u8)        !void          { return self.font.loadFont(font_name); }
     pub fn loadFonts(self: *MeasureContext, font_names: []const []const u8) !void        { return self.font.loadFonts(font_names); }
     pub fn getMetrics(self: *MeasureContext) struct { i16, i16 }                         { return self.font.getMetrics(); }
 };
@@ -560,24 +557,33 @@ pub const CarouselPixmap = struct {
 
     /// Blit two copies into `dst_pixmap` using `dst_gc`, clipped to the title
     /// segment [`clip_x`, `clip_x + clip_w`].  No Pango/Cairo — pure XCB blits.
+    ///
+    /// `anchor_x` — screen x of pixmap pixel 0 when offset=0 (= text start, after padding).
+    /// `clip_x`   — left clip boundary (= segment start, before padding).
+    /// `clip_w`   — width of the clip region (from clip_x to segment right edge).
     pub fn blitFrame(
-        self:    *const CarouselPixmap,
-        dst:     u32,
-        dst_gc:  u32,
-        clip_x:  u16,
-        clip_w:  u16,
-        offset:  u16,
-        cycle_w: u16,
+        self:     *const CarouselPixmap,
+        dst:      u32,
+        dst_gc:   u32,
+        anchor_x: u16,
+        clip_x:   u16,
+        clip_w:   u16,
+        offset:   u16,
+        cycle_w:  u16,
     ) void {
-        // Copy A sits at (clip_x - offset); copy B is one cycle_w to its right.
+        // Copy A sits at (anchor_x - offset); copy B is one cycle_w to its right.
         // As offset grows from 0 → cycle_w, A scrolls off left while B enters right.
+        // Clipping to [clip_x, clip_x+clip_w) lets text scroll into the left padding
+        // gap rather than disappearing at the text-start position.
+        const ax: i32 = @intCast(anchor_x);
         const cx: i32 = @intCast(clip_x);
         const cw: i32 = @intCast(clip_w);
         const tw: i32 = @intCast(self.text_w);
-        const h        = self.height;
+        const h              = self.height;
+        const offset_i32: i32 = @intCast(offset);
 
         for ([2]i32{ 0, @intCast(cycle_w) }) |shift| {
-            const draw_x: i32 = cx - @as(i32, @intCast(offset)) + shift;
+            const draw_x: i32 = ax - offset_i32 + shift;
 
             // Intersect [draw_x, draw_x+text_w) with [clip_x, clip_x+clip_w).
             const vis_start = @max(draw_x, cx);
@@ -625,7 +631,7 @@ fn getDefaultVisualType(screen: *core.xcb.xcb_screen_t) *core.xcb.xcb_visualtype
     unreachable;
 }
 
-inline fn appendStyle(result: *std.ArrayList(u8), allocator: std.mem.Allocator, token: []const u8) !void {
+inline fn appendStyle(result: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, token: []const u8) !void {
     try result.append(allocator, ' ');
     try result.appendSlice(allocator, token);
 }
@@ -639,7 +645,7 @@ fn convertFontName(allocator: std.mem.Allocator, xft_name: []const u8) ![]const 
     if (font_conversion_cache.?.get(xft_name)) |cached| return cached;
     if (std.mem.indexOfScalar(u8, xft_name, ':') == null) return xft_name;
 
-    var result = std.ArrayList(u8){};
+    var result: std.ArrayListUnmanaged(u8) = .empty;
     try result.ensureTotalCapacity(allocator, xft_name.len);
     errdefer result.deinit(allocator);
 
@@ -671,19 +677,22 @@ fn convertFontName(allocator: std.mem.Allocator, xft_name: []const u8) ![]const 
     if (size) |s| try appendStyle(&result, allocator, s);
 
     const converted = try result.toOwnedSlice(allocator);
-    font_conversion_cache.?.put(xft_name, converted) catch {};
+    const owned_key = try allocator.dupe(u8, xft_name);
+    errdefer allocator.free(owned_key);
+    font_conversion_cache.?.put(owned_key, converted) catch {};
     return converted;
 }
-
-/// No-op — the cache is now lazy-initialized on first font load.
-/// Kept for call-site compatibility.
-pub fn initFontCache(_: std.mem.Allocator) void {}
 
 /// Release the font-name conversion cache. Call once at shutdown.
 pub fn deinitFontCache(allocator: std.mem.Allocator) void {
     if (font_conversion_cache) |*cache| {
         var iter = cache.iterator();
         while (iter.next()) |entry| {
+            // Both keys and values (when converted) are owned allocations.
+            // Keys are always duped on insertion; values share the key pointer
+            // only when no conversion was needed (i.e. no ':' separator), in
+            // which case the converted string IS the key — skip the double-free.
+            allocator.free(entry.key_ptr.*);
             if (entry.value_ptr.*.ptr != entry.key_ptr.*.ptr)
                 allocator.free(entry.value_ptr.*);
         }

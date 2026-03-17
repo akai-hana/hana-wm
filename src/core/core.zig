@@ -143,7 +143,7 @@ pub const WorkspaceLayoutOverride = struct {
 pub const TilingConfig = struct {
     enabled:      bool           = true,
     layout:       []const u8     = "master_left",
-    layouts:      std.ArrayList([]const u8), // Available layouts in cycle order
+    layouts:      std.ArrayListUnmanaged([]const u8), // Available layouts in cycle order
     master_side:  MasterSide     = .left,
     master_width: parser.ScalableValue = parser.ScalableValue.percentage(50.0),
     master_count: u8             = 1,
@@ -173,7 +173,7 @@ pub const TilingConfig = struct {
     //TODO: don't make this a default for fibonacci specifically, but for all tiling laoyuts that do not have a variation made for them. so, if the variation count for said layout is equal to zero, pass "NUL".
 
     /// Per-workspace layout assignments parsed from the layouts array.
-    workspace_layout_overrides: std.ArrayListUnmanaged(WorkspaceLayoutOverride) = .{},
+    workspace_layout_overrides: std.ArrayListUnmanaged(WorkspaceLayoutOverride) = .empty,
 
     /// When true, layout changes apply globally across all workspaces (legacy behavior).
     global_layout: bool = false,
@@ -235,20 +235,12 @@ pub const IndicatorLocation = enum {
 pub const BarVerticalPosition = enum {
     top,
     bottom,
-
-    pub inline fn fromString(str: []const u8) ?BarVerticalPosition {
-        return std.meta.stringToEnum(BarVerticalPosition, str);
-    }
 };
 
 pub const BarPosition = enum {
     left,
     center,
     right,
-
-    pub inline fn fromString(str: []const u8) ?BarPosition {
-        return std.meta.stringToEnum(BarPosition, str);
-    }
 };
 
 pub const BarSegment = enum {
@@ -257,15 +249,11 @@ pub const BarSegment = enum {
     clock,
     layout,
     variations,
-
-    pub inline fn fromString(str: []const u8) ?BarSegment {
-        return std.meta.stringToEnum(BarSegment, str);
-    }
 };
 
 pub const BarLayout = struct {
     position: BarPosition,
-    segments: std.ArrayList(BarSegment),
+    segments: std.ArrayListUnmanaged(BarSegment),
 
     pub inline fn deinit(self: *BarLayout, allocator: std.mem.Allocator) void {
         self.segments.deinit(allocator);
@@ -279,7 +267,7 @@ pub const BarConfig = struct {
     // null = auto-calculate from font metrics alone.
     height:            ?parser.ScalableValue  = null,
     font:              []const u8             = "monospace:size=10",
-    fonts:             std.ArrayList([]const u8),
+    fonts:             std.ArrayListUnmanaged([]const u8),
     font_size:         parser.ScalableValue   = parser.ScalableValue.percentage(10.0),
     scaled_font_size:  u16                    = 10, // Can exceed 255 on high DPI - u16 is correct
     spacing:           parser.ScalableValue   = parser.ScalableValue.absolute(12.0),
@@ -300,7 +288,7 @@ pub const BarConfig = struct {
     title_minimized_accent: u32 = 0x61AFEF,
     clock_accent:           u32 = 0x61AFEF,
 
-    workspace_icons:     std.ArrayList([]const u8),
+    workspace_icons:     std.ArrayListUnmanaged([]const u8),
     indicator_size:      parser.ScalableValue = parser.ScalableValue.percentage(30.0),
     workspace_tag_width: parser.ScalableValue = parser.ScalableValue.percentage(100.0),
 
@@ -318,7 +306,7 @@ pub const BarConfig = struct {
     drun_prompt_color: ?u32       = null,    // Prompt text color; falls back to accent_color
     drun_prompt:       []const u8 = "run: ", // Displayed before the input field
 
-    layout: std.ArrayList(BarLayout),
+    layout: std.ArrayListUnmanaged(BarLayout),
 
     scale_factor: f32 = 1.0,
     transparency: f32 = 1.0,
@@ -332,11 +320,6 @@ pub const BarConfig = struct {
         self.layout.deinit(allocator);
     }
 
-    pub inline fn getWorkspaceAccent(self: *const BarConfig) u32    { return self.workspaces_accent;      }
-    pub inline fn getTitleAccent(self: *const BarConfig) u32         { return self.title_accent_color;     }
-    pub inline fn getTitleUnfocusedAccent(self: *const BarConfig) u32 { return self.title_unfocused_accent; }
-    pub inline fn getTitleMinimizedAccent(self: *const BarConfig) u32 { return self.title_minimized_accent; }
-    pub inline fn getClockAccent(self: *const BarConfig) u32         { return self.clock_accent;           }
     pub inline fn getDrunBg(self: *const BarConfig) u32 {
         return self.drun_bg orelse self.bg;
     }
@@ -346,12 +329,18 @@ pub const BarConfig = struct {
     pub inline fn getDrunPromptColor(self: *const BarConfig) u32 {
         return self.drun_prompt_color orelse self.accent_color;
     }
-    /// Derives horizontal segment padding from the font_size percentage.
+    /// Derives horizontal segment padding from font_size.
+    /// Percentage path: margin = (bar_height - font_height) / 2, scaled.
+    /// Absolute path:   margin = (bar_height - font_px * scale_factor) / 2.
     pub inline fn scaledSegmentPadding(self: *const BarConfig, bar_height: u16) u16 {
-        if (!self.font_size.is_percentage) return 0;
-        const margin_ratio = (1.0 - self.font_size.value / 100.0) / 2.0;
-        const px = @as(f32, @floatFromInt(bar_height)) * margin_ratio * self.scale_factor;
-        return @as(u16, @intFromFloat(@round(@max(0.0, px))));
+        const h: f32 = @floatFromInt(bar_height);
+        if (self.font_size.is_percentage) {
+            const margin_ratio = (1.0 - self.font_size.value / 100.0) / 2.0;
+            return @as(u16, @intFromFloat(@round(@max(0.0, h * margin_ratio * self.scale_factor))));
+        } else {
+            const font_px = self.font_size.value * self.scale_factor;
+            return @as(u16, @intFromFloat(@round(@max(0.0, (h - font_px) / 2.0))));
+        }
     }
 
     /// Scales a ScalableValue to pixels. `factor` multiplies the percentage path;
@@ -365,7 +354,7 @@ pub const BarConfig = struct {
         return @as(u16, @intFromFloat(@round(@max(0.0, scaleValue(self.spacing, bar_height, 5.0, self.scale_factor)))));
     }
     pub inline fn scaledIndicatorSize(self: *const BarConfig, bar_height: u16) u16 {
-        return @max(1, @as(u16, @intFromFloat(@round(scaleValue(self.indicator_size, bar_height, 1.0, 1.0)))));
+        return @max(1, @as(u16, @intFromFloat(@round(scaleValue(self.indicator_size, bar_height, 1.0, self.scale_factor)))));
     }
     pub inline fn scaledWorkspaceWidth(self: *const BarConfig, bar_height: u16) u16 {
         return @max(1, @as(u16, @intFromFloat(@round(scaleValue(self.workspace_tag_width, bar_height, 1.0, self.scale_factor)))));
@@ -388,12 +377,12 @@ pub const Rule = struct {
 
 pub const WorkspaceConfig = struct {
     count: u8 = 9,
-    rules: std.ArrayListUnmanaged(Rule) = .{},
+    rules: std.ArrayListUnmanaged(Rule) = .empty,
 };
 
 pub const Config = struct {
-    keybindings:   std.ArrayListUnmanaged(Keybind)   = .{},
-    mouse_bindings: std.ArrayListUnmanaged(MouseBind) = .{},
+    keybindings:   std.ArrayListUnmanaged(Keybind)   = .empty,
+    mouse_bindings: std.ArrayListUnmanaged(MouseBind) = .empty,
     tiling:      TilingConfig,
     workspaces:  WorkspaceConfig = .{},
     bar:         BarConfig,
@@ -408,11 +397,11 @@ pub const Config = struct {
 
     pub fn init(allocator: std.mem.Allocator) Config {
         return .{
-            .tiling    = TilingConfig{ .layouts = std.ArrayList([]const u8){} },
+            .tiling    = TilingConfig{ .layouts = .empty },
             .bar       = BarConfig{
-                .workspace_icons = std.ArrayList([]const u8){},
-                .fonts           = std.ArrayList([]const u8){},
-                .layout          = std.ArrayList(BarLayout){},
+                .workspace_icons = .empty,
+                .fonts           = .empty,
+                .layout          = .empty,
             },
             .allocator = allocator,
         };

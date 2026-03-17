@@ -1,11 +1,12 @@
 //! Configuration interpreter — loads, parses, and validates TOML config files.
 
 const std       = @import("std");
-const core = @import("core");
+const core      = @import("core");
 const debug     = @import("debug");
 const parser    = @import("parser");
 const xkbcommon = @import("xkbcommon");
-const constants  = @import("constants");
+const constants = @import("constants");
+const carousel  = @import("carousel");
 
 const parseColor = parser.parseColor;
 
@@ -71,7 +72,7 @@ fn initDefaultBarLayout(allocator: std.mem.Allocator, cfg: *core.Config) !void {
         .{ .pos = .right,  .seg = .clock      },
     };
     for (defaults) |d| {
-        var layout = core.BarLayout{ .position = d.pos, .segments = std.ArrayList(core.BarSegment){} };
+        var layout = core.BarLayout{ .position = d.pos, .segments = .empty };
         try layout.segments.append(allocator, d.seg);
         try cfg.bar.layout.append(allocator, layout);
     }
@@ -240,7 +241,9 @@ pub fn loadConfigDefault(allocator: std.mem.Allocator) !core.Config {
     if (loadConfigFromDir(allocator, xdg_dir)) |cfg| return cfg else |_| {}
 
     // 2. ./config/ directory 
-    const cwd = try std.process.getCwdAlloc(allocator);
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    _ = std.c.getcwd(&cwd_buf, cwd_buf.len) orelse return error.CurrentWorkingDirectoryUnlinked;
+    const cwd = try allocator.dupe(u8, std.mem.sliceTo(&cwd_buf, 0));
     defer allocator.free(cwd);
 
     const local_dir = try std.fs.path.join(allocator, &.{ cwd, "config" });
@@ -955,7 +958,7 @@ fn parseBar(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *cor
     cfg.bar.enabled = get(bool, section, "enabled", true, null, null);
 
     if (section.getString("position")) |pos_str|
-        cfg.bar.vertical_position = core.BarVerticalPosition.fromString(pos_str) orelse .top;
+        cfg.bar.vertical_position = std.meta.stringToEnum(core.BarVerticalPosition, pos_str) orelse .top;
 
     // height accepts a raw pixel value or a percentage of screen height.
     // Null = auto-calculate from font metrics. Resolution happens at bar-init time.
@@ -1047,6 +1050,27 @@ fn parseBar(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *cor
         if (c.get("drun_fg"))           |_| cfg.bar.drun_fg           = getColor(c, "drun_fg",           cfg.bar.fg);
         if (c.get("drun_prompt_color")) |_| cfg.bar.drun_prompt_color = getColor(c, "drun_prompt_color", cfg.bar.accent_color);
     }
+
+    // ── Carousel settings ────────────────────────────────────────────────────
+    // carousel_enabled (bool, default true):
+    //   When false the title segment falls back to static ellipsis on overflow
+    //   and all carousel pixmaps are freed immediately.
+    //
+    // scroll_speed (u16 px/s, default 125):
+    //   How many pixels the text advances per second.  Higher values scroll
+    //   faster; the minimum accepted value is 1.
+    //
+    // carousel_refresh_rate (u16 Hz, default 0 = auto):
+    //   Fixes the frame-quantisation rate used by the carousel.  When 0 the
+    //   rate is auto-detected from the monitor via RandR.  Set to a lower value
+    //   (e.g. 30) to cap the rendering cadence on high-Hz displays.
+    carousel.setCarouselEnabled(get(bool, section, "carousel_enabled", true, null, null));
+    carousel.setScrollSpeed(@as(f64, @floatFromInt(
+        get(u16, section, "scroll_speed", 125, 1, null)
+    )));
+    carousel.setRefreshRateOverride(@as(f64, @floatFromInt(
+        get(u16, section, "carousel_refresh_rate", 0, null, null)
+    )));
 }
 
 fn parseWorkspaceIcons(allocator: std.mem.Allocator, section: *const parser.Section, cfg: *core.Config) !void {
@@ -1086,11 +1110,11 @@ fn parseBarLayout(allocator: std.mem.Allocator, doc: *const parser.Document, cfg
 
     for (positions) |p| {
         const layout_section = doc.getSection(p.name) orelse continue;
-        var bar_layout = core.BarLayout{ .position = p.pos, .segments = std.ArrayList(core.BarSegment){} };
+        var bar_layout = core.BarLayout{ .position = p.pos, .segments = .empty };
 
         if (layout_section.get("segments")) |sv| if (sv.asArray()) |seg_arr|
             for (seg_arr) |item| if (item.asString()) |s|
-                if (core.BarSegment.fromString(s)) |segment|
+                if (std.meta.stringToEnum(core.BarSegment, s)) |segment|
                     try bar_layout.segments.append(allocator, segment);
 
         if (bar_layout.segments.items.len > 0) {

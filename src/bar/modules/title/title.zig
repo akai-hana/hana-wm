@@ -6,7 +6,7 @@
 //! call from the bar rendering thread.
 //!
 //! Carousel logic lives in carousel.zig.
-//! Monitor refresh-rate detection lives in hertz.zig.
+//! Monitor refresh-rate detection lives in carousel.zig.
 
 const std      = @import("std");
 const core     = @import("core");
@@ -14,7 +14,6 @@ const xcb      = core.xcb;
 const drawing  = @import("drawing");
 const utils    = @import("utils");
 const carousel = @import("carousel");
-const hertz    = @import("hertz");
 
 // Atom cache
 
@@ -81,7 +80,7 @@ pub fn draw(
 ) !u16 {
     // Ensure the monitor refresh rate is detected before any carousel call.
     // This is a no-op on every call after the first.
-    hertz.ensureDetected(conn);
+    carousel.ensureDetected(conn);
 
     const window_count = current_ws_wins.len;
 
@@ -105,9 +104,9 @@ pub fn draw(
         const is_focused   = focused_window != null;
 
         const accent = if (is_minimized)
-            config.getTitleMinimizedAccent()
+            config.title_minimized_accent
         else if (is_focused)
-            config.getTitleAccent()
+            config.title_accent_color
         else
             config.bg;
         dc.fillRect(start_x, 0, width, height, accent);
@@ -122,7 +121,7 @@ pub fn draw(
             defer if (title) |t| allocator.free(t);
             if (title) |t| {
                 try carousel.drawOrScrollTitle(dc, text_x, baseline_y, avail_w,
-                    text_x, avail_w, t, accent, config.fg, single_win, title_invalidated);
+                    text_x, start_x + width - text_x, start_x, width, t, accent, config.fg, single_win, title_invalidated);
             }
         } else {
             // focused_title was pre-fetched on the main thread — zero X11 I/O.
@@ -134,7 +133,7 @@ pub fn draw(
                 }
                 const fg = if (is_focused) config.selected_fg else config.fg;
                 try carousel.drawOrScrollTitle(dc, text_x, baseline_y, avail_w,
-                    text_x, avail_w, focused_title, accent, fg, focused_window, title_invalidated);
+                    text_x, start_x + width - text_x, start_x, width, focused_title, accent, fg, focused_window, title_invalidated);
             }
         }
     } else {
@@ -276,9 +275,9 @@ fn drawSegmentedTitles(
 
         const is_focused_win = focused_window == info.window;
 
-        const accent = if (is_focused_win)  config.getTitleAccent()
-            else if (info.minimized)         config.getTitleMinimizedAccent()
-            else                             config.getTitleUnfocusedAccent();
+        const accent = if (is_focused_win)  config.title_accent_color
+            else if (info.minimized)         config.title_minimized_accent
+            else                             config.title_unfocused_accent;
 
         dc.fillRect(segment_x, 0, segment_width, height, accent);
 
@@ -293,7 +292,7 @@ fn drawSegmentedTitles(
                 // the scroll covers the entire segment width with no static
                 // padding gaps on either side.
                 const scrolled = try carousel.blitSegCarousel(
-                    dc, segment_x, baseline_y, segment_width, text_w,
+                    dc, text_x, baseline_y, avail_w, segment_x, segment_width, text_w,
                     info.title, accent, text_fg, info.window, title_invalidated,
                 );
                 if (!scrolled) {

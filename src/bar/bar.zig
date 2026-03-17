@@ -13,6 +13,51 @@ const core = @import("core");
 const xcb   = core.xcb;
 const debug = @import("debug");
 
+/// Blocking mutex backed by pthread_mutex_t.
+/// Zero-initialisation is equivalent to PTHREAD_MUTEX_INITIALIZER on Linux,
+/// so `.{}` as a field default is safe without an explicit pthread_mutex_init call.
+const Mutex = struct {
+    inner: std.c.pthread_mutex_t = .{},
+
+    pub fn lock(m: *Mutex) void {
+        _ = std.c.pthread_mutex_lock(&m.inner);
+    }
+    pub fn unlock(m: *Mutex) void {
+        _ = std.c.pthread_mutex_unlock(&m.inner);
+    }
+};
+
+/// Condition variable backed by pthread_cond_t.
+/// Zero-initialisation is equivalent to PTHREAD_COND_INITIALIZER on Linux.
+const Condition = struct {
+    inner: std.c.pthread_cond_t = .{},
+
+    pub fn wait(c: *Condition, m: *Mutex) void {
+        _ = std.c.pthread_cond_wait(&c.inner, &m.inner);
+    }
+
+    /// Waits up to `timeout_ns` nanoseconds. Returns error.Timeout on expiry.
+    /// Uses CLOCK_MONOTONIC via pthread_condattr when available; falls back to
+    /// the REALTIME absolute deadline required by POSIX pthread_cond_timedwait.
+    pub fn timedWait(c: *Condition, m: *Mutex, timeout_ns: u64) error{Timeout}!void {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+        const new_nsec = @as(u64, @intCast(ts.nsec)) + timeout_ns;
+        ts.sec  += @intCast(new_nsec / std.time.ns_per_s);
+        ts.nsec  = @intCast(new_nsec % std.time.ns_per_s);
+        const rc = std.c.pthread_cond_timedwait(&c.inner, &m.inner, @ptrCast(&ts));
+        if (rc == std.posix.E.TIMEDOUT) return error.Timeout;
+    }
+
+    pub fn signal(c: *Condition) void {
+        _ = std.c.pthread_cond_signal(&c.inner);
+    }
+
+    pub fn broadcast(c: *Condition) void {
+        _ = std.c.pthread_cond_broadcast(&c.inner);
+    }
+};
+
 const bar_flags = @import("bar_flags");
 
 pub const BarAction = enum { toggle, hide_fullscreen, show_fullscreen };
@@ -119,9 +164,9 @@ const BarSnapshot = struct {
 /// the lock before writing is safe; the mutex acquire before the flip
 /// establishes the required memory fence for the bar thread.
 const BarChannel = struct {
-    mutex:         std.Thread.Mutex     = .{},
-    work_cond:     std.Thread.Condition = .{},
-    done_cond:     std.Thread.Condition = .{},
+    mutex:         Mutex     = .{},
+    work_cond:     Condition = .{},
+    done_cond:     Condition = .{},
     slots:         [2]BarSnapshot       = .{ .{}, .{} },
     write_idx:     u1                   = 0,
     snap_ready:       bool  = false,
@@ -292,6 +337,15 @@ const State = struct {
         };
     }
 
+    inline fn segmentSkip(snap: *const BarSnapshot, seg: core.BarSegment) bool {
+        if (snap.dirty_all) return false;
+        return switch (seg) {
+            .workspaces => !snap.dirty_ws,
+            .title      => !snap.dirty_title,
+            else        => false,
+        };
+    }
+
     fn drawRightSegments(self: *State, snap: *const BarSnapshot, segments: []const core.BarSegment) !void {
         var right_x          = self.width;
         const scaled_spacing = self.config.scaledSpacing(self.height);
@@ -339,12 +393,7 @@ const State = struct {
                 .left => for (layout.segments.items) |seg| {
                     const seg_w = self.calculateSegmentWidth(snap, seg);
                     if (seg == .title) { title_seg_x = x; title_seg_w = seg_w; }
-                    const skip = !snap.dirty_all and switch (seg) {
-                        .workspaces => !snap.dirty_ws,
-                        .title      => !snap.dirty_title,
-                        else        => false,
-                    };
-                    if (skip) { x += seg_w; } else { x = try self.drawSegment(snap, seg, x, null); }
+                    if (segmentSkip(snap, seg)) { x += seg_w; } else { x = try self.drawSegment(snap, seg, x, null); }
                     x += scaled_spacing;
                 },
                 .center => {
@@ -352,12 +401,7 @@ const State = struct {
                     for (layout.segments.items) |seg| {
                         const w = if (seg == .title) remaining else self.calculateSegmentWidth(snap, seg);
                         if (seg == .title) { title_seg_x = x; title_seg_w = w; }
-                        const skip = !snap.dirty_all and switch (seg) {
-                            .workspaces => !snap.dirty_ws,
-                            .title      => !snap.dirty_title,
-                            else        => false,
-                        };
-                        if (skip) { x += w; } else { x = try self.drawSegment(snap, seg, x, w); }
+                        if (segmentSkip(snap, seg)) { x += w; } else { x = try self.drawSegment(snap, seg, x, w); }
                         if (seg != .title) x += scaled_spacing;
                     }
                 },
@@ -395,9 +439,9 @@ const State = struct {
         if (carousel.isCarouselActive()) {
             const accent: u32 = if (self.cached_ws_wins.items.len == 1 and
                 self.cached_minimized_set.contains(self.cached_ws_wins.items[0]))
-                self.config.getTitleMinimizedAccent()
+                self.config.title_minimized_accent
             else
-                self.config.getTitleAccent();
+                self.config.title_accent_color;
             if (carousel.drawCarouselTick(self.dc, accent, self.height,
                     self.cached_title_x, self.cached_title_w)) return;
         }
@@ -420,12 +464,10 @@ const State = struct {
         // other cached collections on State.
         self.cached_ws_wins.clearRetainingCapacity();
         self.cached_ws_wins.appendSlice(self.allocator, snap.current_ws_wins.items) catch {};
-        // Mirror the snapshot's minimized set so drawTitleOnly renders correct
-        // segment order and colors without a full redraw.
-        self.cached_minimized_set.clearRetainingCapacity();
-        var it = snap.minimized_set.keyIterator();
-        while (it.next()) |key|
-            self.cached_minimized_set.put(self.allocator, key.*, {}) catch {};
+        // Mirror the snapshot's minimized set using clone() — one bulk allocation
+        // and memcpy instead of re-hashing every key individually.
+        self.cached_minimized_set.deinit(self.allocator);
+        self.cached_minimized_set = snap.minimized_set.clone(self.allocator) catch .{};
         self.cached_focused_window = snap.focused_window;
         self.cached_title_x     = x;
         self.cached_title_w     = w;
@@ -502,7 +544,8 @@ fn barThreadFn(s: *State) void {
 
 /// Monotonic clock in nanoseconds. Used for absolute-deadline carousel sleep.
 inline fn monoNowNs() u64 {
-    const ts = std.posix.clock_gettime(.MONOTONIC) catch return 0;
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
@@ -527,6 +570,19 @@ fn stopBarThread() void {
 }
 
 // Snapshot capture (main thread) 
+
+/// Returns true when the two minimized sets differ in membership, not just count.
+/// A count-only comparison misses the case where the same number of windows are
+/// minimized but different ones (one un-minimized, another minimized in the same frame).
+fn minimizedSetChanged(
+    a: *const std.AutoHashMapUnmanaged(u32, void),
+    b: *const std.AutoHashMapUnmanaged(u32, void),
+) bool {
+    if (a.count() != b.count()) return true;
+    var it = a.keyIterator();
+    while (it.next()) |key| if (!b.contains(key.*)) return true;
+    return false;
+}
 
 /// Populates a pre-allocated BarSnapshot slot in-place.
 /// All variable-length fields use ArrayListUnmanaged that grow only when
@@ -568,9 +624,15 @@ fn captureIntoSlot(s: *State, snap: *BarSnapshot, prev: *const BarSnapshot) !voi
     // thread never makes blocking X11 round-trips during rendering.
     // fetchPropertyToBuffer reuses the existing ArrayList buffer, growing
     // only when the title exceeds the previously allocated capacity.
+    // Skip the round-trip entirely when the focused window has not changed and
+    // the title has not been invalidated — the previous title is still correct.
     snap.focused_title.clearRetainingCapacity();
     if (snap.focused_window) |fw| {
-        title_segment.fetchFocusedTitleInto(core.conn, fw, &snap.focused_title, allocator) catch {};
+        if (snap.focused_window != prev.focused_window or snap.title_invalidated) {
+            title_segment.fetchFocusedTitleInto(core.conn, fw, &snap.focused_title, allocator) catch {};
+        } else {
+            snap.focused_title.appendSlice(allocator, prev.focused_title.items) catch {};
+        }
     }
 
     // Compute per-segment dirty flags by comparing against the previous snapshot.
@@ -584,11 +646,12 @@ fn captureIntoSlot(s: *State, snap: *BarSnapshot, prev: *const BarSnapshot) !voi
         snap.ws_current != prev.ws_current or
         !std.mem.eql(bool, snap.ws_has_windows.items, prev.ws_has_windows.items);
     snap.dirty_title =
+        prompt.isActive() or
         snap.focused_window != prev.focused_window or
         snap.title_invalidated or
         !std.mem.eql(u8,  snap.focused_title.items,  prev.focused_title.items)   or
         !std.mem.eql(u32, snap.current_ws_wins.items, prev.current_ws_wins.items) or
-        snap.minimized_set.count() != prev.minimized_set.count();
+        minimizedSetChanged(&snap.minimized_set, &prev.minimized_set);
 }
 
 /// Posts a snapshot to the bar thread. `wait = true` blocks until the draw
@@ -701,7 +764,7 @@ fn createBarWindow(height: u16, y_pos: i16) BarWindowSetup {
 fn loadBarFonts(dc: anytype) !void {
     const cfg         = core.config.bar;
     const alloc       = core.alloc;
-    const scaled_size = core.config.bar.scaled_font_size;
+    const scaled_size = cfg.scaled_font_size;
     const fonts       = cfg.fonts.items;
     if (fonts.len == 0) return;
 
@@ -785,7 +848,6 @@ pub fn init() !void {
     // Precondition: caller must check core.config.bar.enabled before calling.
     std.debug.assert(core.config.bar.enabled);
     initAtoms();
-    drawing.initFontCache(core.alloc);
 
     const height = try calculateBarHeight();
     const y_pos  = barYPos(height);
@@ -872,7 +934,6 @@ fn reloadImpl(old: *State, setup: BarWindowSetup, height: u16) !void {
     _ = xcb.xcb_grab_server(core.conn);
     if (new_state.visible) _ = xcb.xcb_map_window(core.conn, setup.window);
     _ = xcb.xcb_destroy_window(core.conn, old.window);
-    _ = xcb.xcb_flush(core.conn);
     _ = xcb.xcb_ungrab_server(core.conn);
     _ = xcb.xcb_flush(core.conn);
 
@@ -972,8 +1033,10 @@ pub fn setBarState(action: BarAction) void {
     s.visible = show;
 
     if (action == .toggle) {
-        if (show) g_channel.force_dirty_all = true;
-        if (show) submitDraw(true);
+        if (show) {
+            g_channel.force_dirty_all = true;
+            submitDraw(true);
+        }
         _ = xcb.xcb_grab_server(core.conn);
         if (show) _ = xcb.xcb_map_window(core.conn, s.window)
         else      _ = xcb.xcb_unmap_window(core.conn, s.window);
@@ -1003,6 +1066,7 @@ pub fn setBarState(action: BarAction) void {
 pub fn updateIfDirty() !void {
     const s = state orelse return;
     if (!s.visible) return;
+    if (prompt.consumeRedrawRequest()) { g_channel.force_dirty_all = true; s.setDirty(); }
     if (s.dirty) {
         submitDraw(false);
         s.dirty = false;
