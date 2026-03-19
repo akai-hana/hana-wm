@@ -33,7 +33,7 @@ pub const XkbState = struct {
     keymap:      *xkb_keymap,
     state:       *xkb_state,
     device_id:   i32,
-    /// Keysym → keycode map built at init time for O(1) config-time lookups.
+    /// Keysym -> keycode map built at init time for O(1) config-time lookups.
     reverse_map: std.AutoHashMap(u32, u8),
 
     pub fn init(xcb_conn: *anyopaque, allocator: std.mem.Allocator) !XkbState {
@@ -59,7 +59,7 @@ pub const XkbState = struct {
         for (8..256) |kc| {
             const keycode: u8 = @intCast(kc);
             const keysym: u32 = xkb.xkb_state_key_get_one_sym(st, keycode);
-            if (keysym != XKB_KEY_NoSymbol) reverse_map.put(keysym, keycode) catch {};
+            if (keysym != xkb.XKB_KEY_NoSymbol) reverse_map.put(keysym, keycode) catch {};
         }
 
         return XkbState{
