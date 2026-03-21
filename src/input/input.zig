@@ -32,34 +32,11 @@ const MOUSE_BUTTON_MIDDLE: u8 = 2;
 const MOUSE_BUTTON_RIGHT:  u8 = 3;
 const MOUSE_BUTTONS = [_]u8{ MOUSE_BUTTON_LEFT, MOUSE_BUTTON_MIDDLE, MOUSE_BUTTON_RIGHT };
 
-// Keybind state
-// TODO: move KeybindState into WM to eliminate module-level mutable global.
-
-const KeybindState = struct {
-    map: std.AutoHashMap(u64, *const core.Action),
-
-    fn init(allocator: std.mem.Allocator) KeybindState {
-        return .{ .map = std.AutoHashMap(u64, *const core.Action).init(allocator) };
-    }
-
-    fn deinit(self: *KeybindState) void { self.map.deinit(); }
-
-    fn rebuild(self: *KeybindState) !void {
-        self.map.clearRetainingCapacity();
-        try self.map.ensureTotalCapacity(@intCast(core.config.keybindings.items.len));
-        for (core.config.keybindings.items) |*kb| {
-            self.map.putAssumeCapacity(makeHash(kb.modifiers, kb.keysym), &kb.action);
-        }
-    }
-};
-
-var keybind_state: ?KeybindState       = null;
-var xkb_state:     ?xkbcommon.XkbState = null;
+var xkb_state: ?xkbcommon.XkbState = null;
 
 /// Initializes XKB context, keymap, and key state from the server's current keyboard config.
-/// Must be called before init().
-pub fn initXkb(conn: *xcb.xcb_connection_t, allocator: std.mem.Allocator) !void {
-    xkb_state = try xkbcommon.XkbState.init(conn, allocator);
+pub fn initXkb(conn: *xcb.xcb_connection_t) !void {
+    xkb_state = try xkbcommon.XkbState.init(conn);
 }
 
 /// Cleans up XKB state. Must be called after deinit().
@@ -73,28 +50,6 @@ pub fn getXkbState() *xkbcommon.XkbState {
     return &xkb_state.?;
 }
 
-pub fn init() !void {
-    var state = KeybindState.init(core.alloc);
-    errdefer state.deinit();
-    try state.rebuild();
-    keybind_state = state;
-}
-
-pub fn deinit() void {
-    if (keybind_state) |*state| state.deinit();
-    keybind_state = null;
-}
-
-/// Rebuilds the keybind lookup map from the current config (called after reload).
-pub fn rebuildKeybindMap() !void {
-    const state = &(keybind_state orelse return error.KeybindStateNotInitialized);
-    try state.rebuild();
-}
-
-inline fn makeHash(mods: u16, keysym: u32) u64 {
-    return (@as(u64, mods) << 32) | keysym;
-}
-
 // Grab setup
 
 /// Grabs mouse buttons and sets the root window cursor. Call once at startup.
@@ -104,7 +59,7 @@ pub fn setup(conn: *xcb.xcb_connection_t, screen: *xcb.xcb_screen_t, root: u32) 
 }
 
 /// Grabs Super+Button1/2/3 on the root window.
-/// Button1 = move, Button3 = resize, Button2 = config-driven binds (e.g. toggle_float).
+/// Button1 = move, Button3 = resize, Button2 = config-driven binds (e.g. toggle_floating).
 pub fn setupGrabs(conn: *xcb.xcb_connection_t, root: u32) void {
     for (MOUSE_BUTTONS) |button| {
         _ = xcb.xcb_grab_button(
@@ -122,19 +77,29 @@ pub fn setupGrabs(conn: *xcb.xcb_connection_t, root: u32) void {
 pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) void {
     focus.setLastEventTime(event.time);
 
-    const state  = &(keybind_state orelse return);
     const mods   = utils.normalizeModifiers(event.state);
     const keysym = xkb_state.?.keycodeToKeysym(event.detail);
-    const key    = makeHash(mods, keysym);
+
+    // Scan keybindings linearly. n is bounded by what a human can type into a
+    // config file (typically < 50, hard ceiling ~200). At that size a flat scan
+    // over contiguous memory is faster than a hash lookup due to cache locality
+    // and has no allocation, no deinit, and no sync liability.
+    var matched: ?*const core.Action = null;
+    for (core.config.keybindings.items) |*kb| {
+        if (kb.modifiers == mods and kb.keysym == keysym) {
+            matched = &kb.action;
+            break;
+        }
+    }
 
     // Prompt owns all key input when active. Routing decisions (including the
     // close_window dismiss shortcut) live entirely in prompt.handleKeyEvent.
-    if (prompt.handlePromptKeypress(event, state.map.get(key))) return;
+    if (prompt.handlePromptKeypress(event, matched)) return;
 
-    debug.info("[KEY] keycode={} state=0x{x} mods=0x{x} keysym=0x{x} hash=0x{x}",
-        .{ event.detail, event.state, mods, keysym, key });
+    debug.info("[KEY] keycode={} state=0x{x} mods=0x{x} keysym=0x{x}",
+        .{ event.detail, event.state, mods, keysym });
 
-    if (state.map.get(key)) |action| {
+    if (matched) |action| {
         debug.info("[KEY] action found: {s}", .{@tagName(action.*)});
         executeAction(action) catch |err| debug.err("Failed to execute action: {}", .{err});
     } else {
@@ -144,7 +109,7 @@ pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) void {
 
 /// Dispatches a button-press event using the following priority order:
 ///   1. Ignore clicks on the root window or unknown windows (replay pointer).
-///   2. Check config-driven mouse bindings (e.g. Super+MiddleClick = toggle_float).
+///   2. Check config-driven mouse bindings (e.g. Super+MiddleClick = toggle_floating).
 ///   3. Super+Left/Right drag: start a move or resize operation.
 ///   4. Any other click: focus the window under the cursor.
 pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t) void {
@@ -163,7 +128,7 @@ pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t) void {
         return;
     }
 
-    // Check config-driven mouse binds (e.g. Super+MiddleClick = "toggle_float").
+    // Check config-driven mouse binds (e.g. Super+MiddleClick = "toggle_floating").
     // These take priority over the default drag behaviour so a bind is never
     // swallowed by the drag handler.
     const super_held = (event.state & constants.MOD_SUPER) != 0;
@@ -258,7 +223,6 @@ fn executeAction(action: *const core.Action) !void {
         .dump_state => dumpState(),
 
         .toggle_floating,
-        .toggle_float,
         .toggle_layout,
         .toggle_layout_reverse,
         .cycle_layout_variation,
@@ -269,8 +233,7 @@ fn executeAction(action: *const core.Action) !void {
         .swap_master,
         .swap_master_focus_swap => if (comptime build_options.has_tiling) {
             switch (action.*) {
-                .toggle_floating        => { tiling.toggleFloating();          bar.scheduleFullRedraw();  },
-                .toggle_float           => { if (focus.getFocused()) |win| tiling.toggleWindowFloat(win); },
+                .toggle_floating        => { if (focus.getFocused()) |win| tiling.toggleWindowFloat(win); bar.scheduleFullRedraw(); },
                 .toggle_layout          => { tiling.toggleLayout();             bar.scheduleRedraw();     },
                 .toggle_layout_reverse  => { tiling.toggleLayoutReverse();      bar.scheduleRedraw();     },
                 .cycle_layout_variation => { tiling.cycleLayoutVariation();     bar.scheduleRedraw();     },
@@ -301,19 +264,17 @@ fn executeAction(action: *const core.Action) !void {
         .move_to_workspace => |ws| { if (focus.getFocused()) |win| workspaces.moveWindowTo(win, ws) catch |e| debug.warnOnErr(e, "move_to_workspace"); },
         .move_window       => |ws| { if (focus.getFocused()) |win| workspaces.moveWindowExclusive(win, ws); },
         .toggle_tag        => |ws| { if (focus.getFocused()) |win| workspaces.tagToggle(win, ws, true); },
-        //TODO: difference between .toggle_floating and .toggle_float?
-        //TODO: difference between bar.scheduleFullRedraw() vs bar.scheduleRedraw()?
         .toggle_prompt => prompt.toggle(),
     }
 }
 
 /// Like executeAction but carries the specific window that was clicked.
-/// Used by the mouse bind dispatcher so toggle_float acts on the clicked
+/// Used by the mouse bind dispatcher so toggle_floating acts on the clicked
 /// window rather than the keyboard-focused one (they may differ).
 fn executeMouseAction(action: *const core.Action, clicked_win: u32) !void {
     switch (action.*) {
-        .toggle_float => if (comptime build_options.has_tiling) tiling.toggleWindowFloat(clicked_win),
-        else          => try executeAction(action),
+        .toggle_floating => if (comptime build_options.has_tiling) tiling.toggleWindowFloat(clicked_win),
+        else             => try executeAction(action),
     }
 }
 
@@ -431,21 +392,18 @@ fn dumpState() void {
     debug.info("Total windows: {}",     .{win_count});
     debug.info("Suppress focus: {s}",   .{@tagName(focus.getSuppressReason())});
 
-    var maybe_fullscreen_it = fullscreen.perWorkspaceIterator();
-    var found_fullscreen = false;
-    if (maybe_fullscreen_it) |*it| {
-        while (it.next()) |entry| {
-            debug.info("Fullscreen on workspace {}: {x}", .{ entry.key_ptr.*, entry.value_ptr.window });
-            found_fullscreen = true;
+    fullscreen.forEachFullscreen(struct {
+        fn cb(ws: u8, info: fullscreen.FullscreenInfo) void {
+            debug.info("Fullscreen on workspace {}: {x}", .{ ws, info.window });
         }
-    }
-    if (!found_fullscreen) debug.info("Fullscreen: none", .{});
+    }.cb);
+    if (!fullscreen.hasAnyFullscreen()) debug.info("Fullscreen: none", .{});
     debug.info("Drag active: {}", .{drag.isDragging()});
 
     if (workspaces.getState()) |ws_state| {
         debug.info("Current workspace: {}", .{ws_state.current + 1});
         for (ws_state.workspaces, 0..) |*ws, i| {
-            debug.info("  WS{}: {} windows", .{ i + 1, ws.windows.count() });
+            debug.info("  WS{}: {} windows", .{ i + 1, ws.windows.len });
         }
     }
 
@@ -453,7 +411,7 @@ fn dumpState() void {
         if (tiling.getStateOpt()) |t_state| {
             debug.info("Tiling enabled: {}",  .{t_state.enabled});
             debug.info("Tiling layout: {s}", .{@tagName(t_state.layout)});
-            debug.info("Tiled windows: {}",  .{t_state.windows.count()});
+            debug.info("Tiled windows: {}",  .{t_state.windows.len});
             debug.info("Master count: {}",   .{t_state.master_count});
             debug.info("Master width: {d:.2}", .{t_state.master_width});
         }

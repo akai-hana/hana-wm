@@ -58,7 +58,7 @@ const workspaces    = @import("workspaces");
 const focus         = @import("focus");
 const constants     = @import("constants");
 const minimize      = @import("minimize");
-const dpi_mod       = @import("dpi");
+const scale         = @import("scale");
 
 const workspaces_segment = if (bar_flags.has_tags) @import("tags") else struct {
     pub fn draw(_: *drawing.DrawContext, _: core.BarConfig, _: u16, x: u16, _: u8, _: []const bool) !u16 { return x; }
@@ -521,7 +521,7 @@ fn captureIntoSlot(s: *State, snap: *BarSnapshot, prev: *const BarSnapshot) !voi
     snap.ws_current = ws_state.current;
     try snap.ws_has_windows.resize(allocator, snap.ws_count);
     for (ws_state.workspaces, 0..) |*workspace, i|
-        snap.ws_has_windows.items[i] = workspace.windows.count() > 0;
+        snap.ws_has_windows.items[i] = workspace.windows.len > 0;
     snap.current_ws_wins.clearRetainingCapacity();
     if (ws_state.current < ws_state.workspaces.len)
         try snap.current_ws_wins.appendSlice(allocator, ws_state.workspaces[ws_state.current].windows.items());
@@ -706,7 +706,7 @@ fn resolvePercentageFontSize(bar_height: u16) ?u16 {
 
 fn calculateBarHeight() !u16 {
     if (core.config.bar.height) |h| {
-        const height = dpi_mod.scaleBarHeight(h, core.screen.height_in_pixels);
+        const height = scale.scaleBarHeight(h, core.screen.height_in_pixels);
         if (core.config.bar.font_size.is_percentage) {
             if (resolvePercentageFontSize(height)) |sz|
                 core.config.bar.scaled_font_size = sz;
@@ -975,7 +975,7 @@ fn retileAllWorkspacesNoGrab() void {
         if (tiling.getStateOpt()) |t| t.enabled else false;
     if (!tiling_active) { tiling.retileCurrentWorkspace(); return; }
     for (ws_state.workspaces, 0..) |*ws, idx| {
-        if (ws.windows.isEmpty()) continue;
+        if (ws.windows.len == 0) continue;
         if (fullscreen.getForWorkspace(@intCast(idx)) != null) continue;
         if (@as(u8, @intCast(idx)) == ws_state.current) {
             tiling.retileCurrentWorkspace();

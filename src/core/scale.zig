@@ -30,45 +30,16 @@ pub const BAR_MIN_HEIGHT_PX: u16 = 20;
 /// Maximum long-words to request for the RESOURCE_MANAGER property (16 KB).
 const RESOURCE_MANAGER_MAX_LEN: u32 = 4096;
 
-const DpiCache = struct {
-    result:           ?DpiInfo = null,
-    screen_signature: u64      = 0,
-};
+// Not thread-safe; assumes detect() is only called from the main thread.
+var dpi_cache: ?DpiInfo = null;
 
-var dpi_cache: DpiCache = .{};
-
-const COMMON_DPI_TABLE = [_]struct { dpi: f32, name: []const u8 }{
-    .{ .dpi =  96.0, .name = "1x (Standard)" },
-    .{ .dpi = 120.0, .name = "1.25x" },
-    .{ .dpi = 144.0, .name = "1.5x (High DPI)" },
-    .{ .dpi = 192.0, .name = "2x (Retina)" },
-};
-
-const ScreenDimensions = struct {
-    width_px:  f32,
-    height_px: f32,
-    width_mm:  f32,
-    height_mm: f32,
-
-    inline fn from(screen: *xcb.xcb_screen_t) ScreenDimensions {
-        return .{
-            .width_px  = @floatFromInt(screen.width_in_pixels),
-            .height_px = @floatFromInt(screen.height_in_pixels),
-            .width_mm  = @floatFromInt(screen.width_in_millimeters),
-            .height_mm = @floatFromInt(screen.height_in_millimeters),
-        };
-    }
-
-    inline fn diagonalPx(self: ScreenDimensions) f32 {
-        return @sqrt(self.width_px * self.width_px + self.height_px * self.height_px);
-    }
-};
+const COMMON_DPI_TABLE = [_]f32{ 96.0, 120.0, 144.0, 192.0 };
 
 pub const DpiInfo = struct {
     dpi:          f32,
     scale_factor: f32,
 
-    pub inline fn fromDpi(dpi: f32) DpiInfo {
+    pub fn fromDpi(dpi: f32) DpiInfo {
         return .{ .dpi = dpi, .scale_factor = dpi / BASELINE_DPI };
     }
 };
@@ -108,13 +79,16 @@ fn readXftDpi(conn: *xcb.xcb_connection_t, screen: *xcb.xcb_screen_t) ?f32 {
 }
 
 fn calculateDpiFromGeometry(screen: *xcb.xcb_screen_t) f32 {
-    const dims = ScreenDimensions.from(screen);
-    if (dims.width_mm == 0 or dims.height_mm == 0) {
+    const width_px:  f32 = @floatFromInt(screen.width_in_pixels);
+    const height_px: f32 = @floatFromInt(screen.height_in_pixels);
+    const width_mm:  f32 = @floatFromInt(screen.width_in_millimeters);
+    const height_mm: f32 = @floatFromInt(screen.height_in_millimeters);
+    if (width_mm == 0 or height_mm == 0) {
         debug.warn("Display reports 0mm dimensions, using baseline DPI", .{});
         return BASELINE_DPI;
     }
-    const dpi_x   = (dims.width_px  / dims.width_mm)  * 25.4;
-    const dpi_y   = (dims.height_px / dims.height_mm) * 25.4;
+    const dpi_x   = (width_px  / width_mm)  * 25.4;
+    const dpi_y   = (height_px / height_mm) * 25.4;
     const avg_dpi = (dpi_x + dpi_y) / 2.0;
     debug.info("Calculated DPI: X={d:.1}, Y={d:.1}, Average={d:.1}", .{ dpi_x, dpi_y, avg_dpi });
     return avg_dpi;
@@ -122,44 +96,43 @@ fn calculateDpiFromGeometry(screen: *xcb.xcb_screen_t) f32 {
 
 fn snapToCommonDPI(dpi: f32) f32 {
     var closest  = COMMON_DPI_TABLE[0];
-    var min_diff = @abs(dpi - closest.dpi);
+    var min_diff = @abs(dpi - closest);
     for (COMMON_DPI_TABLE[1..]) |entry| {
-        const diff = @abs(dpi - entry.dpi);
-        if (diff < min_diff) { min_diff = diff; closest = entry; }
+        const diff = @abs(dpi - entry);
+        if (diff < min_diff) {
+            min_diff = diff;
+            closest = entry;
+        }
     }
-    if (min_diff / closest.dpi < SNAP_THRESHOLD) {
-        debug.info("Snapped DPI {d:.1} to common value {d:.1} ({s})",
-            .{ dpi, closest.dpi, closest.name });
-        return closest.dpi;
+    if (min_diff / closest < SNAP_THRESHOLD) {
+        debug.info("Snapped DPI {d:.1} to common value {d:.1}", .{ dpi, closest });
+        return closest;
     }
     return dpi;
 }
 
 fn calculateScaleFromResolution(screen: *xcb.xcb_screen_t) f32 {
-    const dims             = ScreenDimensions.from(screen);
-    const resolution_scale = dims.diagonalPx() / BASELINE_DIAGONAL;
-    debug.info("Resolution scaling: {d}x{d} -> {d:.2}x baseline ({d}x{d})",
-        .{ @as(u16, @intFromFloat(dims.width_px)), @as(u16, @intFromFloat(dims.height_px)),
-           resolution_scale, @as(u16, @intFromFloat(BASELINE_WIDTH)), @as(u16, @intFromFloat(BASELINE_HEIGHT)) });
+    const width_px:  f32 = @floatFromInt(screen.width_in_pixels);
+    const height_px: f32 = @floatFromInt(screen.height_in_pixels);
+    const diagonal         = @sqrt(width_px * width_px + height_px * height_px);
+    const resolution_scale = diagonal / BASELINE_DIAGONAL;
+    debug.info("Resolution scaling: {d:.0}x{d:.0} -> {d:.2}x baseline ({d:.0}x{d:.0})",
+        .{ width_px, height_px, resolution_scale, BASELINE_WIDTH, BASELINE_HEIGHT });
     return resolution_scale;
 }
 
-/// Detect DPI, with caching keyed on the screen's pixel and physical dimensions.
+/// Invalidate the DPI cache. Call this when a screen-change event is received
+/// before the next detect() so the values are recomputed from fresh data.
+pub fn resetDpiCache() void {
+    dpi_cache = null;
+}
+
+/// Detect DPI, returning a cached result until resetDpiCache() is called.
 /// Priority: Xft.dpi from X resources -> geometry calculation -> resolution-based scaling.
 pub fn detect(conn: *xcb.xcb_connection_t, screen: *xcb.xcb_screen_t) DpiInfo {
-    const sig =
-        (@as(u64, screen.width_in_pixels)        << 48) |
-        (@as(u64, screen.height_in_pixels)        << 32) |
-        (@as(u64, screen.width_in_millimeters)    << 16) |
-         @as(u64, screen.height_in_millimeters);
-
-    if (dpi_cache.result) |cached| {
-        if (dpi_cache.screen_signature == sig) return cached;
-    }
-
-    const result               = detectFresh(conn, screen);
-    dpi_cache.result           = result;
-    dpi_cache.screen_signature = sig;
+    if (dpi_cache) |cached| return cached;
+    const result = detectFresh(conn, screen);
+    dpi_cache = result;
     return result;
 }
 
@@ -181,7 +154,7 @@ fn detectFresh(conn: *xcb.xcb_connection_t, screen: *xcb.xcb_screen_t) DpiInfo {
     return DpiInfo.fromDpi(snapToCommonDPI(geometry_dpi));
 }
 
-pub inline fn scaleInt(base_value: anytype, scale_factor: f32) @TypeOf(base_value) {
+pub fn scaleInt(base_value: anytype, scale_factor: f32) @TypeOf(base_value) {
     const T = @TypeOf(base_value);
     return switch (@typeInfo(T)) {
         .int, .comptime_int => @intFromFloat(@round(@as(f32, @floatFromInt(base_value)) * scale_factor)),
@@ -189,16 +162,15 @@ pub inline fn scaleInt(base_value: anytype, scale_factor: f32) @TypeOf(base_valu
     };
 }
 
-pub inline fn scaleToInt(comptime T: type, base_value: f32, scale_factor: f32) T {
+pub fn scaleToInt(comptime T: type, base_value: f32, scale_factor: f32) T {
     return @intFromFloat(@round(base_value * scale_factor));
 }
 
 /// Scale a border or gap value.
 /// Percentage values are screen-relative, so scale_factor is intentionally
-/// ignored — applying it would double-scale on HiDPI displays.
+/// excluded — applying it would double-scale on HiDPI displays.
 /// Absolute pixel values are screen-independent and used as-is.
-pub inline fn scaleBorderWidth(value: ScalableValue, scale_factor: f32, reference_dimension: u16) u16 {
-    _ = scale_factor;
+pub fn scaleBorderWidth(value: ScalableValue, reference_dimension: u16) u16 {
     if (value.is_percentage) {
         const dim_f: f32 = @floatFromInt(reference_dimension);
         return @intFromFloat(@max(0.0, @round((value.value / 100.0) * 0.5 * dim_f)));
@@ -210,11 +182,14 @@ pub inline fn scaleBorderWidth(value: ScalableValue, scale_factor: f32, referenc
 /// Alias for `scaleBorderWidth` — gaps and borders share identical scaling semantics.
 pub const scaleGaps = scaleBorderWidth;
 
-pub inline fn scaleMasterWidth(value: ScalableValue) f32 {
+/// Returns the master width as a fraction (0.0–1.0) for percentage values,
+/// or as a negative float encoding an absolute pixel value otherwise.
+/// Callers should treat negative results as `@abs(result)` pixels.
+pub fn scaleMasterWidth(value: ScalableValue) f32 {
     return if (value.is_percentage) value.value / 100.0 else -value.value;
 }
 
-pub inline fn scaleFontSize(value: ScalableValue, screen: *xcb.xcb_screen_t) u16 {
+pub fn scaleFontSize(value: ScalableValue, screen: *xcb.xcb_screen_t) u16 {
     if (value.is_percentage) {
         const screen_height: f32 = @floatFromInt(screen.height_in_pixels);
         return @intFromFloat(@max(1.0, @round(value.value * (screen_height / FONT_BASELINE_HEIGHT))));
@@ -223,11 +198,11 @@ pub inline fn scaleFontSize(value: ScalableValue, screen: *xcb.xcb_screen_t) u16
     }
 }
 
-pub inline fn scaleBarHeight(value: ScalableValue, screen_height: u16) u16 {
-    const h: f32  = @floatFromInt(screen_height);
-    const px: f32 = if (value.is_percentage)
-        h * (value.value / 100.0)
+pub fn scaleBarHeight(value: ScalableValue, screen_height: u16) u16 {
+    const screen_height_f: f32 = @floatFromInt(screen_height);
+    const scaled_px: f32 = if (value.is_percentage)
+        screen_height_f * (value.value / 100.0)
     else
         value.value;
-    return @max(BAR_MIN_HEIGHT_PX, @as(u16, @intFromFloat(@round(px))));
+    return @max(BAR_MIN_HEIGHT_PX, @as(u16, @intFromFloat(@round(scaled_px))));
 }
