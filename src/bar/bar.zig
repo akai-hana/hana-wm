@@ -9,7 +9,7 @@
 //! clock segment using its cached x-position.
 
 const std   = @import("std");
-const core = @import("core");
+const core  = @import("core");
 const xcb   = core.xcb;
 const debug = @import("debug");
 
@@ -46,37 +46,47 @@ const Condition = struct {
     pub fn broadcast(c: *Condition) void { _ = std.c.pthread_cond_broadcast(&c.inner); }
 };
 
-const bar_flags = @import("bar_flags");
+const build_options = @import("build_options");
 
 pub const BarAction = enum { toggle, hide_fullscreen, show_fullscreen };
-const build_options = @import("build_options");
-const drawing       = @import("drawing");
-const tiling        = if (build_options.has_tiling) @import("tiling") else struct {};
-const drag          = @import("drag");
-const utils         = @import("utils");
-const workspaces    = @import("workspaces");
-const focus         = @import("focus");
-const constants     = @import("constants");
-const minimize      = @import("minimize");
-const scale         = @import("scale");
 
-const workspaces_segment = if (bar_flags.has_tags) @import("tags") else struct {
-    pub fn draw(_: *drawing.DrawContext, _: core.BarConfig, _: u16, x: u16, _: u8, _: []const bool) !u16 { return x; }
+const drawing    = @import("drawing");
+const tiling     = if (build_options.has_tiling) @import("tiling") else struct {};
+const drag       = @import("drag");
+const utils      = @import("utils");
+const tracking   = @import("tracking");
+const workspaces = if (build_options.has_workspaces) @import("workspaces") else struct {};
+const WsState    = if (build_options.has_workspaces) workspaces.State else struct {};
+fn wsGetState() ?*WsState              { return if (comptime build_options.has_workspaces) workspaces.getState() else null; }
+inline fn wsSwitchTo(ws_arg: u8) void  { if (comptime build_options.has_workspaces) workspaces.switchTo(ws_arg); }
+const focus      = @import("focus");
+const constants  = @import("constants");
+const minimize   = if (build_options.has_minimize) @import("minimize") else struct {};
+const scale      = if (build_options.has_scale) @import("scale") else struct {
+    pub fn scaleBarHeight(value: anytype, screen_height: u16) u16 {
+        const h: f32 = @floatFromInt(screen_height);
+        const px: f32 = if (value.is_percentage) h * (value.value / 100.0) else value.value;
+        return @max(20, @as(u16, @intFromFloat(@round(px))));
+    }
+};
+
+const workspaces_segment = if (build_options.has_tags) @import("tags") else struct {
+    pub fn draw(_: *drawing.DrawContext, _: core.BarConfig, _: u16, x: u16, _: u8, _: []const bool, _: bool) !u16 { return x; }
     pub fn invalidate() void {}
     pub fn getCachedWorkspaceWidth() u16 { return 0; }
 };
 
-const DrawOnlyStub = struct {
+const drawStub = struct {
     pub fn draw(_: *drawing.DrawContext, _: core.BarConfig, _: u16, x: u16) !u16 { return x; }
 };
-const layout_segment     = if (bar_flags.has_layout)     @import("layout")     else DrawOnlyStub;
-const variations_segment = if (bar_flags.has_variations) @import("variations") else DrawOnlyStub;
+const layout_segment   = if (build_options.has_layout)   @import("layout")   else drawStub;
+const variants_segment = if (build_options.has_variants) @import("variants") else drawStub;
 
 const prompt     = @import("prompt");
-const fullscreen = @import("fullscreen");
+const fullscreen = if (build_options.has_fullscreen) @import("fullscreen") else struct {};
 const carousel   = @import("carousel");
 
-const title_segment = if (bar_flags.has_title) @import("title") else struct {
+const title_segment = if (build_options.has_title) @import("title") else struct {
     pub fn draw(
         _: *drawing.DrawContext, _: core.BarConfig, _: u16,
         x: u16, w: u16,
@@ -87,7 +97,7 @@ const title_segment = if (bar_flags.has_title) @import("title") else struct {
     ) !u16 { return x + w; }
 };
 
-const clock_segment = if (bar_flags.has_clock) @import("clock") else struct {
+const clock_segment = if (build_options.has_clock) @import("clock") else struct {
     pub const SAMPLE_STRING: []const u8 = "";
     pub fn draw(_: *drawing.DrawContext, _: core.BarConfig, _: u16, x: u16) !u16 { return x; }
     pub fn setTimerFd(_: i32) void {}
@@ -95,7 +105,7 @@ const clock_segment = if (bar_flags.has_clock) @import("clock") else struct {
     pub fn pollTimeoutMs() i32 { return -1; }
 };
 
-const status_segment = if (bar_flags.has_status) @import("status") else struct {
+const status_segment = if (build_options.has_status) @import("status") else struct {
     pub fn draw(_: *drawing.DrawContext, _: core.BarConfig, _: u16, x: u16, _: []const u8) !u16 { return x; }
     pub fn update(_: *std.ArrayList(u8), _: std.mem.Allocator) !void {}
 };
@@ -118,6 +128,7 @@ const BarSnapshot = struct {
     ws_has_windows:    std.ArrayListUnmanaged(bool)  = .empty,
     ws_current:        u8                            = 0,
     ws_count:          u32                           = 0,
+    ws_all_active:     bool                          = false,
     status_text:       std.ArrayListUnmanaged(u8)    = .empty,
     title_invalidated: bool                          = false,
     dirty_all:   bool = true,  // ws_count changed or full-redraw forced
@@ -206,7 +217,7 @@ const State = struct {
             .allocator = allocator,
             .cached_clock_width = dc.textWidth(clock_segment.SAMPLE_STRING) + 2 * config.scaledSegmentPadding(height),
             .has_clock_segment  = blk: {
-                if (comptime !bar_flags.has_clock) break :blk false;
+                if (comptime !build_options.has_clock) break :blk false;
                 for (config.layout.items) |layout|
                     for (layout.segments.items) |seg|
                         if (seg == .clock) break :blk true;
@@ -240,10 +251,9 @@ const State = struct {
                 @intCast(snap.ws_count * workspaces_segment.getCachedWorkspaceWidth())
             else
                 FALLBACK_WORKSPACES_WIDTH,
-            .layout     => LAYOUT_SEGMENT_WIDTH,
-            .variations => LAYOUT_SEGMENT_WIDTH,
-            .title      => TITLE_SEGMENT_MIN_WIDTH,
-            .clock      => self.cached_clock_width,
+            .layout, .variants => LAYOUT_SEGMENT_WIDTH,
+            .title             => TITLE_SEGMENT_MIN_WIDTH,
+            .clock             => self.cached_clock_width,
         };
     }
 
@@ -252,10 +262,10 @@ const State = struct {
         return switch (segment) {
             .workspaces => try workspaces_segment.draw(
                 self.dc, self.config, self.height, x,
-                snap.ws_current, snap.ws_has_windows.items),
-            .layout     => try layout_segment.draw(self.dc, self.config, self.height, x),
-            .variations => try variations_segment.draw(self.dc, self.config, self.height, x),
-            .title      => try prompt.draw(
+                snap.ws_current, snap.ws_has_windows.items, snap.ws_all_active),
+            .layout   => try layout_segment.draw(self.dc, self.config, self.height, x),
+            .variants => try variants_segment.draw(self.dc, self.config, self.height, x),
+            .title    => try prompt.draw(
                 self.dc, self.config, self.height, x, width orelse 100,
                 self.conn, snap.focused_window,
                 snap.focused_title.items,
@@ -295,11 +305,6 @@ const State = struct {
                 const gap_x = right_x + self.calculateSegmentWidth(snap, segments[i]);
                 self.dc.fillRect(gap_x, 0, scaled_spacing, self.height, self.config.bg);
                 right_x -= scaled_spacing;
-            } else if (!drew and pending_gap) {
-                // Right neighbour drew but we are empty: close the gap that was
-                // tentatively opened — move right_x back so the next leftward
-                // segment doesn't inherit phantom spacing.
-                // (no fillRect needed; dirty_all redraws handle the stale pixels)
             } else if (drew and !pending_gap and i < segments.len - 1) {
                 // We drew but the right neighbour was empty: subtract spacing so
                 // the next segment is spaced from us correctly.
@@ -510,21 +515,31 @@ fn captureIntoSlot(s: *State, snap: *BarSnapshot, prev: *const BarSnapshot) !voi
     snap.status_text.clearRetainingCapacity();
     try snap.status_text.appendSlice(allocator, s.status_text.items);
     snap.minimized_set.clearRetainingCapacity();
-    if (minimize.getStateOpt()) |ms| {
-        try snap.minimized_set.ensureTotalCapacity(allocator, ms.minimized_info.count());
-        var it = ms.minimized_info.keyIterator();
-        while (it.next()) |key| snap.minimized_set.putAssumeCapacity(key.*, {});
-    }
+    if (comptime build_options.has_minimize)
+        try minimize.populateSet(&snap.minimized_set, allocator);
 
-    const ws_state = workspaces.getState() orelse return;
-    snap.ws_count   = @intCast(ws_state.workspaces.len);
-    snap.ws_current = ws_state.current;
-    try snap.ws_has_windows.resize(allocator, snap.ws_count);
-    for (ws_state.workspaces, 0..) |*workspace, i|
-        snap.ws_has_windows.items[i] = workspace.windows.len > 0;
-    snap.current_ws_wins.clearRetainingCapacity();
-    if (ws_state.current < ws_state.workspaces.len)
-        try snap.current_ws_wins.appendSlice(allocator, ws_state.workspaces[ws_state.current].windows.items());
+    if (comptime build_options.has_workspaces) {
+        const ws_state = wsGetState() orelse return;
+        snap.ws_count   = @intCast(ws_state.workspaces.len);
+        snap.ws_current = ws_state.current;
+        snap.ws_all_active = ws_state.all_view_temp_wins.items.len > 0;
+        try snap.ws_has_windows.resize(allocator, snap.ws_count);
+        for (ws_state.workspaces, 0..) |*workspace, i|
+            snap.ws_has_windows.items[i] = workspace.windows.len > 0;
+        snap.current_ws_wins.clearRetainingCapacity();
+        if (ws_state.current < ws_state.workspaces.len)
+            try snap.current_ws_wins.appendSlice(allocator, ws_state.workspaces[ws_state.current].windows.items());
+    } else {
+        // No workspace subsystem — treat as single workspace so ws_count
+        // differs from prev.ws_count (0) on the first draw, ensuring dirty_all
+        // fires and the background is cleared before any segments are drawn.
+        snap.ws_count = 1;
+        snap.current_ws_wins.clearRetainingCapacity();
+        if (tracking.allWindowsIterator()) |it| {
+            var iter = it;
+            while (iter.next()) |wp| try snap.current_ws_wins.append(allocator, wp.*);
+        }
+    }
     snap.focused_window = focus.getFocused();
     snap.title_invalidated = s.title_invalidated;
     s.title_invalidated    = false;
@@ -542,6 +557,7 @@ fn captureIntoSlot(s: *State, snap: *BarSnapshot, prev: *const BarSnapshot) !voi
     snap.dirty_all = forced or (snap.ws_count != prev.ws_count);
     snap.dirty_ws  = snap.dirty_all or
         snap.ws_current != prev.ws_current or
+        snap.ws_all_active != prev.ws_all_active or
         !std.mem.eql(bool, snap.ws_has_windows.items, prev.ws_has_windows.items);
     snap.dirty_title =
         prompt.isActive() or
@@ -744,9 +760,11 @@ pub fn init() !void {
     submitDraw(true);
     _ = xcb.xcb_map_window(core.conn, setup.window);
     _ = xcb.xcb_flush(core.conn);
+    try prompt.init(core.alloc, core.conn);
 }
 
 pub fn deinit() void {
+    prompt.deinit();
     stopBarThread();
     if (state) |s| {
         carousel.deinitCarousel();
@@ -809,11 +827,15 @@ pub fn toggleBarPosition() void {
     _ = xcb.xcb_grab_server(core.conn);
     _ = xcb.xcb_configure_window(core.conn, s.window, xcb.XCB_CONFIG_WINDOW_Y,
         &[_]u32{@as(u32, @bitCast(@as(i32, new_y)))});
-    const current_ws = workspaces.getCurrentWorkspace() orelse {
+    const current_ws = tracking.getCurrentWorkspace() orelse {
         ungrabAndFlush();
         return;
     };
-    if (fullscreen.getForWorkspace(current_ws) == null)
+    const no_fullscreen = if (comptime build_options.has_fullscreen)
+        fullscreen.getForWorkspace(current_ws) == null
+    else
+        true;
+    if (no_fullscreen)
         if (comptime build_options.has_tiling) tiling.retileCurrentWorkspace();
     ungrabAndFlush();
     debug.info("Bar position toggled to: {s}", .{@tagName(core.config.bar.vertical_position)});
@@ -865,9 +887,9 @@ pub fn raiseBar() void {
 pub fn setBarState(action: BarAction) void {
     const s = state orelse return;
     if (action == .toggle) s.global_visible = !s.global_visible;
-    const current_ws    = workspaces.getCurrentWorkspace() orelse 0;
+    const current_ws    = tracking.getCurrentWorkspace() orelse 0;
     const is_fullscreen = action != .hide_fullscreen and
-        fullscreen.getForWorkspace(current_ws) != null;
+        (comptime build_options.has_fullscreen) and fullscreen.getForWorkspace(current_ws) != null;
     const show = !is_fullscreen and s.global_visible and action != .hide_fullscreen;
     if (s.visible == show and action != .toggle) return;
     s.visible = show;
@@ -956,13 +978,14 @@ pub fn monitorFocusedWindow() void {
 
 pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t) void {
     if (state) |s| if (event.event == s.window) {
-        const ws_state = workspaces.getState() orelse return;
+        if (comptime !build_options.has_workspaces) return;
+        const ws_state = wsGetState() orelse return;
         const ws_w     = workspaces_segment.getCachedWorkspaceWidth();
         if (ws_w == 0) return;
         const click_x           = @max(0, event.event_x - s.cached_workspace_x);
         const clicked_ws: usize = @intCast(@divFloor(click_x, ws_w));
         if (clicked_ws < ws_state.workspaces.len) {
-            workspaces.switchTo(clicked_ws);
+            wsSwitchTo(clicked_ws);
             s.setDirty();
         }
     };
@@ -970,13 +993,16 @@ pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t) void {
 
 fn retileAllWorkspacesNoGrab() void {
     if (comptime !build_options.has_tiling) return;
-    const ws_state = workspaces.getState() orelse return;
+    const ws_state = wsGetState() orelse return;
     const tiling_active = core.config.tiling.enabled and
         if (tiling.getStateOpt()) |t| t.enabled else false;
     if (!tiling_active) { tiling.retileCurrentWorkspace(); return; }
+    if (comptime !build_options.has_workspaces) return;
     for (ws_state.workspaces, 0..) |*ws, idx| {
         if (ws.windows.len == 0) continue;
-        if (fullscreen.getForWorkspace(@intCast(idx)) != null) continue;
+        if (comptime build_options.has_fullscreen) {
+            if (fullscreen.getForWorkspace(@intCast(idx)) != null) continue;
+        }
         if (@as(u8, @intCast(idx)) == ws_state.current) {
             tiling.retileCurrentWorkspace();
         } else {

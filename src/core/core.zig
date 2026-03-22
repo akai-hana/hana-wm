@@ -7,7 +7,10 @@
 //! - SpawnQueue lives in window.zig.
 //! - X11 keysym constants (XK_*) are defined here; values match <X11/keysymdef.h>.
 
+// Zig stdlibs
 const std    = @import("std");
+
+// config/
 const parser = @import("parser");
 
 pub const xcb = @cImport({
@@ -85,8 +88,11 @@ pub const Action = union(enum) {
     unminimize_lifo,
     unminimize_fifo,
     unminimize_all,
-    cycle_layout_variation,
+    cycle_layout_variants,
     toggle_prompt,
+    all_workspaces,          // map all windows from every workspace simultaneously (toggle)
+    move_to_all_workspaces,  // pin focused window to every workspace
+    toggle_tag_all,          // flip between pinned-to-all and current-workspace-only
 
     pub fn deinit(self: *Action, allocator: std.mem.Allocator) void {
         switch (self.*) {
@@ -135,38 +141,38 @@ pub const MasterSide = enum {
     }
 };
 
-/// Per-layout behavioral variations.
+/// Per-layout behavioral variants.
 ///
 /// Defined here and not in tiling.zig so that config.zig
 /// can parse them without creating a circular import.
-pub const MasterVariation = enum {
+pub const MasterVariant = enum {
     lifo, // new window -> stack, existing master stays (default)
     fifo, // new window -> master, existing master -> stack
 };
 
-pub const MonocleVariation = enum {
+pub const MonocleVariant = enum {
     gapless, // true fullscreen; ignore gap settings (default)
     gaps,    // honor gap settings like every other layout
 };
 
-pub const GridVariation = enum {
+pub const GridVariant = enum {
     rigid,   // strict grid: leave empty cells in incomplete last row (default)
     relaxed, // last window in incomplete row expands to fill the row
 };
 
-/// A layout variation discriminated by which layout it belongs to.
-pub const LayoutVariationOverride = union(enum) {
-    master:  MasterVariation,
-    monocle: MonocleVariation,
-    grid:    GridVariation,
+/// A layout variant discriminated by which layout it belongs to.
+pub const LayoutVariantOverride = union(enum) {
+    master:  MasterVariant,
+    monocle: MonocleVariant,
+    grid:    GridVariant,
 };
 
 /// Records that a specific workspace should start in a particular layout
-/// (and optionally a variation), overriding the first-element default.
+/// (and optionally a variant), overriding the first-element default.
 pub const WorkspaceLayoutOverride = struct {
-    workspace_idx: u8,                       // 0-indexed workspace number
-    layout_idx:    u8,                       // index into TilingConfig.layouts
-    variation:     ?LayoutVariationOverride, // null = use per-layout section default
+    workspace_idx: u8,                   // 0-indexed workspace number
+    layout_idx:    u8,                   // index into TilingConfig.layouts
+    variant:     ?LayoutVariantOverride, // null = use per-layout section default
 };
 
 pub const TilingConfig = struct {
@@ -181,15 +187,15 @@ pub const TilingConfig = struct {
     border_focused:   Color = 0x5294E2,
     border_unfocused: Color = 0x383C4A,
 
-    // Per-layout variation preferences
+    // Per-layout variant preferences
     //
     // Stored as parsed enums (not raw strings) to avoid
     // dangling slices after the config document is freed.
-    master_variation:  MasterVariation  = .lifo,
-    monocle_variation: MonocleVariation = .gapless,
-    grid_variation:    GridVariation    = .rigid,
+    master_variant:  MasterVariant  = .lifo,
+    monocle_variant: MonocleVariant = .gapless,
+    grid_variant:    GridVariant    = .rigid,
 
-    // Per-layout 3-character indicator overrides (null = derive from active variation).
+    // Per-layout 3-character indicator overrides (null = derive from active variant).
     // Stored as fixed-size arrays: no allocation, no dangling pointers.
     // Set via `indicator = "XYZ"` (3 chars) in the corresponding [tiling.layouts.*] section.
     master_indicator:    ?[3]u8 = null,
@@ -272,7 +278,7 @@ pub const BarSegment = enum {
     title,
     clock,
     layout,
-    variations,
+    variants,
 };
 
 pub const BarLayout = struct {
@@ -419,6 +425,10 @@ pub const Config = struct {
     workspaces:  WorkspaceConfig = .{},
     bar:         BarConfig       = .{},
 
+    /// How close (in px or %) a window edge must be to a monitor/bar boundary
+    /// before it snaps. Set to 0 to disable. Percentage is relative to screen width.
+    snap_distance: parser.ScalableValue = parser.ScalableValue.absolute(8.0),
+
     // Ownership sentinels for string fields that have static defaults.
     //
     // Some fields (e.g. bar.font, bar.clock_format) point to string literals by default
@@ -490,11 +500,23 @@ pub const FocusSuppressReason = enum {
 // Global WM state — set once at startup by main.zig, valid for the lifetime of the process.
 // Every module accesses these via `const core = @import("core")`.
 
-const dpi_mod = @import("scale");
+/// DPI and scale factor detected at startup.
+/// Defined here so all modules can reference the type via core without
+/// importing scale. scale.zig re-exports this and populates it via detect().
+pub const DpiInfo = struct {
+    dpi:          f32,
+    scale_factor: f32,
+
+    pub fn fromDpi(dpi: f32) DpiInfo {
+        const baseline_dpi: f32 = 96.0;
+        return .{ .dpi = dpi, .scale_factor = dpi / baseline_dpi };
+    }
+};
 
 pub var conn:      *xcb.xcb_connection_t = undefined;
 pub var screen:    *xcb.xcb_screen_t     = undefined;
 pub var root:      WindowId              = undefined;
-pub var alloc: std.mem.Allocator = undefined; // short name intentional: avoids shadowing `allocator` params throughout this file
+pub var alloc:     std.mem.Allocator     = undefined; // short name intentional: avoids shadowing `allocator` params throughout this file
 pub var config:    Config                = undefined;
-pub var dpi_info:  dpi_mod.DpiInfo       = undefined;
+/// Defaults to 1× (96 DPI). Overwritten by scale.detect() at startup when has_scale is true.
+pub var dpi_info:  DpiInfo               = .{ .dpi = 96.0, .scale_factor = 1.0 };

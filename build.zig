@@ -3,22 +3,19 @@
 const std     = @import("std");
 const builtin = @import("builtin");
 
-// Musl compat: weak getauxval fallback for old musl (< 1.1) that lacks it.
-//
-// The Zig stdlib branches on `link_libc` to decide who owns getauxval:
-//
-//   link_libc = false  ->  stdlib weakly exports its own getauxvalImpl.
-//                          Adding a second export here would trigger Zig's
-//                          compile-time "exported symbol collision" error.
-//
-//   link_libc = true   ->  stdlib assumes libc supplies getauxval and emits
-//                          *no* export of its own.  Old musl doesn't have it,
-//                          so we must provide a weak fallback ourselves.
-//
-// Weak linkage means a strong getauxval in libc (musl >= 1.1, glibc) wins at
-// link time; the stub is only used when libc has no definition.  Returning 0
-// safely disables the VDSO fast-path — syscalls fall back to the normal kernel
-// entry point, which is correct and only marginally slower.
+// Several APIs used below (b.graph.io, b.build_root.handle.statFile, etc.)
+// require Zig 0.14.0+.
+comptime {
+    const min = std.SemanticVersion{ .major = 0, .minor = 14, .patch = 0 };
+    if (builtin.zig_version.order(min) == .lt)
+        @compileError("Zig 0.14.0 or newer is required to build Hana");
+}
+
+// Weak getauxval fallback for old musl (< 1.1).
+// Only emitted when link_libc = true — the stdlib exports its own weak symbol
+// otherwise, and a second export would cause a collision error.
+// Returning 0 disables the VDSO fast-path; syscalls fall back to the kernel
+// entry point. A strong symbol in libc wins at link time.
 comptime {
     if (builtin.os.tag == .linux and builtin.link_libc) {
         const S = struct {
@@ -31,70 +28,63 @@ comptime {
 /// Root source directory. Change this one constant to relocate the entire source tree.
 const ROOT_DIR = "src/";
 
-// Optional subsystems
-// To make any module or directory optional, add one entry here and guard its
-// usage in source with a comptime conditional import:
+// An optional subsystem is gated on the presence of its entry_point file.
+// Absence sets has_<n> = false in build_options, and gate_dir is skipped
+// by discoverModules. Guard usage in source with:
 //
 //   const has_foo = @import("build_options").has_foo;
-//   const foo = if (has_foo) @import("foo") else struct {
-//       // only the symbols THIS file actually calls
-//   };
-//
-//   name         – the @import("name") used throughout the source tree
-//   entry_point  – path (relative to build root) to the real entry-point file;
-//                  absence of this file sets has_<n> = false in build_options
-//   gate_dir     – bare directory name to skip in discoverModules when the
-//                  entry point is absent; null for single-file optionals
 const OptionalSubsystem = struct {
     name:        []const u8,
     entry_point: []const u8,
-    gate_dir:    ?[]const u8 = null,
+    gate_dir:    ?[]const u8 = null, // directory to skip when entry_point is absent
 };
 
-// Add new optional subsystems here
 const optional_subsystems = [_]OptionalSubsystem{
-    .{
-        .name        = "bar",
-        .entry_point = ROOT_DIR ++ "bar/bar.zig",
-        .gate_dir    = "bar",
-    },
-    .{
-        .name        = "input",
-        .entry_point = ROOT_DIR ++ "input/input.zig",
-        .gate_dir    = "input",
-    },
-    .{
-        .name        = "dpi",
-        .entry_point = ROOT_DIR ++ "core/dpi.zig",
-    },
-    .{
-        .name        = "tiling",
-        .entry_point = ROOT_DIR ++ "window/modules/tiling/tiling.zig",
-        .gate_dir    = "tiling",
-    },
-    .{
-        .name        = "layouts",
-        .entry_point = ROOT_DIR ++ "window/modules/tiling/layouts.zig",
-    },
+    .{ .name = "bar",        .entry_point = ROOT_DIR ++ "bar/bar.zig",                              .gate_dir = "bar"        },
+    .{ .name = "input",      .entry_point = ROOT_DIR ++ "input/input.zig",                          .gate_dir = "input"      },
+    .{ .name = "scale",      .entry_point = ROOT_DIR ++ "core/scale.zig"                                                     },
+    .{ .name = "tiling",     .entry_point = ROOT_DIR ++ "window/modules/tiling/tiling.zig",         .gate_dir = "tiling"     },
+    .{ .name = "layouts",    .entry_point = ROOT_DIR ++ "window/modules/tiling/layouts.zig"                                  },
+    .{ .name = "fullscreen", .entry_point = ROOT_DIR ++ "window/modules/fullscreen/fullscreen.zig", .gate_dir = "fullscreen" },
+    .{ .name = "minimize",   .entry_point = ROOT_DIR ++ "window/modules/minimize.zig"                                       },
+    .{ .name = "workspaces", .entry_point = ROOT_DIR ++ "window/modules/workspaces.zig"                                     },
 };
-// ▲ Add new optional subsystems here ▲
+
+// Append to these lists to add new layouts or bar segments.
+// has_<n> build_options and has_any_segment are derived automatically.
+const layout_modules = [_][]const u8{
+    "master", "monocle", "grid", "fibonacci",
+};
+
+const segment_modules = [_][]const u8{
+    "tags", "layout", "variants", "title", "clock", "status",
+};
 
 pub fn build(b: *std.Build) void {
     const target   = b.standardTargetOptions(.{});
-    const optimize = b.option(std.builtin.OptimizeMode, "optimize",
-        "Set the optimization mode (Debug, ReleaseFast, ReleaseSafe, ReleaseSmall)")
-        orelse .ReleaseFast;
+    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseFast });
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "enable_debug_logging", optimize == .Debug);
 
+    // b.allocator is a build-lifetime arena; intermediate allocations are not
+    // freed individually.
     const fallback_toml = b.build_root.handle.readFileAlloc(
         b.graph.io, "config/fallback.toml", b.allocator, .limited(1024 * 1024),
     ) catch null;
-    build_options.addOption(bool,       "has_fallback_toml", fallback_toml != null);
-    build_options.addOption([]const u8, "fallback_toml",     fallback_toml orelse "");
+    build_options.addOption(bool, "has_fallback_toml", fallback_toml != null);
 
-    // Emit has_<n> = true/false for every optional subsystem.
+    // Stored in a separate module because build_options can't hold []const u8.
+    const fallback_toml_src = std.fmt.allocPrint(b.allocator,
+        "pub const content: []const u8 = \"{s}\";",
+        .{zigEscape(b.allocator, fallback_toml orelse "")},
+    ) catch @panic("OOM");
+    const fallback_toml_module = b.createModule(.{
+        .root_source_file = b.addWriteFiles().add("fallback_toml.zig", fallback_toml_src),
+        .target   = target,
+        .optimize = optimize,
+    });
+
     for (optional_subsystems) |sys| {
         build_options.addOption(bool,
             b.fmt("has_{s}", .{sys.name}),
@@ -108,8 +98,7 @@ pub fn build(b: *std.Build) void {
         .optimize  = optimize,
         .link_libc = true,
     });
-
-    if (optimize == .ReleaseFast or optimize == .ReleaseSmall) root_module.strip = true;
+    maybeStrip(root_module, optimize); // wireModules handles all other modules
 
     const exe = b.addExecutable(.{ .name = "hana", .root_module = root_module });
 
@@ -120,61 +109,27 @@ pub fn build(b: *std.Build) void {
         std.process.exit(1);
     };
 
-    // Layout flags: moved into build_options so they are accessible project-wide
-    // (e.g. input.zig can gate master-specific actions) rather than being confined
-    // to the tiling subsystem via the old layout_flags module.
-    build_options.addOption(bool, "has_master",    all_modules.contains("master"));
-    build_options.addOption(bool, "has_monocle",   all_modules.contains("monocle"));
-    build_options.addOption(bool, "has_grid",      all_modules.contains("grid"));
-    build_options.addOption(bool, "has_fibonacci", all_modules.contains("fibonacci"));
+    for (layout_modules) |name| {
+        build_options.addOption(bool, b.fmt("has_{s}", .{name}), all_modules.contains(name));
+    }
+
+    // has_any_segment is computed here so it can be passed to linkSystemLibraries.
+    var has_any_segment = false;
+    for (segment_modules) |name| {
+        const present = all_modules.contains(name);
+        build_options.addOption(bool, b.fmt("has_{s}", .{name}), present);
+        has_any_segment = has_any_segment or present;
+    }
+    build_options.addOption(bool, "has_any_segment", has_any_segment);
 
     const build_options_module = build_options.createModule();
 
-    const has_any_segment = all_modules.contains("tags")       or
-                            all_modules.contains("layout")     or
-                            all_modules.contains("variations") or
-                            all_modules.contains("title")      or
-                            all_modules.contains("clock")      or
-                            all_modules.contains("status");
-
-    const bar_flags_src = std.fmt.allocPrint(b.allocator,
-        \\pub const has_tags        = {};
-        \\pub const has_layout      = {};
-        \\pub const has_variations  = {};
-        \\pub const has_title       = {};
-        \\pub const has_clock       = {};
-        \\pub const has_status      = {};
-        \\pub const has_any_segment = {};
-        \\
-    , .{
-        all_modules.contains("tags"),
-        all_modules.contains("layout"),
-        all_modules.contains("variations"),
-        all_modules.contains("title"),
-        all_modules.contains("clock"),
-        all_modules.contains("status"),
-        has_any_segment,
-    }) catch @panic("OOM");
-
-    const bar_flags_module = b.createModule(.{
-        .root_source_file = b.addWriteFiles().add("bar_flags.zig", bar_flags_src),
-        .target   = target,
-        .optimize = optimize,
-    });
-
     root_module.addImport("build_options", build_options_module);
-    root_module.addImport("bar_flags",     bar_flags_module);
+    root_module.addImport("fallback_toml", fallback_toml_module);
 
     wireModules(b, root_module, &all_modules,
-        build_options_module, bar_flags_module,
+        build_options_module, fallback_toml_module,
         optimize, b.allocator);
-
-    if (all_modules.get("defs")) |defs_entry| {
-        var it = all_modules.iterator();
-        while (it.next()) |entry| {
-            entry.value_ptr.module.addImport("defs", defs_entry.module);
-        }
-    }
 
     linkSystemLibraries(root_module, has_any_segment);
 
@@ -184,6 +139,11 @@ pub fn build(b: *std.Build) void {
     run_cmd.step.dependOn(b.getInstallStep());
     if (b.args) |args| run_cmd.addArgs(args);
     b.step("run", "Run hana").dependOn(&run_cmd.step);
+
+    const check = b.step("check", "Type-check without installing");
+    check.dependOn(&exe.step);
+
+    _ = b.step("test", "Run unit tests");
 }
 
 const ModuleEntry = struct {
@@ -191,22 +151,26 @@ const ModuleEntry = struct {
     source_path: []const u8,
 };
 
+fn maybeStrip(mod: *std.Build.Module, optimize: std.builtin.OptimizeMode) void {
+    if (optimize == .ReleaseFast or optimize == .ReleaseSmall) mod.strip = true;
+}
+
 fn wireModules(
     b:                    *std.Build,
     root:                 *std.Build.Module,
     all_modules:          *std.StringHashMap(ModuleEntry),
     build_options_module: *std.Build.Module,
-    bar_flags_module:     *std.Build.Module,
+    fallback_toml_module: *std.Build.Module,
     optimize:             std.builtin.OptimizeMode,
     allocator:            std.mem.Allocator,
 ) void {
     var iter = all_modules.iterator();
     while (iter.next()) |entry| {
         const mod = entry.value_ptr.module;
-        if (optimize == .ReleaseFast or optimize == .ReleaseSmall) mod.strip = true;
+        maybeStrip(mod, optimize);
 
         mod.addImport("build_options", build_options_module);
-        mod.addImport("bar_flags",     bar_flags_module);
+        mod.addImport("fallback_toml", fallback_toml_module);
 
         const imports = findModuleImports(b, allocator, entry.value_ptr.source_path, all_modules);
         for (imports) |name| {
@@ -218,6 +182,11 @@ fn wireModules(
     }
 }
 
+// Scans a module's root file for @import calls and returns names that match a
+// discovered module. Only the root file is scanned — imports in sub-files must
+// be added manually in wireModules if needed.
+// Note: cannot distinguish @import inside a string literal from a real one;
+// spurious edges are harmless.
 fn findModuleImports(
     b:           *std.Build,
     allocator:   std.mem.Allocator,
@@ -234,7 +203,7 @@ fn findModuleImports(
     while (std.mem.indexOf(u8, source[pos..], needle)) |rel| {
         const abs = pos + rel;
 
-        // Skip if this @import is on a comment line.
+        // Skip @imports on comment lines (//, ///, //!).
         const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..abs], '\n')) |n| n + 1 else 0;
         const line_prefix = std.mem.trimStart(u8, source[line_start..abs], " \t");
         if (std.mem.startsWith(u8, line_prefix, "//")) {
@@ -252,7 +221,7 @@ fn findModuleImports(
     return results.toOwnedSlice(allocator) catch &.{};
 }
 
-fn linkSystemLibraries(root: *std.Build.Module, has_bar: bool) void {
+fn linkSystemLibraries(root: *std.Build.Module, has_any_segment: bool) void {
     root.linkSystemLibrary("X11", .{});
     root.linkSystemLibrary("xcb", .{});
     root.linkSystemLibrary("xcb-cursor", .{});
@@ -260,7 +229,7 @@ fn linkSystemLibraries(root: *std.Build.Module, has_bar: bool) void {
     root.linkSystemLibrary("xkbcommon", .{});
     root.linkSystemLibrary("xkbcommon-x11", .{});
 
-    if (has_bar) {
+    if (has_any_segment) {
         root.linkSystemLibrary("cairo", .{});
         root.linkSystemLibrary("pangocairo-1.0", .{});
         root.linkSystemLibrary("pango-1.0", .{});
@@ -272,6 +241,27 @@ fn linkSystemLibraries(root: *std.Build.Module, has_bar: bool) void {
 fn fileExists(b: *std.Build, path: []const u8) bool {
     _ = b.build_root.handle.statFile(b.graph.io, path, .{}) catch return false;
     return true;
+}
+
+/// Escapes a byte string for embedding in a Zig double-quoted string literal.
+/// Handles \, ", \n, \r, \t; uses \xNN for other non-printable bytes.
+fn zigEscape(allocator: std.mem.Allocator, input: []const u8) []const u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    for (input) |c| switch (c) {
+        '\\' => out.appendSlice(allocator, "\\\\") catch @panic("OOM"),
+        '"'  => out.appendSlice(allocator, "\\\"") catch @panic("OOM"),
+        '\n' => out.appendSlice(allocator, "\\n")  catch @panic("OOM"),
+        '\r' => out.appendSlice(allocator, "\\r")  catch @panic("OOM"),
+        '\t' => out.appendSlice(allocator, "\\t")  catch @panic("OOM"),
+        ' '...'"' - 1, '"' + 1...'\\' - 1, '\\' + 1...'~'
+             => out.append(allocator, c)            catch @panic("OOM"),
+        else => {
+            var buf: [4]u8 = undefined;
+            const s = std.fmt.bufPrint(&buf, "\\x{x:0>2}", .{c}) catch unreachable;
+            out.appendSlice(allocator, s) catch @panic("OOM");
+        },
+    };
+    return out.toOwnedSlice(allocator) catch @panic("OOM");
 }
 
 fn discoverModules(
@@ -288,7 +278,7 @@ fn discoverModules(
     var iter = dir.iterate();
     while (try iter.next(b.graph.io)) |entry| {
         if (entry.kind == .directory) {
-            if (entry.name[0] == '.') continue;
+            if (std.mem.startsWith(u8, entry.name, ".")) continue; // skip hidden dirs
 
             // Skip gated directories whose entry-point file is absent.
             const skip = blk: {
@@ -307,7 +297,7 @@ fn discoverModules(
         }
 
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
-        if (std.mem.eql(u8, entry.name, "main.zig")) continue;
+        if (std.mem.eql(u8, entry.name, "main.zig")) continue; // executable root, not a module
 
         const name     = std.fs.path.stem(entry.name);
         const rel_path = try std.fs.path.join(allocator, &.{ dir_path, entry.name });
@@ -318,7 +308,7 @@ fn discoverModules(
         }
 
         try all_modules.put(try allocator.dupe(u8, name), .{
-            .module = b.addModule(name, .{
+            .module = b.createModule(.{
                 .root_source_file = b.path(rel_path),
                 .target   = target,
                 .optimize = optimize,

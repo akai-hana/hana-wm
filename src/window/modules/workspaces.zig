@@ -1,19 +1,28 @@
 //! Workspace management — creation, window assignment, and workspace switching.
 
-const std        = @import("std");
-const fullscreen = @import("fullscreen");
-const core = @import("core");
-const xcb        = core.xcb;
-const utils      = @import("utils");
-const focus      = @import("focus");
-const window     = @import("window");
-const bar        = @import("bar");
-const has_tiling = @import("build_options").has_tiling;
-const tiling = if (has_tiling) @import("tiling") else struct {};
-const Tracking   = @import("tracking").Tracking;
-const constants  = @import("constants");
-const debug      = @import("debug");
-const minimize   = @import("minimize");
+const std          = @import("std");
+const tracking     = @import("tracking");
+const build_options = @import("build_options");
+const fullscreen   = if (build_options.has_fullscreen) @import("fullscreen") else struct {};
+const core         = @import("core");
+const xcb          = core.xcb;
+const utils        = @import("utils");
+const focus        = @import("focus");
+const window       = @import("window");
+const bar          = @import("bar");
+const has_tiling   = @import("build_options").has_tiling;
+const tiling       = if (has_tiling) @import("tiling") else struct {};
+const TilingLayout = if (has_tiling) tiling.Layout else u0;
+const Tracking     = @import("tracking").Tracking;
+const constants    = @import("constants");
+const debug        = @import("debug");
+const minimize     = if (build_options.has_minimize) @import("minimize") else struct {};
+
+/// Shim so call-sites don't need to repeat the has_minimize comptime guard.
+/// Returns false when minimize is absent — windows are never considered minimized.
+inline fn isMinimized(win: u32) bool {
+    return if (comptime build_options.has_minimize) minimize.isMinimized(win) else false;
+}
 
 // Comptime-generated workspace name strings ("1".."20"), never heap-allocated.
 const WORKSPACE_NAMES = blk: {
@@ -29,10 +38,10 @@ pub const Workspace = struct {
     // The tiling layout active on this workspace.
     // Initialized from config; updated when the user switches layouts
     // in per-workspace mode.
-    layout:    tiling.Layout,
-    // Optional layout variation override set via the layouts array in config.
+    layout: TilingLayout,
+    // Optional layout variants override set via the layouts array in config.
     // Applied on every workspace switch; null means use the global defaults.
-    variation: ?core.LayoutVariationOverride = null,
+    variants: ?core.LayoutVariantOverride = null,
     // Per-workspace master width override (master-stack layout).
     // null = use the global default from tiling state.
     // Set when the user adjusts master width in per-workspace layout mode;
@@ -42,7 +51,7 @@ pub const Workspace = struct {
     // Restored on re-entry when the cursor is not hovering over any window.
     last_focused: ?u32 = null,
 
-    pub fn init(id: u8, name: []const u8, default_layout: tiling.Layout) Workspace {
+    pub fn init(id: u8, name: []const u8, default_layout: TilingLayout) Workspace {
         return .{ .id = id, .windows = .{}, .name = name, .layout = default_layout };
     }
 
@@ -54,13 +63,13 @@ pub const Workspace = struct {
 };
 
 pub const State = struct {
-    workspaces:           []Workspace,
-    current:              u8,
-    /// Maps each managed window to a u64 bitmask of workspaces it belongs to.
-    /// Bit N is set when the window is tagged to workspace N (0-indexed).
-    /// A window must always have at least one bit set while managed.
-    window_to_workspaces: std.AutoHashMap(u32, u64),
-    allocator:            std.mem.Allocator,
+    workspaces: []Workspace,
+    current:    u8,
+    allocator:  std.mem.Allocator,
+    /// Windows temporarily patched into the current workspace by switchToAll().
+    /// Non-empty iff all-workspaces view is active.
+    /// Cleared (and their bitmasks restored) on the next switchToAll() or switchTo().
+    all_view_temp_wins: std.ArrayListUnmanaged(u32) = .empty,
 };
 
 var g_state: ?State = null;
@@ -69,6 +78,12 @@ pub inline fn getState() ?*State { return if (g_state) |*s| s else null; }
 
 /// Returns the bitmask with only the bit for `ws_idx` set.
 inline fn workspaceBit(ws_idx: u8) u64 { return @as(u64, 1) << @intCast(ws_idx); }
+
+/// Returns a bitmask with bits set for every workspace in [0, count).
+inline fn allWorkspacesMask(count: usize) u64 {
+    if (count >= 64) return ~@as(u64, 0);
+    return (@as(u64, 1) << @intCast(count)) - 1;
+}
 
 /// Yields the index of each set bit in `mask`, lowest first.
 const SetBitIterator = struct {
@@ -88,8 +103,16 @@ inline fn pushOffscreen(conn: *xcb.xcb_connection_t, win: u32) void {
         &[_]u32{@bitCast(@as(i32, constants.OFFSCREEN_X_POSITION))});
 }
 
+/// Push `win` offscreen and evict its geometry cache entry.
+/// Used when a window leaves the current workspace.
+inline fn evictWindow(win: u32) void {
+    pushOffscreen(core.conn, win);
+    if (has_tiling) tiling.invalidateGeomCache(win);
+}
+
 /// Resolves a layout name (e.g. "master-stack", "monocle") to tiling.Layout.
-fn layoutFromName(name: []const u8) tiling.Layout {
+fn layoutFromName(name: []const u8) TilingLayout {
+    if (!has_tiling) return 0;
     return if (std.mem.eql(u8, name, "master-stack")) .master
         else std.meta.stringToEnum(tiling.Layout, name) orelse tiling.defaultLayout();
 }
@@ -101,60 +124,66 @@ pub fn init() void {
         return;
     };
 
-    const default_layout = tiling.getState().layout;
-
+    const default_layout: TilingLayout = if (has_tiling) tiling.getState().layout else 0;
     const cfg_tiling = &core.config.tiling;
 
     for (wss, 0..) |*ws, i| {
         const id: u8 = @intCast(i);
         const name   = if (i < WORKSPACE_NAMES.len) WORKSPACE_NAMES[i] else "?";
 
-        // Apply any workspace-specific layout + variation override from the
+        // Apply any workspace-specific layout + variants override from the
         // layouts array (e.g. `"monocle", "gapless", "4,8"` in config.toml).
         var ws_layout    = default_layout;
-        var ws_variation: ?core.LayoutVariationOverride = null;
-        for (cfg_tiling.workspace_layout_overrides.items) |override| {
-            if (override.workspace_idx == id) {
-                if (override.layout_idx < cfg_tiling.layouts.items.len) {
-                    ws_layout = layoutFromName(cfg_tiling.layouts.items[override.layout_idx]);
+        var ws_variant: ?core.LayoutVariantOverride = null;
+        if (has_tiling) {
+            for (cfg_tiling.workspace_layout_overrides.items) |override| {
+                if (override.workspace_idx == id) {
+                    if (override.layout_idx < cfg_tiling.layouts.items.len) {
+                        ws_layout = layoutFromName(cfg_tiling.layouts.items[override.layout_idx]);
+                    }
+                    ws_variant = override.variant;
+                    break;
                 }
-                ws_variation = override.variation;
-                break;
             }
         }
 
         ws.* = Workspace.init(id, name, ws_layout);
-        ws.variation = ws_variation;
+        ws.variants = ws_variant;
     }
 
-    var w2ws = std.AutoHashMap(u32, u64).init(core.alloc);
-    w2ws.ensureTotalCapacity(32) catch |err| debug.err("workspaces: capacity pre-alloc failed: {}", .{err});
+    tracking.setWorkspaceCount(count);
+    tracking.setCurrentWorkspace(0);
 
     g_state = .{
-        .workspaces           = wss,
-        .current              = 0,
-        .window_to_workspaces = w2ws,
-        .allocator            = core.alloc,
+        .workspaces = wss,
+        .current    = 0,
+        .allocator  = core.alloc,
     };
 }
 
 pub fn deinit() void {
     if (g_state) |*s| {
+        s.all_view_temp_wins.deinit(s.allocator);
         s.allocator.free(s.workspaces);
-        s.window_to_workspaces.deinit();
     }
     g_state = null;
+    tracking.setWorkspaceCount(1);
+    tracking.setCurrentWorkspace(0);
 }
 
 pub fn removeWindow(win: u32) void {
-    const s = getState() orelse return;
-    if (s.window_to_workspaces.fetchRemove(win)) |entry| {
-        var it = setBits(entry.value);
+    const s = getState() orelse {
+        tracking.removeWindow(win);
+        return;
+    };
+    if (tracking.getWindowWorkspaceMask(win)) |mask| {
+        var it = setBits(mask);
         while (it.next()) |ws_idx| {
             if (ws_idx < s.workspaces.len)
                 s.workspaces[ws_idx].removeAndClearFocus(win);
         }
     }
+    tracking.removeWindow(win);
 }
 
 pub fn moveWindowTo(win: u32, target_ws: u8) !void {
@@ -164,31 +193,31 @@ pub fn moveWindowTo(win: u32, target_ws: u8) !void {
         return;
     }
 
-    const mask = s.window_to_workspaces.get(win) orelse {
-        // Not yet tracked (new window): add directly to target workspace.
-        try s.window_to_workspaces.ensureUnusedCapacity(1);
+    const mask = tracking.getWindowWorkspaceMask(win) orelse {
+        // Not yet tracked (new window): register in tracking and workspace list.
+        try tracking.registerWindow(win, target_ws);
         s.workspaces[target_ws].windows.add(win);
-        s.window_to_workspaces.putAssumeCapacity(win, workspaceBit(target_ws));
         return;
     };
 
     const target_bit = workspaceBit(target_ws);
     if (mask == target_bit) return;
 
-    const current     = s.current;
+    const current = s.current;
     var new_mask = (mask & ~workspaceBit(current)) | target_bit;
     if (new_mask == 0) new_mask = target_bit; // safety: never leave mask empty
 
     s.workspaces[current].removeAndClearFocus(win);
     s.workspaces[target_ws].windows.add(win);
-    s.window_to_workspaces.getPtr(win).?.* = new_mask;
+    tracking.setWindowMask(win, new_mask);
 
-    if (minimize.isMinimized(win)) minimize.moveToWorkspace(win, target_ws);
+    if (isMinimized(win)) {
+        if (comptime build_options.has_minimize) minimize.moveToWorkspace(win, target_ws);
+    }
 
-    pushOffscreen(core.conn, win);
+    evictWindow(win);
     if (focus.getFocused() == win) focus.clearFocus();
-    if (core.config.tiling.enabled) tiling.dirty();
-    tiling.invalidateGeomCache(win);
+    if (has_tiling and core.config.tiling.enabled) tiling.dirty();
     bar.scheduleRedraw();
 }
 
@@ -198,9 +227,8 @@ pub fn moveWindowTo(win: u32, target_ws: u8) !void {
 /// Tracking consistent. Does NOT handle screen visibility or tiling.
 fn setWindowMask(s: *State, win: u32, new_mask: u64) void {
     std.debug.assert(new_mask != 0);
-    const ptr = s.window_to_workspaces.getPtr(win).?;
-    const old_mask = ptr.*;
-    ptr.* = new_mask;
+    const old_mask = tracking.getWindowWorkspaceMask(win) orelse 0;
+    tracking.setWindowMask(win, new_mask);
 
     // Add to newly-set workspaces.
     var added_it = setBits(new_mask & ~old_mask);
@@ -221,20 +249,29 @@ fn setWindowMask(s: *State, win: u32, new_mask: u64) void {
 pub fn moveWindowExclusive(win: u32, target_ws: u8) void {
     const s = getState() orelse return;
     if (target_ws >= s.workspaces.len) return;
-    if (minimize.isMinimized(win)) return;
+    if (isMinimized(win)) return;
 
-    const mask = s.window_to_workspaces.get(win) orelse return;
+    const mask = tracking.getWindowWorkspaceMask(win) orelse return;
     if (mask == workspaceBit(target_ws)) return; // already exclusively on target — no-op
+
+    // Transfer fullscreen record to the target workspace so the window
+    // remains fullscreen wherever it lands, not just on the source workspace.
+    if (comptime build_options.has_fullscreen) {
+        if (fullscreen.workspaceFor(win)) |src_ws| {
+            const info = fullscreen.getForWorkspace(src_ws).?;
+            fullscreen.removeForWorkspace(src_ws);
+            fullscreen.setForWorkspace(target_ws, info);
+        }
+    }
 
     setWindowMask(s, win, workspaceBit(target_ws));
 
     if (target_ws != s.current) {
-        pushOffscreen(core.conn, win);
-        tiling.invalidateGeomCache(win);
+        evictWindow(win);
         if (focus.getFocused() == win) focus.clearFocus();
     }
 
-    if (core.config.tiling.enabled) tiling.retileCurrentWorkspace();
+    if (has_tiling and core.config.tiling.enabled) tiling.retileCurrentWorkspace();
     bar.scheduleRedraw();
     _ = xcb.xcb_flush(core.conn);
 }
@@ -246,10 +283,10 @@ pub fn moveWindowExclusive(win: u32, target_ws: u8) void {
 pub fn tagToggle(win: u32, target_ws: u8, protect_current: bool) void {
     const s = getState() orelse return;
     if (target_ws >= s.workspaces.len) return;
-    if (minimize.isMinimized(win)) return;
+    if (isMinimized(win)) return;
 
     const current = s.current;
-    const mask = s.window_to_workspaces.get(win) orelse return;
+    const mask = tracking.getWindowWorkspaceMask(win) orelse return;
     const tbit = workspaceBit(target_ws);
 
     if (mask & tbit != 0) {
@@ -257,11 +294,24 @@ pub fn tagToggle(win: u32, target_ws: u8, protect_current: bool) void {
         if (@popCount(mask) <= 1) return; // last workspace — protect
         setWindowMask(s, win, mask & ~tbit);
         if (target_ws == current) {
-            pushOffscreen(core.conn, win);
-            tiling.invalidateGeomCache(win);
-            if (core.config.tiling.enabled) tiling.retileCurrentWorkspace();
+            // Window is leaving the current workspace; if it was fullscreen here
+            // transfer the record to whichever workspace it still belongs to.
+            if (comptime build_options.has_fullscreen) {
+                if (fullscreen.workspaceFor(win)) |src_ws| {
+                    if (src_ws == current) {
+                        const info = fullscreen.getForWorkspace(src_ws).?;
+                        fullscreen.removeForWorkspace(src_ws);
+                        // Land on the lowest-set-bit workspace still in the new mask.
+                        const new_mask = mask & ~tbit;
+                        const dst: u8 = @intCast(@ctz(new_mask));
+                        fullscreen.setForWorkspace(dst, info);
+                    }
+                }
+            }
+            evictWindow(win);
+            if (has_tiling and core.config.tiling.enabled) tiling.retileCurrentWorkspace();
         } else {
-            tiling.invalidateWsGeomBit(target_ws);
+            if (has_tiling) tiling.invalidateWsGeomBit(target_ws);
         }
     } else {
         // Add tag N. In protected mode, always keep the current workspace set too.
@@ -269,9 +319,9 @@ pub fn tagToggle(win: u32, target_ws: u8, protect_current: bool) void {
         setWindowMask(s, win, new_mask);
         if (target_ws == current) {
             _ = xcb.xcb_map_window(core.conn, win);
-            if (core.config.tiling.enabled) tiling.retileCurrentWorkspace();
+            if (has_tiling and core.config.tiling.enabled) tiling.retileCurrentWorkspace();
         } else {
-            tiling.invalidateWsGeomBit(target_ws);
+            if (has_tiling) tiling.invalidateWsGeomBit(target_ws);
         }
     }
 
@@ -284,49 +334,189 @@ pub fn tagToggle(win: u32, target_ws: u8, protect_current: bool) void {
 pub fn switchTo(ws_id: u8) void {
     const s = getState() orelse return;
     if (ws_id >= s.workspaces.len or ws_id == s.current) return;
+    exitAllWorkspacesView(s); // no-op when list is empty
     const old = s.current;
     s.current = ws_id;
+    tracking.setCurrentWorkspace(ws_id);
     executeSwitch(old, ws_id);
 }
 
-// Query helpers
+/// Strips the current_ws bit from every window in `s.all_view_temp_wins`,
+/// evicts each one, and clears the list.  No-op when the list is empty.
+fn exitAllWorkspacesView(s: *State) void {
+    if (s.all_view_temp_wins.items.len == 0) return;
+    const current = s.current;
+    for (s.all_view_temp_wins.items) |win| {
+        const mask = tracking.getWindowWorkspaceMask(win) orelse continue;
+        const restored = mask & ~workspaceBit(current);
+        if (restored == 0) continue; // shouldn't happen, but never leave mask empty
+        setWindowMask(s, win, restored);
+        evictWindow(win);
+    }
+    s.all_view_temp_wins.clearRetainingCapacity();
+}
+
+/// `all_workspaces` action — Mod+5.
+/// Toggles a view where every window from every workspace is visible at once.
+///
+/// Enter: for each non-minimized window not already on the current workspace,
+///        adds the current-workspace bit to its tracking mask and appends it
+///        to `all_view_temp_wins`.  With all windows genuinely on the current
+///        workspace, `tiling.retileCurrentWorkspace()` tiles them normally.
+///
+/// Exit:  calls `exitAllWorkspacesView` which strips the temporary bit from
+///        each saved window and evicts it, then retiles to restore normal layout.
+pub fn switchToAll() void {
+    const s = getState() orelse return;
+
+    if (s.all_view_temp_wins.items.len > 0) {
+        // ── Exit all-workspaces view ─────────────────────────────────────────
+        const ptr_cookie = xcb.xcb_query_pointer(core.conn, core.root);
+        _ = xcb.xcb_grab_server(core.conn);
+
+        exitAllWorkspacesView(s);
+
+        if (has_tiling and core.config.tiling.enabled) tiling.retileCurrentWorkspace();
+        applyPostSwitchFocus(s.current, &s.workspaces[s.current], ptr_cookie);
+        bar.raiseBar();
+        bar.redrawInsideGrab();
+        _ = xcb.xcb_ungrab_server(core.conn);
+        _ = xcb.xcb_flush(core.conn);
+    } else {
+        // ── Enter all-workspaces view ────────────────────────────────────────
+        _ = xcb.xcb_grab_server(core.conn);
+
+        for (s.workspaces) |*ws| {
+            if (ws.id == s.current) continue;
+            for (ws.windows.items()) |win| {
+                if (tracking.isWindowOnWorkspace(win, s.current)) continue; // already here
+                if (isMinimized(win)) continue;
+
+                const mask = tracking.getWindowWorkspaceMask(win) orelse continue;
+                // Patch the mask: window is now genuinely on the current workspace,
+                // so tiling, focus, and every other subsystem sees it naturally.
+                setWindowMask(s, win, mask | workspaceBit(s.current));
+                s.all_view_temp_wins.append(s.allocator, win) catch {
+                    // OOM: undo the mask patch so we stay consistent.
+                    setWindowMask(s, win, mask);
+                    continue;
+                };
+            }
+        }
+
+        // All foreign windows are now genuinely on the current workspace.
+        // Retile handles mapping + positioning for tiled windows in one pass.
+        if (has_tiling and core.config.tiling.enabled) {
+            tiling.retileCurrentWorkspace();
+        } else {
+            // Floating layout: map and restore geometry manually.
+            for (s.all_view_temp_wins.items) |win| {
+                _ = xcb.xcb_map_window(core.conn, win);
+                if (window.getWindowGeom(win)) |rect| {
+                    utils.configureWindow(core.conn, win, rect);
+                } else {
+                    const pos = utils.floatDefaultPos();
+                    _ = xcb.xcb_configure_window(core.conn, win,
+                        xcb.XCB_CONFIG_WINDOW_X | xcb.XCB_CONFIG_WINDOW_Y,
+                        &[_]u32{ pos.x, pos.y });
+                }
+            }
+        }
+
+        bar.scheduleRedraw();
+        _ = xcb.xcb_ungrab_server(core.conn);
+        _ = xcb.xcb_flush(core.conn);
+    }
+}
+
+/// `move_to_all_workspaces` action — Mod+Shift+5.
+/// Toggles the focused window between pinned-to-all-workspaces and current-workspace-only.
+/// First press: sets all workspace bits — the window appears on every workspace.
+/// Second press: clears back to just the current workspace bit.
+pub fn moveWindowToAll(win: u32) void {
+    const s = getState() orelse return;
+    if (isMinimized(win)) return;
+
+    const all_mask = allWorkspacesMask(s.workspaces.len);
+    const mask = tracking.getWindowWorkspaceMask(win) orelse return;
+
+    if (mask == all_mask) {
+        // Already pinned everywhere — shrink back to current workspace only.
+        setWindowMask(s, win, workspaceBit(s.current));
+    } else {
+        // Pin to every workspace.
+        setWindowMask(s, win, all_mask);
+        _ = xcb.xcb_map_window(core.conn, win);
+    }
+
+    if (has_tiling and core.config.tiling.enabled) tiling.retileCurrentWorkspace();
+    bar.scheduleRedraw();
+    _ = xcb.xcb_flush(core.conn);
+}
+
+/// `toggle_tag_all` action — Mod+Alt+5.
+/// Flips between "pinned to every workspace" and "current workspace only".
+pub fn tagToggleAll(win: u32) void {
+    const s = getState() orelse return;
+    if (isMinimized(win)) return;
+
+    const all_mask = allWorkspacesMask(s.workspaces.len);
+    const mask = tracking.getWindowWorkspaceMask(win) orelse return;
+
+    if (mask == all_mask) {
+        // Pinned everywhere — shrink back to current workspace only.
+        setWindowMask(s, win, workspaceBit(s.current));
+    } else {
+        // Expand to all workspaces.
+        setWindowMask(s, win, all_mask);
+        _ = xcb.xcb_map_window(core.conn, win);
+    }
+
+    if (has_tiling and core.config.tiling.enabled) tiling.retileCurrentWorkspace();
+    bar.scheduleRedraw();
+    _ = xcb.xcb_flush(core.conn);
+}
+
+
 
 /// Returns the workspace bitmask for `win`, or null if unmanaged.
+/// Delegates to tracking which owns the map.
 pub inline fn getWindowWorkspaceMask(win: u32) ?u64 {
-    const s = getState() orelse return null;
-    return s.window_to_workspaces.get(win);
+    return tracking.getWindowWorkspaceMask(win);
 }
 
 /// True when workspace `ws_idx` is set in `win`'s tag bitmask.
 pub inline fn isWindowOnWorkspace(win: u32, ws_idx: u8) bool {
-    const mask = getWindowWorkspaceMask(win) orelse return false;
-    std.debug.assert(ws_idx < 64); // cap is 20; ≥64 is unreachable
-    return (mask >> @intCast(ws_idx)) & 1 != 0;
+    return tracking.isWindowOnWorkspace(win, ws_idx);
 }
 
-/// Returns the first non-minimized window in `windows`, or null if all are minimized.
+/// Returns the first non-minimized window in `windows`, or null if all minimized.
 pub inline fn firstNonMinimized(windows: []const u32) ?u32 {
-    for (windows) |win| {
-        if (!minimize.isMinimized(win)) return win;
-    }
-    return null;
+    return tracking.firstNonMinimized(windows);
 }
 
 // Prefer the workspace's remembered focus target; fall back to firstNonMinimized.
 inline fn lastFocusedOrFirst(ws: *const Workspace) ?u32 {
     if (ws.last_focused) |win|
-        if (!minimize.isMinimized(win)) return win;
+        if (!isMinimized(win)) return win;
     return firstNonMinimized(ws.windows.items());
 }
 
 pub inline fn getCurrentWorkspace() ?u8 {
-    const s = getState() orelse return null;
-    return s.current;
+    return tracking.getCurrentWorkspace();
 }
 
 pub inline fn isOnCurrentWorkspace(win: u32) bool {
-    const s = getState() orelse return false;
-    return isWindowOnWorkspace(win, s.current);
+    return tracking.isOnCurrentWorkspace(win);
+}
+
+/// Returns true when `win` is on the current workspace and is not minimized.
+///
+/// The combined predicate used by focus.focusBestAvailable for post-unmanage
+/// and post-minimize focus recovery.  Combining the two checks into one
+/// function lets it serve as a typed *const fn(u32) bool without a closure.
+pub fn isOnCurrentWorkspaceAndVisible(win: u32) bool {
+    return tracking.isOnCurrentWorkspaceAndVisible(win);
 }
 
 pub inline fn getCurrentWorkspaceObject() ?*Workspace {
@@ -340,14 +530,12 @@ pub inline fn getWorkspaceCount() usize {
 }
 
 /// Returns the lowest-set-bit workspace index for `win`.
-/// Used by code that needs a single canonical workspace (e.g. tiling bucket).
 pub inline fn getWorkspaceForWindow(win: u32) ?u8 {
-    const mask = getWindowWorkspaceMask(win) orelse return null;
-    return @intCast(@ctz(mask));
+    return tracking.getWorkspaceForWindow(win);
 }
 
 pub fn isManaged(win: u32) bool {
-    return getWindowWorkspaceMask(win) != null;
+    return tracking.isManaged(win);
 }
 
 // Step 1: move old-workspace windows offscreen.
@@ -360,8 +548,8 @@ fn hideWorkspaceWindows(ws: *const Workspace, new_ws: u8) void {
     var float_n: usize = 0;
 
     for (ws.windows.items()) |win| {
-        if (isWindowOnWorkspace(win, new_ws)) continue; // stays visible
-        if (!tiling.isWindowActiveTiled(win) and !minimize.isMinimized(win)) {
+        if (tracking.isWindowOnWorkspace(win, new_ws)) continue; // stays visible
+        if ((!has_tiling or !tiling.isWindowActiveTiled(win)) and !isMinimized(win)) {
             if (float_n < MAX_FLOAT) {
                 float_wins[float_n]    = win;
                 float_cookies[float_n] = xcb.xcb_get_geometry(core.conn, win);
@@ -373,11 +561,11 @@ fn hideWorkspaceWindows(ws: *const Workspace, new_ws: u8) void {
     // Consume geometry replies and push all leaving windows offscreen in one pass.
     var fi: usize = 0;
     for (ws.windows.items()) |win| {
-        if (isWindowOnWorkspace(win, new_ws)) continue;
+        if (tracking.isWindowOnWorkspace(win, new_ws)) continue;
         if (fi < float_n and float_wins[fi] == win) {
             if (xcb.xcb_get_geometry_reply(core.conn, float_cookies[fi], null)) |geom| {
                 defer std.c.free(geom);
-                tiling.saveWindowGeom(win, .{
+                window.saveWindowGeom(win, .{
                     .x = geom.*.x, .y = geom.*.y,
                     .width = geom.*.width, .height = geom.*.height,
                 });
@@ -385,13 +573,13 @@ fn hideWorkspaceWindows(ws: *const Workspace, new_ws: u8) void {
             fi += 1;
         }
         pushOffscreen(core.conn, win);
-        if (tiling.isWindowActiveTiled(win)) tiling.invalidateGeomCache(win);
+        if (has_tiling and tiling.isWindowActiveTiled(win)) tiling.invalidateGeomCache(win);
     }
 }
 
 // Step 3b: restore geometry for the new workspace.
 fn restoreWorkspaceWindows(ws: *const Workspace, old_ws: u8) void {
-    const tiling_active = tiling.getState().enabled;
+    const tiling_active = has_tiling and tiling.getState().enabled;
 
     if (tiling_active) {
         if (!core.config.tiling.global_layout) tiling.syncLayoutFromWorkspace(ws);
@@ -399,17 +587,17 @@ fn restoreWorkspaceWindows(ws: *const Workspace, old_ws: u8) void {
         // Invalidate geometry for windows also on the old workspace —
         // their cache holds stale tiling positions from that workspace.
         for (ws.windows.items()) |win| {
-            if (tiling.isWindowTiled(win) and isWindowOnWorkspace(win, old_ws))
-                tiling.invalidateGeomCache(win);
+            if (tiling.isWindowTiled(win) and tracking.isWindowOnWorkspace(win, old_ws))
+                if (has_tiling) tiling.invalidateGeomCache(win);
         }
 
         if (!tiling.restoreWorkspaceGeom()) {
             for (ws.windows.items()) |win| {
-                if (tiling.isWindowTiled(win)) tiling.invalidateGeomCache(win);
+                if (tiling.isWindowTiled(win)) if (has_tiling) tiling.invalidateGeomCache(win);
             }
             tiling.retileCurrentWorkspace();
         }
-    } else if (tiling.isFloatingLayout()) {
+    } else if (has_tiling and tiling.isFloatingLayout()) {
         // Floating layout: the tiling engine is disabled for window management
         // but windows on inactive workspaces may have had their geometry cache
         // zeroed the last time they were left while tiling was still active.
@@ -426,12 +614,15 @@ fn restoreWorkspaceWindows(ws: *const Workspace, old_ws: u8) void {
     const pos = utils.floatDefaultPos();
     for (ws.windows.items()) |win| {
         _ = xcb.xcb_map_window(core.conn, win);
-        if (!tiling.isWindowActiveTiled(win) and !minimize.isMinimized(win) and
-            !isWindowOnWorkspace(win, old_ws))
+        if ((!has_tiling or !tiling.isWindowActiveTiled(win)) and !isMinimized(win) and
+            !tracking.isWindowOnWorkspace(win, old_ws))
         {
-            if (tiling.getWindowGeom(win)) |rect| {
+            var restored = false;
+            if (window.getWindowGeom(win)) |rect| {
                 utils.configureWindow(core.conn, win, rect);
-            } else {
+                restored = true;
+            }
+            if (!restored) {
                 _ = xcb.xcb_configure_window(core.conn, win,
                     xcb.XCB_CONFIG_WINDOW_X | xcb.XCB_CONFIG_WINDOW_Y,
                     &[_]u32{ pos.x, pos.y });
@@ -449,15 +640,10 @@ fn applyPostSwitchFocus(new_ws: u8, new_ws_obj: *const Workspace, ptr_cookie: xc
         const ptr = xcb.xcb_query_pointer_reply(core.conn, ptr_cookie, null)
             orelse break :blk lastFocusedOrFirst(new_ws_obj);
         defer std.c.free(ptr);
-
         const child = ptr.*.child;
-        if (child != 0 and child != core.root and
-            isWindowOnWorkspace(child, new_ws) and
-            !minimize.isMinimized(child))
-        {
-            break :blk child;
-        }
-        break :blk lastFocusedOrFirst(new_ws_obj);
+        break :blk if (child != 0 and child != core.root and
+            tracking.isWindowOnWorkspace(child, new_ws) and !isMinimized(child))
+            child else lastFocusedOrFirst(new_ws_obj);
     };
 
     const old_focused = focus.getFocused();
@@ -483,7 +669,7 @@ fn applyPostSwitchFocus(new_ws: u8, new_ws_obj: *const Workspace, ptr_cookie: xc
 fn executeSwitch(old_ws: u8, new_ws: u8) void {
     const s          = getState().?;
     const new_ws_obj = &s.workspaces[new_ws];
-    const fs_info    = fullscreen.getForWorkspace(new_ws);
+    const fs_info    = if (comptime build_options.has_fullscreen) fullscreen.getForWorkspace(new_ws) else null;
 
     focus.setSuppressReason(.none);
     s.workspaces[old_ws].last_focused = focus.getFocused();

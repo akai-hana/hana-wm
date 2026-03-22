@@ -5,12 +5,28 @@ const core       = @import("core");
 const xcb        = core.xcb;
 const utils      = @import("utils");
 const constants  = @import("constants");
-const workspaces = @import("workspaces");
-const focus      = @import("focus");
+const tracking    = @import("tracking");
+const workspaces  = if (build_options.has_workspaces) @import("workspaces") else struct {};
+const WsState     = if (build_options.has_workspaces) workspaces.State     else struct {};
+const WsWorkspace = if (build_options.has_workspaces) workspaces.Workspace else struct {};
+fn wsGetState() ?*WsState                              { return if (comptime build_options.has_workspaces) workspaces.getState()                 else null; }
+fn wsGetCurrentWorkspaceObject() ?*WsWorkspace         { return if (comptime build_options.has_workspaces) workspaces.getCurrentWorkspaceObject() else null; }
+
 const bar        = @import("bar");
+const focus      = @import("focus");
 const Tracking   = @import("tracking").Tracking;
 const debug      = @import("debug");
-const scale      = @import("scale");
+const scale      = if (build_options.has_scale) @import("scale") else struct {
+    pub fn scaleMasterWidth(value: anytype) f32 {
+        return if (value.is_percentage) value.value / 100.0 else -value.value;
+    }
+    pub fn scaleBorderWidth(value: anytype, reference_dimension: u16) u16 {
+        if (value.is_percentage) {
+            const dim_f: f32 = @floatFromInt(reference_dimension);
+            return @intFromFloat(@max(0.0, @round((value.value / 100.0) * 0.5 * dim_f)));
+        } else return @intFromFloat(@max(0.0, @round(value.value)));
+    }
+};
 const layouts    = @import("layouts");
 
 const build_options = @import("build_options");
@@ -31,7 +47,8 @@ const fibonacci_layout = if (build_options.has_fibonacci) @import("fibonacci") e
 // floating is always present — it is a first-class built-in, not an optional
 // disk-discovered layout, so it does not go through the layout_flags mechanism.
 const floating_layout = @import("floating");
-const fullscreen = @import("fullscreen");
+const fullscreen = if (build_options.has_fullscreen) @import("fullscreen") else struct {};
+
 
 const MAX_MASTER_WIDTH: f32 = 0.95;
 const DEFAULT_MAX_WS_WINDOWS: usize = 128;  // default per-retile window list capacity
@@ -39,7 +56,7 @@ const DEFAULT_MAX_WS: usize         = 64;   // default workspace limit; matches 
 
 inline fn wsBit(ws_idx: anytype) u64 { return @as(u64, 1) << @intCast(ws_idx); }
 
-const ZERO_RECT: utils.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
+pub const ZERO_RECT: utils.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
 
 pub const Layout = enum {
     master,
@@ -127,16 +144,16 @@ inline fn stepCycle(s: *const State, current: Layout, comptime forward: bool) La
     return cycle[0]; // current not in list (layout disabled at reload) — jump to first
 }
 
-// Variation enums are defined in core.zig to allow config.zig to parse them
+// Variant enums are defined in core.zig to allow config.zig to parse them
 // without a circular import. Re-exported here for convenience.
-pub const MasterVariation  = core.MasterVariation;
-pub const MonocleVariation = core.MonocleVariation;
-pub const GridVariation    = core.GridVariation;
+pub const MasterVariant  = core.MasterVariant;
+pub const MonocleVariant = core.MonocleVariant;
+pub const GridVariant    = core.GridVariant;
 
-pub const LayoutVariations = struct {
-    master:  MasterVariation  = .lifo,
-    monocle: MonocleVariation = .gapless,
-    grid:    GridVariation    = .rigid,
+pub const LayoutVariants = struct {
+    master:  MasterVariant  = .lifo,
+    monocle: MonocleVariant = .gapless,
+    grid:    GridVariant    = .rigid,
 };
 
 pub const State = struct {
@@ -146,7 +163,7 @@ pub const State = struct {
     /// Restored by toggleFloating() when switching back from floating.
     /// Defaults to the first entry in LAYOUT_CYCLE.
     prev_layout:      Layout,
-    layout_variations: LayoutVariations,
+    layout_variants: LayoutVariants,
     master_side:      core.MasterSide,
     master_width:     f32,
     master_count:     u8,
@@ -202,7 +219,9 @@ pub const State = struct {
     }
 
     pub inline fn borderColor(self: *const State, win: u32) u32 {
-        if (fullscreen.isFullscreen(win)) return 0;
+        if (comptime build_options.has_fullscreen) {
+            if (fullscreen.isFullscreen(win)) return 0;
+        }
         return if (focus.getFocused() == win) self.border_focused else self.border_unfocused;
     }
 
@@ -248,10 +267,10 @@ fn buildState() State {
         .prev_layout         = LAYOUT_CYCLE[0],
         .enabled_layouts     = el.arr,
         .enabled_layouts_len = el.len,
-        .layout_variations = .{
-            .master  = core.config.tiling.master_variation,
-            .monocle = core.config.tiling.monocle_variation,
-            .grid    = core.config.tiling.grid_variation,
+        .layout_variants = .{
+            .master  = core.config.tiling.master_variant,
+            .monocle = core.config.tiling.monocle_variant,
+            .grid    = core.config.tiling.grid_variant,
         },
         .master_side      = core.config.tiling.master_side,
         .master_width     = computeMasterWidth(),
@@ -302,10 +321,12 @@ pub fn reloadConfig() void {
     // Reset all workspace layouts and master widths to the new config defaults
     // on reload. Per-workspace adjustments made at runtime are intentionally
     // discarded so the reloaded config values take effect immediately.
-    if (workspaces.getState()) |ws_state| {
-        for (ws_state.workspaces) |*ws| {
-            ws.layout       = ns.layout;
-            ws.master_width = null;
+    if (comptime build_options.has_workspaces) {
+        if (wsGetState()) |ws_state| {
+            for (ws_state.workspaces) |*ws| {
+                ws.layout       = ns.layout;
+                ws.master_width = null;
+            }
         }
     }
 
@@ -333,14 +354,25 @@ pub const evictSizeHints = layouts.evictSizeHints;
 pub fn addWindow(window_id: u32) void {
     std.debug.assert(window_id != 0);
     const s = getState();
-    if (!s.enabled) return;
 
-    if (s.layout == .master and s.layout_variations.master == .fifo)
+    // Always add to the tracking list, even when the floating layout is active
+    // (s.enabled == false). Windows opened during floating mode must be tracked
+    // so they enter the tiling pool when toggleFloating() restores a tiling
+    // layout. Without this, they become permanent orphans that never get tiled.
+    //
+    // Use prev_layout to resolve FIFO/LIFO when the current layout is .floating,
+    // so new windows land in the correct slot once floating is exited.
+    const effective_layout = if (s.layout == .floating) s.prev_layout else s.layout;
+    if (effective_layout == .master and s.layout_variants.master == .fifo)
         s.windows.addFront(window_id)
     else
         s.windows.add(window_id);
     s.dirty = true;
     s.ws_geom_valid = 0;
+
+    // Skip X protocol operations while the tiling engine is disabled. Border
+    // width and color will be applied on the first retile after floating exits.
+    if (!s.enabled) return;
 
     const border_color = s.borderColor(window_id);
     _ = xcb.xcb_change_window_attributes(core.conn, window_id,
@@ -352,7 +384,6 @@ pub fn addWindow(window_id: u32) void {
     // re-send the border pixel. getOrPut is infallible on the flat-array cache.
     const gop = s.cache.getOrPut(window_id);
     gop.value_ptr.border = border_color;
-    if (!gop.found_existing) gop.value_ptr.rect = ZERO_RECT;
 }
 
 pub fn removeWindow(window_id: u32) void {
@@ -376,11 +407,11 @@ pub fn getWindowFilteredIndex(win: u32) ?usize {
     // Only windows on the current workspace have a meaningful filtered index.
     // minimizeWindow always minimizes a focused window on the current workspace,
     // so this assertion documents and enforces the expected call-site contract.
-    std.debug.assert(workspaces.isOnCurrentWorkspace(win));
+    std.debug.assert(tracking.isOnCurrentWorkspace(win));
     var filtered_idx: usize = 0;
     for (s.windows.items()) |w| {
         if (w == win) return filtered_idx;
-        if (workspaces.isOnCurrentWorkspace(w)) filtered_idx += 1;
+        if (tracking.isOnCurrentWorkspace(w)) filtered_idx += 1;
     }
     return null;
 }
@@ -394,10 +425,15 @@ pub fn getWindowFilteredIndex(win: u32) ?usize {
 /// before the window is removed.
 ///
 /// Works correctly for both LIFO (default, addWindow appends to end) and
-/// FIFO (addFront prepends to front) layout variations.
+/// FIFO (addFront prepends to front) layout variants.
 pub fn addWindowAtFilteredIndex(win: u32, target_filtered_idx: usize) void {
     addWindow(win);
     moveWindowToFilteredSlot(getState(), win, target_filtered_idx);
+}
+
+fn findWinIdx(items: []const u32, win: u32) ?usize {
+    for (items, 0..) |w, i| if (w == win) return i;
+    return null;
 }
 
 /// Reposition `win` within the global window list so that it lands at
@@ -423,11 +459,7 @@ pub fn addWindowAtFilteredIndex(win: u32, target_filtered_idx: usize) void {
 fn moveWindowToFilteredSlot(s: *State, win: u32, target: usize) void {
     const items = s.windows.items();
 
-    var from_global: ?usize = null;
-    for (items, 0..) |w, i| {
-        if (w == win) { from_global = i; break; }
-    }
-    const fg = from_global orelse return; // win not in list — shouldn't happen
+    const fg = findWinIdx(items, win) orelse return; // win not in list — shouldn't happen
 
     // Find the global index of the workspace window currently at `target`
     // (excluding win itself).  That window should end up immediately AFTER win,
@@ -436,7 +468,7 @@ fn moveWindowToFilteredSlot(s: *State, win: u32, target: usize) void {
     var to_global: ?usize = null;
     for (items, 0..) |w, i| {
         if (w == win) continue;
-        if (!workspaces.isOnCurrentWorkspace(w)) continue;
+        if (!tracking.isOnCurrentWorkspace(w)) continue;
         if (filtered_count == target) { to_global = i; break; }
         filtered_count += 1;
     }
@@ -472,10 +504,7 @@ pub fn toggleWindowFloat(window_id: u32) void {
 /// Called by the workspace switcher before pushing windows off-screen so that
 /// floating windows can be restored to their exact position on return.
 pub fn saveWindowGeom(window_id: u32, rect: utils.Rect) void {
-    const s = getState();
-    const gop = s.cache.getOrPut(window_id);
-    gop.value_ptr.rect = rect;
-    if (!gop.found_existing) gop.value_ptr.border = 0;
+    updateCacheRect(getState(), window_id, rect);
 }
 
 /// Return the cached geometry for any window. Returns null when no entry exists
@@ -483,7 +512,7 @@ pub fn saveWindowGeom(window_id: u32, rect: utils.Rect) void {
 pub inline fn getWindowGeom(window_id: u32) ?utils.Rect {
     const s = getStateOpt() orelse return null;
     const wd = s.cache.get(window_id) orelse return null;
-    if (wd.rect.width == 0 and wd.rect.height == 0) return null;
+    if (!wd.hasValidRect()) return null;
     return wd.rect;
 }
 
@@ -519,7 +548,7 @@ pub fn restoreWorkspaceGeom() bool {
     const ws_windows = s.scratch_wins[0..ws_count];
     if (ws_windows.len == 0) return true;
 
-    const current_ws = workspaces.getCurrentWorkspace() orelse return false;
+    const current_ws = tracking.getCurrentWorkspace() orelse return false;
     if (current_ws >= DEFAULT_MAX_WS) return false;
     if (s.ws_geom_valid & wsBit(current_ws) == 0) return false;
 
@@ -530,13 +559,17 @@ pub fn restoreWorkspaceGeom() bool {
     const rects = s.scratch_rects[0..ws_windows.len];
     for (ws_windows, 0..) |win, i| {
         const wd = s.cache.get(win) orelse return false;
-        if (wd.rect.width == 0 and wd.rect.height == 0) return false; // stale entry
+        if (!wd.hasValidRect()) return false;
         rects[i] = wd.rect;
     }
 
     for (ws_windows, rects) |win, rect| {
         utils.configureWindow(core.conn, win, rect);
     }
+    // updateBorders is intentionally kept here: restoreWorkspaceGeom replays
+    // cached positions via utils.configureWindow directly, bypassing
+    // configureSafe and its get_border_color callback. Border colors must
+    // therefore be applied as a separate pass on this fast path.
     updateBorders(s, ws_windows);
     return true;
 }
@@ -561,7 +594,8 @@ pub inline fn isWindowActiveTiled(window_id: u32) bool {
     return s.enabled and s.windows.contains(window_id);
 }
 
-fn resolveLayout(s: *State, ws_state: ?*workspaces.State, ws_idx: u8, global: bool) Layout {
+fn resolveLayout(s: *State, ws_state: ?*WsState, ws_idx: u8, global: bool) Layout {
+    if (comptime !build_options.has_workspaces) return s.layout;
     if (global) return s.layout;
     const wss = ws_state orelse return s.layout;
     return if (ws_idx < wss.workspaces.len) wss.workspaces[ws_idx].layout else s.layout;
@@ -570,7 +604,8 @@ fn resolveLayout(s: *State, ws_state: ?*workspaces.State, ws_idx: u8, global: bo
 /// Returns the master width for `ws_idx` when in per-workspace mode.
 /// Falls back to the current global value for workspaces that have not yet
 /// had their width adjusted (master_width == null).
-inline fn resolveMasterWidth(s: *const State, ws_state: ?*workspaces.State, ws_idx: u8) f32 {
+inline fn resolveMasterWidth(s: *const State, ws_state: ?*WsState, ws_idx: u8) f32 {
+    if (comptime !build_options.has_workspaces) return s.master_width;
     if (core.config.tiling.global_layout) return s.master_width;
     const wss = ws_state orelse return s.master_width;
     if (ws_idx < wss.workspaces.len) {
@@ -579,8 +614,23 @@ inline fn resolveMasterWidth(s: *const State, ws_state: ?*workspaces.State, ws_i
     return s.master_width;
 }
 
+/// Stable function-pointer target for LayoutCtx.get_border_color.
+/// Retrieves the correct border color for `win` from the live tiling state
+/// (focused vs unfocused, fullscreen override). Called by configureSafe once
+/// per window per retile, merged into the existing CacheMap scan so no
+/// additional linear search is needed.
+fn borderColorCallback(win: u32) u32 {
+    return getState().borderColor(win);
+}
+
 inline fn makeLayoutCtx(s: *State) layouts.LayoutCtx {
-    return .{ .conn = core.conn, .cache = &s.cache };
+    return .{
+        .conn             = core.conn,
+        .cache            = &s.cache,
+        // Wire the border-color provider so configureSafe handles both rect
+        // dedup and border emission in a single CacheMap scan per window.
+        .get_border_color = borderColorCallback,
+    };
 }
 
 fn dispatchLayout(layout: Layout, ctx: *const layouts.LayoutCtx, s: *State, wins: []const u32, screen: utils.Rect) void {
@@ -613,10 +663,10 @@ pub fn retileAllWorkspaces() void {
     if (!s.enabled) return;
 
     const screen     = calculateScreenArea();
-    const ws_count   = workspaces.getWorkspaceCount();
-    const current_ws = workspaces.getCurrentWorkspace() orelse return;
+    const ws_count   = tracking.getWorkspaceCount();
+    const current_ws = tracking.getCurrentWorkspace() orelse return;
 
-    const ws_state_opt = if (!core.config.tiling.global_layout) workspaces.getState() else null;
+    const ws_state_opt = if (!core.config.tiling.global_layout) wsGetState() else null;
 
     const ctx          = makeLayoutCtx(s);
     const effective_ws = @min(ws_count, DEFAULT_MAX_WS);
@@ -625,7 +675,7 @@ pub fn retileAllWorkspaces() void {
     @memset(s.retile_lens[0..effective_ws], 0);
 
     for (s.windows.items()) |win| {
-        const ws_idx = workspaces.getWorkspaceForWindow(win) orelse continue;
+        const ws_idx = tracking.getWorkspaceForWindow(win) orelse continue;
         if (ws_idx >= effective_ws) continue;
         if (s.retile_lens[ws_idx] < DEFAULT_MAX_WS_WINDOWS) {
             s.retile_wins[ws_idx * DEFAULT_MAX_WS_WINDOWS + s.retile_lens[ws_idx]] = win;
@@ -642,11 +692,11 @@ pub fn retileAllWorkspaces() void {
         const ws_windows = s.retile_wins[ws_idx * DEFAULT_MAX_WS_WINDOWS .. ws_idx * DEFAULT_MAX_WS_WINDOWS + n];
         if (ws_windows.len == 0) continue;
 
-        const saved_width  = s.master_width;
+        const saved_width = s.master_width;
         s.master_width = resolveMasterWidth(s, ws_state_opt, ws_idx);
+        defer s.master_width = saved_width;
         dispatchLayout(resolveLayout(s, ws_state_opt, ws_idx, core.config.tiling.global_layout), &ctx, s, ws_windows, screen);
-        s.master_width = saved_width;
-        updateBorders(s, ws_windows);
+        // Border colors handled by configureSafe via get_border_color callback.
         markWsGeomValid(s, ws_idx);
     }
 
@@ -687,7 +737,7 @@ pub fn retileCurrentWorkspace() void {
 /// so that resolveLayout dispatches the real tiling algorithm (not the floating
 /// no-op) and actually computes positions.
 pub fn retileForRestore() void {
-    const s = &g_state;
+    const s = getState();
     const saved = s.layout;
     s.layout = s.prev_layout;
     retile(calculateScreenArea(), null);
@@ -704,7 +754,8 @@ pub fn retileInactiveWorkspace(ws_idx: u8) void {
     const s = getState();
     if (!s.enabled) return;
 
-    const ws_state = workspaces.getState() orelse return;
+    if (comptime !build_options.has_workspaces) return;
+    const ws_state = wsGetState() orelse return;
 
     if (ws_idx == ws_state.current) {
         retileCurrentWorkspace();
@@ -730,9 +781,11 @@ fn retile(screen: utils.Rect, for_ws: ?u8) void {
     const s = getState();
 
     const target_ws: u8 = for_ws orelse
-        @intCast(workspaces.getCurrentWorkspace() orelse return);
+        @intCast(tracking.getCurrentWorkspace() orelse return);
 
-    if (fullscreen.getForWorkspace(target_ws)) |_| return;
+    if (comptime build_options.has_fullscreen) {
+        if (fullscreen.getForWorkspace(target_ws)) |_| return;
+    }
 
     const ws_count = filterWorkspaceWindows(s, &s.scratch_wins, for_ws);
     const ws_windows = s.scratch_wins[0..ws_count];
@@ -744,12 +797,13 @@ fn retile(screen: utils.Rect, for_ws: ?u8) void {
     // correctly. The current workspace's width (s.master_width) was already applied
     // by syncLayoutFromWorkspace at switch time, so the for_ws == null path is fine.
     const saved_width = s.master_width;
-    if (for_ws != null) s.master_width = resolveMasterWidth(s, workspaces.getState(), target_ws);
+    if (for_ws != null) s.master_width = resolveMasterWidth(s, wsGetState(), target_ws);
     defer s.master_width = saved_width;
-    dispatchLayout(resolveLayout(s, workspaces.getState(), target_ws, core.config.tiling.global_layout), &ctx, s, ws_windows, screen);
+    dispatchLayout(resolveLayout(s, wsGetState(), target_ws, core.config.tiling.global_layout), &ctx, s, ws_windows, screen);
 
     s.last_retile_screen = screen;
-    updateBorders(s, ws_windows);
+    // Border colors are now emitted by configureSafe via the get_border_color
+    // callback set in makeLayoutCtx — no separate updateBorders pass needed.
     markWsGeomValid(s, target_ws);
 }
 
@@ -758,7 +812,6 @@ fn sendBorderColor(s: *State, conn: *xcb.xcb_connection_t, win: u32, color: u32)
     const gop = s.cache.getOrPut(win);
     if (gop.found_existing and gop.value_ptr.border == color) return;
     gop.value_ptr.border = color;
-    if (!gop.found_existing) gop.value_ptr.rect = ZERO_RECT;
     _ = xcb.xcb_change_window_attributes(conn, win, xcb.XCB_CW_BORDER_PIXEL, &[_]u32{color});
 }
 
@@ -775,14 +828,16 @@ pub fn updateWindowFocus(old_focused: ?u32, new_focused: ?u32) void {
     }
 }
 
+inline fn checkScratchCapacity(s: *const State, n: usize, comptime caller: []const u8) bool {
+    if (n <= s.scratch_wins.len) return true;
+    debug.warn(caller ++ ": too many windows ({})", .{n});
+    return false;
+}
+
 fn moveWindowToIndex(s: *State, from_idx: usize, to_idx: usize) void {
     if (from_idx == to_idx) return;
     const current = s.windows.items();
-
-    if (current.len > s.scratch_wins.len) {
-        debug.warn("moveWindowToIndex: too many windows ({})", .{current.len});
-        return;
-    }
+    if (!checkScratchCapacity(s, current.len, "moveWindowToIndex")) return;
 
     const win = current[from_idx];
     var j: usize = 0;
@@ -802,27 +857,42 @@ fn moveWindowToIndex(s: *State, from_idx: usize, to_idx: usize) void {
 const FocusMasterPos = struct { fp: usize, mp: usize, all: []const u32 };
 fn findFocusMasterPos(s: *State) ?FocusMasterPos {
     const focused = focus.getFocused() orelse return null;
-    if (!s.windows.contains(focused) or !workspaces.isOnCurrentWorkspace(focused)) return null;
+    if (!s.windows.contains(focused) or !tracking.isOnCurrentWorkspace(focused)) return null;
     const all = s.windows.items();
     if (all.len < 2) return null;
     var fp: ?usize = null;
     var mp: ?usize = null;
     for (all, 0..) |win, i| {
         if (win == focused) fp = i;
-        if (mp == null and workspaces.isOnCurrentWorkspace(win)) mp = i;
+        if (mp == null and tracking.isOnCurrentWorkspace(win)) mp = i;
         if (fp != null and mp != null) break;
     }
     return .{ .fp = fp orelse return null, .mp = mp orelse return null, .all = all };
 }
 
+/// Shared core for both swap-with-master variants.
+/// Moves the focused window (or the next workspace window if already master)
+/// into the master slot and returns the displaced window, if any.
+fn doSwapWithMaster(s: *State, pos: FocusMasterPos) ?u32 {
+    if (pos.fp == pos.mp) {
+        // Focused is already master — promote the next workspace window.
+        for (pos.all[pos.mp + 1..], pos.mp + 1..) |win, i| {
+            if (tracking.isOnCurrentWorkspace(win)) {
+                moveWindowToIndex(s, i, pos.mp);
+                return win;
+            }
+        }
+        return null;
+    }
+    // Focused is a slave — move it into the master slot.
+    const other = pos.all[pos.mp];
+    moveWindowToIndex(s, pos.fp, pos.mp);
+    return other;
+}
+
 pub fn swapWithMaster() void {
     const s = getState();
-    const pos = findFocusMasterPos(s) orelse return;
-    if (pos.fp == pos.mp) {
-        for (pos.all[pos.mp + 1..], pos.mp + 1..) |win, i| {
-            if (workspaces.isOnCurrentWorkspace(win)) { moveWindowToIndex(s, i, pos.mp); break; }
-        }
-    } else moveWindowToIndex(s, pos.fp, pos.mp);
+    _ = doSwapWithMaster(s, findFocusMasterPos(s) orelse return);
     retileCurrentWorkspace();
 }
 
@@ -830,24 +900,9 @@ pub fn swapWithMaster() void {
 /// staying on the window that was moved.
 pub fn swapWithMasterFocusSwap() void {
     const s = getState();
-    const pos = findFocusMasterPos(s) orelse return;
-    var other_win: ?u32 = null;
-    if (pos.fp == pos.mp) {
-        // Focused is already master — swap with next window; focus follows to it.
-        for (pos.all[pos.mp + 1..], pos.mp + 1..) |win, i| {
-            if (workspaces.isOnCurrentWorkspace(win)) {
-                other_win = win;
-                moveWindowToIndex(s, i, pos.mp);
-                break;
-            }
-        }
-    } else {
-        // Focused is a slave — swap into master; focus follows to the old master.
-        other_win = pos.all[pos.mp];
-        moveWindowToIndex(s, pos.fp, pos.mp);
-    }
+    const other = doSwapWithMaster(s, findFocusMasterPos(s) orelse return);
     retileCurrentWorkspace();
-    if (other_win) |win| focus.setFocus(win, .tiling_operation);
+    if (other) |win| focus.setFocus(win, .tiling_operation);
 }
 
 /// Swap the on-screen positions of the currently focused window and the most
@@ -871,8 +926,8 @@ pub fn swapFocusedWithPrevious() void {
     if (prev == focused) return;
 
     // Both windows must be on the current workspace.
-    if (!workspaces.isOnCurrentWorkspace(focused)) return;
-    if (!workspaces.isOnCurrentWorkspace(prev)) return;
+    if (!tracking.isOnCurrentWorkspace(focused)) return;
+    if (!tracking.isOnCurrentWorkspace(prev)) return;
 
     const focused_tiled = s.enabled and s.windows.contains(focused);
     const prev_tiled    = s.enabled and s.windows.contains(prev);
@@ -880,17 +935,18 @@ pub fn swapFocusedWithPrevious() void {
     if (focused_tiled and prev_tiled) {
         // Both are under tiler control: swap their positions in the tracking
         // list so the next retile assigns each window to the other's cell.
+        //
+        // Single-pass scan: find both indices simultaneously rather than
+        // calling findWinIdx twice (two O(n) passes over the same slice).
         const all = s.windows.items();
         var idx_focused: ?usize = null;
         var idx_prev:    ?usize = null;
-        for (all, 0..) |win, i| {
-            if (win == focused) idx_focused = i;
-            if (win == prev)    idx_prev    = i;
+        for (all, 0..) |w, i| {
+            if (w == focused) idx_focused = i;
+            if (w == prev)    idx_prev    = i;
             if (idx_focused != null and idx_prev != null) break;
         }
-        const if_ = idx_focused orelse return;
-        const ip  = idx_prev    orelse return;
-        swapWindowsInList(s, if_, ip);
+        swapWindowsInList(s, idx_focused orelse return, idx_prev orelse return);
         retileCurrentWorkspace();
     } else {
         // One or both windows are floating: exchange their on-screen geometries
@@ -905,10 +961,7 @@ pub fn swapFocusedWithPrevious() void {
 fn swapWindowsInList(s: *State, idx_a: usize, idx_b: usize) void {
     if (idx_a == idx_b) return;
     const current = s.windows.items();
-    if (current.len > s.scratch_wins.len) {
-        debug.warn("swapWindowsInList: too many windows ({})", .{current.len});
-        return;
-    }
+    if (!checkScratchCapacity(s, current.len, "swapWindowsInList")) return;
     @memcpy(s.scratch_wins[0..current.len], current);
     const tmp               = s.scratch_wins[idx_a];
     s.scratch_wins[idx_a]   = s.scratch_wins[idx_b];
@@ -933,9 +986,7 @@ fn queryWindowRect(win: u32) ?utils.Rect {
 /// Write `rect` into the geometry cache for `win`, allocating a fresh entry if
 /// one does not already exist.  Preserves the existing border color.
 fn updateCacheRect(s: *State, win: u32, rect: utils.Rect) void {
-    const gop = s.cache.getOrPut(win);
-    gop.value_ptr.rect = rect;
-    if (!gop.found_existing) gop.value_ptr.border = 0;
+    s.cache.getOrPut(win).value_ptr.rect = rect;
 }
 
 /// Exchange the on-screen positions of `win_a` and `win_b` by sending
@@ -982,7 +1033,7 @@ pub fn toggleFloating() void {
         // currently on, so the bar stays correct even if the user switched
         // workspaces while floating.  Fall back to prev_layout in global mode.
         const restore: Layout = if (!core.config.tiling.global_layout)
-            if (workspaces.getCurrentWorkspaceObject()) |ws| ws.layout else s.prev_layout
+            if (comptime build_options.has_workspaces) (if (wsGetCurrentWorkspaceObject()) |ws| ws.layout else s.prev_layout) else s.prev_layout
         else
             s.prev_layout;
         s.layout = restore;
@@ -997,21 +1048,21 @@ pub fn toggleFloating() void {
     }
 }
 
-pub fn syncLayoutFromWorkspace(ws: *const workspaces.Workspace) void {
+pub fn syncLayoutFromWorkspace(ws: *const WsWorkspace) void {
     const s = getState();
     const layout = ws.layout;
-    const needs_retile = s.layout != layout or ws.variation != null;
+    const needs_retile = s.layout != layout or ws.variants != null;
     s.layout = layout;
     // Apply the workspace-pinned master width when present; fall back to the
     // current global value so unvisited workspaces inherit the config default.
     if (ws.master_width) |mw| s.master_width = mw;
-    // Apply the workspace-pinned variation override when present. A null
-    // variation means "use the global default", so leave layout_variations alone.
-    if (ws.variation) |v| {
+    // Apply the workspace-pinned variant override when present. A null
+    // Variants means "use the global default", so leave layout_variants alone.
+    if (ws.variants) |v| {
         switch (v) {
-            .master  => |mv| s.layout_variations.master  = mv,
-            .monocle => |mv| s.layout_variations.monocle = mv,
-            .grid    => |gv| s.layout_variations.grid    = gv,
+            .master  => |mv| s.layout_variants.master  = mv,
+            .monocle => |mv| s.layout_variants.monocle = mv,
+            .grid    => |gv| s.layout_variants.grid    = gv,
         }
     }
     if (needs_retile) {
@@ -1023,23 +1074,20 @@ pub fn syncLayoutFromWorkspace(ws: *const workspaces.Workspace) void {
 fn applyLayout(s: *State, layout: Layout) void {
     s.layout = layout;
     if (!core.config.tiling.global_layout)
-        if (workspaces.getCurrentWorkspaceObject()) |ws| { ws.layout = layout; };
+        if (comptime build_options.has_workspaces) if (wsGetCurrentWorkspaceObject()) |ws| { ws.layout = layout; };
     retileCurrentWorkspace();
     bar.scheduleFullRedraw();
     debug.info("Layout: {s}", .{@tagName(layout)});
 }
 
-pub fn toggleLayout() void {
-    const s = getState();
-    if (s.layout == .floating) return; // layout cycling is inactive in floating mode
-    applyLayout(s, stepCycle(s, s.layout, true));
-}
-
-pub fn toggleLayoutReverse() void {
+inline fn applyLayoutStep(comptime forward: bool) void {
     const s = getState();
     if (s.layout == .floating) return;
-    applyLayout(s, stepCycle(s, s.layout, false));
+    applyLayout(s, stepCycle(s, s.layout, forward));
 }
+
+pub fn toggleLayout()        void { applyLayoutStep(true);  }
+pub fn toggleLayoutReverse() void { applyLayoutStep(false); }
 
 pub fn adjustMasterCount(delta: i8) void {
     const s = getState();
@@ -1062,7 +1110,7 @@ pub fn adjustMasterWidth(delta: f32) void {
     // In per-workspace layout mode, persist the new width onto the current
     // workspace so it is restored when switching back to this workspace.
     if (!core.config.tiling.global_layout) {
-        if (workspaces.getCurrentWorkspaceObject()) |ws| ws.master_width = s.master_width;
+        if (comptime build_options.has_workspaces) if (wsGetCurrentWorkspaceObject()) |ws| { ws.master_width = s.master_width; };
     }
     s.dirty = true;
     s.ws_geom_valid = 0;
@@ -1072,38 +1120,22 @@ pub fn adjustMasterWidth(delta: f32) void {
 pub inline fn increaseMasterWidth() void { adjustMasterWidth( 0.025); }
 pub inline fn decreaseMasterWidth() void { adjustMasterWidth(-0.025); }
 
-pub fn cycleLayoutVariation() void {
+/// Advance a 2-value (or any N-value) enum field to its next variant, wrapping around.
+inline fn toggleEnum(v: anytype) void {
+    const T = @TypeOf(v.*);
+    v.* = @enumFromInt((@intFromEnum(v.*) + 1) % std.meta.fields(T).len);
+}
+
+pub fn cycleLayoutVariants() void {
     const s = getState();
     switch (s.layout) {
-        .master => {
-            s.layout_variations.master = switch (s.layout_variations.master) {
-                .lifo => .fifo,
-                .fifo => .lifo,
-            };
-            debug.info("Master variation: {s}", .{@tagName(s.layout_variations.master)});
-        },
-        .monocle => {
-            s.layout_variations.monocle = switch (s.layout_variations.monocle) {
-                .gapless => .gaps,
-                .gaps    => .gapless,
-            };
-            debug.info("Monocle variation: {s}", .{@tagName(s.layout_variations.monocle)});
-        },
-        .grid => {
-            s.layout_variations.grid = switch (s.layout_variations.grid) {
-                .rigid   => .relaxed,
-                .relaxed => .rigid,
-            };
-            debug.info("Grid variation: {s}", .{@tagName(s.layout_variations.grid)});
-        },
-        .fibonacci => {
-            debug.info("Fibonacci has no variations", .{});
-            return;
-        },
-        .floating => {
-            debug.info("Floating has no variations", .{});
-            return;
-        },
+        .master  => { toggleEnum(&s.layout_variants.master);
+                      debug.info("Master variants: {s}",  .{@tagName(s.layout_variants.master)}); },
+        .monocle => { toggleEnum(&s.layout_variants.monocle);
+                      debug.info("Monocle variants: {s}", .{@tagName(s.layout_variants.monocle)}); },
+        .grid    => { toggleEnum(&s.layout_variants.grid);
+                      debug.info("Grid variants: {s}",    .{@tagName(s.layout_variants.grid)}); },
+        else     => { debug.info("{s} has no variantss",  .{@tagName(s.layout)}); return; },
     }
     retileCurrentWorkspace();
 }
@@ -1119,9 +1151,9 @@ fn filterWorkspaceWindows(s: *State, buf: []u32, for_ws: ?u8) usize {
     for (s.windows.items()) |win| {
         if (n >= buf.len) break;
         const on_ws = if (for_ws) |idx|
-            workspaces.isWindowOnWorkspace(win, idx)
+            tracking.isWindowOnWorkspace(win, idx)
         else
-            workspaces.isOnCurrentWorkspace(win);
+            tracking.isOnCurrentWorkspace(win);
         if (on_ws) { buf[n] = win; n += 1; }
     }
     return n;

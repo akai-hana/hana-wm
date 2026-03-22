@@ -9,17 +9,38 @@ const constants     = @import("constants");
 const focus         = @import("focus");
 const build_options = @import("build_options");
 const tiling        = if (build_options.has_tiling) @import("tiling") else struct {};
+const layouts       = @import("layouts");
 const bar           = @import("bar");
-const workspaces    = @import("workspaces");
+const tracking    = @import("tracking");
+const workspaces  = if (build_options.has_workspaces) @import("workspaces") else struct {};
+const WsWorkspace = if (build_options.has_workspaces) workspaces.Workspace else struct {};
+fn wsGetState() ?*workspaces.State             { return if (comptime build_options.has_workspaces) workspaces.getState()                 else null; }
+fn wsGetCurrentWorkspaceObject() ?*WsWorkspace { return if (comptime build_options.has_workspaces) workspaces.getCurrentWorkspaceObject() else null; }
+inline fn wsMoveWindowTo(win: u32, ws: u8) !void {
+    if (comptime build_options.has_workspaces) try workspaces.moveWindowTo(win, ws)
+    else try tracking.registerWindow(win, 0);
+}
+inline fn wsRemoveWindow(win: u32) void {
+    if (comptime build_options.has_workspaces) workspaces.removeWindow(win)
+    else tracking.removeWindow(win);
+}
 const drag          = @import("drag");
-const scale         = @import("scale");
+const scale         = if (build_options.has_scale) @import("scale") else struct {
+    pub fn scaleBorderWidth(value: anytype, reference_dimension: u16) u16 {
+        if (value.is_percentage) {
+            const dim_f: f32 = @floatFromInt(reference_dimension);
+            return @intFromFloat(@max(0.0, @round((value.value / 100.0) * 0.5 * dim_f)));
+        } else return @intFromFloat(@max(0.0, @round(value.value)));
+    }
+};
 const debug         = @import("debug");
-const minimize      = @import("minimize");
-const fullscreen    = @import("fullscreen");
+const minimize      = if (build_options.has_minimize) @import("minimize") else struct {};
+const fullscreen    = if (build_options.has_fullscreen) @import("fullscreen") else struct {};
 
 // XSizeHints flags (ICCCM §4.1.2.3)
-const XSIZE_HINTS_P_MIN_SIZE:  u32 = 0x10;
-const XSIZE_HINTS_P_BASE_SIZE: u32 = 0x100;
+const XSIZE_HINTS_P_MIN_SIZE:   u32 = 0x10;
+const XSIZE_HINTS_P_RESIZE_INC: u32 = 0x40;
+const XSIZE_HINTS_P_BASE_SIZE:  u32 = 0x100;
 
 // Spawn queue
 //
@@ -76,6 +97,51 @@ var atoms: struct {
     net_wm_pid:   u32 = 0,
 } = .{};
 
+// Geometry cache
+//
+// Stores last-known window geometry for workspace-switch and minimize/restore.
+// When tiling is present, all operations delegate to tiling's own cache so
+// there is exactly one source of truth. When tiling is absent, this module
+// owns the cache directly, giving workspaces.zig and minimize.zig a stable
+// save/restore API regardless of build configuration.
+
+var g_geom_cache: layouts.CacheMap = .{};
+
+/// Save `rect` as the last-known geometry for `win`.
+/// Delegates to tiling when present; writes to g_geom_cache otherwise.
+pub fn saveWindowGeom(win: u32, rect: utils.Rect) void {
+    if (comptime build_options.has_tiling) {
+        tiling.saveWindowGeom(win, rect);
+    } else {
+        g_geom_cache.getOrPut(win).value_ptr.rect = rect;
+    }
+}
+
+/// Return the last-known geometry for `win`, or null if none is cached.
+/// Delegates to tiling when present; reads from g_geom_cache otherwise.
+pub fn getWindowGeom(win: u32) ?utils.Rect {
+    if (comptime build_options.has_tiling) return tiling.getWindowGeom(win);
+    const wd = g_geom_cache.get(win) orelse return null;
+    if (!wd.hasValidRect()) return null;
+    return wd.rect;
+}
+
+/// Zero out the cached rect for `win` so the next retile recomputes it.
+pub fn invalidateWindowGeom(win: u32) void {
+    if (comptime build_options.has_tiling) {
+        tiling.invalidateGeomCache(win);
+        return;
+    }
+    if (g_geom_cache.getPtr(win)) |wd| wd.rect = .{};
+}
+
+/// Remove `win`'s entry from the cache entirely (called on unmanage).
+pub fn evictWindowGeom(win: u32) void {
+    if (comptime build_options.has_tiling) return; // tiling.removeWindow handles this
+    g_geom_cache.remove(win);
+}
+
+
 fn populateAtomCache() void {
     inline for (.{
         .{ .field = "wm_protocols", .atom = "WM_PROTOCOLS" },
@@ -84,8 +150,23 @@ fn populateAtomCache() void {
     }) |e| @field(atoms, e.field) = utils.getAtomCached(e.atom) catch 0;
 }
 
-pub fn init() void {
+pub fn init(alloc: std.mem.Allocator) void {
+    tracking.init(alloc);
+    focus.init(alloc);
+    // tiling must precede workspaces: workspaces.init() calls tiling.getState().
+    if (comptime build_options.has_tiling)      tiling.init();
+    if (comptime build_options.has_fullscreen)  fullscreen.init();
+    if (comptime build_options.has_workspaces)  workspaces.init();
+    if (comptime build_options.has_minimize)    minimize.init();
     populateAtomCache();
+}
+
+pub fn deinit() void {
+    if (comptime build_options.has_tiling)     tiling.deinit();
+    if (comptime build_options.has_fullscreen) fullscreen.deinit();
+    if (comptime build_options.has_workspaces) workspaces.deinit();
+    focus.deinit();
+    tracking.deinit();
 }
 
 /// Returns true when tiling is both compiled in and enabled at runtime.
@@ -100,18 +181,12 @@ pub inline fn isValidManagedWindow(win: u32) bool {
     return win != 0 and
            win != core.root and
            !bar.isBarWindow(win) and
-           workspaces.getWorkspaceForWindow(win) != null;
+           tracking.isManaged(win);
 }
 
 pub inline fn isOnCurrentWorkspace(win: u32) bool {
-    // Deliberate: single probe on window_to_workspaces covers both the
-    // "is managed" and "is on current workspace" checks, avoiding two
-    // lookups on the same key on every EnterNotify hot path.
-    if (win == 0 or win == core.root) return false;
-    if (bar.isBarWindow(win)) return false;
-    const s = workspaces.getState() orelse return false;
-    const mask = s.window_to_workspaces.get(win) orelse return false;
-    return (mask >> @intCast(s.current)) & 1 != 0;
+    if (win == 0 or win == core.root or bar.isBarWindow(win)) return false;
+    return tracking.isOnCurrentWorkspace(win);
 }
 
 // Button grab management
@@ -131,8 +206,7 @@ pub fn grabButtons(win: u32, focused: bool) void {
 
 /// Returns `target` if it is a valid workspace index, otherwise `fallback`.
 inline fn clampToValidWorkspace(target: u8, fallback: u8) u8 {
-    const s = workspaces.getState() orelse return fallback;
-    return if (target < s.workspaces.len) target else fallback;
+    return if (target < tracking.getWorkspaceCount()) target else fallback;
 }
 
 /// Resolves a pre-fired WM_CLASS property cookie against workspace rules.
@@ -247,6 +321,27 @@ pub inline fn registerSpawn(workspace: u8, pid: u32) void {
     spawn_queue.push(.{ .workspace = workspace, .pid = pid });
 }
 
+/// Called when a child process exits (via SIGCHLD delivered through a
+/// signalfd or self-pipe in the event loop) before its window has ever
+/// mapped.  Removes the matching queue entry immediately so a later,
+/// unrelated MapRequest cannot be mis-routed to the wrong workspace.
+///
+/// Integration: in the event loop, drain the signalfd/self-pipe on
+/// SIGCHLD, call waitpid(-1, WNOHANG) in a loop, and pass each reaped
+/// PID here.  No timers, no polling, no arbitrary timeouts.
+///
+/// No-op for pid == 0: daemon-mode entries have no trackable child
+/// process, so they self-resolve on the next MapRequest.
+pub fn removeSpawnByPid(pid: u32) void {
+    if (pid == 0) return;
+    for (spawn_queue.slice(), 0..) |e, i| {
+        if (e.pid == pid) {
+            _ = spawn_queue.consume(i);
+            return;
+        }
+    }
+}
+
 fn snapshotSpawnCursor() void {
     if (focus.getSuppressReason() != .window_spawn) return;
     const ptr = xcb.xcb_query_pointer_reply(
@@ -306,6 +401,18 @@ fn commitWindowToScreen(win: u32, on_current_workspace: bool) void {
     if (tilingActive()) {
         tiling.addWindow(win);
         if (on_current_workspace) tiling.retileCurrentWorkspace();
+    } else if (on_current_workspace) {
+        // Without tiling, retileCurrentWorkspace() never runs, so we must
+        // manually push the new window offscreen when fullscreen is active —
+        // otherwise it maps on top of the fullscreen window and appears to
+        // immediately vanish when the fullscreen window is raised above it.
+        if (comptime build_options.has_fullscreen) {
+            if (fullscreen.hasAnyFullscreen()) {
+                _ = xcb.xcb_configure_window(core.conn, win,
+                    xcb.XCB_CONFIG_WINDOW_X,
+                    &[_]u32{@bitCast(@as(i32, constants.OFFSCREEN_X_POSITION))});
+            }
+        }
     }
 
     // Apply border width and initial color before mapping so the compositor
@@ -333,9 +440,16 @@ fn commitWindowToScreen(win: u32, on_current_workspace: bool) void {
     _ = xcb.xcb_flush(core.conn);
 }
 
+fn discardPropertyCookies(cookies: PropertyCookies) void {
+    xcb.xcb_discard_reply(core.conn, cookies.protocols.sequence);
+    xcb.xcb_discard_reply(core.conn, cookies.hints.sequence);
+    xcb.xcb_discard_reply(core.conn, cookies.normal_hints.sequence);
+    if (cookies.net_wm_pid) |c| xcb.xcb_discard_reply(core.conn, c.sequence);
+}
+
 pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t) void {
     const win        = event.window;
-    const current_ws = workspaces.getCurrentWorkspace() orelse 0;
+    const current_ws: u8 = @intCast(tracking.getCurrentWorkspace() orelse 0);
 
     _ = xcb.xcb_change_window_attributes(
         core.conn, win, xcb.XCB_CW_EVENT_MASK, &[_]u32{constants.EventMasks.MANAGED_WINDOW},
@@ -345,13 +459,9 @@ pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t) void {
     const target_ws = resolveTargetWorkspace(win, current_ws, cookies.net_wm_pid);
     const on_current = target_ws == current_ws;
 
-    workspaces.moveWindowTo(win, target_ws) catch |err| {
+    wsMoveWindowTo(win, target_ws) catch |err| {
         debug.logError(err, win);
-        xcb.xcb_discard_reply(core.conn, cookies.protocols.sequence);
-        xcb.xcb_discard_reply(core.conn, cookies.hints.sequence);
-        xcb.xcb_discard_reply(core.conn, cookies.normal_hints.sequence);
-        if (cookies.net_wm_pid) |c|
-            xcb.xcb_discard_reply(core.conn, c.sequence);
+        discardPropertyCookies(cookies);
         _ = xcb.xcb_flush(core.conn);
         return;
     };
@@ -370,14 +480,16 @@ pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t) void {
 // Unmap / destroy
 
 fn unmanageWindow(win: u32) void {
-    const fs_ws = fullscreen.workspaceFor(win);
-    if (fs_ws) |ws| fullscreen.removeForWorkspace(ws);
-    const was_fullscreen = fs_ws != null;
+    const was_fullscreen = if (comptime build_options.has_fullscreen) blk: {
+        const fs_ws = fullscreen.workspaceFor(win);
+        if (fs_ws) |ws| fullscreen.removeForWorkspace(ws);
+        break :blk fs_ws != null;
+    } else false;
 
     const was_focused = (focus.getFocused() == win);
 
-    const window_workspace = workspaces.getWorkspaceForWindow(win);
-    const current_ws       = workspaces.getCurrentWorkspace();
+    const window_workspace = tracking.getWorkspaceForWindow(win);
+    const current_ws       = tracking.getCurrentWorkspace();
 
     utils.uncacheWindowFocusProps(win);
 
@@ -397,8 +509,8 @@ fn unmanageWindow(win: u32) void {
         tiling.removeWindow(win);
         tiling.evictSizeHints(win);
     }
-    minimize.forceUntrack(win);
-    workspaces.removeWindow(win);
+    if (comptime build_options.has_minimize) minimize.forceUntrack(win);
+    wsRemoveWindow(win);
 
     if (was_fullscreen) bar.setBarState(.show_fullscreen);
 
@@ -406,15 +518,10 @@ fn unmanageWindow(win: u32) void {
         if (tilingActive()) tiling.retileIfDirty();
         focus.clearFocus();
         focusWindowUnderPointer(ptr_cookie.?);
-    } else if (!was_fullscreen) {
-        if (tilingActive()) {
-            if (window_workspace) |ws| {
-                if (current_ws == ws) {
-                    tiling.retileIfDirty();
-                } else {
-                    tiling.retileInactiveWorkspace(ws);
-                }
-            }
+    } else if (!was_fullscreen and tilingActive()) {
+        if (window_workspace) |ws| {
+            if (current_ws == ws) tiling.retileIfDirty()
+            else tiling.retileInactiveWorkspace(ws);
         }
     }
 
@@ -432,33 +539,30 @@ pub fn handleDestroyNotify(event: *const xcb.xcb_destroy_notify_event_t) void {
     if (isValidManagedWindow(event.window)) unmanageWindow(event.window);
 }
 
-/// Post-unmanage focus recovery. Priority:
-///   1. Window directly under the pointer (hover-focus expectation).
-///   2. MRU history — most recently focused window still present, on the
-///      current workspace, and not minimized.
-///   3. Tiling fallback (master or first slave) when history is exhausted.
-fn focusPrevOrBest() void {
-    for (focus.historyItems()) |prev| {
-        if (isOnCurrentWorkspace(prev) and !minimize.isMinimized(prev)) {
-            focus.setFocus(prev, .tiling_operation);
-            return;
-        }
-    }
-    minimize.focusBestAvailable();
-}
-
+/// Post-unmanage focus recovery.
+///
+/// Consults MRU history first (via focus.focusBestAvailable), falling back
+/// to minimize.focusMasterOrFirst when the history is exhausted or contains no
+/// window visible on the current workspace.  If a window is directly under the
+/// pointer it is preferred over history (hover-focus expectation); the
+/// pointer-position reply is pre-fired before the server grab to overlap the
+/// round-trip.
 fn focusWindowUnderPointer(ptr_cookie: xcb.xcb_query_pointer_cookie_t) void {
+    const fallback: ?*const fn () void = if (comptime build_options.has_minimize)
+        minimize.focusMasterOrFirst
+    else
+        null;
     const reply = xcb.xcb_query_pointer_reply(core.conn, ptr_cookie, null) orelse {
-        focusPrevOrBest();
+        focus.focusBestAvailable(.tiling_operation, tracking.isOnCurrentWorkspaceAndVisible, fallback);
         return;
     };
     defer std.c.free(reply);
     const child = reply.*.child;
-    if (isOnCurrentWorkspace(child) and !minimize.isMinimized(child)) {
+    if (tracking.isOnCurrentWorkspaceAndVisible(child)) {
         focus.setFocus(child, .mouse_enter);
         return;
     }
-    focusPrevOrBest();
+    focus.focusBestAvailable(.tiling_operation, tracking.isOnCurrentWorkspaceAndVisible, fallback);
 }
 
 // Configure request
@@ -522,7 +626,8 @@ fn sendSyntheticConfigureNotify(win: u32) void {
 pub fn handleConfigureRequest(event: *const xcb.xcb_configure_request_event_t) void {
     const win = event.window;
     const is_tiled = tilingActive() and tiling.isWindowActiveTiled(win);
-    if (is_tiled or fullscreen.isFullscreen(win)) {
+    const is_fullscreen = if (comptime build_options.has_fullscreen) fullscreen.isFullscreen(win) else false;
+    if (is_tiled or is_fullscreen) {
         sendSyntheticConfigureNotify(win);
         return;
     }
@@ -561,7 +666,9 @@ inline fn suppressSpawnCrossing(root_x: i16, root_y: i16) bool {
 inline fn maybeFocusWindow(win: u32) void {
     if (focus.getFocused() == win) return;
     if (!isOnCurrentWorkspace(win)) return;
-    if (minimize.isMinimized(win)) return;
+    if (comptime build_options.has_minimize) {
+        if (minimize.isMinimized(win)) return;
+    }
     focus.setFocus(win, .mouse_enter);
 }
 
@@ -582,7 +689,7 @@ pub fn handleEnterNotify(event: *const xcb.xcb_enter_notify_event_t) void {
         event.child
     else
         event.event;
-    maybeFocusWindow(utils.findManagedWindow(core.conn, win, workspaces.isManaged));
+    maybeFocusWindow(utils.findManagedWindow(core.conn, win, tracking.isManaged));
 }
 
 pub fn handleLeaveNotify(event: *const xcb.xcb_leave_notify_event_t) void {
@@ -628,7 +735,7 @@ fn parseSizeHintsIntoCache(
 
     // Skip the cache write entirely for windows that declare no size constraints,
     // which is the common case.
-    if (flags & (XSIZE_HINTS_P_MIN_SIZE | XSIZE_HINTS_P_BASE_SIZE) == 0) return;
+    if (flags & (XSIZE_HINTS_P_MIN_SIZE | XSIZE_HINTS_P_BASE_SIZE | XSIZE_HINTS_P_RESIZE_INC) == 0) return;
 
     var min_width:  u16 = 0;
     var min_height: u16 = 0;
@@ -642,8 +749,32 @@ fn parseSizeHintsIntoCache(
         min_height = @max(min_height, clampToU16(fields[16]));
     }
 
+    // XSizeHints wire layout (ICCCM §4.1.2.3):
+    //   [0] flags  [1-4] obsolete  [5] min_w  [6] min_h
+    //   [7] max_w  [8] max_h  [9] inc_w  [10] inc_h
+    //   [11-14] aspect  [15] base_w  [16] base_h  [17] gravity
+    //
+    // inc_w/inc_h constrain window dimensions to multiples of the increment
+    // value added to the base.  Without them terminal emulators receive
+    // fractional character cells and render ragged grids.
+    var inc_width:  u16 = 0;
+    var inc_height: u16 = 0;
+    if (flags & XSIZE_HINTS_P_RESIZE_INC != 0 and field_count >= 11) {
+        inc_width  = clampToU16(fields[9]);
+        inc_height = clampToU16(fields[10]);
+    }
+
     if (comptime build_options.has_tiling)
-        tiling.cacheSizeHints(win, .{ .min_width = min_width, .min_height = min_height });
+        // NOTE: tiling.SizeHints must carry inc_width and inc_height fields.
+        // Add `inc_width: u16 = 0, inc_height: u16 = 0` to that struct and
+        // apply them in the layout pass: dimension = base + N * inc, where N
+        // is chosen so that base + N * inc ≤ available_space.
+        tiling.cacheSizeHints(win, .{
+            .min_width  = min_width,
+            .min_height = min_height,
+            .inc_width  = inc_width,
+            .inc_height = inc_height,
+        });
 }
 
 // Window borders
@@ -672,7 +803,9 @@ pub inline fn getBorderWidth() u16 {
 ///   border_focused  — the currently focused window
 ///   border_unfocused — everything else
 inline fn borderColor(win: u32) u32 {
-    if (fullscreen.isFullscreen(win)) return 0;
+    if (comptime build_options.has_fullscreen) {
+        if (fullscreen.isFullscreen(win)) return 0;
+    }
     const cfg = &core.config.tiling;
     return if (focus.getFocused() == win) cfg.border_focused else cfg.border_unfocused;
 }
@@ -703,7 +836,8 @@ pub fn updateFocusBorders(old_focused: ?u32, new_focused: ?u32) void {
 /// Called after a retile pass: layout changes can implicitly shift which
 /// window is fullscreen or focused, making cached colors stale.
 pub fn updateWorkspaceBorders() void {
-    const ws = workspaces.getCurrentWorkspaceObject() orelse return;
+    if (comptime !build_options.has_workspaces) return;
+    const ws = wsGetCurrentWorkspaceObject() orelse return;
     for (ws.windows.items()) |win|
         _ = xcb.xcb_change_window_attributes(core.conn, win,
             xcb.XCB_CW_BORDER_PIXEL, &[_]u32{borderColor(win)});
@@ -713,15 +847,9 @@ pub fn updateWorkspaceBorders() void {
 /// workspaces. Called on config reload so color and width changes take effect
 /// immediately on all windows, not just those on the current workspace.
 pub fn reloadBorders() void {
-    const width = getBorderWidth();
-    const ws_state = workspaces.getState() orelse return;
-    for (ws_state.workspaces) |*ws| {
-        for (ws.windows.items()) |win| {
-            if (width > 0)
-                _ = xcb.xcb_configure_window(core.conn, win,
-                    xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH, &[_]u32{width});
-            _ = xcb.xcb_change_window_attributes(core.conn, win,
-                xcb.XCB_CW_BORDER_PIXEL, &[_]u32{borderColor(win)});
-        }
-    }
+    if (getBorderWidth() == 0) return;
+    if (comptime !build_options.has_workspaces) return;
+    const ws_state = wsGetState() orelse return;
+    if (comptime build_options.has_workspaces) for (ws_state.workspaces) |*ws|
+        for (ws.windows.items()) |win| applyBorder(win);
 }
