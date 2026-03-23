@@ -94,6 +94,7 @@ const dispatch_table = blk: {
     table[xcb.XCB_DESTROY_NOTIFY]    = asHandler(window.handleDestroyNotify);
     table[xcb.XCB_EXPOSE]            = asHandler(bar.handleExpose);
     table[xcb.XCB_PROPERTY_NOTIFY]   = asHandler(handlePropertyNotify);
+    table[xcb.XCB_CLIENT_MESSAGE]    = asHandler(window.handleClientMessage);
     break :blk table;
 };
 
@@ -255,6 +256,10 @@ fn handleConfigReload() !void {
     window.reloadBorders();
     bar.updateTimerState();
     bar.reload();
+    // Unconditional flush: ensures border and tiling commands from reloadBorders()
+    // and reloadConfig() are sent even when bar.reload() takes an early-return path
+    // (e.g. bar disabled) that does not call its own ungrabAndFlush().
+    _ = xcb.xcb_flush(core.conn);
     debug.info("Reload complete", .{});
 }
 
@@ -311,7 +316,7 @@ pub fn run() !void {
                 dispatch(@as(*u8, @ptrCast(event)).*, event);
             }
             if (build_options.has_tiling) tiling.retileIfDirty();
-            window.updateWorkspaceBorders();
+            window.updateWorkspaceBordersIfNeeded();
             bar.updateIfDirty() catch |err| debug.err("Failed to update bar: {}", .{err});
             _ = xcb.xcb_flush(core.conn);
         }

@@ -107,6 +107,12 @@ var atoms: struct {
 
 var g_geom_cache: layouts.CacheMap = .{};
 
+/// Set by grab-flush paths that already called updateWorkspaceBorders() inside
+/// their server grab, so the event loop can skip the redundant second sweep.
+/// Reset unconditionally by updateWorkspaceBordersIfNeeded() at the end of each
+/// event batch regardless of whether the flag was set.
+var borders_flushed_this_batch: bool = false;
+
 /// Save `rect` as the last-known geometry for `win`.
 /// Delegates to tiling when present; writes to g_geom_cache otherwise.
 pub fn saveWindowGeom(win: u32, rect: utils.Rect) void {
@@ -165,6 +171,7 @@ pub fn deinit() void {
     if (comptime build_options.has_tiling)     tiling.deinit();
     if (comptime build_options.has_fullscreen) fullscreen.deinit();
     if (comptime build_options.has_workspaces) workspaces.deinit();
+    if (comptime build_options.has_minimize)   minimize.deinit();
     focus.deinit();
     tracking.deinit();
 }
@@ -427,16 +434,24 @@ fn commitWindowToScreen(win: u32, on_current_workspace: bool) void {
         grabButtons(win, false);
     }
 
-    bar.scheduleRedraw();
     if (on_current_workspace) {
         const old_focused = focus.getFocused();
         focus.setFocus(win, .window_spawn);
         // Correct the new window to focused and strip focus from the old one,
         // still inside the server grab so no intermediate frame is visible.
         updateFocusBorders(old_focused, win);
+        // Sweep all workspace border colors inside the grab so they land in the
+        // same atomic batch as the layout, map, and focus commands above.
+        // markBordersFlushed() prevents the event loop from queuing a second sweep.
+        updateWorkspaceBorders();
+        bar.redrawInsideGrab();
+        borders_flushed_this_batch = true;
+        _ = xcb.xcb_ungrab_server(core.conn);
+    } else {
+        // Off-workspace window: no grab was taken, schedule bar update for the
+        // event loop's normal end-of-batch flush.
+        bar.scheduleRedraw();
     }
-
-    if (on_current_workspace) _ = xcb.xcb_ungrab_server(core.conn);
     _ = xcb.xcb_flush(core.conn);
 }
 
@@ -525,7 +540,11 @@ fn unmanageWindow(win: u32) void {
         }
     }
 
+    // Sweep border colors inside the grab so the repaint lands in the same
+    // atomic batch as the layout and focus changes above.
+    updateWorkspaceBorders();
     bar.redrawInsideGrab();
+    borders_flushed_this_batch = true;
 
     _ = xcb.xcb_ungrab_server(core.conn);
     _ = xcb.xcb_flush(core.conn);
@@ -649,7 +668,6 @@ pub fn handleConfigureRequest(event: *const xcb.xcb_configure_request_event_t) v
         if (mask & f.bit != 0) { values[n] = f.value; n += 1; }
     }
     _ = xcb.xcb_configure_window(core.conn, win, mask, &values);
-    _ = xcb.xcb_flush(core.conn);
 }
 
 // Focus / crossing events
@@ -800,7 +818,46 @@ pub inline fn getBorderWidth() u16 {
 
 /// Returns the correct border color for `win`:
 ///   0               — fullscreen windows (compositor owns the frame)
-///   border_focused  — the currently focused window
+// ClientMessage — EWMH fullscreen requests from applications
+
+/// Handles _NET_WM_STATE ClientMessage events sent by applications requesting
+/// fullscreen transitions (e.g. browsers pressing F11, SDL games, video players).
+/// Per EWMH §5.6.1: data32[0] = action (0=remove,1=add,2=toggle),
+///                   data32[1]/[2] = the state atoms to change.
+pub fn handleClientMessage(event: *const xcb.xcb_client_message_event_t) void {
+    if (event.format != 32) return;
+
+    const net_wm_state = utils.getAtomCached("_NET_WM_STATE") catch return;
+    if (event.type != net_wm_state) return;
+
+    const fs_atom = utils.getAtomCached("_NET_WM_STATE_FULLSCREEN") catch return;
+    const prop1   = event.data.data32[1];
+    const prop2   = event.data.data32[2];
+    if (prop1 != fs_atom and prop2 != fs_atom) return;
+
+    const win = event.window;
+    if (!isValidManagedWindow(win)) return;
+
+    if (comptime build_options.has_fullscreen) {
+        const action = event.data.data32[0];
+        const is_fs  = fullscreen.isFullscreen(win);
+        const should_enter = switch (action) {
+            1 => !is_fs, // _NET_WM_STATE_ADD
+            0 => false,  // _NET_WM_STATE_REMOVE
+            2 => !is_fs, // _NET_WM_STATE_TOGGLE
+            else => return,
+        };
+        if (should_enter and !is_fs) {
+            fullscreen.enterFullscreen(win, null);
+        } else if (!should_enter and is_fs) {
+            // enterFullscreen takes null saved_geom for a fresh exit path; re-use toggle()
+            // which resolves the correct workspace and restores floating windows.
+            fullscreen.toggle();
+        }
+    }
+}
+
+
 ///   border_unfocused — everything else
 inline fn borderColor(win: u32) u32 {
     if (comptime build_options.has_fullscreen) {
@@ -841,6 +898,20 @@ pub fn updateWorkspaceBorders() void {
     for (ws.windows.items()) |win|
         _ = xcb.xcb_change_window_attributes(core.conn, win,
             xcb.XCB_CW_BORDER_PIXEL, &[_]u32{borderColor(win)});
+}
+
+/// Mark that the current event batch already swept all workspace border colors
+/// inside a server grab, so the event loop does not need to do it again.
+/// Called by grab-flush paths in this module (and exposed to input.zig for the
+/// swap_master handlers) immediately after calling updateWorkspaceBorders().
+pub fn markBordersFlushed() void { borders_flushed_this_batch = true; }
+
+/// Event-loop entry point for the per-batch border sweep.
+/// Calls updateWorkspaceBorders() only when no grab-flush path already did so,
+/// then unconditionally resets the flag for the next batch.
+pub fn updateWorkspaceBordersIfNeeded() void {
+    if (!borders_flushed_this_batch) updateWorkspaceBorders();
+    borders_flushed_this_batch = false;
 }
 
 /// Push updated border width and colors to every managed window across all
