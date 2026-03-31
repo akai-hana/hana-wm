@@ -10,6 +10,7 @@
 
 const std     = @import("std");
 const core    = @import("core");
+const types   = @import("types");
 const drawing = @import("drawing");
 
 /// Comptime-generated label strings "1".."20". Never heap-allocated.
@@ -21,7 +22,7 @@ const static_numbers = blk: {
 
 // Both arrays are capped at 20 entries, matching static_numbers and
 // workspaces.WORKSPACE_NAMES. Workspaces beyond index 20 still render
-// correctly: draw() falls back to dc.textWidth(label) on a cache miss.
+// correctly: draw() falls back to dc.measureTextWidth(label) on a cache miss.
 // Raise this cap if workspace count ever exceeds 20.
 var label_widths: [20]u16 = [_]u16{0} ** 20;
 var ws_width:          u16     = 0;
@@ -32,7 +33,7 @@ var cached_ind_x_off:  u16     = 0;
 /// Cached vertical top position of the indicator glyph. Constant for all cells.
 var cached_ind_y:      u16     = 0;
 
-inline fn getLabel(i: usize, config: core.BarConfig) []const u8 {
+inline fn getLabel(i: usize, config: types.BarConfig) []const u8 {
     if (i < config.workspace_icons.items.len) return config.workspace_icons.items[i];
     if (i < static_numbers.len)               return static_numbers[i];
     return "?";
@@ -42,9 +43,9 @@ pub fn invalidate() void { cache_valid = false; }
 
 pub fn getCachedWorkspaceWidth() u16 { return ws_width; }
 
-fn ensureCache(dc: *drawing.DrawContext, config: core.BarConfig, height: u16) void {
+fn ensureCache(dc: *drawing.DrawContext, config: types.BarConfig, height: u16) void {
     if (cache_valid) return;
-    for (&label_widths, 0..) |*w, i| w.* = dc.textWidth(getLabel(i, config));
+    for (&label_widths, 0..) |*w, i| w.* = dc.measureTextWidth(getLabel(i, config));
     ws_width    = config.scaledWorkspaceWidth(height);
     cache_valid = true;
 
@@ -67,7 +68,7 @@ fn indicatorPos(
     bar_height: u16,
     item_w:     u16,
     item_h:     u16,
-    location:   core.IndicatorLocation,
+    location:   types.IndicatorLocation,
     padding:    f32,
 ) struct { x: u16, y: u16 } {
     const cw: f32 = @floatFromInt(cell_w);
@@ -102,7 +103,7 @@ fn indicatorPos(
 ///                    at least one window (used to draw the indicator glyph).
 pub fn draw(
     dc:             *drawing.DrawContext,
-    config:         core.BarConfig,
+    config:         types.BarConfig,
     height:         u16,
     start_x:        u16,
     ws_current:     u8,
@@ -118,25 +119,27 @@ pub fn draw(
     const baseline_y = dc.baselineY(height);
 
     for (ws_has_windows, 0..) |has_windows, i| {
+        // Advance the cursor unconditionally, even when we skip indicator drawing below.
+        defer x += ws_width;
+
         const is_current = ws_all_active or (i == ws_current);
         const bg         = if (is_current) config.selected_bg else config.bg;
         const fg         = if (is_current) config.selected_fg else config.fg;
 
-        dc.createRectangle(x, 0, ws_width, height, bg);
+        dc.fillRect(x, 0, ws_width, height, bg);
 
         const label   = getLabel(i, config);
-        const label_w = if (i < label_widths.len) label_widths[i] else dc.textWidth(label);
+        const label_w = if (i < label_widths.len) label_widths[i] else dc.measureTextWidth(label);
         const text_x  = x + (ws_width - label_w) / 2;
         try dc.drawText(text_x, baseline_y, label, fg);
 
-        if (has_windows) {
-            const glyph = if (is_current) config.indicator_focused else config.indicator_unfocused;
-            const color = config.indicator_color orelse fg;
-            // Use the pre-cached intra-cell offset; avoids per-workspace float arithmetic.
-            try dc.drawTextSized(x + cached_ind_x_off, cached_ind_y, glyph, ind_size, color);
-        }
+        // No windows on this workspace — nothing more to draw for this cell.
+        if (!has_windows) continue;
 
-        x += ws_width;
+        const glyph = if (is_current) config.indicator_focused else config.indicator_unfocused;
+        const color = config.indicator_color orelse fg;
+        // Use the pre-cached intra-cell offset; avoids per-workspace float arithmetic.
+        try dc.drawTextSized(x + cached_ind_x_off, cached_ind_y, glyph, ind_size, color);
     }
     return x;
 }
