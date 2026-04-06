@@ -1,8 +1,10 @@
+
 //! XKB (X Keyboard Extension) bindings and keyboard state management.
 
 const std  = @import("std");
 
-const defs = @import("defs");
+const defs      = @import("defs");
+const constants = @import("constants");
 
 pub const xkb = @cImport({
     @cInclude("xkbcommon/xkbcommon.h");
@@ -33,7 +35,7 @@ pub const XkbState = struct {
     keymap:            *xkb_keymap,
     state:             *xkb_state,
     device_id:         i32,
-    /// Flat keycode→keysym table for the standard X11 range (indices 0..255).
+    /// Flat keycode->keysym table for the standard X11 range (indices 0..255).
     /// Populated at init time; entries outside 8..255 hold XKB_KEY_NoSymbol.
     /// No allocator needed — 256 × 4 bytes = 1 KiB, lives inside XkbState.
     keysym_by_keycode: [256]u32,
@@ -96,7 +98,7 @@ pub const XkbState = struct {
     }
 };
 
-pub const XKB_RETRY_DELAY_MS: u64 = 20;
+const XKB_RETRY_DELAY_MS = constants.XKB_RETRY_DELAY_MS;
 
 /// Sleep between retry attempts; skips the sleep on the final attempt to avoid
 /// a pointless wait before the error propagates to the caller.

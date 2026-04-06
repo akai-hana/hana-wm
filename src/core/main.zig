@@ -1,26 +1,22 @@
 //! hana's entry point and main loop.
+//! Entry point and orchestrator of all hana's module sub-systems //TODO: can this line description be improved?
 
 const std   = @import("std");
 const build = @import("build_options");
 
-// core/
 const core    = @import("core");
     const xcb = core.xcb;
 const utils   = @import("utils");
 const events  = @import("events");
 const config  = @import("config");
 
-// core/modules/
 const scale = if (build.has_scale) @import("scale") else struct {};
 const debug = if (build.has_debug) @import("debug") else struct {};
 
-// input/
 const input = @import("input");
 
-// window/
 const window = @import("window");
 
-// bar/
 const bar = if (build.has_bar) @import("bar") else struct {
     pub fn init() !void {}
     pub fn deinit() void {}
@@ -42,7 +38,7 @@ pub fn main() !void {
     core.screen = x.screen;
     core.root   = x.root;
     core.alloc  = std.heap.c_allocator;
-    if (comptime build.has_scale) core.dpi_info = scale.detect(x.conn, x.screen);
+    if (comptime build.has_scale) core.dpi_info = scale.detectDpi(x.conn, x.screen);
 
     input.setup(x.conn, x.screen, x.root);
     try input.initXkb(x.conn);
@@ -156,13 +152,11 @@ fn deinitModules() void {
     window.deinit();
 }
 
-/// Initializes global WM state: X atom cache and focus property cache.
+/// Initializes global WM state: X atom cache.
 fn initGlobalState(conn: *xcb.xcb_connection_t) !void {
     try utils.initAtomCache(conn);  // Intern frequently used X atoms
-    utils.initInputModelCache();     // Build per-window focus property cache (no allocator — static array)
 }
 
 /// Tears down global WM state initialized by initGlobalState.
 fn deinitGlobalState() void {
-    utils.deinitInputModelCache();
 }

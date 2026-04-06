@@ -1,5 +1,4 @@
 //! User input handling
-//!
 //! Handles keyboard, mouse buttons, pointer motion, and drag operations.
 
 const std   = @import("std");
@@ -12,32 +11,26 @@ const c = @cImport({
     @cInclude("fcntl.h");
 });
 
-// core/
 const core      = @import("core");
     const xcb   = core.xcb;
 const types     = @import("types");
 const utils     = @import("utils");
 const constants = @import("constants");
 
-// core/modules/
 const debug = @import("debug");
 
-// window/
 const window   = @import("window");
 const tracking = @import("tracking");
 const focus    = @import("focus");
 
-// window/modules/
 const fullscreen = if (build.has_fullscreen) @import("fullscreen") else struct {};
 const minimize   = if (build.has_minimize) @import("minimize") else struct {};
 const workspaces = if (build.has_workspaces) @import("workspaces") else struct {};
 const tiling     = if (build.has_tiling) @import("tiling") else struct {};
 const drag       = @import("drag");
 
-// input
 const xkbcommon = @import("xkbcommon");
 
-// bar
 const bar = if (build.has_bar) @import("bar") else struct {
     pub fn scheduleFullRedraw() void {}
     pub fn scheduleRedraw() void {}
@@ -51,16 +44,13 @@ const prompt = if (build.has_bar and build.has_prompt) @import("prompt") else st
     pub fn toggle() void {}
 };
 
-// Workspace shims 
-// Thin wrappers that compile away entirely when the workspaces feature is off.
-
-fn wsGetState() ?*workspaces.State {
+fn getWsState() ?*workspaces.State {
     return if (comptime build.has_workspaces) workspaces.getState() else null;
 }
-inline fn wsSwitchTo(ws: u8) void {
+inline fn switchToWs(ws: u8) void {
     if (comptime build.has_workspaces) workspaces.switchTo(ws);
 }
-inline fn wsMoveWindowTo(win: u32, ws: u8) !void {
+inline fn moveWindowToWs(win: u32, ws: u8) !void {
     if (comptime build.has_workspaces) try workspaces.moveWindowTo(win, ws);
 }
 inline fn wsMoveWindowExclusive(win: u32, ws: u8) void {
@@ -78,6 +68,7 @@ inline fn wsMoveWindowToAll(win: u32) void {
 inline fn wsTagToggleAll(win: u32) void {
     if (comptime build.has_workspaces) workspaces.tagToggleAll(win);
 }
+
 
 // Constants 
 
@@ -174,7 +165,7 @@ pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t) void {
 
     // Ignore clicks on root / unknown windows
     const clicked_window = if (event.child != 0) event.child else event.event;
-    const managed_window = utils.findManagedWindow(core.conn, clicked_window, tracking.isManaged);
+    const managed_window = window.findManagedWindow(core.conn, clicked_window, tracking.isManaged);
 
     if (clicked_window == 0 or clicked_window == core.root or managed_window == 0) {
         replayPointer(event.time);
@@ -203,7 +194,18 @@ pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t) void {
         return;
     }
 
-    // Fallback: Any other click focuses the window
+    // Fallback: Any other click focuses and raises the window.
+    //
+    // The raise must be issued unconditionally here, before setFocus, because
+    // setFocus short-circuits when managed_window is already focused_window
+    // (the common case after hover-focus) and never reaches the raise inside
+    // commitFocusTransition.  Without this explicit raise, a window that holds
+    // focus but has been visually covered — by a newly-spawned window, a
+    // floating peer, or any stacking change that bypasses the focus path —
+    // stays buried despite the click.  The double-raise when setFocus also
+    // raises is a no-op from the server's perspective.
+    _ = xcb.xcb_configure_window(core.conn, managed_window,
+        xcb.XCB_CONFIG_WINDOW_STACK_MODE, &[_]u32{xcb.XCB_STACK_MODE_ABOVE});
     focus.setFocus(managed_window, .mouse_click);
     releaseGrab(event.time);
 }
@@ -235,7 +237,7 @@ pub fn handleMotionNotify(event: *const xcb.xcb_motion_notify_event_t) void {
 /// Closes a window gracefully via WM_DELETE_WINDOW (ICCCM §4.1.2.7), falling
 /// back to xcb_destroy_window for clients that don't advertise the protocol.
 fn closeWindow(win: u32) void {
-    if (!utils.supportsWMDeleteCached(core.conn, win)) {
+    if (!window.supportsWMDeleteCached(core.conn, win)) {
         _ = xcb.xcb_destroy_window(core.conn, win);
         return;
     }
@@ -277,7 +279,7 @@ fn executeAction(action: *const types.Action) !void {
         },
         .toggle_layout         => if (comptime build.has_tiling) { tiling.toggleLayout();        bar.scheduleRedraw(); },
         .toggle_layout_reverse => if (comptime build.has_tiling) { tiling.toggleLayoutReverse(); bar.scheduleRedraw(); },
-        .cycle_layout_variants => if (comptime build.has_tiling) { tiling.cycleLayoutVariants(); bar.scheduleRedraw(); },
+        .cycle_layout_variants => if (comptime build.has_tiling) { tiling.stepLayoutVariant(); bar.scheduleRedraw(); },
         .increase_master       => if (comptime build.has_tiling) tiling.increaseMasterWidth(),
         .decrease_master       => if (comptime build.has_tiling) tiling.decreaseMasterWidth(),
         .increase_master_count => if (comptime build.has_tiling) tiling.increaseMasterCount(),
@@ -288,7 +290,7 @@ fn executeAction(action: *const types.Action) !void {
             if (action.* == .swap_master)
                 tiling.swapWithMaster()
             else
-                tiling.swapWithMasterFocusSwap();
+                tiling.swapWithMasterFollowFocus();
             focus.syncPointerFocusNow();
             window.updateWorkspaceBorders();
             window.markBordersFlushed();
@@ -308,8 +310,8 @@ fn executeAction(action: *const types.Action) !void {
         .unminimize_all  => if (comptime build.has_minimize) minimize.unminimizeAll(),
 
         // Workspaces 
-        .switch_workspace       => |ws| wsSwitchTo(ws),
-        .move_to_workspace      => |ws| if (focus.getFocused()) |win| wsMoveWindowTo(win, ws) catch |e| debug.warnOnErr(e, "move_to_workspace"),
+        .switch_workspace       => |ws| switchToWs(ws),
+        .move_to_workspace      => |ws| if (focus.getFocused()) |win| moveWindowToWs(win, ws) catch |e| debug.warnOnErr(e, "move_to_workspace"),
         .move_window            => |ws| if (focus.getFocused()) |win| wsMoveWindowExclusive(win, ws),
         .toggle_tag             => |ws| if (focus.getFocused()) |win| wsTagToggle(win, ws, true),
         .all_workspaces         => wsSwitchToAll(),
@@ -318,6 +320,13 @@ fn executeAction(action: *const types.Action) !void {
 
         // Prompt 
         .toggle_prompt => prompt.toggle(),
+
+        // Window focus cycling (dwm-style Mod+k / Mod+j)
+        .focus_next_window => focus.focusNext(),
+        .focus_prev_window => focus.focusPrev(),
+        // Window move in cycle (dwm-style Mod+Shift+k / Mod+Shift+j)
+        .move_window_next  => focus.moveWindowNext(),
+        .move_window_prev  => focus.moveWindowPrev(),
     }
 }
 
@@ -344,7 +353,7 @@ fn executeMouseAction(action: *const types.Action, clicked_win: u32) !void {
 
 /// Grandchild: detaches from the session and execs the command.
 /// Writes a sentinel byte to exec_pipe_write on execvp failure.
-fn grandchildExec(exec_pipe_write: c_int, cmd_z: [*:0]const u8) noreturn {
+fn execAsGrandchild(exec_pipe_write: c_int, cmd_z: [*:0]const u8) noreturn {
     _ = c.setsid();
     _ = c.execvp("/bin/sh", @ptrCast(&[_:null]?[*:0]const u8{ "/bin/sh", "-c", cmd_z, null }));
     const sentinel: u8 = 1;
@@ -354,7 +363,7 @@ fn grandchildExec(exec_pipe_write: c_int, cmd_z: [*:0]const u8) noreturn {
 
 /// Intermediate child: forks the grandchild, forwards its PID over pid_pipe,
 /// then exits so the grandchild is re-parented to init.
-fn intermediateChild(exec_pipe_write: c_int, pid_pipe_write: c_int, cmd_z: [*:0]const u8) noreturn {
+fn forkIntermediate(exec_pipe_write: c_int, pid_pipe_write: c_int, cmd_z: [*:0]const u8) noreturn {
     const grandchild_pid = c.fork();
     if (grandchild_pid < 0) {
         debug.err("Second fork failed", .{});
@@ -362,7 +371,7 @@ fn intermediateChild(exec_pipe_write: c_int, pid_pipe_write: c_int, cmd_z: [*:0]
     }
     if (grandchild_pid == 0) {
         _ = c.close(pid_pipe_write); // don't leak into the spawned process
-        grandchildExec(exec_pipe_write, cmd_z);
+        execAsGrandchild(exec_pipe_write, cmd_z);
     }
 
     const gp: c_int = grandchild_pid;
@@ -373,6 +382,14 @@ fn intermediateChild(exec_pipe_write: c_int, pid_pipe_write: c_int, cmd_z: [*:0]
 }
 
 fn executeShellCommand(cmd: []const u8) !void {
+    // Snapshot the target workspace before any blocking syscalls.  In a
+    // single-threaded WM the value cannot change while we are blocked in
+    // waitpid/read, but capturing it here makes the intent explicit and
+    // correctly handles sequence actions of the form [exec, switch_workspace]
+    // where a later action in the same sequence mutates g_current before
+    // registerSpawn is called.
+    const spawn_ws = tracking.getCurrentWorkspace();
+
     const cmd_z = try core.alloc.dupeZ(u8, cmd);
     defer core.alloc.free(cmd_z);
 
@@ -403,7 +420,7 @@ fn executeShellCommand(cmd: []const u8) !void {
     if (pid == 0) {
         _ = c.close(exec_fds[0]);
         _ = c.close(pid_fds[0]);
-        intermediateChild(exec_fds[1], pid_fds[1], cmd_z.ptr);
+        forkIntermediate(exec_fds[1], pid_fds[1], cmd_z.ptr);
     }
 
     // WM: close write ends, then reap the intermediate child.
@@ -430,7 +447,7 @@ fn executeShellCommand(cmd: []const u8) !void {
     _ = c.close(exec_fds[0]);
     if (n > 0) return; // exec failed; skip spawn registration
 
-    if (tracking.getCurrentWorkspace()) |ws| {
+    if (spawn_ws) |ws| {
         const pid_u32: u32 = if (grandchild_pid > 0) @intCast(grandchild_pid) else 0;
         window.registerSpawn(ws, pid_u32);
     }
@@ -457,7 +474,7 @@ fn dumpState() void {
     }
 
     if (comptime build.has_workspaces) {
-        if (wsGetState()) |ws_state| {
+        if (getWsState()) |ws_state| {
             debug.info("Current workspace: {}", .{ws_state.current + 1});
             for (ws_state.workspaces, 0..) |*ws, i| {
                 debug.info("  WS{}: {} windows", .{ i + 1, ws.windows.len });

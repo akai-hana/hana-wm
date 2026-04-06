@@ -2,14 +2,18 @@
 //! Loads, parses, and validates TOML config files.
 
 const std           = @import("std");
-const core          = @import("core");
-const types         = @import("types");
-const debug         = @import("debug");
-const parser        = @import("parser");
+const build = @import("build_options");
+
+const core      = @import("core");
+const types     = @import("types");
+const constants = @import("constants");
+const debug     = @import("debug");
+
 const xkbcommon     = @import("xkbcommon");
-const constants     = @import("constants");
-const build_options = @import("build_options");
-const carousel      = if (build_options.has_carousel) @import("carousel") else struct {
+
+const parser        = @import("parser");
+
+const carousel      = if (build.has_carousel) @import("carousel") else struct {
     pub fn setCarouselEnabled(_: bool)  void {}
     pub fn setScrollSpeed(_: f64)       void {}
     pub fn setRefreshRateOverride(_: f64) void {}
@@ -324,7 +328,7 @@ const ACTION_MAP = std.StaticStringMap(types.Action).initComptime(.{
     .{ "decrease_master",        .decrease_master        },
     .{ "increase_master_count",  .increase_master_count  },
     .{ "decrease_master_count",  .decrease_master_count  },
-    .{ "toggle_floating_window",        .toggle_floating_window        },
+    .{ "toggle_floating_window", .toggle_floating_window },
     .{ "toggle_fullscreen",      .toggle_fullscreen      },
     .{ "fullscreen",             .toggle_fullscreen      },
     .{ "swap_master",            .swap_master            },
@@ -335,13 +339,19 @@ const ACTION_MAP = std.StaticStringMap(types.Action).initComptime(.{
     .{ "unminimize_lifo",        .unminimize_lifo        },
     .{ "unminimize_fifo",        .unminimize_fifo        },
     .{ "unminimize_all",         .unminimize_all         },
-    .{ "cycle_layout_variants", .cycle_layout_variants },
-    .{ "cycle_variants",        .cycle_layout_variants },
+    .{ "cycle_layout_variants",  .cycle_layout_variants  },
+    .{ "cycle_variants",         .cycle_layout_variants  },
     .{ "toggle_prompt",          .toggle_prompt          },
-    .{ "drun",                   .toggle_prompt          },
+    .{ "prompt",                 .toggle_prompt          },
     .{ "all_workspaces",         .all_workspaces         },
     .{ "move_to_all_workspaces", .move_to_all_workspaces },
     .{ "toggle_tag_all",         .toggle_tag_all         },
+    .{ "focus_next_window",      .focus_next_window      },
+    .{ "focus_next",             .focus_next_window      },
+    .{ "focus_prev_window",      .focus_prev_window      },
+    .{ "focus_prev",             .focus_prev_window      },
+    .{ "move_window_next",       .move_window_next       },
+    .{ "move_window_prev",       .move_window_prev       },
 });
 
 const GlobEntry = struct {
@@ -356,16 +366,16 @@ const GlobEntry = struct {
 /// Returns a single unowned entry when no glob is present.
 fn expandGlobKeys(allocator: std.mem.Allocator, key_pattern: []const u8) ![]GlobEntry {
     const literal = struct {
-        fn one(a: std.mem.Allocator, key: []const u8) ![]GlobEntry {
+        fn singleEntry(a: std.mem.Allocator, key: []const u8) ![]GlobEntry {
             const e = try a.alloc(GlobEntry, 1);
             e[0] = .{ .key = key, .ws_idx = 0, .owned = false };
             return e;
         }
     };
-    const lbrace = std.mem.indexOfScalar(u8, key_pattern, '{') orelse return literal.one(allocator, key_pattern);
+    const lbrace = std.mem.indexOfScalar(u8, key_pattern, '{') orelse return literal.singleEntry(allocator, key_pattern);
     const rbrace = std.mem.indexOfScalarPos(u8, key_pattern, lbrace + 1, '}') orelse {
         debug.warn("Keybind glob missing closing '}}\' in '{s}', treating as literal", .{key_pattern});
-        return literal.one(allocator, key_pattern);
+        return literal.singleEntry(allocator, key_pattern);
     };
     const prefix = key_pattern[0..lbrace];
     const suffix = key_pattern[rbrace + 1..];
@@ -392,7 +402,7 @@ fn expandGlobKeys(allocator: std.mem.Allocator, key_pattern: []const u8) ![]Glob
 
     if (keys.items.len == 0) {
         keys.deinit(allocator);
-        return literal.one(allocator, key_pattern);
+        return literal.singleEntry(allocator, key_pattern);
     }
 
     const entries = try allocator.alloc(GlobEntry, keys.items.len);
@@ -591,10 +601,16 @@ fn parseTiling(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *
             if (cfg.tiling.layouts.items.len > 0) cfg.tiling.layout = cfg.tiling.layouts.items[0];
         }
     } else {
+        // Single-layout path.  Clear the default set by getDefaultConfig so
+        // layouts contains exactly one entry and there is no stale "master_left"
+        // accumulating alongside the user's choice (Issue #11).
+        // `cfg.tiling.layout` points into layouts[0]; TilingConfig.deinit frees
+        // it — no separate `allocated_layout` sentinel is needed.
+        for (cfg.tiling.layouts.items) |l| allocator.free(l);
+        cfg.tiling.layouts.clearRetainingCapacity();
         const layout_str = get([]const u8, section, "layout", "master_left", null, null);
-        cfg.allocated_layout = try allocator.dupe(u8, layout_str);
-        cfg.tiling.layout    = cfg.allocated_layout.?;
         try cfg.tiling.layouts.append(allocator, try allocator.dupe(u8, layout_str));
+        cfg.tiling.layout = cfg.tiling.layouts.items[0];
     }
 
     const aesthetic_src = doc.getSection("tiling.aesthetics") orelse section;
@@ -610,6 +626,37 @@ fn parseTiling(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *
     cfg.tiling.master_width = master_src.getScalable(if (dedicated) "width" else "master_width") orelse parser.ScalableValue.percentage(50.0);
     parseTilingVariants(doc, cfg);
     cfg.tiling.global_layout = get(bool, section, "global_layout", false, null, null);
+
+    // Per-workspace master count overrides: [tiling.layouts.master-stack.counts]
+    // workspace_number (1-based) = count
+    // Only meaningful when global_layout = false.
+    if (doc.getSection("tiling.layouts.master-stack.counts")) |counts_sec| {
+        cfg.tiling.workspace_master_count_overrides.clearRetainingCapacity();
+        var iter = counts_sec.pairs.iterator();
+        while (iter.next()) |entry| {
+            const ws_1based = std.fmt.parseInt(usize, entry.key_ptr.*, 10) catch {
+                debug.warn("master-stack.counts: invalid workspace key '{s}', skipping", .{entry.key_ptr.*});
+                continue;
+            };
+            if (ws_1based < 1 or ws_1based > 255) {
+                debug.warn("master-stack.counts: workspace {} out of range, skipping", .{ws_1based});
+                continue;
+            }
+            const count_val = entry.value_ptr.*.asInt() orelse {
+                debug.warn("master-stack.counts: non-integer count for workspace {}, skipping", .{ws_1based});
+                continue;
+            };
+            if (count_val < 0 or count_val > 10) {
+                debug.warn("master-stack.counts: count {} for workspace {} out of range [0,10], skipping",
+                    .{ count_val, ws_1based });
+                continue;
+            }
+            try cfg.tiling.workspace_master_count_overrides.append(allocator, .{
+                .workspace_idx = @intCast(ws_1based - 1),
+                .count         = @intCast(count_val),
+            });
+        }
+    }
 }
 
 /// Reads `variants` from `section` into `field`; warns on unknown values.
@@ -724,6 +771,18 @@ fn parseLayoutsArray(
             debug.warn("layouts array: unknown layout name '{s}' at index {}, skipping", .{ name_str, i });
             continue;
         }
+        // Deduplicate: skip if this exact canonical name is already in the list.
+        // Prevents pointless cycle entries when the user lists the same layout
+        // twice, while still allowing distinct variant entries for the same layout
+        // through separate [tiling.layouts.*] sections.
+        var already_present = false;
+        for (cfg.tiling.layouts.items) |existing| {
+            if (std.mem.eql(u8, existing, canonical)) { already_present = true; break; }
+        }
+        if (already_present) {
+            debug.warn("layouts array: duplicate layout '{s}' at index {}, skipping", .{ canonical, i });
+            continue;
+        }
         const layout_idx: u8 = @intCast(cfg.tiling.layouts.items.len);
         try cfg.tiling.layouts.append(allocator, try allocator.dupe(u8, canonical));
         var variants: ?types.LayoutVariantOverride = null;
@@ -808,7 +867,7 @@ fn parseTransparency(value: parser.Value) f32 {
 fn parseBar(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *types.Config) !void {
     // Dupes `val` into `slot` and points `view` at the result.
     const set = struct {
-        fn str(a: std.mem.Allocator, slot: *?[]const u8, view: *[]const u8, val: []const u8) !void {
+        fn assignStr(a: std.mem.Allocator, slot: *?[]const u8, view: *[]const u8, val: []const u8) !void {
             slot.* = try a.dupe(u8, val);
             view.* = slot.*.?;
         }
@@ -818,7 +877,7 @@ fn parseBar(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *typ
     if (section.getString("position")) |pos_str|
         cfg.bar.bar_position = std.meta.stringToEnum(types.BarScreenPosition, pos_str) orelse .top;
     cfg.bar.height = section.getScalable("height"); // null = auto from font metrics
-    try set.str(allocator, &cfg.allocated_font, &cfg.bar.font,
+    try set.assignStr(allocator, &cfg.allocated_font, &cfg.bar.font,
         get([]const u8, section, "font", "monospace:size=10", null, null));
     if (section.get("fonts")) |v| if (v.asArray()) |arr| {
         for (cfg.bar.fonts.items) |font| allocator.free(font);
@@ -831,9 +890,9 @@ fn parseBar(allocator: std.mem.Allocator, doc: *const parser.Document, cfg: *typ
     cfg.bar.spacing   = section.getScalable("segment_spacing") orelse parser.ScalableValue.absolute(12.0);
     inline for (BAR_COLOR_FIELDS) |field|
         @field(cfg.bar, field.name) = getColor(section, field.name, field.default);
-    try set.str(allocator, &cfg.allocated_clock_format, &cfg.bar.clock_format,
+    try set.assignStr(allocator, &cfg.allocated_clock_format, &cfg.bar.clock_format,
         get([]const u8, section, "clock_format", "%Y-%m-%d %H:%M:%S", null, null));
-    try set.str(allocator, &cfg.allocated_drun_prompt, &cfg.bar.drun_prompt,
+    try set.assignStr(allocator, &cfg.allocated_drun_prompt, &cfg.bar.drun_prompt,
         get([]const u8, section, "drun_prompt", "run: ", null, null));
     cfg.bar.indicator_size      = section.getScalable("indicator_size")      orelse parser.ScalableValue.percentage(20.0);
     cfg.bar.workspace_tag_width = section.getScalable("workspace_tag_width") orelse parser.ScalableValue.percentage(100.0);

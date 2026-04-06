@@ -154,11 +154,31 @@ const BarSnapshot = struct {
     is_workspace_dirty: bool = true, // workspace state changed
     is_title_dirty:    bool = true,  // title / focus / minimised state changed
 
+    /// Flat byte buffer containing concatenated titles for every window in
+    /// `current_workspace_windows`, fetched on the main thread so the render
+    /// thread never needs to make X11 calls for the segmented-title path.
+    ///
+    /// `window_title_ends[i]` is the exclusive byte offset of the i-th title
+    /// inside `window_title_data`.  Use `windowTitle(i)` to slice it out.
+    window_title_data: std.ArrayListUnmanaged(u8)  = .empty,
+    window_title_ends: std.ArrayListUnmanaged(u32) = .empty,
+
     fn deinit(snap: *BarSnapshot, allocator: std.mem.Allocator) void {
         snap.focused_title.deinit(allocator);
         snap.current_workspace_windows.deinit(allocator);
         snap.minimized_windows.deinit(allocator);
         snap.workspace_has_windows.deinit(allocator);
+        snap.window_title_data.deinit(allocator);
+        snap.window_title_ends.deinit(allocator);
+    }
+
+    /// Returns the pre-fetched title for `current_workspace_windows.items[idx]`.
+    /// Returns an empty slice when `idx` is out of range.
+    pub fn windowTitle(snap: *const BarSnapshot, idx: usize) []const u8 {
+        if (idx >= snap.window_title_ends.items.len) return "";
+        const end: usize   = snap.window_title_ends.items[idx];
+        const start: usize = if (idx == 0) 0 else snap.window_title_ends.items[idx - 1];
+        return snap.window_title_data.items[start..end];
     }
 };
 
@@ -315,7 +335,7 @@ const State = struct {
                 .allocator = allocator,
             },
             .layout_cache = .{
-                .clock_width = dc.measureTextWidth(clockSegment.SAMPLE_STRING) + 2 * config.scaledSegmentPadding(height),
+                .clock_width = dc.measureTextWidth(clockSegment.CLOCK_MEASURE_STRING) + 2 * config.scaledSegmentPadding(height),
             },
             .has_clock_segment = blk: {
                 if (comptime !build.has_clock) break :blk false;
@@ -363,13 +383,22 @@ const State = struct {
                 snap.current_workspace, snap.workspace_has_windows.items, snap.is_all_view_active),
             .layout   => try layoutSegment.draw(self.render.dc, self.render.config, self.render.height, x),
             .variants => try variantsSegment.draw(self.render.dc, self.render.config, self.render.height, x),
-            .title    => try prompt.draw(
-                self.render.dc, self.render.config, self.render.height, x, width orelse 100,
-                self.win.conn, snap.focused_window,
-                snap.focused_title.items,
-                snap.current_workspace_windows.items, &snap.minimized_windows,
-                &self.title_cache.title, &self.title_cache.title_window,
-                snap.is_title_invalidated, self.render.allocator),
+            .title    => blk: {
+                const wins = snap.current_workspace_windows.items;
+                const minimized_title: []const u8 =
+                    if (wins.len > 0 and snap.minimized_windows.contains(wins[0]))
+                        snap.windowTitle(0)
+                    else
+                        "";
+                break :blk try prompt.draw(
+                    self.render.dc, self.render.config, self.render.height, x, width orelse 100,
+                    self.win.conn, snap.focused_window,
+                    snap.focused_title.items,
+                    minimized_title,
+                    snap.current_workspace_windows.items, &snap.minimized_windows,
+                    &self.title_cache.title, &self.title_cache.title_window,
+                    snap.is_title_invalidated, self.render.allocator);
+            },
             .clock    => try clockSegment.draw(self.render.dc, self.render.config, self.render.height, x),
         };
     }
@@ -388,25 +417,33 @@ const State = struct {
     fn drawRightSegments(self: *State, snap: *const BarSnapshot, segments: []const types.BarSegment) !void {
         var right_x          = self.render.width;
         const scaled_spacing = self.render.config.scaledSpacing(self.render.height);
-        // pending_gap: when true the segment to our right drew something and
-        // "earned" a gap — we emit it only if the current segment also draws,
-        // so gaps only appear between two non-empty neighbours.
+        // pending_gap: when true the segment immediately to our right drew
+        // something and "earned" a gap.  We reserve the gap space BEFORE
+        // drawing the current segment so its pixel position is correct, then
+        // paint the background gap after confirming the current segment also
+        // drew.  If the current segment draws nothing we reclaim the reserved
+        // space so the next leftward segment is not pushed unnecessarily far.
         var pending_gap = false;
         var i = segments.len;
         while (i > 0) {
             i -= 1;
             right_x -= self.measureSegmentWidth(snap, segments[i]);
+            // Reserve gap space before drawing so the segment lands at the
+            // correct position when its right neighbour produced output.
+            if (pending_gap) right_x -= scaled_spacing;
             if (segments[i] == .clock) self.layout_cache.clock_x = right_x;
             const drew_to = try self.drawSegment(snap, segments[i], right_x, null);
             const drew    = drew_to != right_x;
 
             if (drew and pending_gap) {
+                // Paint background in the gap we reserved between this
+                // segment and the one to its right.
                 const gap_x = right_x + self.measureSegmentWidth(snap, segments[i]);
                 self.render.dc.fillRect(gap_x, 0, scaled_spacing, self.render.height, self.render.config.bg);
-                right_x -= scaled_spacing;
-            } else if (drew and !pending_gap and i < segments.len - 1) {
-                right_x -= scaled_spacing;
-                self.render.dc.fillRect(right_x, 0, scaled_spacing, self.render.height, self.render.config.bg);
+            } else if (!drew and pending_gap) {
+                // Nothing was drawn — reclaim the reserved gap so the next
+                // segment is not shifted further left than necessary.
+                right_x += scaled_spacing;
             }
             pending_gap = drew;
         }
@@ -650,11 +687,15 @@ fn hasMinimizedSetChanged(
 }
 
 /// Populates a pre-allocated BarSnapshot slot in-place from current WM state.
-fn captureStateIntoSlot(s: *State, snap: *BarSnapshot, prev: *const BarSnapshot) !void {
+///
+/// `forced` must be read from `gBar.channel.pending_force_full_redraw` (and
+/// that flag cleared) by the caller before invoking this function, so that
+/// `captureStateIntoSlot` has no dependency on global channel state.
+fn captureStateIntoSlot(s: *State, snap: *BarSnapshot, prev: *const BarSnapshot, forced: bool) !void {
     const allocator = s.render.allocator;
     snap.minimized_windows.clearRetainingCapacity();
     if (comptime build.has_minimize)
-        try minimize.populateSet(&snap.minimized_windows, allocator);
+        try minimize.collectMinimizedIntoSet(&snap.minimized_windows, allocator);
 
     if (comptime build.has_workspaces) {
         const ws_state = getWorkspaceState() orelse return;
@@ -693,8 +734,23 @@ fn captureStateIntoSlot(s: *State, snap: *BarSnapshot, prev: *const BarSnapshot)
         }
     }
 
-    const forced = gBar.channel.pending_force_full_redraw;
-    gBar.channel.pending_force_full_redraw = false;
+    // Pre-fetch titles for every workspace window on the main thread so the
+    // render thread's segmented-title path never issues X11 calls (Issue #2).
+    // Titles are stored in a flat byte buffer; window_title_ends[i] holds the
+    // exclusive end offset of the i-th title.
+    snap.window_title_data.clearRetainingCapacity();
+    snap.window_title_ends.clearRetainingCapacity();
+    for (snap.current_workspace_windows.items) |win| {
+        if (snap.focused_window != null and win == snap.focused_window.?) {
+            // Reuse the already-fetched focused title to avoid a redundant round-trip.
+            snap.window_title_data.appendSlice(allocator, snap.focused_title.items) catch {};
+        } else {
+            // fetchWindowTitleInto appends directly into the flat buffer.
+            titleSegment.fetchWindowTitleInto(core.conn, win, &snap.window_title_data, allocator) catch {};
+        }
+        const end: u32 = @intCast(snap.window_title_data.items.len);
+        snap.window_title_ends.append(allocator, end) catch {};
+    }
 
     snap.is_full_redraw = forced or (snap.workspace_count != prev.workspace_count);
     snap.is_workspace_dirty = snap.is_full_redraw or
@@ -713,7 +769,7 @@ fn captureStateIntoSlot(s: *State, snap: *BarSnapshot, prev: *const BarSnapshot)
 // Draw submission 
 
 /// Forces a full bar clear+redraw and blocks until the bar thread has finished.
-fn submitBlockingFullRedraw() void {
+fn submitDrawBlockingFull() void {
     gBar.channel.pending_force_full_redraw = true;
     submitDrawBlocking();
 }
@@ -729,7 +785,11 @@ pub fn submitDraw() void {
     const s = gBar.state orelse return;
     if (!s.is_visible) return;
     const idx = gBar.channel.write_index;
-    captureStateIntoSlot(s, &gBar.channel.slots[idx], &gBar.channel.slots[1 - idx]) catch |e| {
+    // Read and clear the force-full-redraw flag here, outside captureStateIntoSlot,
+    // so that function has no dependency on global channel state (Issue #13).
+    const forced = gBar.channel.pending_force_full_redraw;
+    gBar.channel.pending_force_full_redraw = false;
+    captureStateIntoSlot(s, &gBar.channel.slots[idx], &gBar.channel.slots[1 - idx], forced) catch |e| {
         debug.warnOnErr(e, "bar captureStateIntoSlot");
         return;
     };
@@ -746,7 +806,9 @@ pub fn submitDrawBlocking() void {
     const s = gBar.state orelse return;
     if (!s.is_visible) return;
     const idx = gBar.channel.write_index;
-    captureStateIntoSlot(s, &gBar.channel.slots[idx], &gBar.channel.slots[1 - idx]) catch |e| {
+    const forced = gBar.channel.pending_force_full_redraw;
+    gBar.channel.pending_force_full_redraw = false;
+    captureStateIntoSlot(s, &gBar.channel.slots[idx], &gBar.channel.slots[1 - idx], forced) catch |e| {
         debug.warnOnErr(e, "bar captureStateIntoSlot");
         return;
     };
@@ -779,7 +841,7 @@ fn initAtoms() void {
         @field(gBar.atoms, e[0]) = utils.getAtomCached(e[1]) catch 0;
 }
 
-fn computeBarYPos(height: u16) i16 {
+fn calcBarYPos(height: u16) i16 {
     return if (core.config.bar.bar_position == .bottom)
         @intCast(@as(i32, core.screen.height_in_pixels) - height)
     else
@@ -870,7 +932,7 @@ fn resolvePercentageFontSize(bar_height: u16) ?u16 {
     return @max(1, @as(u16, @intFromFloat(@round(max_size_pt * (core.config.bar.font_size.value / 100.0)))));
 }
 
-fn calculateBarHeight() !u16 {
+fn calcBarHeight() !u16 {
     if (core.config.bar.height) |h| {
         const height = scale.scaleBarHeight(h, core.screen.height_in_pixels);
         if (core.config.bar.font_size.is_percentage) {
@@ -898,8 +960,8 @@ fn createDrawContext(setup: BarWindowSetup, height: u16) !*drawing.DrawContext {
 pub fn init() !void {
     std.debug.assert(core.config.bar.enabled);
     initAtoms();
-    const height = try calculateBarHeight();
-    const y_pos  = computeBarYPos(height);
+    const height = try calcBarHeight();
+    const y_pos  = calcBarYPos(height);
     const setup  = createBarWindow(height, y_pos);
     errdefer {
         _ = xcb.xcb_destroy_window(core.conn, setup.win_id);
@@ -940,17 +1002,17 @@ pub fn reload() void {
         return;
     };
     if (!core.config.bar.enabled) { deinit(); return; }
-    const height = calculateBarHeight() catch defaultBarHeight;
-    const y_pos  = computeBarYPos(height);
+    const height = calcBarHeight() catch defaultBarHeight;
+    const y_pos  = calcBarYPos(height);
     const setup  = createBarWindow(height, y_pos);
-    performReload(old, setup, height) catch |err| {
+    applyReload(old, setup, height) catch |err| {
         _ = xcb.xcb_destroy_window(core.conn, setup.win_id);
         if (setup.colormap != 0) _ = xcb.xcb_free_colormap(core.conn, setup.colormap);
         debug.err("Bar reload failed ({s}), keeping old bar", .{@errorName(err)});
     };
 }
 
-fn performReload(old: *State, setup: BarWindowSetup, height: u16) !void {
+fn applyReload(old: *State, setup: BarWindowSetup, height: u16) !void {
     setWindowProperties(setup.win_id, height);
     const new_dc = try createDrawContext(setup, height);
     errdefer new_dc.deinit();
@@ -961,7 +1023,7 @@ fn performReload(old: *State, setup: BarWindowSetup, height: u16) !void {
     joinBarThread();
     gBar.state = new_state;
     spawnBarThread(new_state);
-    submitBlockingFullRedraw();
+    submitDrawBlockingFull();
     if (new_state.is_visible) _ = xcb.xcb_map_window(core.conn, setup.win_id);
     _ = xcb.xcb_destroy_window(core.conn, old.win.win_id);
     ungrabAndFlush();
@@ -977,7 +1039,7 @@ pub fn toggleBarSegmentAnchor() void {
         .top    => .bottom,
         .bottom => .top,
     };
-    const new_y = computeBarYPos(s.render.height);
+    const new_y = calcBarYPos(s.render.height);
     setWindowProperties(s.win.win_id, s.render.height);
     gBar.channel.pending_force_full_redraw = true;
     s.invalidateLayoutCache();
@@ -1015,10 +1077,8 @@ pub fn scheduleFocusRedraw(new_win: ?u32) void {
     gBar.channel.mutex.unlock();
 }
 
-pub fn getBarWindow() u32         { return if (gBar.state) |s| s.win.win_id else 0; }
 pub fn isBarWindow(win: u32) bool  { return if (gBar.state) |s| s.win.win_id == win else false; }
 pub fn getBarHeight() u16          { return if (gBar.state) |s| s.render.height else 0; }
-pub fn isBarInitialized() bool     { return gBar.state != null; }
 pub fn hasClockSegment() bool      { return if (gBar.state) |s| s.has_clock_segment else false; }
 
 /// Schedules a full bar redraw, coalesced via updateIfDirty. Zero X11 I/O on the caller.
@@ -1036,10 +1096,6 @@ pub fn scheduleFullRedraw() void {
 }
 
 pub fn isVisible() bool              { return if (gBar.state) |s| s.is_visible else false; }
-pub fn getGlobalVisibility() bool    { return if (gBar.state) |s| s.is_globally_visible else false; }
-pub fn setGlobalVisibility(visible: bool) void {
-    if (gBar.state) |s| s.is_globally_visible = visible;
-}
 
 /// Synchronous redraw — blocks until done. Use only inside/before xcb_ungrab_server.
 pub fn redrawInsideGrab() void {
@@ -1063,7 +1119,7 @@ pub fn setBarState(action: BarAction) void {
     if (s.is_visible == show and action != .toggle) return;
     s.is_visible = show;
     if (action == .toggle) {
-        if (show) submitBlockingFullRedraw();
+        if (show) submitDrawBlockingFull();
         _ = xcb.xcb_grab_server(core.conn);
         if (show) _ = xcb.xcb_map_window(core.conn, s.win.win_id)
         else      _ = xcb.xcb_unmap_window(core.conn, s.win.win_id);
@@ -1076,7 +1132,7 @@ pub fn setBarState(action: BarAction) void {
         ungrabAndFlush();
     } else {
         if (show) {
-            submitBlockingFullRedraw();
+            submitDrawBlockingFull();
             _ = xcb.xcb_map_window(core.conn, s.win.win_id);
         } else {
             _ = xcb.xcb_unmap_window(core.conn, s.win.win_id);

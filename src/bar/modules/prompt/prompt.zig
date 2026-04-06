@@ -119,10 +119,6 @@ pub fn isActive() bool { return g.is_active; }
 
 /// Returns true when the prompt is active in insert mode, signalling that
 /// the bar should schedule a periodic redraw for the cursor blink animation.
-pub fn needsRedraw() bool {
-    if (!g.is_active) return false;
-    return g.vim_state.mode == .insert or vim.colonInput(&g.vim_state) != null;
-}
 
 /// Returns the milliseconds until the next blink toggle, or -1 if the cursor
 /// blink animation is not running.  Pass this (combined with the clock timeout)
@@ -216,7 +212,7 @@ pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) bool {
     // Without this guard the XCB_KEY_RELEASE for Escape is a fatal trap:
     //   1. XCB_KEY_PRESS  (Escape): handleInsert switches mode to .normal ✓
     //   2. XCB_KEY_RELEASE(Escape): handleNormal sees XK_Escape with a clean
-    //      pending (op=0, count=0) → returns .deactivate → prompt closes.
+    //      pending (op=0, count=0) -> returns .deactivate -> prompt closes.
     // The user then presses 'b' or an arrow key to start editing in normal
     // mode, but the prompt is already gone — so those keys get the blame.
     //
@@ -298,6 +294,7 @@ pub fn draw(
     conn:                *xcb.xcb_connection_t,
     focused_window:      ?u32,
     focused_title:       []const u8,
+    minimized_title:     []const u8,
     current_ws_wins:     []const u32,
     minimized_set:       *const std.AutoHashMapUnmanaged(u32, void),
     cached_title:        *std.ArrayList(u8),
@@ -317,7 +314,7 @@ pub fn draw(
         .{
             .focused_window  = focused_window,
             .focused_title   = focused_title,
-            .minimized_title = "",
+            .minimized_title = minimized_title,
             .current_ws_wins = current_ws_wins,
             .minimized_set   = minimized_set,
         },
@@ -509,7 +506,7 @@ fn compLowerBound(prefix: []const u8) usize {
 }
 
 /// Recompute the ghost-text suggestion based on the current buffer.
-/// Priority: history (newest first) → any executable match.
+/// Priority: history (newest first) -> any executable match.
 /// Only operates in INSERT mode with cursor at end and no spaces typed.
 fn updateGhost() void {
     g.ghost_len = 0;
@@ -689,7 +686,7 @@ fn histLoadFile(fp: *c.FILE) void {
     }
 }
 
-/// Load history from drun → bash → zsh → fish (load order).
+/// Load history from drun -> bash -> zsh -> fish (load order).
 /// Because `histPrepend()` inserts at index 0, fish ends up with the highest
 /// suggestion priority in `updateGhost`.
 fn loadHistory() void {
@@ -700,12 +697,12 @@ fn loadHistory() void {
 
     // Local helper: format a path and open it for reading.
     const tryOpen = struct {
-        fn f(buf: []u8, comptime fmt: []const u8, args: anytype) ?*c.FILE {
+        fn tryOpenFormatted(buf: []u8, comptime fmt: []const u8, args: anytype) ?*c.FILE {
             const s = std.fmt.bufPrint(buf[0..buf.len-1], fmt, args) catch return null;
             buf[s.len] = 0;
             return c.fopen(@ptrCast(buf.ptr), "r");
         }
-    }.f;
+    }.tryOpenFormatted;
 
     if (tryOpen(&path_buf, "{s}/.local/share/drun/history",          .{home})) |fp| {
         defer _ = c.fclose(fp);

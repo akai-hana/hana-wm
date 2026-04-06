@@ -1,3 +1,4 @@
+
 //! Minimal TOML-inspired parser for hana WM configuration files.
 //!
 //! The format extends TOML with WM-specific conveniences: bare keys (treated
@@ -380,7 +381,7 @@ const Parser = struct {
         return array;
     }
 
-    const BOOLEANS = std.StaticStringMap(bool).initComptime(.{
+    const BOOLEAN_KEYWORDS = std.StaticStringMap(bool).initComptime(.{
         .{ "true", true }, .{ "false", false },
     });
 
@@ -401,7 +402,7 @@ const Parser = struct {
         const raw = std.mem.trim(u8, self.content[start..self.pos], " \t\r");
         if (raw.len == 0) return ParseError.InvalidValue;
 
-        if (BOOLEANS.get(raw)) |b| return .{ .boolean = b };
+        if (BOOLEAN_KEYWORDS.get(raw)) |b| return .{ .boolean = b };
 
         if (raw.len > 1 and raw[raw.len - 1] == '%') {
             const f = std.fmt.parseFloat(f32, raw[0..raw.len - 1]) catch return ParseError.InvalidValue;
@@ -418,18 +419,26 @@ const Parser = struct {
         if (looks_like_color) {
             if (parseColor(raw)) |color| return .{ .color = color } else |_| {
                 if (std.fmt.parseInt(i64, raw, 10)) |int_val| return .{ .integer = int_val } else |_| {
-                    debug.warn("Invalid color '{s}' at line {}", .{ raw, self.line });
-                    return ParseError.InvalidColor;
+                    // Not a valid color or integer: treat as an unquoted string.
+                    // This allows bare identifiers (e.g. layout names, action
+                    // names) to appear without quotes in unusual positions.
+                    return .{ .string = try self.allocator.dupe(u8, raw) };
                 }
             }
         }
 
-        return .{ .integer = std.fmt.parseInt(i64, raw, 10) catch return ParseError.InvalidValue };
+        if (std.fmt.parseInt(i64, raw, 10)) |int_val| return .{ .integer = int_val } else |_| {
+            // Not a color, not an integer, not a boolean or percentage: treat
+            // as an unquoted bare string so the caller sees a Value rather than
+            // an error.  This avoids ParseError.InvalidValue for tokens like
+            // layout or action names that appear without quotes.
+            return .{ .string = try self.allocator.dupe(u8, raw) };
+        }
     }
 
     // Bare keys (no `=`) are treated as `key = true`, which is the only call
     // site's expectation. Workspace rule entries like `Navigator` use this.
-    fn consumeTerminator(self: *Parser, c: ?u8) void {
+    fn skipLineEnd(self: *Parser, c: ?u8) void {
         if (c == '\n') _ = self.consume();
         if (c == '#') self.skipToNewline();
     }
@@ -535,14 +544,14 @@ pub fn parse(allocator: std.mem.Allocator, content: []const u8) !Document {
                 p.skipWhitespace();
                 const after = p.peek();
                 if (after == '\n' or after == '#' or after == null) {
-                    p.consumeTerminator(after);
+                    p.skipLineEnd(after);
                     break;
                 }
                 continue;
             }
 
             if (next == '\n' or next == '#' or next == null) {
-                p.consumeTerminator(next);
+                p.skipLineEnd(next);
                 break;
             }
 

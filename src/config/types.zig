@@ -1,3 +1,4 @@
+
 //! Config type definitions — structs, enums, and unions that model the WM configuration schema.
 //!
 //! This file is the single source of truth for all config-related types.
@@ -48,6 +49,10 @@ pub const Action = union(enum) {
     all_workspaces,          // shows all windows from every workspace at once; toggled on/off
     move_to_all_workspaces,  // pin focused window to every workspace
     toggle_tag_all,          // flip between pinned-to-all and current-workspace-only
+    focus_next_window,       // cycle focus forward / right  (dwm-style Mod+k)
+    focus_prev_window,       // cycle focus backward / left  (dwm-style Mod+j)
+    move_window_next,        // move focused window forward  (dwm-style Mod+Shift+k)
+    move_window_prev,        // move focused window backward (dwm-style Mod+Shift+j)
 
     pub fn deinit(self: *Action, allocator: std.mem.Allocator) void {
         switch (self.*) {
@@ -81,21 +86,21 @@ pub const MasterSide = enum {
     left,
     right,
 
-    // Both orderings of diagonal names and both separators are pre-listed in alias_map;
+    // Both orderings of diagonal names and both separators are pre-listed in string_map;
     // fromString is the canonical parse entry point.
-    const alias_map = std.StaticStringMap(MasterSide).initComptime(.{
+    const string_map = std.StaticStringMap(MasterSide).initComptime(.{
         .{ "l",     .left  },
         .{ "left",  .left  },
         .{ "r",     .right },
         .{ "right", .right },
     });
 
-    /// Lowercases str into a stack buffer and looks it up in alias_map.
+    /// Lowercases str into a stack buffer and looks it up in string_map.
     /// Returns null if str exceeds 16 bytes or is unrecognized.
     pub inline fn fromString(str: []const u8) ?MasterSide {
         var buf: [16]u8 = undefined;
         if (str.len > buf.len) return null;
-        return alias_map.get(std.ascii.lowerString(&buf, str));
+        return string_map.get(std.ascii.lowerString(&buf, str));
     }
 };
 
@@ -126,11 +131,17 @@ pub const LayoutVariantOverride = union(enum) {
 };
 
 /// Per-workspace startup layout assignment, overriding the global default.
-/// variant is null → use the per-layout section default.
+/// variant is null -> use the per-layout section default.
 pub const WorkspaceLayoutOverride = struct {
     workspace_idx: u8,                   // 0-indexed workspace number
     layout_idx:    u8,                   // index into TilingConfig.layouts
     variant:     ?LayoutVariantOverride, // null = use per-layout section default
+};
+
+/// Per-workspace master count override, parsed from [tiling.layouts.master-stack.counts].
+pub const WorkspaceMasterCountOverride = struct {
+    workspace_idx: u8, // 0-indexed workspace number
+    count:         u8,
 };
 
 pub const TilingConfig = struct {
@@ -163,6 +174,10 @@ pub const TilingConfig = struct {
     /// Per-workspace layout assignments parsed from the layouts array.
     workspace_layout_overrides: std.ArrayList(WorkspaceLayoutOverride) = .empty,
 
+    /// Per-workspace master count overrides parsed from [tiling.layouts.master-stack.counts].
+    /// Only applied when global_layout = false.
+    workspace_master_count_overrides: std.ArrayList(WorkspaceMasterCountOverride) = .empty,
+
     /// When true, layout changes apply globally across all workspaces (legacy behavior).
     global_layout: bool = false,
 
@@ -170,6 +185,7 @@ pub const TilingConfig = struct {
         for (self.layouts.items) |layout| allocator.free(layout);
         self.layouts.deinit(allocator);
         self.workspace_layout_overrides.deinit(allocator);
+        self.workspace_master_count_overrides.deinit(allocator);
     }
 };
 
@@ -400,8 +416,11 @@ pub const Config = struct {
     // Some fields (e.g. bar.font, bar.clock_format) point to string literals by default
     // and to heap-allocated slices when the user overrides them in the config file.
     // These nullable fields track which case applies so deinit knows what to free.
+    //
+    // NOTE: `tiling.layout` is intentionally absent here — it always points into
+    // `tiling.layouts.items[0]`, which is freed by `TilingConfig.deinit`.  A
+    // separate sentinel would create a redundant allocation and a double-free risk.
     allocated_font:                ?[]const u8 = null,
-    allocated_layout:              ?[]const u8 = null,
     allocated_clock_format:        ?[]const u8 = null,
     allocated_indicator_focused:   ?[]const u8 = null,
     allocated_indicator_unfocused: ?[]const u8 = null,
@@ -420,7 +439,7 @@ pub const Config = struct {
         self.tiling.deinit(a);
 
         inline for (.{
-            "allocated_font", "allocated_layout", "allocated_clock_format",
+            "allocated_font", "allocated_clock_format",
             "allocated_indicator_focused", "allocated_indicator_unfocused",
             "allocated_drun_prompt",
         }) |field| if (@field(self, field)) |s| a.free(s);

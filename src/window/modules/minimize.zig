@@ -26,40 +26,47 @@
 //! NOTE: init() is now infallible (void return).  Callers that previously did
 //! `try minimize.init()` should change the call to `minimize.init()`.
 
-// [#10] build_options moved to the top of the import block — it is referenced
+// [#10] build moved to the top of the import block — it is referenced
 // by several declarations below and must be visible before those lines.
-const std           = @import("std");
-const build_options = @import("build_options");
-const core          = @import("core");
-const xcb           = core.xcb;
-const utils         = @import("utils");
-const focus         = @import("focus");
-const has_tiling    = build_options.has_tiling;
-const tiling        = if (has_tiling) @import("tiling") else struct {
+const std   = @import("std");
+const build = @import("build_options");
+
+const core      = @import("core");
+    const xcb   = core.xcb;
+const utils     = @import("utils");
+const constants = @import("constants");
+
+const debug = @import("debug");
+
+const window   = @import("window");
+const tracking = @import("tracking");
+const focus    = @import("focus");
+
+const fullscreen  = if (build.has_fullscreen) @import("fullscreen") else struct {};
+const workspaces  = if (build.has_workspaces) @import("workspaces") else struct {};
+const WsWorkspace = if (build.has_workspaces) workspaces.Workspace else struct {}; //TODO: is this necessary?
+
+const tiling = if (build.has_tiling) @import("tiling") else struct {
     pub fn addWindow(_: u32) void {}
     pub fn addWindowAtFilteredIndex(_: u32, _: usize) void {}
     pub fn removeWindow(_: u32) void {}
     pub fn retileCurrentWorkspace() void {}
     pub fn getWindowFilteredIndex(_: u32) ?usize { return null; }
 };
-const window        = @import("window");
-const tracking      = @import("tracking");
-const workspaces    = if (build_options.has_workspaces) @import("workspaces") else struct {};
-const WsWorkspace   = if (build_options.has_workspaces) workspaces.Workspace else struct {};
-fn wsGetCurrentWorkspaceObject() ?*WsWorkspace {
-    return if (comptime build_options.has_workspaces)
-        workspaces.getCurrentWorkspaceObject()
-    else
-        null;
-}
-const fullscreen = if (build_options.has_fullscreen) @import("fullscreen") else struct {};
-const bar        = if (build_options.has_bar) @import("bar") else struct {
+
+const bar = if (build.has_bar) @import("bar") else struct {
     pub fn setBarState(_: anytype) void {}
     pub fn redrawInsideGrab() void {}
     pub fn scheduleRedraw() void {}
 };
-const constants  = @import("constants");
-const debug      = @import("debug");
+
+fn getWsCurrentWorkspace() ?*WsWorkspace {
+    return if (comptime build.has_workspaces)
+        workspaces.getCurrentWorkspaceObject()
+    else
+        null;
+}
+
 
 // Types 
 
@@ -116,7 +123,7 @@ pub fn init() void {
 }
 
 // [#14] deinit now resets g_next_timestamp to mirror init(), making a
-// deinit→init sequence fully idempotent.
+// deinit->init sequence fully idempotent.
 pub fn deinit() void {
     g_len            = 0;
     g_next_timestamp = 0;
@@ -167,11 +174,11 @@ pub fn isMinimized(win: u32) bool {
 }
 
 /// Returns a read-only view of the current minimize buffer.
-/// Valid until the next minimizeWindow / unminimize / forceUntrack call.
+/// Valid until the next minimizeWindow / unminimize / untrackWindow call.
 ///
-/// Prefer this over populateSet() — it lets the caller (e.g. bar.zig) build
+/// Prefer this over collectMinimizedIntoSet() — it lets the caller (e.g. bar.zig) build
 /// whatever secondary structure it needs without introducing an allocator
-/// dependency into this module.  See populateSet() for migration notes.
+/// dependency into this module.  See collectMinimizedIntoSet() for migration notes.
 // [#8]
 pub fn minimizedSlice() []const MinimizedRecord {
     return g_buf[0..g_len];
@@ -207,8 +214,8 @@ inline fn hideWindow(win: u32) void {
 // directly.
 pub fn focusMasterOrFirst() void {
     found: {
-        if (comptime build_options.has_workspaces) {
-            const ws  = wsGetCurrentWorkspaceObject() orelse break :found;
+        if (comptime build.has_workspaces) {
+            const ws  = getWsCurrentWorkspace() orelse break :found;
             const win = tracking.firstNonMinimized(ws.windows.items()) orelse break :found;
             focus.setFocus(win, .tiling_operation);
             return;
@@ -238,7 +245,7 @@ fn rollbackMinimize(win: u32, tiling_index: ?usize, fs_ws: ?u8, saved_fs: ?core.
             tiling.addWindow(win);
         tiling.retileCurrentWorkspace();
     }
-    if (comptime build_options.has_fullscreen) {
+    if (comptime build.has_fullscreen) {
         if (saved_fs) |geom| {
             fullscreen.setForWorkspace(fs_ws.?, .{ .window = win, .saved_geometry = geom });
         }
@@ -254,7 +261,7 @@ pub fn minimizeWindow() void {
     // Tear down fullscreen state if needed, saving geometry for later restore.
     var saved_fs: ?core.WindowGeometry = null;
     var fs_ws_for_rollback: ?u8 = null;
-    if (comptime build_options.has_fullscreen) fs_blk: {
+    if (comptime build.has_fullscreen) fs_blk: {
         const fs_ws = fullscreen.workspaceFor(win) orelse break :fs_blk;
         saved_fs = fullscreen.getForWorkspace(fs_ws).?.saved_geometry;
         fs_ws_for_rollback = fs_ws;
@@ -330,7 +337,7 @@ fn restoreWindowImpl(win: u32, saved_fs: ?core.WindowGeometry, tiling_index: ?us
         // choice — it queues the redraw to the next event-loop iteration after
         // the grab has been fully released.
         focus.setFocus(win, .window_spawn);
-        if (comptime build_options.has_fullscreen) fullscreen.enterFullscreen(win, geom);
+        if (comptime build.has_fullscreen) fullscreen.enterFullscreen(win, geom);
         bar.scheduleRedraw();
         return;
     }
@@ -354,7 +361,7 @@ fn restoreWindowImpl(win: u32, saved_fs: ?core.WindowGeometry, tiling_index: ?us
         // a sensible fallback.
         debug.warn("minimize: no saved geometry for 0x{x}, placing at float default position",
             .{win});
-        const pos = utils.floatDefaultPos();
+        const pos = window.floatDefaultPos();
         _ = xcb.xcb_configure_window(core.conn, win,
             xcb.XCB_CONFIG_WINDOW_X | xcb.XCB_CONFIG_WINDOW_Y,
             &[_]u32{ pos.x, pos.y });
@@ -468,8 +475,8 @@ pub fn unminimizeAll() void {
             //
             // Example (original list [X, A, B, Z], A at ti=1, B at ti=2):
             //   after minimizing: [X, Z]
-            //   insert A at 1 → [X, A, Z]
-            //   insert B at 2 → [X, A, B, Z]  ← correct
+            //   insert A at 1 -> [X, A, Z]
+            //   insert B at 2 -> [X, A, B, Z]  ← correct
             //   (reversed order would mis-place A at index 2)
             std.sort.pdq(MinimizedRecord, plain_wins, {}, struct {
                 fn lt(_: void, a: MinimizedRecord, b: MinimizedRecord) bool {
@@ -486,7 +493,7 @@ pub fn unminimizeAll() void {
             }
             tiling.retileCurrentWorkspace();
         } else {
-            const pos = utils.floatDefaultPos();
+            const pos = window.floatDefaultPos();
             for (plain_wins) |rec| {
                 if (window.getWindowGeom(rec.win)) |rect| {
                     utils.configureWindow(core.conn, rec.win, rect);
@@ -523,7 +530,7 @@ pub fn unminimizeAll() void {
 /// control its own memory strategy.  This function can be deleted once bar.zig
 /// has been migrated.
 // [#8]
-pub fn populateSet(
+pub fn collectMinimizedIntoSet(
     set:       *std.AutoHashMapUnmanaged(u32, void),
     allocator: std.mem.Allocator,
 ) !void {
@@ -535,7 +542,7 @@ pub fn populateSet(
 // State maintenance 
 
 /// Called by window.zig on unmap/destroy to keep state coherent.
-pub fn forceUntrack(win: u32) void {
+pub fn untrackWindow(win: u32) void {
     _ = removeFromBuf(win); // return value intentionally ignored here
 }
 

@@ -1,27 +1,27 @@
 //! Shared layout infrastructure: geometry constraints, window data cache, and
-//! the `configureSafe` entry point used by every layout module.
+//! the `configureWithHints` entry point used by every layout module.
 //!
 //! This file is deliberately free of layout-specific knowledge. It defines the
 //! types and helpers that are *passed into* layout modules, keeping each layout
 //! decoupled from both each other and from the tiling state.
 
-const core  = @import("core");
-const xcb   = core.xcb;
-const utils = @import("utils");
+const core    = @import("core");
+    const xcb = core.xcb;
+const utils   = @import("utils");
+
 const debug = @import("debug");
 
-// ============================================================================
+
 // WM_NORMAL_HINTS size constraint cache
 //
 // Populated from WM_NORMAL_HINTS during handleMapRequest; evicted on unmanage.
-// `configureSafe` clamps every rect to stored minimums so terminals always
+// `configureWithHints` clamps every rect to stored minimums so terminals always
 // receive a geometry they can render.
 //
 // Implemented as a flat array with a linear scan. Realistic window counts
 // (10–80) make a HashMap's O(1) lookup theoretical rather than measurable:
 // a linear scan over a handful of cache lines is faster in practice and
 // carries zero allocation overhead, no deinit, and no partial-failure states.
-// ============================================================================
 
 /// ICCCM WM_NORMAL_HINTS geometry constraints for a single window.
 pub const SizeHints = struct {
@@ -75,11 +75,10 @@ pub fn evictSizeHints(win: u32) void {
     }
 }
 
-// ============================================================================
 // Per-window geometry and border-color cache
 //
 // Stores the last-applied geometry and border color for each window in a single
-// flat array. `configureSafe` writes `.rect`; `applyBorderColor` writes
+// flat array. `configureWithHints` writes `.rect`; `applyBorderColor` writes
 // `.border`. Both fields share one entry and one linear scan, eliminating
 // any two-path synchronisation concern.
 //
@@ -91,7 +90,6 @@ pub fn evictSizeHints(win: u32) void {
 //     - No heap allocation; no deinit; no error path in getOrPut.
 //     - clearRetainingCapacity reduces to a single `len = 0` assignment.
 //     - No allocation-failure fallback paths that leave cache partially filled.
-// ============================================================================
 
 /// Combined per-window cache entry holding last geometry and last border color.
 pub const WindowData = struct {
@@ -116,6 +114,13 @@ const cache_capacity: usize = 256;
 /// without a null-check while guaranteeing no live cache entry is corrupted.
 /// The affected window simply misses the dedup check and receives a redundant
 /// configure_window on the next retile — an unconditionally correct outcome.
+///
+/// SINGLE-THREADED ASSUMPTION: two concurrent overflows would alias to the same
+/// pointer.  The WM is single-threaded for all geometry operations; the bar
+/// render thread calls `configureWithHints` (and thus `getOrPut`) only on the
+/// render thread, never concurrently with tiling retile calls on the main
+/// thread.  If that invariant ever changes, this sentinel must become per-call
+/// or the overflow path must return an error.
 var overflow_sentinel: WindowData = .{};
 
 /// Fixed-capacity cache mapping window IDs to their last geometry and border color.
@@ -180,9 +185,7 @@ pub const CacheMap = struct {
     }
 };
 
-// ============================================================================
-// Layout context and the configureSafe entry point
-// ============================================================================
+// Layout context and the configureWithHints entry point
 
 /// Context passed into every layout module's `tileWithOffset` call.
 ///
@@ -193,10 +196,10 @@ pub const LayoutCtx = struct {
     conn: *xcb.xcb_connection_t,
     /// Pointer into tiling.State.cache. Always non-null during a retile pass.
     cache: *CacheMap,
-    /// When non-null, `configureSafe` emits a border-color change in the same
+    /// When non-null, `configureWithHints` emits a border-color change in the same
     /// cache scan, eliminating the separate updateBorders pass and halving the
     /// number of linear searches over CacheMap per window per retile.
-    /// Set by `buildLayoutCtx` during a normal retile; null in contexts that
+    /// Set by `makeLayoutCtx` during a normal retile; null in contexts that
     /// do not have focus/border information (e.g. direct utils.configureWindow
     /// calls in restoreWorkspaceGeom).
     get_border_color: ?*const fn (win: u32) u32 = null,
@@ -213,7 +216,7 @@ pub inline fn rectsEqual(a: utils.Rect, b: utils.Rect) bool {
 /// deduplicating configure_window calls across retile passes. When the
 /// LayoutCtx provides a `get_border_color` callback, the border color is also
 /// updated in the same cache scan at zero additional search cost.
-pub fn configureSafe(
+pub fn configureWithHints(
     ctx: *const LayoutCtx,
     win: u32,
     rect: utils.Rect,
@@ -241,9 +244,7 @@ pub fn configureSafe(
         xcb.XCB_CW_BORDER_PIXEL, &[_]u32{color});
 }
 
-// ============================================================================
 // Private helpers
-// ============================================================================
 
 /// Clamp `rect` to the stored WM_NORMAL_HINTS for `win`.
 /// Returns `rect` unchanged when no hints are stored for `win`.

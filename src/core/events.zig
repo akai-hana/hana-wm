@@ -1,34 +1,25 @@
 //! X event dispatch, signal handling, config reload, and the main event loop.
 
-// Zig stdlib
-const std = @import("std");
+const std   = @import("std");
+const build = @import("build_options");
 
-// build.zig
-const build_options = @import("build_options");
+const core      = @import("core");
+    const xcb   = core.xcb;
+const utils     = @import("utils");
+const constants = @import("constants");
 
-// core/
-const core    = @import("core");
-    const xcb = core.xcb;
-const utils   = @import("utils");
-
-// core/modules/
 const debug = @import("debug");
 
-// config/
 const config = @import("config");
 
-// input/
 const input = @import("input");
 
-// window/
 const window = @import("window");
 const focus  = @import("focus");
 
-// tiling/
-const tiling = if (build_options.has_tiling) @import("tiling") else struct {};
+const tiling = if (build.has_tiling) @import("tiling") else struct {};
 
-// bar/
-const bar    = if (build_options.has_bar) @import("bar") else struct {
+const bar = if (build.has_bar) @import("bar") else struct {
     pub fn pollTimeoutMs() i32 { return -1; }
     pub fn checkClockUpdate() void {}
     pub fn submitDraw(_: bool) void {}
@@ -39,37 +30,20 @@ const bar    = if (build_options.has_bar) @import("bar") else struct {
     pub fn reload() void {}
 };
 
-// bar/modules/
-const prompt = if (build_options.has_bar and build_options.has_prompt) @import("prompt") else struct {
+const prompt = if (build.has_bar and build.has_prompt) @import("prompt") else struct {
     pub fn blinkPollTimeoutMs() i32 { return -1; }
     pub fn blinkTick() void {}
 };
+
 
 // Indices into the poll fd array.
 const FD_XCB    = 0;
 const FD_SIGNAL = 1;
 
-// Event dispatch constants
-//
-// These are scoped here rather than in a shared constants file because
-// they have exactly one consumer: the dispatch table and grabKeybindings below.
-
-/// Dispatch table size — covers all X11 event types up to XCB_FOCUS_OUT=10.
-const EVENT_DISPATCH_TABLE = 36;
-
-/// Upper bound for the XCB cookie scratch buffer in grabKeybindings
-/// (max distinct keybindings × 4 LOCK_MODIFIERS combinations).
-/// Raise if you ever exceed 128 keybindings.
-const MAX_KEYBIND_COOKIES = 512;
-
-/// Lock key combinations grabbed alongside every keybinding so binds work
-/// regardless of NumLock / CapsLock state.
-const LOCK_MODIFIERS = [_]u16{
-    0,
-    core.MOD_CAPSLOCK,
-    core.MOD_NUMLOCK,
-    core.MOD_CAPSLOCK | core.MOD_NUMLOCK,
-};
+// Event dispatch constants — alias to the canonical definitions in constants.zig.
+const EVENT_DISPATCH_TABLE = constants.Limits.EVENT_DISPATCH_TABLE;
+const MAX_KEYBIND_COOKIES  = constants.Limits.MAX_KEYBIND_COOKIES;
+const LOCK_MODIFIERS       = constants.LOCK_MODIFIERS;
 
 // Self-pipe for portable signal delivery.
 // Signal handlers write to [1]; the event loop polls [0].
@@ -287,7 +261,7 @@ fn applyConfig(new_config: *@import("types").Config) !void {
         return err;
     };
     
-    if (build_options.has_tiling) tiling.reloadConfig();
+    if (build.has_tiling) tiling.reloadConfig();
     window.reloadBorders();
     bar.updateTimerState();
     bar.reload();
@@ -349,7 +323,7 @@ pub fn run() !void {
                 defer std.c.free(event);
                 dispatch(@as(*u8, @ptrCast(event)).*, event);
             }
-            if (build_options.has_tiling) tiling.retileIfDirty();
+            if (build.has_tiling) tiling.retileIfDirty();
             focus.drainPendingConfirm();
             focus.drainPointerSync();
             window.updateWorkspaceBordersIfNeeded();
