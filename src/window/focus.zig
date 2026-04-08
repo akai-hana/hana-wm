@@ -1,4 +1,5 @@
-//! Focus management — set, clear, and reason-aware focus routing.
+//! Focus management
+//! Routes windows' focus. Reason-aware sets/clears.
 
 const std   = @import("std");
 const build = @import("build_options");
@@ -18,14 +19,13 @@ const bar = if (build.has_bar) @import("bar") else struct {
     pub fn isBarWindow(_: u32) bool { return false; }
     pub fn redrawInsideGrab() void {}
 };
-const carousel      = if (build.has_bar and build.has_carousel) @import("carousel") else struct {
+
+const carousel = if (build.has_bar and build.has_carousel) @import("carousel") else struct {
     pub fn notifyFocusChanged(_: anytype) void {}
 };
 
 
-// ---------------------------------------------------------------------------
 // Module state
-// ---------------------------------------------------------------------------
 //
 // All mutable focus state is grouped into a single State struct so that:
 //   • init() can reset everything in one assignment (no scattered field resets).
@@ -782,9 +782,7 @@ fn isWindowMapped(conn: *xcb.xcb_connection_t, win: u32) bool {
     return reply.*.map_state == xcb.XCB_MAP_STATE_VIEWABLE;
 }
 
-// ---------------------------------------------------------------------------
 // Window focus cycling — dwm-style Mod+j / Mod+k
-// ---------------------------------------------------------------------------
 //
 // Scratch buffer for collectVisibleWindows.  Module-level so it is not
 // stack-allocated on every key press.  Safe in a single-threaded WM.
@@ -828,11 +826,7 @@ fn collectVisibleWindows() usize {
         if (len >= cycle_buf.len) break;
         if (!tracking.isOnCurrentWorkspaceAndVisible(w)) continue;
         // Skip if already added (avoids duplicating focused_window).
-        var dup = false;
-        for (cycle_buf[0..len]) |existing| {
-            if (existing == w) { dup = true; break; }
-        }
-        if (!dup) {
+        if (std.mem.indexOfScalar(u32, cycle_buf[0..len], w) == null) {
             cycle_buf[len] = w;
             len += 1;
         }
@@ -840,61 +834,41 @@ fn collectVisibleWindows() usize {
     return len;
 }
 
+/// Shared implementation for focus cycling.
+/// forward=true  → next  (Mod+k, ascending  order)
+/// forward=false → prev  (Mod+j, descending order)
+fn focusCycle(comptime forward: bool) void {
+    const len = collectVisibleWindows();
+    if (len == 0) return;
+    const wins = cycle_buf[0..len];
+    const idx = if (state.focused_window) |w|
+        std.mem.indexOfScalar(u32, wins, w) orelse 0
+    else
+        0;
+    const next_idx = if (forward) (idx + 1) % len else (idx + len - 1) % len;
+    setFocus(wins[next_idx], .user_command);
+}
+
 /// Cycle focus to the next visible window (dwm Mod+k — moves right/forward).
-///
-/// Walks the tiling window list in ascending order so the focus follows the
-/// visual layout: master → first stack slot → second stack slot → … → master.
-pub fn focusNext() void {
-    const len = collectVisibleWindows();
-    if (len == 0) return;
-    const wins = cycle_buf[0..len];
-    const idx = if (state.focused_window) |w|
-        std.mem.indexOfScalar(u32, wins, w) orelse 0
-    else
-        0;
-    setFocus(wins[(idx + 1) % len], .user_command);
-}
-
+pub fn focusNext() void { focusCycle(true);  }
 /// Cycle focus to the previous visible window (dwm Mod+j — moves left/backward).
-///
-/// Walks the tiling window list in descending order.
-pub fn focusPrev() void {
-    const len = collectVisibleWindows();
-    if (len == 0) return;
-    const wins = cycle_buf[0..len];
-    const idx = if (state.focused_window) |w|
-        std.mem.indexOfScalar(u32, wins, w) orelse 0
-    else
-        0;
-    setFocus(wins[(idx + len - 1) % len], .user_command);
-}
-/// Move the focused window one step forward in the cycle (Mod+Shift+k).
-///
-/// Swaps the focused window with the window that would receive focus on
-/// Mod+k, keeping focus on the moved window.  Only has an effect when
-/// tiling is active and at least two windows are visible.
-pub fn moveWindowNext() void {
+pub fn focusPrev() void { focusCycle(false); }
+
+/// Shared implementation for moving the focused window through the cycle.
+/// Swaps it with the neighbour in the given direction.
+/// Only has an effect when tiling is active and at least two windows are visible.
+fn moveWindowCycle(comptime forward: bool) void {
     if (comptime !build.has_tiling) return;
     const len = collectVisibleWindows();
     if (len < 2) return;
     const wins = cycle_buf[0..len];
     const focused = state.focused_window orelse return;
     const idx = std.mem.indexOfScalar(u32, wins, focused) orelse return;
-    const target = wins[(idx + 1) % len];
+    const target = if (forward) wins[(idx + 1) % len] else wins[(idx + len - 1) % len];
     tiling.swapWindowsById(focused, target);
 }
 
+/// Move the focused window one step forward in the cycle (Mod+Shift+k).
+pub fn moveWindowNext() void { moveWindowCycle(true);  }
 /// Move the focused window one step backward in the cycle (Mod+Shift+j).
-///
-/// Swaps the focused window with the window that would receive focus on
-/// Mod+j, keeping focus on the moved window.
-pub fn moveWindowPrev() void {
-    if (comptime !build.has_tiling) return;
-    const len = collectVisibleWindows();
-    if (len < 2) return;
-    const wins = cycle_buf[0..len];
-    const focused = state.focused_window orelse return;
-    const idx = std.mem.indexOfScalar(u32, wins, focused) orelse return;
-    const target = wins[(idx + len - 1) % len];
-    tiling.swapWindowsById(focused, target);
-}
+pub fn moveWindowPrev() void { moveWindowCycle(false); }
