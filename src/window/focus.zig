@@ -49,21 +49,6 @@ const State = struct {
     // broken; it should be documented at any future call site that reads it.
     last_event_time:   u32                                 = 0,
 
-    // Full MRU list of previously focused windows.  Index 0 is the most
-    // recently focused window before the current one.
-    //
-    // Invariants:
-    //   • focused_window is never present in the history.
-    //   • Each window appears at most once.
-    //   • Entries are never left pointing at destroyed windows; callers must
-    //     call removeFromHistory(win) when a window is unmanaged.
-    history:           std.ArrayListUnmanaged(u32)         = .empty,
-
-    // Optional so that deinit() called before init() (e.g. a defensive deinit
-    // in an error-path test) is a safe no-op.  A null allocator means the
-    // history list has never been populated; .deinit() skips the free.
-    allocator:         ?std.mem.Allocator                  = null,
-
     // EWMH atom for _NET_ACTIVE_WINDOW — interned once in init().
     net_active_window: xcb.xcb_atom_t                     = xcb.XCB_ATOM_NONE,
 
@@ -88,10 +73,10 @@ const State = struct {
     //   WM_PROTOCOLS get_property request fired at the START of setFocus /
     //   dwmFocus, before commitFocusTransition runs its bookkeeping.  This
     //   lets the X server process the property request in parallel with
-    //   history recording, grab management, tiling border updates, and bar
-    //   scheduling.  By the time commitFocusTransition calls sendWMTakeFocus,
-    //   the reply is typically already sitting in the XCB receive buffer,
-    //   turning a synchronous round-trip into a near-zero-cost buffer drain.
+    //   grab management, tiling border updates, and bar scheduling.  By the
+    //   time commitFocusTransition calls sendWMTakeFocus, the reply is
+    //   typically already sitting in the XCB receive buffer, turning a
+    //   synchronous round-trip into a near-zero-cost buffer drain.
     //   null when not in use (most call paths do not pre-fire).
     confirm_cookie:        ?xcb.xcb_get_input_focus_cookie_t  = null,
     confirm_win:           ?u32                               = null,
@@ -103,16 +88,10 @@ var state: State = .{};
 
 // Lifecycle
 
-pub fn init(allocator: std.mem.Allocator) void {
-    // Deinit any existing history before overwriting the allocator, so we
-    // never leak the old buffer.  A null allocator means no history was ever
-    // allocated, so the deinit is a safe no-op.
-    if (state.allocator) |old_alloc| state.history.deinit(old_alloc);
-
-    // Reset every field to its zero value, then set the allocator.  This
-    // covers all module globals so that a deinit() + init() cycle (test
-    // harness, session restart) starts from a clean slate.
-    state = .{ .allocator = allocator };
+pub fn init() void {
+    // Reset every field to its zero value so that a deinit() + init() cycle
+    // (test harness, session restart) starts from a clean slate.
+    state = .{};
 
     // Intern _NET_ACTIVE_WINDOW so setFocus can advertise the focused window
     // on the root.  null reply -> stays XCB_ATOM_NONE; advertiseActiveWindow
@@ -124,52 +103,7 @@ pub fn init(allocator: std.mem.Allocator) void {
     }
 }
 
-pub fn deinit() void {
-    // Guard: if init() was never called, allocator is null and there is
-    // nothing to free.  This makes a defensive deinit() before init() safe.
-    if (state.allocator) |alloc| state.history.deinit(alloc);
-    state.history  = .empty;
-    state.allocator = null;
-}
-
-/// Push `win` to the front of the history, deduplicating if already present.
-/// Called internally whenever focused_window changes to a new value.
-/// Allocation failures are silently ignored — the history may be shorter than
-/// ideal, but focus still functions correctly.
-///
-/// O(n) single-pass: when `win` is already present, one scan and one in-place
-/// memmove moves items[0..idx] right by one and writes `win` at index 0, with
-/// no allocation.  When absent, falls back to insert(0, …), which may allocate.
-fn recordInHistory(win: u32) void {
-    if (win == 0) return;
-    // Invariant: recordInHistory is always called with the pre-transition window.
-    // If this fires, a caller passed the post-transition value instead.
-    std.debug.assert(state.focused_window != win);
-    // Short-circuit: already the most-recent entry — nothing to do.
-    if (state.history.items.len > 0 and state.history.items[0] == win) return;
-
-    const alloc = state.allocator orelse return;
-
-    if (std.mem.indexOfScalar(u32, state.history.items, win)) |idx| {
-        std.mem.copyBackwards(u32, state.history.items[1 .. idx + 1], state.history.items[0..idx]);
-        state.history.items[0] = win;
-    } else {
-        state.history.insert(alloc, 0, win) catch {};
-    }
-}
-
-/// Remove `win` from the history (called when a window is unmanaged).
-/// Safe to call even if `win` is not present.
-pub fn removeFromHistory(win: u32) void {
-    const idx = std.mem.indexOfScalar(u32, state.history.items, win) orelse return;
-    _ = state.history.orderedRemove(idx);
-}
-
-/// Returns a slice of previously focused windows in MRU order.
-/// The slice is valid until the next call to any focus mutator.
-pub inline fn historyItems() []const u32 {
-    return state.history.items;
-}
+pub fn deinit() void {}
 
 // Public accessors
 
@@ -192,18 +126,6 @@ pub inline fn shouldSuppressEnterNotify() bool {
     return state.suppress_reason == .tiling_operation;
 }
 pub inline fn getLastEventTime() u32 { return state.last_event_time; }
-
-/// Raw write to focused_window, bypassing all side effects: history recording,
-/// grab management, XCB protocol calls, bar/carousel notifications, and
-/// _NET_ACTIVE_WINDOW updates.  All of those invariants are the responsibility
-/// of commitFocusTransition.  Callers must ensure they maintain every invariant
-/// that commitFocusTransition normally enforces.
-///
-/// NOTE — escape hatch: this function exists for the one caller (the fullscreen
-/// exit path) that cannot use commitFocusTransition directly.  If that caller is
-/// ever refactored to call commitFocusTransition with an appropriate CommitFlags,
-/// this function should be removed.  Do not add new callers.
-pub inline fn setFocused(win: ?u32) void { state.focused_window = win; }
 
 /// Update the X11 event timestamp used for xcb_set_input_focus and WM_TAKE_FOCUS
 /// messages.  See "Timestamp handling" below for why this must be called for
@@ -240,44 +162,11 @@ pub inline fn setLastEventTime(t: u32) void { state.last_event_time = t; }
 // maintained for external consumers (e.g. subsystems that forward timestamps
 // to input-method frameworks) rather than for use inside this module.
 
-/// Set the suppress reason and immediately focus `win` as an atomic operation.
-///
-/// This is the correct API for callers (e.g. the fullscreen-exit path) that
-/// need to prime suppression before a programmatic focus change.  The two
-/// operations must be paired: if they are split across separate calls, a
-/// concurrent setFocus from another path can clear the suppression between the
-/// setSuppressReason write and the setFocus call, or — if setFocus returns
-/// early via the `focused_window == win` guard — suppression is set but focus
-/// never changes, leaving it primed permanently.
-///
-/// Replace the split pattern:
-///   focus.setSuppressReason(.window_spawn);  // fragile
-///   focus.setFocus(win, .tiling_operation);
-/// With the atomic form:
-///   focus.setFocusWithSuppression(win, .tiling_operation, .window_spawn);
-///
-/// Edge case: if `win` equals focused_window, this function returns without
-/// calling setFocus, so `suppress` is never applied.  The caller need not
-/// guard against this — the early return is the safe outcome.
-pub fn setFocusWithSuppression(win: u32, reason: Reason, suppress: core.FocusSuppressReason) void {
-    // Runtime guard (not assert): if win is already focused, setFocus would
-    // return early without committing a transition, leaving suppress permanently
-    // set.  Bail out safely instead — the caller's intent (focus win) is already
-    // satisfied and no suppression is needed.
-    if (state.focused_window == win) return;
-    state.suppress_reason = suppress;
-    setFocus(win, reason);
-}
-
 /// Direct write to suppress_reason.
 ///
-/// Prefer setFocusWithSuppression when suppression must be paired with a
-/// focus change.  This setter exists for cases where suppression must be
-/// cleared or set independently of any focus change — e.g. MotionNotify
-/// clearing suppression when real pointer movement is detected.
-///
-/// NOTE — escape hatch: like setFocused, this bypasses commitFocusTransition
-/// invariants and should only be used when a full transition is not appropriate.
+/// Use this for cases where suppression must be cleared or set independently
+/// of any focus change — e.g. MotionNotify clearing suppression when real
+/// pointer movement is detected.
 pub inline fn setSuppressReason(r: core.FocusSuppressReason) void { state.suppress_reason = r; }
 
 // Button grab management
@@ -323,15 +212,9 @@ pub const Reason = enum {
 };
 
 // CommitFlags — controls which side effects commitFocusTransition applies.
-//
 // All fields are non-defaulted so that every call site must be explicit.
 // An accidental zero-flags call (e.g. CommitFlags{}) will fail to compile,
 // preventing silent no-protocol transitions that are extremely hard to debug.
-//
-// Note: syncPointerFocusBlocking intentionally calls commitFocusTransition
-// with set_input_focus/raise/send_wm_take_focus all false when the window is
-// changing — those signals are sent unconditionally after the call returns.
-// This is not a bug; the flags are still fully explicit at the call site.
 const CommitFlags = struct {
     /// Send xcb_set_input_focus to the new window.
     /// False for no_input and globally_active windows: no_input never receives
@@ -354,8 +237,8 @@ const CommitFlags = struct {
     arm_confirm:        bool,
 
     /// Call bar.scheduleFocusRedraw after the transition.
-    /// False only for syncPointerFocusNow, which runs inside a server grab;
-    /// its caller is responsible for calling bar.redrawInsideGrab() instead.
+    /// False only when running inside a server grab; the caller is then
+    /// responsible for calling bar.redrawInsideGrab() instead.
     schedule_bar:       bool,
 
     /// New value for suppress_reason after the transition.
@@ -364,26 +247,22 @@ const CommitFlags = struct {
     new_suppress: core.FocusSuppressReason,
 };
 
-/// Core focus-transition implementation shared by setFocus, syncPointerFocusNow,
-/// dwmFocus, and syncPointerFocusBlocking.
+/// Core focus-transition implementation shared by setFocus and dwmFocus.
 /// NOTE: handleFocusIn does NOT call this function — it delegates to
 /// sendFocusProtocol, which operates on a different set of invariants (no
-/// history recording, no grab management, no suppression update).
+/// grab management, no suppression update).
 ///
-/// All focus paths perform the same logical sequence — record history -> update
-/// global state -> sync button grabs -> X protocol requests -> notify downstream
-/// observers — and differ only in which side effects apply, encoded in `flags`.
+/// All focus paths perform the same logical sequence — update global state ->
+/// sync button grabs -> X protocol requests -> notify downstream observers —
+/// and differ only in which side effects apply, encoded in `flags`.
 ///
 /// Preconditions (enforced by callers):
 ///   • `win` is a valid managed window (non-zero, not root, not bar).
 ///   • `win` != focused_window (no-op transitions are filtered upstream).
 ///   • Any stale confirm cookie has been cancelled or consumed by the caller.
 fn commitFocusTransition(old: ?u32, win: u32, flags: CommitFlags) void {
-    // Update focused_window BEFORE calling recordInHistory so the assertion
-    // inside recordInHistory (focused_window != old) holds.
     state.focused_window  = win;
     state.suppress_reason = flags.new_suppress;
-    if (old) |o| recordInHistory(o);
 
     grabButtons(win, true);
     if (old) |o| grabButtons(o, false);
@@ -407,7 +286,7 @@ fn commitFocusTransition(old: ?u32, win: u32, flags: CommitFlags) void {
         // processing it while we did bookkeeping above, so this drain is
         // typically a near-zero-cost buffer read rather than a round-trip.
         // Fall back to the blocking sendWMTakeFocus for callers that don't
-        // pre-fire (syncPointerFocusBlocking, drainPendingConfirm).
+        // pre-fire (drainPendingConfirm).
         if (state.pre_protocols_cookie) |ck| {
             state.pre_protocols_cookie = null;
             window.sendWMTakeFocusWithCookie(core.conn, win, 0, ck); // CurrentTime
@@ -434,54 +313,10 @@ fn commitFocusTransition(old: ?u32, win: u32, flags: CommitFlags) void {
 }
 
 /// Returns true when `win` must never receive focus from any focus-granting
-/// path (setFocus, dwmFocus, syncPointerFocusBlocking).
+/// path (setFocus, dwmFocus).
 /// NOTE: handleFocusIn intentionally does NOT use this guard.
 inline fn isInvalidFocusTarget(win: u32) bool {
     return win == 0 or win == core.root or bar.isBarWindow(win);
-}
-
-/// Hover focus with unconditional protocol resend.
-///
-/// Unlike dwmFocus, this does NOT short-circuit when `win` is already
-/// focused_window.  Some Electron/Qt builds call XSetInputFocus spontaneously;
-/// handleFocusIn accepts that grab (when nothing was focused), setting
-/// focused_window without sending WM_TAKE_FOCUS, so the renderer widget never
-/// activates.  Re-sending the protocol on every hover fixes that case without
-/// harm to compliant clients.
-///
-/// When `win` differs from focused_window, delegates to commitFocusTransition
-/// for all WM bookkeeping (history, grabs, tiling, bar, _NET_ACTIVE_WINDOW).
-/// The X protocol signals are then issued unconditionally with CurrentTime (0),
-/// bypassing input-model checks entirely.
-///
-/// Use dwmFocus for the common hover path; reserve this for clients known to
-/// silently drop the initial WM_TAKE_FOCUS.
-pub fn syncPointerFocusBlocking(win: u32) void {
-    if (isInvalidFocusTarget(win)) return;
-
-    cancelPendingConfirm();
-
-    if (state.focused_window != win) {
-        const old = state.focused_window;
-        commitFocusTransition(old, win, .{
-            .set_input_focus    = false, // sent unconditionally below
-            .raise              = false, // raised unconditionally below
-            .send_wm_take_focus = false, // sent unconditionally below
-            .arm_confirm        = false,
-            .schedule_bar       = true,
-            .new_suppress       = .none,
-        });
-    } else {
-        // Already focused: bookkeeping skipped, but suppression must still clear.
-        state.suppress_reason = .none;
-    }
-
-    // Always re-send — raise, XSetInputFocus, WM_TAKE_FOCUS — with CurrentTime (0).
-    _ = xcb.xcb_configure_window(core.conn, win,
-        xcb.XCB_CONFIG_WINDOW_STACK_MODE, &[_]u32{xcb.XCB_STACK_MODE_ABOVE});
-    _ = xcb.xcb_set_input_focus(core.conn, xcb.XCB_INPUT_FOCUS_POINTER_ROOT,
-        win, 0);
-    window.sendWMTakeFocus(core.conn, win, 0);
 }
 
 pub fn setFocus(win: u32, reason: Reason) void {
@@ -499,10 +334,10 @@ pub fn setFocus(win: u32, reason: Reason) void {
 
     // Pipeline: fire the WM_PROTOCOLS get_property cookie NOW, before
     // cancelPendingConfirm and commitFocusTransition do their bookkeeping.
-    // The X server processes the property request while we record history,
-    // swap button grabs, update tiling borders, and notify the bar.  By the
-    // time commitFocusTransition calls sendWMTakeFocusWithCookie, the reply
-    // is typically already in the XCB receive buffer.
+    // The X server processes the property request while we swap button grabs,
+    // update tiling borders, and notify the bar.  By the time
+    // commitFocusTransition calls sendWMTakeFocusWithCookie, the reply is
+    // typically already in the XCB receive buffer.
     // Only fire when we know we'll need it (input_model != .no_input, which
     // we just confirmed above, and send_wm_take_focus = input_model != .no_input).
     if (state.pre_protocols_cookie) |stale| {
@@ -637,10 +472,6 @@ fn sendFocusProtocol(win: u32) void {
 ///
 /// Uses CurrentTime (0) so the X server's timestamp ordering check never
 /// rejects requests.  No confirm/retry machinery.
-///
-/// Contrast with syncPointerFocusBlocking, which re-sends the X protocol even
-/// when the window is already focused_window.  Use that path only when a client
-/// is known to silently drop the initial WM_TAKE_FOCUS.
 pub fn dwmFocus(win: u32) void {
     if (isInvalidFocusTarget(win)) return;
     if (state.focused_window == win) return;
@@ -713,39 +544,30 @@ pub fn handleFocusIn(event: *const xcb.xcb_focus_in_event_t) void {
     }
 }
 
-/// Focus the most recently focused window satisfying `visible`, consulting
-/// the MRU history in order.  Falls back to `on_miss()` if provided, or
-/// clearFocus() if null, when no candidate is found.
+/// Focus any visible window satisfying `visible`, walking the tracking list.
+/// Falls back to `on_miss()` if provided, or clearFocus() if null, when no
+/// candidate is found.
 ///
 /// This is the Zig equivalent of dwm's focus(NULL) idiom — callers that need
 /// to focus "whatever is best after X happened" (window close, workspace switch,
-/// unmanage, etc.) use this instead of rolling their own history-scan + setFocus
-/// sequence.
+/// unmanage, etc.) use this instead of rolling their own scan + setFocus sequence.
 ///
 /// The `visible` predicate decouples workspace visibility from focus mechanics:
 ///   • Pass tracking.isOnCurrentWorkspaceAndVisible for normal post-action
 ///     re-focus (on current workspace and not minimized).
 ///   • Pass window.isValidManagedWindow for cleanup contexts where any managed
 ///     window is acceptable regardless of workspace membership.
-///
-/// NOTE — predicate provides the primary runtime filter.  Destroyed windows are
-/// pruned from the history by removeFromHistory() at unmanage time, but there is
-/// a narrow race between unmanage and history pruning.  The `visible` predicate
-/// is therefore the definitive guard: callers must use a predicate that returns
-/// false for unmanaged windows (e.g. tracking.isOnCurrentWorkspaceAndVisible,
-/// which implicitly checks isManaged via the workspace-mask lookup).  Stale XIDs
-/// that slip through a predicate that does not check isManaged may reach setFocus
-/// and generate a BadWindow error on the XCB connection.
 pub fn focusBestAvailable(
-    reason:   Reason,
-    visible:  *const fn (u32) bool,
-    on_miss:  ?*const fn () void,
+    reason:  Reason,
+    visible: *const fn (u32) bool,
+    on_miss: ?*const fn () void,
 ) void {
-    for (state.history.items) |win| {
-        if (visible(win)) {
-            setFocus(win, reason);
-            return;
-        }
+    var it = tracking.allWindowsIterator() orelse {
+        if (on_miss) |f| f() else clearFocus();
+        return;
+    };
+    while (it.next()) |win_ptr| {
+        if (visible(win_ptr.*)) { setFocus(win_ptr.*, reason); return; }
     }
     if (on_miss) |f| f() else clearFocus();
 }
@@ -790,42 +612,6 @@ inline fn suppressionFor(reason: Reason, current: core.FocusSuppressReason) core
         .window_spawn               => .window_spawn,
         else                        => current,
     };
-}
-
-/// Synchronous pointer-position query for use inside a server grab.
-///
-/// Clears suppression, queries the pointer with a blocking reply, and updates
-/// all focus state for whichever managed window is currently under the cursor —
-/// all before returning.  Must be called inside xcb_grab_server /
-/// xcb_ungrab_server so that the resulting border and focus changes are folded
-/// into the same atomic batch as the tiling operation that preceded it.
-///
-/// Deliberately does NOT call bar.scheduleFocusRedraw: the caller is expected
-/// to call bar.redrawInsideGrab() immediately after.
-pub fn syncPointerFocusNow() void {
-    state.suppress_reason = .none;
-    const cookie = xcb.xcb_query_pointer(core.conn, core.root);
-    const reply  = xcb.xcb_query_pointer_reply(core.conn, cookie, null) orelse return;
-    defer std.c.free(reply);
-    const child = reply.*.child;
-    if (child == 0 or child == core.root) return;
-    if (!window.isValidManagedWindow(child)) return;
-    if (state.focused_window == child) return;
-
-    cancelPendingConfirm();
-
-    const input_model = window.getInputModelCached(core.conn, child);
-    if (input_model == .no_input) return;
-
-    const old = state.focused_window;
-    commitFocusTransition(old, child, .{
-        .set_input_focus    = input_model != .globally_active,
-        .raise              = false,
-        .send_wm_take_focus = true,
-        .arm_confirm        = false,
-        .schedule_bar       = false,
-        .new_suppress       = .none,
-    });
 }
 
 /// Fire an async pointer-position query for focus-after-tiling sync.
@@ -876,8 +662,9 @@ var cycle_buf: [64]u32 = undefined;
 /// the order windows appear on screen (master first, then stack), which is
 /// exactly what dwm's focusstack() walks.
 ///
-/// Falls back to a list built from the focus MRU history (current focus first,
-/// then history) when tiling is disabled or has no windows.
+/// Falls back to a list built from the tracking table (current focus first,
+/// then all other visible windows in iteration order) when tiling is disabled
+/// or has no windows.
 ///
 /// Returns the number of windows written into `cycle_buf`, or 0 if none.
 fn collectVisibleWindows() usize {
@@ -898,15 +685,17 @@ fn collectVisibleWindows() usize {
         }
     }
 
-    // Fallback: MRU order — current focus first, then history.
+    // Fallback: current focus first, then remaining visible windows in
+    // tracking-table iteration order.
     if (state.focused_window) |w| {
         cycle_buf[len] = w;
         len += 1;
     }
-    for (state.history.items) |w| {
+    var it = tracking.allWindowsIterator() orelse return len;
+    while (it.next()) |win_ptr| {
         if (len >= cycle_buf.len) break;
+        const w = win_ptr.*;
         if (!tracking.isOnCurrentWorkspaceAndVisible(w)) continue;
-        // Skip if already added (avoids duplicating focused_window).
         if (std.mem.indexOfScalar(u32, cycle_buf[0..len], w) == null) {
             cycle_buf[len] = w;
             len += 1;
