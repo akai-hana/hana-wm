@@ -3,7 +3,7 @@
 //! don't fully fit the segment.
 //!
 //! Design
-//! ──────
+//! 
 //! A wide XCB pixmap is pre-rendered once per title change:
 //!
 //!   [ bg * left_pad | text A | bg * gap | text B ]
@@ -12,7 +12,7 @@
 //! where left_pad = text_x − seg_x (the segment's left inset).
 //! cycle_w = text_w + gap.  At scroll offset O the hot-path blit is a
 //! single xcb_copy_area of seg_w pixels from pixmap position O into the
-//! offscreen pixmap, then a flushRect.  Two XCB calls total per tick —
+//! offscreen pixmap, then a blitAndFlush.  Two XCB calls total per tick —
 //! no fill, no clipping arithmetic, no second copy.
 //!
 //! Offset formula: O = (elapsed_ms × speed / 1000) mod cycle_w.
@@ -33,7 +33,7 @@ const utils   = @import("utils");
 const scale   = @import("scale");
 const drawing = @import("drawing");
 
-// ── Public constants ────────────────────────────────────────────────────────
+// Public constants
 
 /// Default scroll speed in pixels per second.
 pub const default_scroll_speed: f64 = 125.0;
@@ -42,7 +42,7 @@ pub const default_scroll_speed: f64 = 125.0;
 /// pre-rendered pixmap.
 pub const carousel_gap_px: u16 = 60;
 
-// ── Public geometry type ────────────────────────────────────────────────────
+// Public geometry type
 
 /// Segment geometry passed to carousel draw functions.
 ///
@@ -56,7 +56,7 @@ pub const SegmentGeometry = struct {
     avail_w: u16,
 };
 
-// ── Internal types ──────────────────────────────────────────────────────────
+// Internal types
 
 /// All state for one live carousel (single-window or segmented).
 const CarouselEntry = struct {
@@ -72,7 +72,9 @@ const CarouselEntry = struct {
 /// Runtime-configurable scroll parameters.
 const ScrollConfig = struct {
     speed:         f64 = default_scroll_speed,
-    rate_override: f64 = 0.0,   // kept for API compat; not used in offset math
+    /// When > 0, overrides the monitor's detected refresh rate for the wake
+    /// interval. Set via `carousel_refresh_rate` in the config file.
+    rate_override: f64 = 0.0,
 };
 
 /// All state exclusively owned by the render thread.
@@ -99,7 +101,7 @@ var scroll_config: ScrollConfig = .{};
 var render:        RenderState  = .{};
 var focus_signal:  FocusSignal  = .{};
 
-// ── Public API — feature toggles and scroll config ──────────────────────────
+// Public API — feature toggles and scroll config
 
 /// Enable or disable the carousel globally.
 /// Disabling immediately frees all carousel pixmaps.
@@ -117,13 +119,30 @@ pub fn setScrollSpeed(px_per_s: f64) void {
     scroll_config.speed = if (px_per_s > 0.0) px_per_s else default_scroll_speed;
 }
 
-/// Override the refresh rate used for frame cadence calculations.
-/// Retained for API compatibility; the offset formula no longer uses Hz.
+/// Override the refresh rate used for the wake interval.
+/// Pass 0 (the default) to use the monitor's auto-detected rate.
 pub fn setRefreshRateOverride(hz: f64) void {
     scroll_config.rate_override = if (hz > 0.0) hz else 0.0;
 }
 
-// ── Public API — lifecycle ───────────────────────────────────────────────────
+/// Returns the bar thread's carousel wake interval in nanoseconds.
+///
+/// Priority:
+///   1. User-configured `carousel_refresh_rate` (rate_override > 0).
+///   2. Monitor refresh rate detected via RandR at startup.
+///   3. 60 Hz fallback when detection has not yet run.
+///
+/// Called once per bar-thread sleep cycle; the division is cheap relative
+/// to the timedWait syscall that follows.
+pub fn wakeIntervalNs() u64 {
+    const hz: f64 = if (scroll_config.rate_override > 0.0)
+        scroll_config.rate_override
+    else
+        scale.getDetectedRateHz();
+    return @intFromFloat(1_000_000_000.0 / hz);
+}
+
+// Public API — lifecycle
 
 /// True when either carousel pixmap is live.
 pub fn isCarouselActive() bool {
@@ -155,7 +174,7 @@ pub fn deinitSegmentedCarousel() void {
     focus_signal.seg_window.store(0, .release);
 }
 
-// ── Public API — focus notification (main thread only) ───────────────────────
+// Public API — focus notification (main thread only)
 
 /// Called by the focus system when the focused window changes.
 /// MUST be called from the main thread only.
@@ -168,7 +187,7 @@ pub fn notifyFocusChanged(new_window: ?u32) void {
     focus_signal.is_invalidated.store(true, .release);
 }
 
-// ── Public API — hot-path carousel tick ─────────────────────────────────────
+// Public API — hot-path carousel tick
 
 /// Fast per-tick single-window carousel blit.
 ///
@@ -178,7 +197,7 @@ pub fn notifyFocusChanged(new_window: ?u32) void {
 ///   • the accent colour changed (minimize/unminimize — caller triggers a full draw
 ///     which rebuilds the pixmap with the new bg baked in).
 ///
-/// Hot path: one xcb_copy_area (wide pixmap → offscreen) + flushRect.
+/// Hot path: one xcb_copy_area (wide pixmap → offscreen) + blitAndFlush.
 /// No fill, no Cairo, no Pango.
 pub fn drawCarouselTick(
     dc:    *drawing.DrawContext,
@@ -192,7 +211,7 @@ pub fn drawCarouselTick(
 
     const off = carouselOffset(e.start_ms, e.cycle_w, utils.monotonicMs());
     e.cp.blitFrame(dc.offscreen_pixmap, dc.gc, seg_x, off, seg_w);
-    dc.flushRect(seg_x, seg_w);
+    dc.blitAndFlush(seg_x, seg_w);
     return true;
 }
 
@@ -211,11 +230,11 @@ pub fn drawSegCarouselTickAuto(dc: *drawing.DrawContext, accent: u32) bool {
     if (focus_signal.is_invalidated.load(.acquire)) return false;
     const off = carouselOffset(e.start_ms, e.cycle_w, utils.monotonicMs());
     e.cp.blitFrame(dc.offscreen_pixmap, dc.gc, e.geom.seg_x, off, e.geom.seg_w);
-    dc.flushRect(e.geom.seg_x, e.geom.seg_w);
+    dc.blitAndFlush(e.geom.seg_x, e.geom.seg_w);
     return true;
 }
 
-// ── Public API — single-window title rendering ───────────────────────────────
+// Public API — single-window title rendering
 
 /// Render `text` into the segment described by `geom`.
 ///
@@ -295,7 +314,7 @@ pub fn drawScrollingTitle(
     e.cp.blitFrame(dc.offscreen_pixmap, dc.gc, geom.seg_x, off, geom.seg_w);
 }
 
-// ── Public API — segmented carousel ─────────────────────────────────────────
+// Public API — segmented carousel
 
 /// Render the focused window's title for a split-view segment.
 ///
@@ -372,7 +391,7 @@ pub fn drawSegmentedCarousel(
     return true;
 }
 
-// ── Private — scroll math ────────────────────────────────────────────────────
+// Private — scroll math
 
 /// Smooth continuous scroll offset.
 ///

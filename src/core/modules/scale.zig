@@ -1,3 +1,4 @@
+
 //! DPI detection and scaling utilities for consistent bar appearance across display resolutions.
 
 const std = @import("std");
@@ -221,10 +222,16 @@ pub fn ensureRefreshRateDetected(conn: *xcb.xcb_connection_t) void {
     hz_cache.hz       = detectRefreshRate(conn);
 }
 
+/// Returns the detected monitor refresh rate in Hz.
+/// Returns `default_hz` (60.0) when called before `ensureRefreshRateDetected`.
+pub fn getDetectedRateHz() f64 {
+    return if (hz_cache.is_ready) hz_cache.hz else default_hz;
+}
+
 /// Returns the root window ID of the first screen, or 0 if no screens are available.
 fn xcbRootWindow(conn: *xcb.xcb_connection_t) u32 {
     const setup = xcb.xcb_get_setup(conn);
-    var it      = xcb.xcb_setup_roots_iterator(setup);
+    const it    = xcb.xcb_setup_roots_iterator(setup);
     return if (it.rem > 0) it.data.*.root else 0;
 }
 

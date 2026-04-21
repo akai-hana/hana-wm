@@ -1,4 +1,3 @@
-
 //! Status bar
 //! Renders segments via Cairo/Pango into an XCB override-redirect window.
 
@@ -6,14 +5,14 @@ const std   = @import("std");
 const build = @import("build_options");
 
 // core/
-const core       = @import("core");
-    const xcb    = core.xcb;
+const core    = @import("core");
+    const xcb = core.xcb;
 
 // core/modules/
-const debug      = @import("debug");
+const debug = @import("debug");
 
 // config/
-const types  = @import("types");
+const types = @import("types");
 
 // window/
 const window = @import("window");
@@ -81,6 +80,7 @@ const scale      = if (build.has_scale) @import("scale") else struct {
         const px: f32 = if (value.is_percentage) h * (value.value / 100.0) else value.value;
         return @max(20, @as(u16, @intFromFloat(@round(px))));
     }
+    pub fn ensureRefreshRateDetected(_: anytype) void {}
 };
 
 /// When workspaces are disabled, all workspace-segment calls are no-ops.
@@ -126,9 +126,6 @@ const defaultBarHeight:        u16 = 24;
 const fallbackWorkspacesWidth: u16 = 270;
 const layoutSegmentWidth:      u16 = 60;
 const titleSegmentMinWidth:    u16 = 100;
-
-/// Carousel frame interval — 165 Hz (1_000_000_000 / 165 ≈ 6_060_606 ns).
-const carouselWakeNs: u64 = 6_060_606;
 
 // Core data structures 
 
@@ -461,13 +458,13 @@ const State = struct {
 
     fn drawAll(self: *State, snap: *const BarSnapshot) !void {
         try self.drawAllInner(snap);
-        self.render.dc.flush();
+        self.render.dc.blit();
         if (self.title_cache_pending_x) |x|
             self.syncTitleCache(snap, x, self.title_cache_pending_w);
         self.title_cache_pending_x = null;
     }
 
-    /// Like drawAll but does NOT call dc.flush() (no xcb_copy_area, no xcb_flush).
+    /// Like drawAll but does NOT call dc.blit() (no xcb_copy_area, no xcb_flush).
     /// Safe to call from inside an xcb_grab_server section via submitRenderBlocking.
     /// The caller must queue a blit with dc.blitQueued() and flush at ungrab time.
     fn drawAllNoFlush(self: *State, snap: *const BarSnapshot) !void {
@@ -554,7 +551,7 @@ const State = struct {
         const clock_x = self.layout_cache.clock_x orelse return;
         _ = clockSegment.draw(self.render.dc, self.render.config, self.render.height, clock_x) catch |e|
             debug.warnOnErr(e, "drawClockOnly");
-        self.render.dc.flush();
+        self.render.dc.blit();
     }
 
     fn drawTitleOnly(self: *State, new_focused: ?u32) void {
@@ -585,6 +582,21 @@ const State = struct {
             }
         }
 
+        // Guard: title_cache.title holds text for the window of the last full
+        // draw (title_cache.title_window).  If new_focused differs, that text
+        // is stale.  Calling drawCached here would pass the wrong title into
+        // drawScrollingTitle, which would see a window-ID mismatch, rebuild the
+        // carousel pixmap with incorrect content, and reset start_ms — causing
+        // the carousel to visibly start once with the wrong text and then
+        // restart from the beginning when the full snapReady draw arrives
+        // moments later with the correct title.
+        //
+        // scheduleFocusRedraw marks the bar dirty after posting this focusOnly
+        // work item, so a snapReady draw is guaranteed to follow.  Returning
+        // here leaves the current frame unchanged for that one extra iteration,
+        // which is imperceptible.
+        if (new_focused != self.title_cache.title_window) return;
+
         _ = titleSegment.drawCached(
             .{
                 .dc      = self.render.dc,
@@ -607,7 +619,7 @@ const State = struct {
             },
             self.render.allocator,
         ) catch |e| { debug.warnOnErr(e, "drawTitleOnly"); return; };
-        self.render.dc.flush();
+        self.render.dc.blit();
     }
 
     /// Update the title geometry and window-list caches after a successful full draw.
@@ -651,11 +663,16 @@ const State = struct {
 fn runBarThread(s: *State) void {
     var next_carousel_ns: u64 = 0;
 
-    // Advance the carousel wake deadline by one frame interval.
+    // Advance the carousel wake deadline by one frame interval, derived from
+    // the monitor's detected refresh rate (via carousel.wakeIntervalNs()).
+    // Calling wakeIntervalNs() each advance is cheap (one division) and
+    // ensures a config reload that changes carousel_refresh_rate takes effect
+    // without restarting the bar thread.
     const advanceCarouselTimer = struct {
         inline fn f(next: *u64) void {
+            const interval = carousel.wakeIntervalNs();
             const now = utils.monotonicNs();
-            next.* = if (now >= next.*) now + carouselWakeNs else next.* +% carouselWakeNs;
+            next.* = if (now >= next.*) now + interval else next.* +% interval;
         }
     }.f;
 
@@ -771,11 +788,16 @@ fn captureStateIntoSlot(s: *State, snap: *BarSnapshot, prev: *const BarSnapshot,
         snap.current_workspace    = ws_state.current;
         snap.is_all_view_active   = ws_state.all_view_temp_wins.items.len > 0;
         try snap.workspace_has_windows.resize(allocator, snap.workspace_count);
-        for (ws_state.workspaces, 0..) |*workspace, i|
-            snap.workspace_has_windows.items[i] = workspace.windows.len > 0;
+        for (ws_state.workspaces, 0..) |_, i|
+            snap.workspace_has_windows.items[i] = tracking.hasWindowsOnWorkspace(@intCast(i));
         snap.current_workspace_windows.clearRetainingCapacity();
-        if (ws_state.current < ws_state.workspaces.len)
-            try snap.current_workspace_windows.appendSlice(allocator, ws_state.workspaces[ws_state.current].windows.items());
+        if (ws_state.current < ws_state.workspaces.len) {
+            const cur_bit = tracking.workspaceBit(ws_state.current);
+            for (tracking.allWindows()) |entry| {
+                if (entry.mask & cur_bit != 0)
+                    try snap.current_workspace_windows.append(allocator, entry.win);
+            }
+        }
     } else {
         // No workspace subsystem — treat as single workspace so workspace_count
         // differs from prev.workspace_count (0) on the first draw, ensuring
@@ -783,10 +805,8 @@ fn captureStateIntoSlot(s: *State, snap: *BarSnapshot, prev: *const BarSnapshot,
         // are drawn.
         snap.workspace_count = 1;
         snap.current_workspace_windows.clearRetainingCapacity();
-        if (tracking.allWindowsIterator()) |it| {
-            var iter = it;
-            while (iter.next()) |wp| try snap.current_workspace_windows.append(allocator, wp.*);
-        }
+        for (tracking.allWindows()) |entry|
+            try snap.current_workspace_windows.append(allocator, entry.win);
     }
 
     snap.focused_window      = focus.getFocused();
@@ -1052,6 +1072,11 @@ fn createDrawContext(setup: BarWindowSetup, height: u16) !*drawing.DrawContext {
 pub fn init() !void {
     std.debug.assert(core.config.bar.enabled);
     initAtoms();
+    // Detect the monitor refresh rate now, before the bar thread spawns,
+    // so carousel.wakeIntervalNs() returns the real rate from the first tick.
+    // ensureRefreshRateDetected is idempotent; if title.zig already triggered
+    // it this is a fast cache-hit return.
+    scale.ensureRefreshRateDetected(core.conn);
     const height = try calcBarHeight();
     const y_pos  = calcBarYPos(height);
     const setup  = createBarWindow(height, y_pos);
@@ -1167,6 +1192,15 @@ pub fn scheduleFocusRedraw(new_win: ?u32) void {
         gBar.channel.work_ready.signal();
     }
     gBar.channel.mutex.unlock();
+    // Mark dirty so updateIfDirty issues a full snapReady draw on the next main-loop
+    // iteration.  The focusOnly work item above provides an immediate visual update
+    // for accent-colour changes and carousel ticks on same-window redraws; the
+    // following snapReady fetches the new window's title from the X server and
+    // performs a single correct carousel build.  Without this, a cross-window focus
+    // change that arrives when nothing else is dirty would rely solely on the focusOnly
+    // path, which only has stale cached title text — the combination that produces
+    // the double-start flicker that the drawTitleOnly title_window guard prevents.
+    s.markDirty();
 }
 
 pub fn isBarWindow(win: u32) bool  { return if (gBar.state) |s| s.win.win_id == win else false; }
@@ -1271,13 +1305,14 @@ pub fn updateIfDirty() !void {
     if (s.is_dirty) { submitDraw(); s.is_dirty = false; }
 }
 
-pub fn checkClockUpdate() void {
-    const s = gBar.state orelse return;
-    if (!s.is_visible) return;
+pub fn checkClockUpdate() bool {
+    const s = gBar.state orelse return false;
+    if (!s.is_visible) return false;
     gBar.channel.mutex.lock();
     gBar.channel.work.has_clock_tick = true;
     gBar.channel.work_ready.signal();
     gBar.channel.mutex.unlock();
+    return true;
 }
 
 pub fn pollTimeoutMs() i32     { return clockSegment.pollTimeoutMs(); }
@@ -1332,8 +1367,8 @@ fn retileAllWorkspaces() void {
     if (comptime !build.has_tiling) return;
     const ws_state = workspaces.getState() orelse return;
     if (!isTilingActive()) { tiling.retileCurrentWorkspace(); return; }
-    for (ws_state.workspaces, 0..) |*ws, idx| {
-        if (ws.windows.len == 0) continue;
+    for (ws_state.workspaces, 0..) |_, idx| {
+        if (!tracking.hasWindowsOnWorkspace(@intCast(idx))) continue;
         if (comptime build.has_fullscreen) {
             if (fullscreen.getForWorkspace(@intCast(idx)) != null) continue;
         }
