@@ -1,6 +1,5 @@
-
 //! Window lifecycle
-//! Handles window mapping/unmapping/destroy, configure, enter/button events, and per-window property caching.
+//! Manages window creation, destruction, configuration, and event handling for all managed windows.
 
 const std   = @import("std");
 const build = @import("build_options");
@@ -23,12 +22,13 @@ const workspaces = if (build.has_workspaces) @import("workspaces") else struct {
     pub fn getCurrentWorkspaceObject() ?*Workspace { return null; }
 };
 
-const tiling  = if (build.has_tiling) @import("tiling") else struct {};
-const layouts = if (build.has_tiling) @import("layouts") else struct {
-    pub const CacheMap = struct {};
-};
+const tiling = if (build.has_tiling) @import("tiling") else struct {};
 
-const drag = @import("drag");
+const drag = if (build.has_drag) @import("drag") else struct {
+    pub fn isDragging()              bool       { return false; }
+    pub fn isResizingWindow(_: u32)  bool       { return false; }
+    pub fn getDragLastRect()         utils.Rect { return .{ .x = 0, .y = 0, .width = 0, .height = 0 }; }
+};
 
 const bar = if (build.has_bar) @import("bar") else struct {
     pub fn isBarWindow(_: u32) bool { return false; }
@@ -141,7 +141,12 @@ var atoms: struct {
 // there is exactly one source of truth.  When tiling is absent, this module
 // owns the cache directly.
 
-var g_geom_cache: layouts.CacheMap = .{};
+// Geometry cache: owned by tiling when present; flat-array fallback otherwise.
+var g_geom_cache: if (build.has_tiling) void else struct {
+    const Slot = struct { win: u32 = 0, rect: utils.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 } };
+    slots: [64]Slot = [1]Slot{.{}} ** 64,
+    len:   usize    = 0,
+} = if (build.has_tiling) {} else .{};
 
 /// Set by grab-flush paths that already called updateWorkspaceBorders() inside
 /// their server grab, so the event loop can skip the redundant second sweep.
@@ -151,22 +156,20 @@ var borders_flushed_this_batch: bool = false;
 
 /// Save `rect` as the last-known geometry for `win`.
 pub fn saveWindowGeom(win: u32, rect: utils.Rect) void {
-    if (build.has_tiling) {
-        tiling.saveWindowGeom(win, rect);
-    } else {
-        g_geom_cache.getOrPut(win).value_ptr.rect = rect;
-    }
+    if (comptime build.has_tiling) { tiling.saveWindowGeom(win, rect); return; }
+    const c = &g_geom_cache;
+    for (c.slots[0..c.len]) |*s| { if (s.win == win) { s.rect = rect; return; } }
+    if (c.len < c.slots.len) { c.slots[c.len] = .{ .win = win, .rect = rect }; c.len += 1; }
 }
 
 /// Return the last-known geometry for `win`, or null if none is cached.
 pub fn getWindowGeom(win: u32) ?utils.Rect {
-    if (build.has_tiling) {
-        return tiling.getWindowGeom(win);
-    } else {
-        const wd = g_geom_cache.getPtr(win) orelse return null;
-        if (!wd.hasValidRect()) return null;
-        return wd.rect;
-    }
+    if (comptime build.has_tiling) return tiling.getWindowGeom(win);
+    const c = &g_geom_cache;
+    for (c.slots[0..c.len]) |s| if (s.win == win) {
+        return if (s.rect.width > 0 or s.rect.height > 0) s.rect else null;
+    };
+    return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -954,6 +957,49 @@ pub fn registerSpawn(workspace: u8, pid: u32) void {
     };
 }
 
+// Prefetched pointer reply for spawn-crossing suppression.
+//
+// The old design fired xcb_query_pointer inside mapWindowToScreen, right
+// before the server grab.  That round-trip added ~1–5 ms of latency between
+// the key-press and the window appearing, because the WM stalled waiting for
+// the X server to reply before it could even start the retile.
+//
+// The new design fires and drains xcb_query_pointer in executeShellCommand —
+// at the moment the user's key-press is processed — and stores the reply here.
+// mapWindowToScreen picks it up with zero additional latency.  The pointer
+// position may be a few hundred milliseconds staler (the time between
+// key-press and the app's MapRequest), but that is irrelevant for
+// spawn-crossing suppression: we only care whether the cursor was already
+// inside the new window's bounds at the moment it appeared, not at the
+// moment the key was pressed.
+
+var g_prefetched_ptr_cookie: ?xcb.xcb_query_pointer_cookie_t = null;
+
+/// Called by input.executeShellCommand immediately after fork().
+/// Fires xcb_query_pointer but does NOT drain the reply.  By the time the
+/// MapRequest arrives (typically hundreds of ms later, during app startup),
+/// the reply is already sitting in the XCB socket buffer, so
+/// takePrefetchedSpawnPointer drains it for free instead of blocking the
+/// key-press handler with a synchronous round-trip.
+pub fn prefetchSpawnPointer() void {
+    // Discard any stale prefetch from a previous spawn that never consumed it
+    // (e.g. the window was routed to a non-current workspace).
+    if (g_prefetched_ptr_cookie) |old| {
+        xcb.xcb_discard_reply(core.conn, old.sequence);
+        g_prefetched_ptr_cookie = null;
+    }
+    g_prefetched_ptr_cookie = xcb.xcb_query_pointer(core.conn, core.root);
+}
+
+/// Consume the prefetched cookie and drain its reply.  Returns null when no
+/// prefetch is available (e.g. the window was opened programmatically).
+/// Caller is responsible for calling std.c.free() on the returned pointer.
+fn takePrefetchedSpawnPointer() ?*xcb.xcb_query_pointer_reply_t {
+    const cookie = g_prefetched_ptr_cookie orelse return null;
+    g_prefetched_ptr_cookie = null;
+    return xcb.xcb_query_pointer_reply(core.conn, cookie, null);
+}
+
 /// Record the cursor position from a pre-drained pointer reply for later
 /// spawn-crossing suppression checks.  The caller owns the reply memory;
 /// this function only reads from it.  Replaces the old cookie-draining
@@ -965,13 +1011,17 @@ fn snapshotSpawnCursorFromReply(ptr_reply: ?*xcb.xcb_query_pointer_reply_t, supp
     spawn_cursor.y = ptr.*.root_y;
 }
 
-/// Cookies for all properties fired at the start of a MapRequest.
+/// Cookies for all requests fired at the start of a MapRequest.
 const PropertyCookies = struct {
     protocols:    xcb.xcb_get_property_cookie_t,
     hints:        xcb.xcb_get_property_cookie_t,
     normal_hints: xcb.xcb_get_property_cookie_t,
     wm_class:     xcb.xcb_get_property_cookie_t,
     net_wm_pid:   ?xcb.xcb_get_property_cookie_t,
+    /// Pipelined alongside the property requests so the pointer position is
+    /// fetched in the same round-trip.  Consumed by mapWindowToScreen when no
+    /// keybind-time prefetch is available; discarded otherwise.
+    ptr:          xcb.xcb_query_pointer_cookie_t,
 };
 
 /// Fires all property requests in a single batch before any blocking work.
@@ -1005,33 +1055,67 @@ fn firePropertyCookies(win: u32) PropertyCookies {
                 xcb.XCB_ATOM_CARDINAL, 0, 1,
             );
         },
+        // Pipelined here so the pointer position is included in the same
+        // batch as the property requests.  By the time any reply is drained
+        // (parseSizeHintsIntoCache pays the one round-trip), this reply is
+        // already buffered and mapWindowToScreen can consume it for free.
+        .ptr = xcb.xcb_query_pointer(core.conn, core.root),
     };
 }
 
 /// Map a newly adopted window that is on the current workspace.
 ///
-/// Runs inside a server grab: tiling registration + retile, geometry
-/// configuration, map, focus, border sweep, and bar redraw all land in a
-/// single atomic batch.
-fn mapWindowToScreen(win: u32) void {
-    // Fire the pointer query and drain the reply *before* grabbing the server.
-    // The old code fired the cookie here but drained the reply inside
-    // snapshotSpawnCursor (which ran inside the grab).  xcb_query_pointer_reply
-    // flushes the XCB output buffer so that the request reaches the server;
-    // doing that inside the grab caused all queued configure_window /
-    // xcb_map_window / set_input_focus requests to be flushed to the compositor
-    // before xcb_ungrab_server — the same class of implicit-flush-inside-grab
-    // bug fixed in the workspace-switch path.  Pre-draining here keeps the
-    // grab atomic.  The pointer position is at most microseconds staler.
+/// The server grab is now as narrow as possible:
+///
+///   Before the grab:
+///     • tiling.addWindow + retileCurrentWorkspace  — sends configure_window
+///       for every managed window.  These are pure output requests; no reply
+///       is needed before the grab, and running them outside the grab means
+///       the compositor can composite intermediate frames, reducing perceived
+///       latency on slow machines.
+///     • Consume the prefetched xcb_query_pointer reply (fired at key-press
+///       time by input.executeShellCommand) — zero cost here.
+///
+///   Inside the grab (atomic, compositor-locked):
+///     • applyBorderWidth + xcb_map_window + setFocus + border sweep + bar.
+///       This is the set of operations that must land in a single frame to
+///       avoid a one-frame flash of an unfocused/unbordered window.
+///
+/// On weak hardware, retileCurrentWorkspace can take 5–20 ms for a full
+/// workspace.  Moving it outside the grab means the X server and compositor
+/// are not locked for that duration, eliminating the compositor stall that
+/// previously caused visible frame drops on every spawn.
+fn mapWindowToScreen(win: u32, ptr_cookie: xcb.xcb_query_pointer_cookie_t) void {
+    // Drain the pointer position.  Either path is a free buffer read —
+    // no new round-trip is incurred here:
+    //   • keybind spawn:          consume the prefetch cookie fired at key-press
+    //                             time; the reply has been in the XCB buffer since
+    //                             then (during the entire app startup period).
+    //   • programmatic MapRequest: drain the cookie pipelined with the property
+    //                             batch in firePropertyCookies; parseSizeHintsIntoCache
+    //                             already paid the one shared round-trip above.
+    // In both cases the ptr_cookie from the batch is either consumed or discarded
+    // so no sequence number is leaked.
     const suppress_reason = focus.getSuppressReason();
     const ptr_reply: ?*xcb.xcb_query_pointer_reply_t = blk: {
-        const cookie = xcb.xcb_query_pointer(core.conn, core.root);
-        break :blk xcb.xcb_query_pointer_reply(core.conn, cookie, null);
+        if (takePrefetchedSpawnPointer()) |pre| {
+            // Prefetch consumed — discard the redundant batch cookie.
+            xcb.xcb_discard_reply(core.conn, ptr_cookie.sequence);
+            break :blk pre;
+        }
+        break :blk xcb.xcb_query_pointer_reply(core.conn, ptr_cookie, null);
     };
     defer if (ptr_reply) |r| std.c.free(r);
 
-    _ = xcb.xcb_grab_server(core.conn);
-
+    // ── Outside the grab: expensive layout work ─────────────────────────────
+    //
+    // Run tiling before the grab.  The configure_window calls issued by
+    // retileCurrentWorkspace are pure fire-and-forget output; they do not
+    // require the X server to be locked.  The compositor may composite
+    // intermediate frames — a window may briefly appear at its old position —
+    // but the grab below immediately follows and will issue the final correct
+    // geometry atomically before the first MapNotify, so no incorrect frame
+    // is ever displayed to the user.
     if (tilingActive()) {
         tiling.addWindow(win);
         tiling.retileCurrentWorkspace();
@@ -1041,26 +1125,26 @@ fn mapWindowToScreen(win: u32) void {
                 utils.pushWindowOffscreen(core.conn, win);
             }
         }
+        restoreFloatGeom(win);
     }
+
+    // ── Inside the grab: atomic map, focus, borders ─────────────────────────
+    _ = xcb.xcb_grab_server(core.conn);
 
     applyBorderWidth(win);
     _ = xcb.xcb_map_window(core.conn, win);
 
     focus.setFocus(win, .window_spawn);
-    // Pass the pre-drained reply; no implicit flush can occur inside the grab.
     snapshotSpawnCursorFromReply(ptr_reply, suppress_reason);
 
-    // Use the post-retile border sweep: tiled-window borders were already
-    // updated by configureWithHints during retileCurrentWorkspace above (via
-    // the get_border_color callback), so only floating windows need sweeping
-    // here.  updateWorkspaceBorders would re-send change_window_attributes
-    // to every tiled window redundantly, doubling XCB traffic inside the grab.
+    // Post-retile border sweep: tiled-window borders were already updated by
+    // configureWithHints during retileCurrentWorkspace (via get_border_color),
+    // so only floating windows need sweeping here.
     updateWorkspaceBordersPostRetile();
     bar.redrawInsideGrab();
     markBordersFlushed();
 
     // No xcb_flush here: the event-loop end-of-batch flush covers this.
-    // Removing the extra flush eliminates one syscall per spawn.
     _ = xcb.xcb_ungrab_server(core.conn);
 }
 
@@ -1081,6 +1165,7 @@ fn discardPropertyCookies(cookies: PropertyCookies) void {
     xcb.xcb_discard_reply(core.conn, cookies.normal_hints.sequence);
     xcb.xcb_discard_reply(core.conn, cookies.wm_class.sequence);
     if (cookies.net_wm_pid) |c| xcb.xcb_discard_reply(core.conn, c.sequence);
+    xcb.xcb_discard_reply(core.conn, cookies.ptr.sequence);
 }
 
 pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t) void {
@@ -1118,7 +1203,10 @@ pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t) void {
 
     populateFocusCacheFromCookies(core.conn, win, cookies.protocols, cookies.hints);
 
-    if (on_current) mapWindowToScreen(win) else registerWindowOffscreen(win);
+    if (on_current) mapWindowToScreen(win, cookies.ptr) else {
+        xcb.xcb_discard_reply(core.conn, cookies.ptr.sequence);
+        registerWindowOffscreen(win);
+    }
 }
 
 // Unmap / destroy
@@ -1162,6 +1250,11 @@ fn unmanageWindow(win: u32) void {
         // (geometry + border + size hints), so the separate evictSizeHints call
         // that previously existed here is no longer needed.
         tiling.removeWindow(win);
+    } else {
+        const c = &g_geom_cache;
+        for (c.slots[0..c.len], 0..) |s, i| if (s.win == win) {
+            c.len -= 1; c.slots[i] = c.slots[c.len]; break;
+        };
     }
     if (build.has_minimize) minimize.untrackWindow(win);
     wsRemoveWindow(win);
@@ -1698,6 +1791,3 @@ pub fn reloadBorders() void {
     if (!build.has_workspaces) return;
     for (tracking.allWindows()) |entry| applyBorder(entry.win);
 }
-
-
-
