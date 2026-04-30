@@ -12,8 +12,8 @@ const utils     = @import("utils");
 const window = @import("window");
 const focus  = @import("focus");
 
-const tiling     = if (build.has_tiling) @import("tiling") else struct {};
-const fullscreen = if (build.has_fullscreen) @import("fullscreen") else struct {};
+const tiling     = if (build.has_tiling) @import("tiling");
+const fullscreen = if (build.has_fullscreen) @import("fullscreen");
 
 
 const bar = if (build.has_bar) @import("bar") else struct {
@@ -155,7 +155,7 @@ pub fn startDrag(win: u32, button: u8, x: i16, y: i16) void {
     if (bar.isBarWindow(win)) return;
     // Fullscreen windows must not be drag-resized: they occupy the entire
     // screen and resizing them would corrupt their fullscreen geometry record.
-    if (comptime build.has_fullscreen) {
+    if (build.has_fullscreen) {
         if (fullscreen.isFullscreen(win)) return;
     }
     // Geometry source priority: prefer the tiling-cached geometry over a live
@@ -164,7 +164,7 @@ pub fn startDrag(win: u32, button: u8, x: i16, y: i16) void {
     // round-trip.  The live fallback covers purely floating windows that were
     // never tracked by the tiling engine.
     const geom = blk: {
-        if (comptime build.has_tiling) {
+        if (build.has_tiling) {
             if (tiling.getWindowGeom(win)) |g| break :blk g;
         }
         break :blk window.getGeometry(core.conn, win) orelse return;
@@ -204,7 +204,7 @@ pub fn startDrag(win: u32, button: u8, x: i16, y: i16) void {
             .start_win_width  = geom.width,
             .start_win_height = geom.height,
         },
-        .pending_float = if (comptime build.has_tiling)
+        .pending_float = if (build.has_tiling)
             tiling.isWindowTiled(win) and !tiling.isFloatingLayout()
         else
             false,
@@ -232,7 +232,7 @@ pub fn updateDrag(x: i16, y: i16) void {
         // visual nicety, not a correctness requirement; the retile proceeds
         // regardless.
         _ = xcb.xcb_grab_server(core.conn);
-        if (comptime build.has_tiling) {
+        if (build.has_tiling) {
             tiling.removeWindow(drag.window);
             tiling.retileCurrentWorkspace();
         }
@@ -341,11 +341,32 @@ pub fn updateDrag(x: i16, y: i16) void {
             const new_w = new_right  - new_left;
             const new_h = new_bottom - new_top;
 
+            // Clamp dimensions first, then re-pin the position so the anchor
+            // edge stays fixed even when the minimum size is hit.
+            //
+            // Without this correction the anchor drifts: .x is set to new_left
+            // (the cursor-tracked edge) while .width is inflated by the clamp,
+            // so the far edge overshoots anchor_x.  Example: dragging the left
+            // edge rightward past (anchor_x - MIN_WINDOW_DIM) would push the
+            // right edge beyond anchor_x instead of holding it steady.
+            //
+            // The rule is straightforward:
+            //   • moving edge is on the LEFT  (moving_x < anchor_x)
+            //     → anchor is the RIGHT edge; x = anchor_x - clamped_w
+            //   • moving edge is on the RIGHT (moving_x >= anchor_x)
+            //     → anchor is the LEFT  edge; x = new_left (unchanged)
+            // Identical logic applies vertically.
+            const clamped_w: i32 = std.math.clamp(new_w, constants.MIN_WINDOW_DIM, std.math.maxInt(u16));
+            const clamped_h: i32 = std.math.clamp(new_h, constants.MIN_WINDOW_DIM, std.math.maxInt(u16));
+
+            const pinned_x: i32 = if (moving_x < anchor_x) anchor_x - clamped_w else new_left;
+            const pinned_y: i32 = if (moving_y < anchor_y) anchor_y - clamped_h else new_top;
+
             break :blk utils.Rect{
-                .x      = @intCast(new_left),
-                .y      = @intCast(new_top),
-                .width  = @intCast(std.math.clamp(new_w, constants.MIN_WINDOW_DIM, std.math.maxInt(u16))),
-                .height = @intCast(std.math.clamp(new_h, constants.MIN_WINDOW_DIM, std.math.maxInt(u16))),
+                .x      = @intCast(pinned_x),
+                .y      = @intCast(pinned_y),
+                .width  = @intCast(clamped_w),
+                .height = @intCast(clamped_h),
             };
         },
     };

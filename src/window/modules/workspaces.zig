@@ -16,10 +16,10 @@ const window   = @import("window");
 const tracking = @import("tracking");
 const focus    = @import("focus");
 
-const fullscreen = if (build.has_fullscreen) @import("fullscreen") else struct {};
-const minimize   = if (build.has_minimize) @import("minimize") else struct {};
+const fullscreen = if (build.has_fullscreen) @import("fullscreen");
+const minimize   = if (build.has_minimize) @import("minimize");
 
-const tiling       = if (build.has_tiling) @import("tiling") else struct {};
+const tiling       = if (build.has_tiling) @import("tiling");
 const TilingLayout = if (build.has_tiling) tiling.Layout else u0; // u0 sentinel when tiling is absent: zero-size, never stored
 
 const bar = if (build.has_bar) @import("bar") else struct {
@@ -33,7 +33,7 @@ const bar = if (build.has_bar) @import("bar") else struct {
 /// Shim so call-sites don't need to repeat the has_minimize comptime guard.
 /// Returns false when minimize is absent — windows are never considered minimized.
 inline fn isMinimized(win: u32) bool {
-    return if (comptime build.has_minimize) minimize.isMinimized(win) else false;
+    return if (build.has_minimize) minimize.isMinimized(win) else false;
 }
 
 pub const Workspace = struct {
@@ -156,17 +156,21 @@ pub fn init() !void {
         var ws_layout   = default_layout;
         var ws_variant: ?types.LayoutVariantOverride = null;
         if (build.has_tiling) {
-            if (override_lookup[id]) |o| {
-                if (o.layout_idx < cfg_tiling.layouts.items.len)
-                    ws_layout = layoutFromName(cfg_tiling.layouts.items[o.layout_idx]);
-                ws_variant = o.variant;
+            if (id < MAX_WS) {
+                if (override_lookup[id]) |o| {
+                    if (o.layout_idx < cfg_tiling.layouts.items.len)
+                        ws_layout = layoutFromName(cfg_tiling.layouts.items[o.layout_idx]);
+                    ws_variant = o.variant;
+                }
             }
         }
 
         ws.* = Workspace.init(id, name, ws_layout);
         ws.variants = ws_variant;
         if (build.has_tiling) {
-            if (master_count_lookup[id]) |mc| ws.master_count = mc;
+            if (id < MAX_WS) {
+                if (master_count_lookup[id]) |mc| ws.master_count = mc;
+            }
         }
     }
 
@@ -186,7 +190,7 @@ pub fn deinit() void {
         s.allocator.free(s.workspaces);
     }
     g_state = null;
-    tracking.setWorkspaceCount(1);
+    tracking.setWorkspaceCount(0);
     tracking.setCurrentWorkspace(0);
 }
 
@@ -221,30 +225,33 @@ pub fn moveWindowTo(win: u32, target_ws: u8) !void {
     const target_bit = tracking.workspaceBit(target_ws);
     if (mask == target_bit) return;
 
-    var new_mask = (mask & ~tracking.workspaceBit(s.current)) | target_bit;
-    if (new_mask == 0) new_mask = target_bit; // safety: never leave mask empty
+    const new_mask = (mask & ~tracking.workspaceBit(s.current)) | target_bit;
+    // Note: new_mask is always non-zero here — target_bit (= 1 << target_ws) is
+    // always set, so the OR guarantees at least one bit is present.
 
     // Route through setWindowMask so every workspace's window list stays in sync,
     // including any extra workspaces the window was tagged to beyond the current one.
     setWindowMask(s, win, new_mask);
 
     if (isMinimized(win)) {
-        if (comptime build.has_minimize) minimize.moveToWorkspace(win, target_ws);
+        if (build.has_minimize) minimize.moveToWorkspace(win, target_ws);
     }
 
     // If this window is fullscreen on the current workspace, clean up the
     // fullscreen side-effects on the source workspace (bar, floating windows,
     // border) and transfer the record to target_ws so the window is still
     // fullscreen when you switch there.
-    if (comptime build.has_fullscreen) fs_blk: {
+    if (build.has_fullscreen) fs_blk: {
         const src_ws = fullscreen.workspaceFor(win) orelse break :fs_blk;
         if (src_ws != s.current) break :fs_blk;
         fullscreen.cleanupFullscreenForMove(win, src_ws);
         fullscreen.moveRecord(src_ws, target_ws);
     }
 
-    evictWindow(win);
-    if (focus.getFocused() == win) focus.clearFocus();
+    if (target_ws != s.current) {
+        evictWindow(win);
+        if (focus.getFocused() == win) focus.clearFocus();
+    }
     if (build.has_tiling and core.config.tiling.enabled) tiling.markDirty();
     bar.scheduleRedraw();
     // No xcb_flush: the window has never been mapped so evictWindow's offscreen
@@ -297,9 +304,9 @@ pub fn moveWindowExclusive(win: u32, target_ws: u8) void {
     // done: restore the bar, bring back offscreen floating windows, and
     // restore the window's border. Without this the bar stays hidden on the
     // source workspace and floating peers remain invisible there indefinitely.
-    if (comptime build.has_fullscreen) fs_blk: {
+    if (build.has_fullscreen) fs_blk: {
         const src_ws = fullscreen.workspaceFor(win) orelse break :fs_blk;
-        if (src_ws != target_ws) fullscreen.cleanupFullscreenForMove(win, src_ws);
+        if (src_ws == s.current) fullscreen.cleanupFullscreenForMove(win, src_ws);
         fullscreen.moveRecord(src_ws, target_ws);
     }
 
@@ -334,11 +341,17 @@ pub fn tagToggle(win: u32, target_ws: u8, protect_current: bool) void {
         if (target_ws == current) {
             // Window is leaving the current workspace; if it was fullscreen here
             // transfer the record to whichever workspace it still belongs to.
-            if (comptime build.has_fullscreen) {
+            if (build.has_fullscreen) {
                 if (fullscreen.workspaceFor(win)) |src_ws| {
                     if (src_ws == current) {
-                        // Land on the lowest-set-bit workspace still in the new mask.
+                        // Mirror moveWindowTo / moveWindowExclusive: run the same
+                        // cleanup that exitFullscreenCommit would have performed on
+                        // the source workspace — restores the bar, brings floating
+                        // peers back onscreen, and restores the window's border
+                        // width — then transfer the record so the window remains
+                        // fullscreen on whichever workspace it lands on.
                         const dst: u8 = @intCast(@ctz(new_mask));
+                        fullscreen.cleanupFullscreenForMove(win, src_ws);
                         fullscreen.moveRecord(src_ws, dst);
                     }
                 }
@@ -501,8 +514,17 @@ pub fn moveWindowToAll(win: u32) void {
     pinToAllWorkspacesToggle(s, win);
 }
 
-/// `toggle_tag_all` action — Mod+Alt+5.  Identical semantics to moveWindowToAll.
-pub fn tagToggleAll(win: u32) void { moveWindowToAll(win); }
+/// `toggle_tag_all` action — Mod+Alt+5.
+/// Intentional alias for moveWindowToAll: both actions share identical
+/// semantics (toggle between pinned-to-all-workspaces and current-workspace-only)
+/// and are bound to different key chords as user-facing convenience names.
+/// Both delegate to pinToAllWorkspacesToggle so any future behavioural
+/// divergence only requires updating one of the two call-sites.
+pub fn tagToggleAll(win: u32) void {
+    const s = getState() orelse return;
+    if (isMinimized(win)) return;
+    pinToAllWorkspacesToggle(s, win);
+}
 
 /// Returns the workspace bitmask for `win`, or null if unmanaged.
 /// Delegates to tracking which owns the map.
@@ -606,6 +628,11 @@ pub fn isManaged(win: u32) bool {
 /// before the atomic grab body begins — the grab body must be entirely
 /// fire-and-forget to prevent the compositor from observing partial states.
 fn prefetchAndSaveWindowGeometries(ws: *const Workspace, new_ws: u8) void {
+    // TODO: replace the fixed-size stack buffer with a heap-allocated slice
+    // (e.g. std.ArrayListUnmanaged) so that workspaces with more than MAX_FLOAT
+    // floating windows do not silently lose geometry on switch.  The warning
+    // below fires only once per call, so subsequent switches with excess windows
+    // also degrade without any further diagnostic.
     const MAX_FLOAT = 64;
     const GeomEntry = struct { win: u32, cookie: xcb.xcb_get_geometry_cookie_t };
     var pending:   [MAX_FLOAT]GeomEntry = undefined;
@@ -757,7 +784,7 @@ fn applyPostSwitchFocus(new_ws: u8, new_ws_obj: *Workspace, ptr_reply: ?*xcb.xcb
 fn executeSwitch(old_ws: u8, new_ws: u8) void {
     const s          = getState() orelse return;
     const new_ws_obj = &s.workspaces[new_ws];
-    const fs_info    = if (comptime build.has_fullscreen) fullscreen.getForWorkspace(new_ws) else null;
+    const fs_info    = if (build.has_fullscreen) fullscreen.getForWorkspace(new_ws) else null;
 
     focus.setSuppressReason(.none);
     focus.cancelPointerSync(); // discard any stale beginPointerSync cookie from before this switch
@@ -803,7 +830,7 @@ fn executeSwitch(old_ws: u8, new_ws: u8) void {
             if (win == info.window) continue;
             _ = xcb.xcb_map_window(core.conn, win);
             utils.pushWindowOffscreen(core.conn, win);
-            if (comptime build.has_tiling) {
+            if (build.has_tiling) {
                 if (tiling.isWindowActiveTiled(win)) tiling.invalidateGeomCache(win);
             }
         }
