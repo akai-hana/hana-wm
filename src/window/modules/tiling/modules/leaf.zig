@@ -22,7 +22,10 @@ pub fn tileWithOffset(
 
     const m = state.margins();
 
-    var defer_slot = layouts.DeferredConfigure.init();
+    // If swap_master deferred a window (see LayoutCtx.defer_win), its
+    // configure_window call is captured here and sent once, after every
+    // other window in the workspace, instead of inline during the recursion.
+    var deferred_rect: ?utils.Rect = null;
 
     // Strip the outer gap; each recursive split inserts one gap at its seam,
     // so adjacent windows are always separated by exactly one gap_width.
@@ -34,10 +37,20 @@ pub fn tileWithOffset(
         @as(i32, @intCast(y_offset +| m.gap)),
         screen_w -| m.gap *| 2,
         screen_h -| m.gap *| 2,
-        &defer_slot,
+        &deferred_rect,
     );
 
-    defer_slot.flush(ctx);
+    if (deferred_rect) |rect| layouts.configureWithHints(ctx, ctx.defer_win.?, rect);
+}
+
+/// Splits `dim` into two halves separated by `gap`.
+/// Each half is clamped to `constants.MIN_WINDOW_DIM` when `dim` is too small
+/// to produce a valid split, so recursive calls never produce zero-size regions.
+/// The invariant `first + gap + second ≈ dim` holds for all normal inputs.
+inline fn halveWithMin(dim: u16, gap: u16) struct { first: u16, second: u16 } {
+    const first: u16 = if (dim > gap) (dim - gap) / 2 else constants.MIN_WINDOW_DIM;
+    const second: u16 = if (dim > first +| gap) dim - first - gap else constants.MIN_WINDOW_DIM;
+    return .{ .first = first, .second = second };
 }
 
 /// Recursively tile `windows` into the region (x, y, w, h).
@@ -51,7 +64,7 @@ fn tileRegion(
     y: i32,
     w: u16,
     h: u16,
-    defer_slot: *layouts.DeferredConfigure,
+    deferred_rect: *?utils.Rect,
 ) void {
     const n = windows.len;
     if (n == 0) return;
@@ -66,8 +79,11 @@ fn tileRegion(
             .width = if (w > b2) w - b2 else constants.MIN_WINDOW_DIM,
             .height = if (h > b2) h - b2 else constants.MIN_WINDOW_DIM,
         };
-        if (!defer_slot.capture(ctx, windows[0], rect))
+        if (ctx.defer_win == windows[0]) {
+            deferred_rect.* = rect;
+        } else {
             layouts.configureWithHints(ctx, windows[0], rect);
+        }
         return;
     }
 
@@ -77,19 +93,15 @@ fn tileRegion(
 
     if (w >= h) {
         // Vertical split (wide/square region)
-        const left_w: u16 = if (w > gap) (w - gap) / 2 else constants.MIN_WINDOW_DIM;
-        const right_w: u16 = if (w > left_w +| gap) w - left_w - gap else constants.MIN_WINDOW_DIM;
-        const right_x: i32 = x + @as(i32, @intCast(left_w +| gap));
-
-        tileRegion(ctx, windows[0..n_left], m, x, y, left_w, h, defer_slot);
-        tileRegion(ctx, windows[n_left..], m, right_x, y, right_w, h, defer_slot);
+        const split = halveWithMin(w, gap);
+        const right_x: i32 = x + @as(i32, @intCast(split.first +| gap));
+        tileRegion(ctx, windows[0..n_left], m, x, y, split.first, h, deferred_rect);
+        tileRegion(ctx, windows[n_left..], m, right_x, y, split.second, h, deferred_rect);
     } else {
         // Horizontal split (tall region)
-        const top_h: u16 = if (h > gap) (h - gap) / 2 else constants.MIN_WINDOW_DIM;
-        const bottom_h: u16 = if (h > top_h +| gap) h - top_h - gap else constants.MIN_WINDOW_DIM;
-        const bottom_y: i32 = y + @as(i32, @intCast(top_h +| gap));
-
-        tileRegion(ctx, windows[0..n_left], m, x, y, w, top_h, defer_slot);
-        tileRegion(ctx, windows[n_left..], m, x, bottom_y, w, bottom_h, defer_slot);
+        const split = halveWithMin(h, gap);
+        const bottom_y: i32 = y + @as(i32, @intCast(split.first +| gap));
+        tileRegion(ctx, windows[0..n_left], m, x, y, w, split.first, deferred_rect);
+        tileRegion(ctx, windows[n_left..], m, x, bottom_y, w, split.second, deferred_rect);
     }
 }

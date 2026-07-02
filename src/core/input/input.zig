@@ -2,7 +2,6 @@
 //! Handles keyboard, mouse buttons, pointer motion, and drag operations.
 
 const std = @import("std");
-const build = @import("build_options");
 
 // libc bindings for fork/exec/wait — no Zig stdlib wrappers exist for these low-level syscalls.
 const c = @cImport({
@@ -23,48 +22,19 @@ const window = @import("window");
 const tracking = @import("tracking");
 const focus = @import("focus");
 
-const fullscreen = if (build.has_fullscreen) @import("fullscreen");
-const minimize = if (build.has_minimize) @import("minimize");
-const tiling = if (build.has_tiling) @import("tiling");
+const fullscreen = @import("fullscreen");
+const minimize = @import("minimize");
+const tiling = @import("tiling");
 
-// Stub struct keeps executeWorkspaceAction guard-free; the comptime if-else
-// means stub methods are never analyzed when has_workspaces = true, matching
-// the same pattern used by `drag`, `bar`, and `prompt` below.
-const workspaces = if (build.has_workspaces) @import("workspaces") else struct {
-    pub fn switchTo(_: u8) void {}
-    pub fn moveWindowTo(_: u32, _: u8) !void {}
-    pub fn moveWindowExclusive(_: u32, _: u8) void {}
-    pub fn tagToggle(_: u32, _: u8, _: bool) void {}
-    pub fn switchToAll() void {}
-    pub fn moveWindowToAll(_: u32) void {}
-    pub fn tagToggleAll(_: u32) void {}
-};
+const workspaces = @import("workspaces");
 
-const drag = if (build.has_drag) @import("drag") else struct {
-    pub fn isDragging() bool {
-        return false;
-    }
-    pub fn stopDrag() void {}
-    pub fn updateDrag(_: i16, _: i16) void {}
-    pub fn startDrag(_: u32, _: u8, _: i16, _: i16) void {}
-};
+const drag = @import("drag");
 
 const xkbcommon = @import("xkbcommon");
 
-const bar = if (build.has_bar) @import("bar") else struct {
-    pub fn scheduleFullRedraw() void {}
-    pub fn scheduleRedraw() void {}
-    pub fn redrawInsideGrab() void {}
-    pub fn setBarState(_: anytype) void {}
-    pub fn toggleBarSegmentAnchor() void {}
-};
+const bar = @import("bar");
 
-const prompt = if (build.has_bar and build.has_prompt) @import("prompt") else struct {
-    pub fn handlePromptKeypress(_: anytype, _: anytype) bool {
-        return false;
-    }
-    pub fn toggle() void {}
-};
+const prompt = @import("prompt");
 
 // Constants
 
@@ -162,10 +132,11 @@ pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) void {
 pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t) void {
     focus.setLastEventTime(event.time);
 
+    const cs = core.getState();
     const clicked_window = if (event.child != 0) event.child else event.event;
-    const managed_window = window.findManagedWindow(core.conn, clicked_window, tracking.isManaged);
+    const managed_window = window.findManagedWindow(cs.conn, clicked_window, tracking.isManaged);
 
-    if (clicked_window == 0 or clicked_window == core.root or managed_window == 0) {
+    if (clicked_window == 0 or clicked_window == cs.root or managed_window == 0) {
         replayPointer(event.time);
         return;
     }
@@ -195,7 +166,7 @@ pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t) void {
     // setFocus short-circuits when managed_window is already focused_window
     // and never reaches the raise inside commitFocusTransition. Without this,
     // a covered window that holds focus stays buried despite the click.
-    _ = xcb.xcb_configure_window(core.conn, managed_window, xcb.XCB_CONFIG_WINDOW_STACK_MODE, &[_]u32{xcb.XCB_STACK_MODE_ABOVE});
+    _ = xcb.xcb_configure_window(cs.conn, managed_window, xcb.XCB_CONFIG_WINDOW_STACK_MODE, &[_]u32{xcb.XCB_STACK_MODE_ABOVE});
     focus.setFocus(managed_window, .mouse_click);
     releaseGrab(event.time);
 }
@@ -219,7 +190,8 @@ pub fn handleMotionNotify(event: *const xcb.xcb_motion_notify_event_t) void {
 
     // POINTER_MOTION_HINT delivers one event per gesture; re-arm by sending a
     // QueryPointer. Fire-and-discard — the server re-arms on receipt, not reply.
-    xcb.xcb_discard_reply(core.conn, xcb.xcb_query_pointer(core.conn, core.root).sequence);
+    const cs = core.getState();
+    xcb.xcb_discard_reply(cs.conn, xcb.xcb_query_pointer(cs.conn, cs.root).sequence);
 }
 
 // Window operations
@@ -227,8 +199,9 @@ pub fn handleMotionNotify(event: *const xcb.xcb_motion_notify_event_t) void {
 /// Closes a window gracefully via WM_DELETE_WINDOW (ICCCM §4.1.2.7), falling
 /// back to xcb_destroy_window for clients that don't advertise the protocol.
 fn closeWindow(win: u32) void {
-    if (!window.supportsWMDeleteCached(core.conn, win)) {
-        _ = xcb.xcb_destroy_window(core.conn, win);
+    const conn = core.getState().conn;
+    if (!window.supportsWMDeleteCached(conn, win)) {
+        _ = xcb.xcb_destroy_window(conn, win);
         return;
     }
 
@@ -245,7 +218,7 @@ fn closeWindow(win: u32) void {
     event.data.data32[0] = delete_atom;
     event.data.data32[1] = focus.getLastEventTime(); // ICCCM §4.1.7
 
-    _ = xcb.xcb_send_event(core.conn, 0, win, xcb.XCB_EVENT_MASK_NO_EVENT, @ptrCast(&event));
+    _ = xcb.xcb_send_event(conn, 0, win, xcb.XCB_EVENT_MASK_NO_EVENT, @ptrCast(&event));
 }
 
 // Action dispatch
@@ -262,7 +235,7 @@ fn executeAction(action: *const types.Action) !void {
         .sequence => |acts| for (acts) |*a| try executeAction(a),
 
         // Fullscreen
-        .toggle_fullscreen => if (build.has_fullscreen) fullscreen.toggle(),
+        .toggle_fullscreen => fullscreen.toggle(),
 
         // Tiling — delegated to executeTilingAction
         .toggle_floating_window,
@@ -282,14 +255,14 @@ fn executeAction(action: *const types.Action) !void {
         => executeTilingAction(action),
 
         // Bar
-        .toggle_bar_visibility => if (build.has_bar) bar.setBarState(.toggle),
-        .toggle_bar_position => if (build.has_bar) bar.toggleBarSegmentAnchor(),
+        .toggle_bar_visibility => bar.setBarState(.toggle),
+        .toggle_bar_position => bar.toggleBarSegmentAnchor(),
 
         // Minimize
-        .minimize_window => if (build.has_minimize) minimize.minimizeWindow(),
-        .unminimize_lifo => if (build.has_minimize) minimize.unminimize(.lifo),
-        .unminimize_fifo => if (build.has_minimize) minimize.unminimize(.fifo),
-        .unminimize_all => if (build.has_minimize) minimize.unminimizeAll(),
+        .minimize_window => minimize.minimizeWindow(),
+        .unminimize_lifo => minimize.unminimize(.lifo),
+        .unminimize_fifo => minimize.unminimize(.fifo),
+        .unminimize_all => minimize.unminimizeAll(),
 
         // Workspaces — delegated to executeWorkspaceAction
         .switch_workspace,
@@ -309,11 +282,11 @@ fn executeAction(action: *const types.Action) !void {
         // it is off-screen. The server grab prevents a partial retile frame.
         .focus_next_window => {
             focus.focusNext();
-            if (build.has_tiling) withTilingGrab(tiling.snapScrollToFocused);
+            withTilingGrab(tiling.snapScrollToFocused);
         },
         .focus_prev_window => {
             focus.focusPrev();
-            if (build.has_tiling) withTilingGrab(tiling.snapScrollToFocused);
+            withTilingGrab(tiling.snapScrollToFocused);
         },
     }
 }
@@ -321,7 +294,6 @@ fn executeAction(action: *const types.Action) !void {
 /// Dispatches tiling-related actions, each wrapped in a server grab so the
 /// compositor cannot render a partial retile frame.
 fn executeTilingAction(action: *const types.Action) void {
-    if (!build.has_tiling) return;
     switch (action.*) {
         .toggle_floating_window => if (focus.getFocused()) |win|
             withTilingGrabAndBordersWin(win, tiling.toggleWindowFloat),
@@ -348,7 +320,8 @@ fn executeTilingAction(action: *const types.Action) void {
 
 /// Executes the swap_master / swap_master_focus_swap action inside a server grab.
 fn executeSwapMaster(action: *const types.Action) void {
-    _ = xcb.xcb_grab_server(core.conn);
+    const conn = core.getState().conn;
+    _ = xcb.xcb_grab_server(conn);
     if (action.* == .swap_master) {
         // Capture the focused window ID before the swap so we can pass it as
         // defer_configure — the shrinking window fills its new slot before the
@@ -378,11 +351,12 @@ fn executeSwapMaster(action: *const types.Action) void {
     // redrawInsideGrab renders to the off-screen pixmap and queues xcb_copy_area
     // without flushing; ungrabAndFlush sends everything atomically.
     bar.redrawInsideGrab();
-    utils.ungrabAndFlush(core.conn);
+    utils.ungrabAndFlush(conn);
 }
 
-/// Dispatches workspace-related actions. The workspaces stub struct ensures
-/// calls here are always valid regardless of build.has_workspaces.
+/// Dispatches workspace-related actions. workspaces.zig self-gates to a
+/// single implicit workspace when core.getState().config.workspaces.enabled
+/// is false, so these calls are always valid regardless of that setting.
 fn executeWorkspaceAction(action: *const types.Action) void {
     switch (action.*) {
         .switch_workspace => |ws| workspaces.switchTo(ws),
@@ -401,8 +375,7 @@ fn executeWorkspaceAction(action: *const types.Action) void {
 /// keyboard-focused one, so e.g. toggle_floating_window affects what was clicked.
 fn executeMouseAction(action: *const types.Action, clicked_win: u32) !void {
     switch (action.*) {
-        .toggle_floating_window => if (build.has_tiling)
-            withTilingGrabAndBordersWin(clicked_win, tiling.toggleWindowFloat),
+        .toggle_floating_window => withTilingGrabAndBordersWin(clicked_win, tiling.toggleWindowFloat),
         else => try executeAction(action),
     }
 }
@@ -453,6 +426,11 @@ fn forkIntermediate(exec_pipe_write: c_int, pid_pipe_write: c_int, cmd_z: [*:0]c
 }
 
 /// Creates an O_CLOEXEC|O_NONBLOCK pipe pair atomically via pipe2.
+///
+/// NOTE: events.zig contains a structurally identical `createPipe()` function
+/// returning [2]std.posix.fd_t.  On Linux, fd_t aliases c_int, so the two are
+/// byte-equivalent.  Both should be consolidated into a single `utils.makePipe()`
+/// returning [2]std.posix.fd_t when utils.zig is next modified.
 fn makePipe() ![2]c_int {
     const flags = std.os.linux.O{ .CLOEXEC = true, .NONBLOCK = true };
     var fds: [2]c_int = undefined;
@@ -511,8 +489,9 @@ fn executeShellCommand(cmd: []const u8) !void {
     // [exec, switch_workspace] where a later action mutates g_current.
     const spawn_ws = tracking.getCurrentWorkspace();
 
-    const cmd_z = try core.alloc.dupeZ(u8, cmd);
-    defer core.alloc.free(cmd_z);
+    const alloc = core.getState().alloc;
+    const cmd_z = try alloc.dupeZ(u8, cmd);
+    defer alloc.free(cmd_z);
 
     if (g_pending.len >= MAX_PENDING_SPAWNS)
         debug.warn("spawn: pending table full, spawning '{s}' without workspace routing", .{cmd});
@@ -640,33 +619,25 @@ fn dumpState() void {
     debug.info("Suppress focus: {s}", .{@tagName(focus.getSuppressReason())});
     debug.info("Drag active:    {}", .{drag.isDragging()});
 
-    if (build.has_fullscreen) {
-        fullscreen.forEachFullscreen(struct {
-            fn cb(ws: u8, info: fullscreen.FullscreenInfo) void {
-                debug.info("Fullscreen on workspace {}: {x}", .{ ws, info.window });
-            }
-        }.cb);
-        if (!fullscreen.hasAnyFullscreen()) debug.info("Fullscreen: none", .{});
-    } else {
-        debug.info("Fullscreen: none", .{});
+    fullscreen.forEachFullscreen(struct {
+        fn cb(ws: u8, info: fullscreen.FullscreenInfo) void {
+            debug.info("Fullscreen on workspace {}: {x}", .{ ws, info.window });
+        }
+    }.cb);
+    if (!fullscreen.hasAnyFullscreen()) debug.info("Fullscreen: none", .{});
+
+    if (workspaces.getState()) |ws_state| {
+        debug.info("Current workspace: {}", .{ws_state.current + 1});
+        for (ws_state.workspaces, 0..) |_, i|
+            debug.info("  WS{}: {} windows", .{ i + 1, tracking.countWindowsOnWorkspace(@intCast(i)) });
     }
 
-    if (build.has_workspaces) {
-        if (workspaces.getState()) |ws_state| {
-            debug.info("Current workspace: {}", .{ws_state.current + 1});
-            for (ws_state.workspaces, 0..) |_, i|
-                debug.info("  WS{}: {} windows", .{ i + 1, tracking.countWindowsOnWorkspace(@intCast(i)) });
-        }
-    }
-
-    if (build.has_tiling) {
-        if (tiling.getStateOpt()) |t| {
-            debug.info("Tiling enabled: {}", .{t.is_enabled});
-            debug.info("Tiling layout:  {s}", .{@tagName(t.config.layout)});
-            debug.info("Tiled windows:  {}", .{t.windows.len});
-            debug.info("Master count:   {}", .{t.config.master_count});
-            debug.info("Master width:   {d:.2}", .{t.config.master_width});
-        }
+    if (tiling.getStateOpt()) |t| {
+        debug.info("Tiling enabled: {}", .{t.is_enabled});
+        debug.info("Tiling layout:  {s}", .{@tagName(t.config.layout)});
+        debug.info("Tiled windows:  {}", .{t.windows.len});
+        debug.info("Master count:   {}", .{t.config.master_count});
+        debug.info("Master width:   {d:.2}", .{t.config.master_width});
     }
 
     debug.info("================================", .{});
@@ -677,7 +648,7 @@ fn dumpState() void {
 /// Searches config mouse bindings for a modifier+button match and executes it.
 /// Returns true and releases the grab if a binding is found, false otherwise.
 fn tryConfigMouseBind(mods: u16, button: u8, win: u32, time: u32) bool {
-    for (core.config.mouse_bindings.items) |*mb| {
+    for (core.getState().config.mouse_bindings.items) |*mb| {
         if (mb.modifiers == mods and mb.button == button) {
             executeMouseAction(&mb.action, win) catch |err| debug.err("mouse bind error: {}", .{err});
             releaseGrab(time);
@@ -690,47 +661,52 @@ fn tryConfigMouseBind(mods: u16, button: u8, win: u32, time: u32) bool {
 /// Runs `op()` inside an xcb server grab, redraws the bar, and flushes atomically.
 /// Use for layout/master operations where no border sweep is needed.
 inline fn withTilingGrab(op: anytype) void {
-    _ = xcb.xcb_grab_server(core.conn);
+    const conn = core.getState().conn;
+    _ = xcb.xcb_grab_server(conn);
     op();
     bar.redrawInsideGrab();
-    utils.ungrabAndFlush(core.conn);
+    utils.ungrabAndFlush(conn);
 }
 
 /// Like withTilingGrab but also sweeps workspace borders after op().
 /// Use for operations that reorder or restack windows (move_window_next/prev).
 inline fn withTilingGrabAndBorders(op: anytype) void {
-    _ = xcb.xcb_grab_server(core.conn);
+    const conn = core.getState().conn;
+    _ = xcb.xcb_grab_server(conn);
     op();
     window.updateFloatingWindowBorders();
     window.markBordersFlushed();
     bar.redrawInsideGrab();
-    utils.ungrabAndFlush(core.conn);
+    utils.ungrabAndFlush(conn);
 }
 
 /// Like withTilingGrabAndBorders but passes `win` as the sole argument to `op`.
 /// Use for per-window operations such as toggleWindowFloat.
 inline fn withTilingGrabAndBordersWin(win: u32, op: anytype) void {
-    _ = xcb.xcb_grab_server(core.conn);
+    const conn = core.getState().conn;
+    _ = xcb.xcb_grab_server(conn);
     op(win);
     window.updateFloatingWindowBorders();
     window.markBordersFlushed();
     bar.redrawInsideGrab();
-    utils.ungrabAndFlush(core.conn);
+    utils.ungrabAndFlush(conn);
 }
 
 /// Replays a frozen pointer event without releasing the keyboard grab.
 /// Always pass event.time — never XCB_CURRENT_TIME.
 inline fn replayPointer(time: u32) void {
-    _ = xcb.xcb_allow_events(core.conn, xcb.XCB_ALLOW_REPLAY_POINTER, time);
-    _ = xcb.xcb_flush(core.conn);
+    const conn = core.getState().conn;
+    _ = xcb.xcb_allow_events(conn, xcb.XCB_ALLOW_REPLAY_POINTER, time);
+    _ = xcb.xcb_flush(conn);
 }
 
 /// Releases both the pointer and keyboard SYNC grabs acquired on Super+click.
 /// Always pass event.time — never XCB_CURRENT_TIME.
 inline fn releaseGrab(time: u32) void {
-    _ = xcb.xcb_allow_events(core.conn, xcb.XCB_ALLOW_REPLAY_POINTER, time);
-    _ = xcb.xcb_allow_events(core.conn, xcb.XCB_ALLOW_ASYNC_KEYBOARD, time);
-    _ = xcb.xcb_flush(core.conn);
+    const conn = core.getState().conn;
+    _ = xcb.xcb_allow_events(conn, xcb.XCB_ALLOW_REPLAY_POINTER, time);
+    _ = xcb.xcb_allow_events(conn, xcb.XCB_ALLOW_ASYNC_KEYBOARD, time);
+    _ = xcb.xcb_flush(conn);
 }
 
 inline fn closePipe(p: [2]c_int) void {
