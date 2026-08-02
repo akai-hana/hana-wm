@@ -8,6 +8,7 @@ const xcb = core.xcb;
 
 const bar = @import("bar");
 const types = @import("types");
+const utils = @import("utils");
 
 const drawing = @import("drawing");
 const title = @import("title");
@@ -281,10 +282,7 @@ pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) bool {
     // Ctrl-modified keys
     if (ctrl_held) {
         const action = if (vim_mode) vim.handleCtrl(&g.vim_state, sym) else .none;
-        const prev_len = g.vim_state.len;
-        handleAction(action);
-        if (g.vim_state.len != prev_len)
-            g.has_space = std.mem.indexOfScalar(u8, g.vim_state.buf[0..g.vim_state.len], ' ') != null;
+        applyAction(action);
         g.redraw_pending = true;
         return true;
     }
@@ -310,10 +308,7 @@ pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) bool {
         .visual => if (vim_mode) vim.handleVisual(&g.vim_state, sym) else .none,
         .replace => if (vim_mode) vim.handleReplace(&g.vim_state, sym) else .none,
     };
-    const prev_len = g.vim_state.len;
-    handleAction(action);
-    if (g.vim_state.len != prev_len)
-        g.has_space = std.mem.indexOfScalar(u8, g.vim_state.buf[0..g.vim_state.len], ' ') != null;
+    applyAction(action);
     updateGhost();
     g.is_blink_visible = true;
     g.redraw_pending = true;
@@ -333,7 +328,8 @@ pub fn draw(
     current_ws_wins: []const u32,
     minimized_set: *const std.AutoHashMapUnmanaged(u32, void),
     titles: []const []const u8,
-    cached_title: *std.ArrayList(u8),
+    geoms: []const utils.Rect,
+    cached_title: *std.ArrayListUnmanaged(u8),
     cached_title_window: *?u32,
     title_invalidated: bool,
     allocator: std.mem.Allocator,
@@ -356,6 +352,7 @@ pub fn draw(
             .current_ws_wins = current_ws_wins,
             .minimized_set = minimized_set,
             .titles = titles,
+            .geoms = geoms,
         },
         allocator,
         title_invalidated,
@@ -364,6 +361,16 @@ pub fn draw(
 }
 
 // Private — action handling
+
+/// Runs `action` through handleAction, then resyncs g.has_space if the buffer
+/// length changed. Shared by the Ctrl-key and normal-key paths in
+/// handleKeyPress, which otherwise duplicated this exact sequence.
+fn applyAction(action: vim.Action) void {
+    const prev_len = g.vim_state.len;
+    handleAction(action);
+    if (g.vim_state.len != prev_len)
+        g.has_space = std.mem.indexOfScalar(u8, g.vim_state.buf[0..g.vim_state.len], ' ') != null;
+}
 
 /// Dispatches a vim.Action returned by a mode handler: executes/closes on spawn,
 /// resets and keeps open on spawn_keep, deactivates on deactivate, no-ops on none.
@@ -452,6 +459,7 @@ fn loadCompletions() void {
     const path_env = std.mem.span(path_env_ptr);
 
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var full_path_buf: [std.fs.max_path_bytes]u8 = undefined;
 
     var dir_it = std.mem.splitScalar(u8, path_env, ':');
     outer: while (dir_it.next()) |dir_path| {
@@ -470,6 +478,18 @@ fn loadCompletions() void {
 
             const dt = entry.*.d_type;
             if (dt != 0 and dt != c.DT_REG and dt != c.DT_LNK) continue;
+
+            // DT_REG/DT_LNK (or DT_UNKNOWN, dt == 0, on filesystems that don't
+            // report a type) only rules out "obviously not a plain file" — it
+            // says nothing about the executable bit. Without this check, a
+            // stray non-executable file sitting in a $PATH directory would be
+            // offered as a runnable completion.
+            if (dir_path.len + 1 + name.len + 1 > full_path_buf.len) continue;
+            @memcpy(full_path_buf[0..dir_path.len], dir_path);
+            full_path_buf[dir_path.len] = '/';
+            @memcpy(full_path_buf[dir_path.len + 1 ..][0..name.len], name);
+            full_path_buf[dir_path.len + 1 + name.len] = 0;
+            if (c.access(&full_path_buf, c.X_OK) != 0) continue;
 
             const slot = g.comp_count * (max_completion_len + 1);
             @memcpy(g.comp_names[slot .. slot + name.len], name);
@@ -513,6 +533,14 @@ fn compExistsExact(name: []const u8) bool {
     return std.mem.eql(u8, entry, name);
 }
 
+/// Clamps `suffix` into g.ghost_buf/g.ghost_len. Shared by both updateGhost
+/// branches, which only differ in how they find the match.
+inline fn setGhost(suffix: []const u8) void {
+    const n = @min(suffix.len, max_completion_len);
+    @memcpy(g.ghost_buf[0..n], suffix[0..n]);
+    g.ghost_len = n;
+}
+
 /// Recompute the ghost-text suggestion based on the current buffer.
 /// Priority: history (newest first) -> any executable match.
 /// Only operates in INSERT mode with cursor at end and no spaces typed.
@@ -539,11 +567,7 @@ fn updateGhost() void {
         if (!std.mem.startsWith(u8, cmd_tok, prefix)) continue;
         if (!compExistsExact(cmd_tok)) continue;
 
-        const suffix = cmd_tok[prefix.len..];
-        const n = @min(suffix.len, max_completion_len);
-        @memcpy(g.ghost_buf[0..n], suffix[0..n]);
-        g.ghost_len = n;
-        return;
+        return setGhost(cmd_tok[prefix.len..]);
     }
 
     // 2. Fallback: shortest executable that starts with prefix.
@@ -555,11 +579,7 @@ fn updateGhost() void {
         const name = std.mem.sliceTo(g.comp_names[slot .. slot + max_completion_len + 1], 0);
         if (!std.mem.startsWith(u8, name, prefix)) return; // past all prefix matches
         if (name.len <= prefix.len) continue; // exact match, not a completion
-        const suffix = name[prefix.len..];
-        const n = @min(suffix.len, max_completion_len);
-        @memcpy(g.ghost_buf[0..n], suffix[0..n]);
-        g.ghost_len = n;
-        return;
+        return setGhost(name[prefix.len..]);
     }
 }
 

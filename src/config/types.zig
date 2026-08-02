@@ -90,8 +90,6 @@ pub const MasterSide = enum {
     left,
     right,
 
-    // Both orderings of diagonal names and both separators are pre-listed in string_map;
-    // fromString is the canonical parse entry point.
     const string_map = std.StaticStringMap(MasterSide).initComptime(.{
         .{ "l", .left },
         .{ "left", .left },
@@ -123,6 +121,45 @@ pub const MonocleVariant = enum {
 pub const GridVariant = enum {
     rigid, // strict grid: leave empty cells in incomplete last row (default)
     relaxed, // last window in incomplete row expands to fill the row
+};
+
+/// The tiling layout algorithm.
+/// Defined here (not tiling.zig) to avoid a circular import; tiling.zig
+/// re-exports this as `tiling.Layout`.
+pub const Layout = enum {
+    master,
+    monocle,
+    grid,
+    fibonacci,
+    leaf,
+    scroll,
+    /// Windows are left at their current positions. Never cyclable and never
+    /// parseable by name from config — produced only as a default. Deliberately
+    /// excluded from LAYOUT_TABLE below.
+    floating,
+};
+
+/// One entry per cyclable layout — every `Layout` tag except `.floating`.
+/// Single source of truth for the name<->tag mapping used across tiling.zig,
+/// workspaces.zig, and config.zig. Table order is also cycle order for
+/// toggleLayout/toggleLayoutReverse.
+pub const LayoutInfo = struct {
+    tag: Layout,
+    /// Canonical name — what gets stored in cfg.tiling.layouts and shown in
+    /// the bar's layout indicator.
+    name: []const u8,
+    /// Alternate spellings accepted when parsing config, folded to `name`
+    /// before storage/comparison.
+    aliases: []const []const u8 = &.{},
+};
+
+pub const LAYOUT_TABLE = [_]LayoutInfo{
+    .{ .tag = .master, .name = "master-stack", .aliases = &.{ "master", "master_stack" } },
+    .{ .tag = .monocle, .name = "monocle" },
+    .{ .tag = .grid, .name = "grid" },
+    .{ .tag = .fibonacci, .name = "fibonacci" },
+    .{ .tag = .leaf, .name = "leaf" },
+    .{ .tag = .scroll, .name = "scroll" },
 };
 
 /// Tagged union pairing a variant value with its owning layout type.
@@ -294,9 +331,9 @@ pub const BarConfig = struct {
     font: []const u8 = "monospace:size=10",
     fonts: std.ArrayList([]const u8) = .empty,
     font_size: parser.ScalableValue = parser.ScalableValue.percentage(10.0),
-    // Resolved pixel value cached after DPI scaling; derived from font_size at startup.
-    // Mixed into BarConfig for convenience; keep in mind it is runtime state, not a raw
-    // config value — separate it if BarConfig is ever serialised or structurally diffed.
+    // Resolved pixel value cached after DPI scaling, derived from font_size
+    // at startup. This is runtime state, not raw config, mixed into
+    // BarConfig for convenience.
     scaled_font_size: u16 = 10, // Can exceed 255 on high DPI - u16 is correct
     spacing: parser.ScalableValue = parser.ScalableValue.absolute(12.0),
 
@@ -361,12 +398,10 @@ pub const BarConfig = struct {
     /// Absolute path:   margin = (bar_height - font_px * scale_factor) / 2.
     pub inline fn scaledSegmentPadding(self: *const BarConfig, bar_height: u16) u16 {
         const h: f32 = @floatFromInt(bar_height);
-        // Percentage path: margin = (bar_height - font_height) / 2, scaled.
         if (self.font_size.is_percentage) {
             const margin_ratio = (1.0 - self.font_size.value / 100.0) / 2.0;
             return @as(u16, @intFromFloat(@round(@max(0.0, h * margin_ratio * self.scale_factor))));
         }
-        // Absolute path: margin = (bar_height - font_px * scale_factor) / 2.
         const font_px = self.font_size.value * self.scale_factor;
         return @as(u16, @intFromFloat(@round(@max(0.0, (h - font_px) / 2.0))));
     }
@@ -448,10 +483,8 @@ pub const Config = struct {
         self.bar.deinit(a);
         self.tiling.deinit(a);
 
-        // These string fields are always heap-allocated at parse time (see
-        // parseBar in config.zig), so they can be freed unconditionally —
-        // no ownership sentinel needed to distinguish literal defaults from
-        // heap copies.
+        // Always heap-allocated at parse time (see parseBar in config.zig),
+        // so freed unconditionally here.
         a.free(self.bar.font);
         a.free(self.bar.clock_format);
         a.free(self.bar.drun_prompt);
