@@ -32,6 +32,7 @@ const WM_HINTS_INPUT_FLAG: u32 = 1 << 0;
 const WM_HINTS_FLAGS_FIELD: usize = 0;
 const WM_HINTS_INPUT_FIELD: usize = 1;
 const WM_HINTS_LONG_LENGTH: u32 = 9; // flags + 8 fields
+const WM_NORMAL_HINTS_LONG_LENGTH: u32 = 18; // flags + 17 fields (up to base_size/win_gravity)
 
 const MAX_PROPERTY_LENGTH = constants.PROPERTY_MAX_LENGTH;
 const PROPERTY_NO_DELETE = constants.PROPERTY_NO_DELETE;
@@ -935,7 +936,6 @@ fn mapWindowToScreen(win: u32) void {
     const cs = core.getState();
     const conn = cs.conn;
 
-    const suppress_reason = focus.getSuppressReason();
     const ptr_reply = xcb.xcb_query_pointer_reply(conn, xcb.xcb_query_pointer(conn, cs.root), null);
     defer if (ptr_reply) |r| std.c.free(r);
 
@@ -975,7 +975,12 @@ fn mapWindowToScreen(win: u32) void {
     _ = xcb.xcb_map_window(conn, win);
 
     focus.setFocus(win, .window_spawn);
-    snapshotSpawnCursorFromReply(ptr_reply, suppress_reason);
+    // Re-check the suppress reason *after* setFocus, not before: setFocus is
+    // what actually arms `.window_spawn` (via suppressionFor). Reading it
+    // beforehand — when it's almost always `.none` — meant this snapshot
+    // was skipped on virtually every spawn, leaving state.spawn_cursor
+    // stale and spawn-crossing suppression unable to match.
+    snapshotSpawnCursorFromReply(ptr_reply, focus.getSuppressReason());
 
     // Post-retile border sweep: tiled-window borders were already updated by
     // configureWithHints during retileCurrentWorkspace (via get_border_color),
@@ -1044,7 +1049,7 @@ pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t) void {
         xcb.XCB_ATOM_WM_NORMAL_HINTS,
         xcb.XCB_ATOM_ANY,
         0,
-        18,
+        WM_NORMAL_HINTS_LONG_LENGTH,
     );
     parseSizeHintsIntoCache(win, normal_hints_cookie);
 
@@ -1460,7 +1465,7 @@ pub fn handlePropertyNotify(event: *const xcb.xcb_property_notify_event_t) void 
             xcb.XCB_ATOM_WM_NORMAL_HINTS,
             xcb.XCB_ATOM_ANY,
             0,
-            18,
+            WM_NORMAL_HINTS_LONG_LENGTH,
         );
         parseSizeHintsIntoCache(event.window, cookie);
         return;
@@ -1592,9 +1597,9 @@ fn sweepWorkspaceBorders(comptime skip_tiled: bool) void {
     const cur = tracking.getCurrentWorkspace() orelse return;
     const cur_bit = tracking.workspaceBit(cur);
     const conn = core.getState().conn;
-    for (tracking.allWindows()) |_entry| {
-        const win = _entry.win;
-        if (_entry.mask & cur_bit == 0) continue;
+    for (tracking.allWindows()) |entry| {
+        const win = entry.win;
+        if (entry.mask & cur_bit == 0) continue;
         if (comptime skip_tiled) {
             if (core.getState().config.tiling.enabled and tiling.isWindowTiled(win)) continue;
             _ = xcb.xcb_change_window_attributes(conn, win, xcb.XCB_CW_BORDER_PIXEL, &[_]u32{borderColor(win)});
