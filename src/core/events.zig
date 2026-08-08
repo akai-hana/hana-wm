@@ -90,7 +90,7 @@ const dispatch_table = blk: {
     break :blk table;
 };
 
-pub fn dispatch(event_type: u8, event: *anyopaque) void {
+fn dispatch(event_type: u8, event: *anyopaque) void {
     const idx = event_type & 0x7F; // strip XCB synthetic-event bit
     if (dispatch_table[idx]) |handler| handler(event);
 }
@@ -313,6 +313,11 @@ fn handleXcbEvents() void {
     tiling.retileIfDirty();
     focus.drainPendingConfirm();
     focus.drainPointerSync();
+    // Must run after the event-draining loop above: any EnterNotify a tiling
+    // reflow generated has to have already been dispatched (and filtered,
+    // since suppression is still active) before this lifts suppression.
+    // See beginTilingOpSettle's doc comment in focus.zig.
+    focus.drainTilingOpSettle();
     window.updateWorkspaceBordersIfNeeded();
     bar.updateIfDirty() catch |err| debug.err("Failed to update bar: {}", .{err});
 

@@ -20,11 +20,9 @@ const scale = @import("scale");
 
 // XSizeHints flags (ICCCM §4.1.2.3)
 const XSizeHintsFlags = struct {
-    const p_min_size: u32 = 0x10;
     const p_max_size: u32 = 0x20;
     const p_resize_inc: u32 = 0x40;
     const p_aspect: u32 = 0x80;
-    const p_base_size: u32 = 0x100;
 };
 
 // WM_HINTS constants (ICCCM §4.1.2.4)
@@ -124,18 +122,13 @@ pub fn saveWindowGeom(win: u32, rect: utils.Rect) void {
     tiling.saveWindowGeom(win, rect);
 }
 
-/// Return the last-known geometry for `win`, or null if none is cached.
-pub fn getWindowGeom(win: u32) ?utils.Rect {
-    return tiling.getWindowGeom(win);
-}
-
 // Geometry helpers
 
 /// Screen-space position of a window's top-left corner.
 /// X11 coordinates are signed (windows may be partially off-screen or on a
 /// monitor to the left/above the primary), so both fields use i16 to match
 /// the XCB wire type for X/Y configure values.
-pub const Pos = struct { x: i16, y: i16 };
+const Pos = struct { x: i16, y: i16 };
 
 /// Returns the default floating window position
 /// (one quarter of the screen in from the top-left).
@@ -155,11 +148,10 @@ pub inline fn floatDefaultPos() Pos {
 /// pattern that appears in minimize, workspaces, and fullscreen modules.
 pub fn restoreFloatGeom(win: u32) void {
     const conn = core.getState().conn;
-    if (getWindowGeom(win)) |rect| {
+    if (tiling.getWindowGeom(win)) |rect| {
         utils.configureWindow(conn, win, rect);
     } else {
-        const pos = floatDefaultPos();
-        _ = xcb.xcb_configure_window(conn, win, xcb.XCB_CONFIG_WINDOW_X | xcb.XCB_CONFIG_WINDOW_Y, &[_]u32{ @bitCast(@as(i32, pos.x)), @bitCast(@as(i32, pos.y)) });
+        moveFloatToDefaultPos(win);
     }
 }
 
@@ -180,6 +172,13 @@ pub inline fn configureWindowGeom(conn: *xcb.xcb_connection_t, win: u32, geom: c
             geom.border_width,
         },
     );
+}
+
+/// Moves `win` to the default floating position (used when no saved geometry exists).
+pub fn moveFloatToDefaultPos(win: u32) void {
+    const conn = core.getState().conn;
+    const pos = floatDefaultPos();
+    _ = xcb.xcb_configure_window(conn, win, xcb.XCB_CONFIG_WINDOW_X | xcb.XCB_CONFIG_WINDOW_Y, &[_]u32{ @bitCast(@as(i32, pos.x)), @bitCast(@as(i32, pos.y)) });
 }
 
 /// Queries the current geometry of `win`.
@@ -205,7 +204,7 @@ pub fn getGeometry(conn: *xcb.xcb_connection_t, win: u32) ?utils.Rect {
 
 /// The four ICCCM focus delivery modes (§4.1.7), determined by the combination of
 /// WM_HINTS.input and WM_TAKE_FOCUS presence in WM_PROTOCOLS.
-pub const InputModel = enum {
+const InputModel = enum {
     no_input, // input=False, no WM_TAKE_FOCUS: window doesn't want focus
     passive, // input=True,  no WM_TAKE_FOCUS: set focus via `XSetInputFocus`
     locally_active, // input=True,  WM_TAKE_FOCUS:    set focus + send protocol
@@ -440,6 +439,20 @@ fn dispatchTakeFocusMessage(
     _ = xcb.xcb_send_event(conn, 0, win, xcb.XCB_EVENT_MASK_NO_EVENT, @ptrCast(&event));
 }
 
+/// Shared WM_TAKE_FOCUS dispatch from an already-drained WM_PROTOCOLS reply.
+/// Guarded by the caller owning `reply`'s memory (freed after this returns).
+inline fn dispatchTakeFocusFromReply(
+    conn: *xcb.xcb_connection_t,
+    win: u32,
+    time: u32,
+    protocols_atom: u32,
+    take_focus_atom: u32,
+    reply: *xcb.xcb_get_property_reply_t,
+) void {
+    if (reply.*.format != 32 or reply.*.value_len == 0) return;
+    dispatchTakeFocusMessage(conn, win, time, protocols_atom, take_focus_atom, protoListFromReply(reply));
+}
+
 /// Like sendWMTakeFocus but drains an already-fired WM_PROTOCOLS cookie instead
 /// of issuing a new round-trip.  The X server has been processing the property
 /// request since before commitFocusTransition ran its bookkeeping, so by the time
@@ -461,8 +474,7 @@ pub fn sendWMTakeFocusWithCookie(
 
     const proto_reply = xcb.xcb_get_property_reply(conn, cookie, null) orelse return;
     defer std.c.free(proto_reply);
-    if (proto_reply.*.format != 32 or proto_reply.*.value_len == 0) return;
-    dispatchTakeFocusMessage(conn, win, time, protocols_atom, take_focus_atom, protoListFromReply(proto_reply));
+    dispatchTakeFocusFromReply(conn, win, time, protocols_atom, take_focus_atom, proto_reply);
 }
 
 /// Sends a WM_TAKE_FOCUS client message (ICCCM §4.1.7) iff `win` advertises
@@ -473,7 +485,7 @@ pub fn sendWMTakeFocusWithCookie(
 ///
 /// Hot paths (setFocus) use fireTakeFocusCookie / sendWMTakeFocusWithCookie to
 /// pipeline the round trip; this is the fallback for callers that don't
-/// pre-fire the cookie (syncPointerFocusBlocking, drainPendingConfirm).
+/// pre-fire the cookie (drainPendingConfirm).
 pub fn sendWMTakeFocus(conn: *xcb.xcb_connection_t, win: u32, time: u32) void {
     const protocols_atom = utils.getAtomCached("WM_PROTOCOLS") catch return;
     const take_focus_atom = utils.getAtomCached("WM_TAKE_FOCUS") catch return;
@@ -484,8 +496,7 @@ pub fn sendWMTakeFocus(conn: *xcb.xcb_connection_t, win: u32, time: u32) void {
         null,
     ) orelse return;
     defer std.c.free(proto_reply);
-    if (proto_reply.*.format != 32 or proto_reply.*.value_len == 0) return;
-    dispatchTakeFocusMessage(conn, win, time, protocols_atom, take_focus_atom, protoListFromReply(proto_reply));
+    dispatchTakeFocusFromReply(conn, win, time, protocols_atom, take_focus_atom, proto_reply);
 }
 
 // Private ICCCM helpers
@@ -535,17 +546,15 @@ fn queryWMProtocolsProps(conn: *xcb.xcb_connection_t, win: u32) WMProtocolsProps
 
 /// Queries the WM_HINTS input field. Returns true when absent (assume True) or explicitly True.
 fn queryWMHintsAcceptsInput(conn: *xcb.xcb_connection_t, win: u32) bool {
-    const reply = xcb.xcb_get_property_reply(
+    return extractWMHintsInput(conn, xcb.xcb_get_property(
         conn,
-        xcb.xcb_get_property(conn, PROPERTY_NO_DELETE, win, xcb.XCB_ATOM_WM_HINTS, xcb.XCB_ATOM_WM_HINTS, 0, WM_HINTS_LONG_LENGTH),
-        null,
-    ) orelse return true;
-    defer std.c.free(reply);
-
-    if (reply.*.format != 32 or reply.*.value_len < 1) return true;
-
-    const hints: [*]const u32 = @ptrCast(@alignCast(xcb.xcb_get_property_value(reply)));
-    return parseWMHintsInputFromData(hints, reply.*.value_len);
+        PROPERTY_NO_DELETE,
+        win,
+        xcb.XCB_ATOM_WM_HINTS,
+        xcb.XCB_ATOM_WM_HINTS,
+        0,
+        WM_HINTS_LONG_LENGTH,
+    ));
 }
 
 // Child window resolution
@@ -724,16 +733,17 @@ inline fn tilingActive() bool {
 
 // Window predicates
 
-inline fn isBasicInvalid(win: u32) bool {
+/// True for the null window, the root, or the bar — never valid focus/manage targets.
+pub inline fn isInvalidWindow(win: u32) bool {
     return win == 0 or win == core.getState().root or bar.isBarWindow(win);
 }
 
 pub inline fn isValidManagedWindow(win: u32) bool {
-    return !isBasicInvalid(win) and tracking.isManaged(win);
+    return !isInvalidWindow(win) and tracking.isManaged(win);
 }
 
-pub inline fn isOnCurrentWorkspace(win: u32) bool {
-    if (isBasicInvalid(win)) return false;
+inline fn isOnCurrentWorkspace(win: u32) bool {
+    if (isInvalidWindow(win)) return false;
     return tracking.isOnCurrentWorkspace(win);
 }
 
@@ -821,7 +831,7 @@ fn findSpawnQueueWorkspace(
     // handled correctly by the single-entry oldest-entry fallback below.
     for (entries, 0..) |e, i| {
         if (win_pid != 0 and e.pid == win_pid) {
-            _ = state.spawn_queue.swapRemove(i); // order has no semantic meaning
+            _ = state.spawn_queue.swapRemove(i);
             return e.workspace;
         }
     }
@@ -1183,29 +1193,20 @@ fn focusWindowUnderPointer(ptr_reply: ?*xcb.xcb_query_pointer_reply_t) void {
             focus.setFocus(prev, .tiling_operation);
             return;
         }
-        // prev was already closed or on another workspace — fall through
-        // to the normal pointer / best-available path.
     }
 
     // reply memory is owned by the caller; no std.c.free here.
-    const reply = ptr_reply orelse {
-        focus.focusBestAvailable(.tiling_operation, tracking.isOnCurrentWorkspaceAndVisible, fallback);
-        return;
-    };
-    // xcb_query_pointer's `child` is the immediate child of root under the
-    // pointer.  For Electron/Qt apps this may be a non-managed sub-window XID,
-    // not the managed toplevel.  Resolve via findManagedWindow (which checks the
-    // child-window cache first) so focus recovery works correctly when the
-    // pointer rests over a toolkit child window after a window is closed.
-    const raw_child = reply.*.child;
-    // child == 0 means the pointer is over no window at all.  Skip the tree
-    // walk: xcb_query_tree on XID 0 is undefined by the X protocol and wastes
-    // a round-trip.  Fall through to focusBestAvailable instead.
-    if (raw_child != 0) {
-        const child = findManagedWindow(core.getState().conn, raw_child, tracking.isManaged);
-        if (tracking.isOnCurrentWorkspaceAndVisible(child)) {
-            focus.setFocus(child, .pointer_sync);
-            return;
+    // xcb_query_pointer's `child` may be a non-managed toolkit sub-window XID,
+    // not the managed toplevel — resolve it via findManagedWindow (which checks
+    // the child-window cache first).  child == 0 means the pointer is over no
+    // window at all; skip the tree walk on XID 0 and fall through instead.
+    if (ptr_reply) |reply| {
+        if (reply.*.child != 0) {
+            const child = findManagedWindow(core.getState().conn, reply.*.child, tracking.isManaged);
+            if (tracking.isOnCurrentWorkspaceAndVisible(child)) {
+                focus.setFocus(child, .pointer_sync);
+                return;
+            }
         }
     }
     focus.focusBestAvailable(.tiling_operation, tracking.isOnCurrentWorkspaceAndVisible, fallback);
@@ -1218,15 +1219,7 @@ const GEOMETRY_MASK: u16 =
     xcb.XCB_CONFIG_WINDOW_WIDTH | xcb.XCB_CONFIG_WINDOW_HEIGHT |
     xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH;
 
-const WindowGeometry = struct {
-    x: i16,
-    y: i16,
-    width: u16,
-    height: u16,
-    border_width: u16,
-};
-
-fn sendConfigureNotify(win: u32, geom: WindowGeometry) void {
+fn sendConfigureNotify(win: u32, geom: core.WindowGeometry) void {
     const ev = xcb.xcb_configure_notify_event_t{
         .response_type = xcb.XCB_CONFIGURE_NOTIFY,
         .pad0 = 0,
@@ -1473,8 +1466,7 @@ pub fn handlePropertyNotify(event: *const xcb.xcb_property_notify_event_t) void 
 
     if (event.atom != state.atoms.wm_protocols and event.atom != xcb.XCB_ATOM_WM_HINTS) return;
     // Re-query and store the updated focus properties in the window-level cache
-    // (CacheSlot array).  focus.invalidateInputModelCache only clears
-    // focus.zig's side; without this call the CacheSlot would stay stale
+    // (CacheSlot array).  Without this call the CacheSlot would stay stale
     // until the window is destroyed, and future getCachedProps hits would
     // return an outdated model.
     _ = queryAndCacheProps(conn, event.window);
@@ -1600,15 +1592,14 @@ fn sweepWorkspaceBorders(comptime skip_tiled: bool) void {
     for (tracking.allWindows()) |entry| {
         const win = entry.win;
         if (entry.mask & cur_bit == 0) continue;
+        const color = borderColor(win);
         if (comptime skip_tiled) {
-            if (core.getState().config.tiling.enabled and tiling.isWindowTiled(win)) continue;
-            _ = xcb.xcb_change_window_attributes(conn, win, xcb.XCB_CW_BORDER_PIXEL, &[_]u32{borderColor(win)});
+            if (tilingActive() and tiling.isWindowTiled(win)) continue;
         } else {
-            const color = borderColor(win);
             // Dedup via the tiling CacheMap: skip the XCB call when color is unchanged.
             if (tiling.sendBorderColorIfChanged(win, color)) continue;
-            _ = xcb.xcb_change_window_attributes(conn, win, xcb.XCB_CW_BORDER_PIXEL, &[_]u32{color});
         }
+        _ = xcb.xcb_change_window_attributes(conn, win, xcb.XCB_CW_BORDER_PIXEL, &[_]u32{color});
     }
 }
 
