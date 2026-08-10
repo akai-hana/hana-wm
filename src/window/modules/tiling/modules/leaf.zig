@@ -1,6 +1,11 @@
-//! Binary Space Partitioning tiling layout
-//! Recursively partitions the screen using a balanced binary tree.
-//TODO: improve these comments
+//! Binary Space Partitioning tiling layout.
+//!
+//! Recursively splits the window list and the screen region in lockstep: each
+//! internal node bisects the region along its longer axis (a tie prefers a
+//! vertical split) and hands the two halves to the two halves of the window
+//! list, so `n` windows end up as ~log2(n) balanced leaves. One gap is inserted
+//! at every seam; the outer gap is stripped up front and borders are subtracted
+//! only at the leaves.
 
 const constants = @import("constants");
 const utils = @import("utils");
@@ -18,22 +23,13 @@ pub fn tileWithOffset(
     screen_h: u16,
     y_offset: u16,
 ) void {
-    if (windows.len == 0) return;
-
     const m = state.margins();
 
     // Strip the outer gap; each recursive split inserts one gap at its seam,
     // so adjacent windows are always separated by exactly one gap_width.
     // tileRegion's emitOrDefer honors ctx.defer_win — see LayoutCtx.defer_win.
-    tileRegion(
-        ctx,
-        windows,
-        m,
-        @as(i32, @intCast(m.gap)),
-        @as(i32, @intCast(y_offset +| m.gap)),
-        screen_w -| m.gap *| 2,
-        screen_h -| m.gap *| 2,
-    );
+    const area = layouts.outerArea(screen_w, screen_h, y_offset, m.gap);
+    tileRegion(ctx, windows, m, area.x, area.y, area.w, area.h);
 }
 
 /// Splits `dim` into two halves separated by `gap`.
@@ -61,7 +57,7 @@ fn tileRegion(
     const n = windows.len;
     if (n == 0) return;
 
-    const b2: u16 = 2 *| m.border;
+    const b2: u16 = utils.doubledBorder(m);
 
     // Leaf: place the single window in this region.
     if (n == 1) {
