@@ -1,33 +1,23 @@
 //! Clock segment
 //! Displays the current time on the status bar. A background thread aligns
-//! itself to the next whole-second boundary, then wakes once a second to
-//! format the time string and flag the main WM thread to redraw the segment.
-//! Pango/layout work always runs on the main thread (bar.updateClock →
-//! drawClockOnly); the clock thread never touches the DrawContext.
+//! to the next whole-second boundary, wakes once a second to format the time
+//! string, and flags the main WM thread to redraw the segment. Pango/layout
+//! work always runs on the main thread (bar.updateClock → drawClockOnly); the
+//! clock thread never touches the DrawContext.
 //!
 //! Thread lifecycle
 //! ----------------
-//!   startThread(allocator, format) — call from bar.init() after the bar
-//!                                    window exists. Dupes `format` for the
-//!                                    thread's own use.
-//!   stopThread(allocator)           — call before bar teardown (deinit and
-//!                                     reload). Returns almost immediately:
-//!                                     it signals the condition variable the
-//!                                     thread is sleeping on, so the thread
-//!                                     wakes and exits instead of letting the
-//!                                     current sleep run out. The next
-//!                                     startThread() re-aligns from scratch,
-//!                                     so a reload never leaves the tick
-//!                                     phase-drifted.
+//! startThread(allocator, format) — call from bar.init() after the bar window
+//! exists; dupes `format`. stopThread(allocator) — call before teardown;
+//! signals the condition variable the thread sleeps on so it exits at once.
+//! The next startThread() re-aligns from scratch, so reloads never phase-drift.
 //!
 //! Cross-thread wakeup
 //! -------------------
-//! The main event loop polls with a deadline of clock.nextTickWaitMs() (the
-//! ms until the next whole-second boundary, plus a grace period) so it wakes
-//! shortly after each tick, then drains the clock_dirty flag via
-//! bar.updateClock(). It also drains the flag after every XCB event batch, so
-//! a busy main loop that never lets a poll timeout expire still repaints the
-//! clock in time.
+//! The main loop polls with deadline clock.nextTickWaitMs() (ms to the next
+//! boundary plus a grace period) so it wakes shortly after each tick and
+//! drains clock_dirty via bar.updateClock(); it also drains after every XCB
+//! event batch so a busy loop still repaints the clock in time.
 
 const std = @import("std");
 const types = @import("types");
@@ -37,19 +27,7 @@ const debug = @import("debug");
 
 const c = @cImport(@cInclude("time.h"));
 
-/// Mirrors the ABI of C's `struct timespec` (two word-sized fields on
-/// every LP64 target this bar runs on). We can't use `c.timespec`
-/// directly: recent glibc headers define it with endian-conditional
-/// anonymous bitfield padding that zig's C translator can't represent,
-/// so `c.timespec` comes through as an opaque type with no known size.
-/// This struct has the same layout, so a pointer to it is safe to hand
-/// across the C boundary via `@ptrCast`.
-const Timespec = extern struct {
-    tv_sec: i64,
-    tv_nsec: i64,
-};
-
-const ns_per_s: i64 = 1_000_000_000;
+const ns_per_s = std.time.ns_per_s;
 
 /// Measurement string used to pre-compute the clock segment width.
 /// Wider than the default "%Y-%m-%d %H:%M:%S" format (19 chars) so that
@@ -79,10 +57,7 @@ var last_formatted_sec: i64 = -1;
 /// (consumed) by the main thread when it redraws the clock segment.
 var clock_dirty: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
-var clock_mutex: utils.Mutex = .{};
-var clock_cond: utils.Condition = .{};
-var clock_quit: bool = false;
-var clock_thread: ?std.Thread = null;
+var clock_thread: utils.CondThread = .{};
 
 /// Format string duped from the config at startThread(); owned by this module
 /// and freed at stopThread(). Only ever read by the clock thread, and only
@@ -95,13 +70,7 @@ pub fn startThread(allocator: std.mem.Allocator, format: []const u8) void {
         return;
     };
     clock_format_owned = owned;
-    // timedWait uses a CLOCK_MONOTONIC deadline; safe to re-init on every
-    // call (init/reload) since the thread is never running while this fires.
-    clock_cond.initMonotonic();
-    clock_mutex.lock();
-    clock_quit = false;
-    clock_mutex.unlock();
-    clock_thread = std.Thread.spawn(.{}, runClockThread, .{}) catch |e| {
+    clock_thread.start(runClockThread, .{&clock_thread}) catch |e| {
         allocator.free(owned);
         clock_format_owned = "";
         debug.err("Clock thread spawn failed: {s}", .{@errorName(e)});
@@ -111,14 +80,7 @@ pub fn startThread(allocator: std.mem.Allocator, format: []const u8) void {
 }
 
 pub fn stopThread(allocator: std.mem.Allocator) void {
-    clock_mutex.lock();
-    clock_quit = true;
-    clock_cond.signal();
-    clock_mutex.unlock();
-    if (clock_thread) |t| {
-        t.join();
-        clock_thread = null;
-    }
+    clock_thread.stop();
     if (clock_format_owned.len > 0) {
         allocator.free(clock_format_owned);
         clock_format_owned = "";
@@ -126,64 +88,68 @@ pub fn stopThread(allocator: std.mem.Allocator) void {
     debug.info("Clock thread stopped", .{});
 }
 
-fn runClockThread() void {
-    // One-time alignment: sleep just long enough to land on the next whole
-    // second, so the periodic loop below starts in phase with the real
-    // clock instead of ticking at whatever offset the thread happened to
-    // spawn at. Uses the interruptible timedWait so stopThread() returns
-    // immediately even if it fires during alignment.
-    if (!sleepUntilNextSecond()) return;
-
-    // Plain periodic loop from here on. No re-anchoring: a fixed 1s sleep
-    // per iteration can accumulate a little scheduling drift over a very
-    // long uptime, but a reload (which re-runs the alignment above) resets
-    // it, so it never compounds indefinitely.
-    while (true) {
-        clock_mutex.lock();
-        if (clock_quit) {
-            clock_mutex.unlock();
-            return;
-        }
-        clock_cond.timedWait(&clock_mutex, ns_per_s) catch {};
-        const quit = clock_quit;
-        clock_mutex.unlock();
-        if (quit) return;
+fn runClockThread(t: *utils.CondThread) void {
+    // Every tick re-anchors to the next whole-second wall-clock boundary via
+    // sleepUntilNextSecond, rather than a flat timedWait(ns_per_s) relative
+    // sleep. A flat relative sleep looked harmless but wasn't: each loop
+    // iteration has a small amount of unavoidable overhead (mutex lock/
+    // unlock, publishCurrentTime's cache_mutex + strftime) that happens
+    // *after* the sleep and *before* the next one is scheduled, so the next
+    // "1 second from now" deadline is always measured slightly later than
+    // the true boundary. That overhead isn't huge on its own, but nothing
+    // ever corrected it, so it compounded every single tick for as long as
+    // the thread ran. Once accumulated drift pushed a tick outside
+    // nextTickWaitMs()'s ~10ms detection window, the main loop's poll
+    // stopped noticing new ticks in time and stalled for almost a full
+    // extra second before its next boundary check - visible as the clock
+    // "falling behind", repeatedly, the longer the process stayed up.
+    // Re-anchoring every iteration means each tick is computed fresh from
+    // the real wall clock, so drift can never accumulate past a single
+    // iteration's overhead (sub-millisecond) - it resets every second
+    // instead of only at reload.
+    while (sleepUntilNextSecond(t)) {
         // Pango-free: format the time string into the shared cache and flag
         // the main thread to redraw the segment. No DrawContext access here.
         publishCurrentTime();
     }
 }
 
-/// Sleeps until the next whole-second boundary, returning false when quit
-/// was requested mid-sleep. A spurious early wakeup (or a quit signal that
-/// somehow raced past the check above) recomputes the remaining time and
-/// keeps sleeping, so the periodic loop always starts in phase with the
-/// wall clock rather than offset by however long the interruption was.
-fn sleepUntilNextSecond() bool {
-    var ts: Timespec = undefined;
-    _ = c.clock_gettime(c.CLOCK_REALTIME, @ptrCast(&ts));
-    var remaining: i64 = ns_per_s - ts.tv_nsec;
+/// Sleeps until the next whole-second boundary, returning false if quit was
+/// requested mid-sleep. A spurious early wakeup or racing quit signal just
+/// recomputes the remaining time and keeps sleeping, so the periodic loop
+/// always starts in phase with the wall clock.
+fn sleepUntilNextSecond(t: *utils.CondThread) bool {
+    var remaining: i64 = @intCast(ns_per_s - utils.realtimeNs() % ns_per_s);
     while (remaining > 0) {
-        clock_mutex.lock();
-        if (clock_quit) {
-            clock_mutex.unlock();
+        t.mutex.lock();
+        if (t.quit) {
+            t.mutex.unlock();
             return false;
         }
         // error.Timeout means the full `remaining` elapsed: we've reached
         // the boundary. A normal return is a signal (quit) or spurious wake.
-        const timed_out = if (clock_cond.timedWait(&clock_mutex, @intCast(remaining))) |_|
+        const timed_out = if (t.cond.timedWait(&t.mutex, @intCast(remaining))) |_|
             false
         else |err|
             err == error.Timeout;
-        const quit = clock_quit;
-        clock_mutex.unlock();
+        const quit = t.quit;
+        t.mutex.unlock();
         if (quit) return false;
         if (timed_out) return true;
-        _ = c.clock_gettime(c.CLOCK_REALTIME, @ptrCast(&ts));
-        remaining = ns_per_s - ts.tv_nsec;
+        remaining = @intCast(ns_per_s - utils.realtimeNs() % ns_per_s);
         if (remaining < 0) remaining = 0;
     }
     return true;
+}
+
+/// Returns the formatted time string for `sec` from the cache, formatting it
+/// with `fmt` on a cache miss. Caller must hold `cache_mutex`.
+fn getOrFormatTime(sec: i64, fmt: []const u8) ![]const u8 {
+    if (sec == last_formatted_sec) return last_formatted_time[0..last_formatted_len];
+    const str = try formatTime(&last_formatted_time, sec, fmt);
+    last_formatted_len = str.len;
+    last_formatted_sec = sec;
+    return str;
 }
 
 /// Formats the current wall-clock time into the shared cache (no Pango, no
@@ -192,10 +158,19 @@ fn publishCurrentTime() void {
     const sec = currentEpochSeconds();
     cache_mutex.lock();
     defer cache_mutex.unlock();
-    if (sec == last_formatted_sec) return;
-    const str = formatTime(&last_formatted_time, sec, clock_format_owned) catch return;
-    last_formatted_len = str.len;
-    last_formatted_sec = sec;
+    if (sec == last_formatted_sec) {
+        // Someone else (draw()'s fallback path, from an unrelated full-bar
+        // redraw) already formatted this second into the cache before we
+        // got here. The string is correct, but the main loop hasn't been
+        // told: nextTickWaitMs()'s grace/retry window is only ~35ms wide,
+        // so if we return silently here the poll deadline falls through to
+        // waiting for the *next* whole-second boundary and the clock stalls
+        // for almost a full extra second. Flag dirty anyway so the drain
+        // path still runs this tick.
+        clock_dirty.store(true, .release);
+        return;
+    }
+    _ = getOrFormatTime(sec, clock_format_owned) catch return;
     clock_dirty.store(true, .release);
 }
 
@@ -208,11 +183,10 @@ pub fn consumeClockDirty() bool {
 }
 
 /// ms until the next whole-second boundary (CLOCK_REALTIME) plus a grace
-/// period, so a poll() with this deadline wakes shortly after the clock
-/// thread's tick. If we're already inside the grace window and the dirty flag
-/// is still clear (the thread was descheduled past the boundary), returns a
-/// short retry instead so the main loop keeps waking until the thread
-/// publishes.
+/// period, so a poll() with this deadline wakes shortly after the tick. If
+/// already inside the grace window with the dirty flag still clear (thread
+/// descheduled past the boundary), returns a short retry instead so the main
+/// loop keeps waking until the thread publishes.
 pub fn nextTickWaitMs() i64 {
     const now_ms = realtimeMs();
     const m = @mod(now_ms, 1000);
@@ -225,42 +199,21 @@ pub fn nextTickWaitMs() i64 {
 
 /// Draws the current time string on the bar. Returns the x position after the segment.
 pub fn draw(dc: *drawing.DrawContext, config: types.BarConfig, height: u16, start_x: u16) !u16 {
-    // Snapshot the cached time string into a local buffer under the cache
-    // lock, then render it after releasing the lock: the clock thread may be
-    // formatting the next second concurrently, and dc.drawSegment must never
-    // read a torn mid-format string.
-    var buf: [64]u8 = undefined;
-    var time_str: []const u8 = "";
+    // The cache lock covers rendering: the clock thread may be formatting the
+    // next second concurrently, so drawSegment must not read a torn string.
     const sec = currentEpochSeconds();
     cache_mutex.lock();
     defer cache_mutex.unlock();
-    if (sec == last_formatted_sec) {
-        const n = last_formatted_len;
-        @memcpy(buf[0..n], last_formatted_time[0..n]);
-        time_str = buf[0..n];
-    } else {
-        // Fallback format path (e.g. before the clock thread's first tick):
-        // same guarded cache, so a concurrent publishCurrentTime can't race.
-        const str = try formatTime(&last_formatted_time, sec, config.clock_format);
-        last_formatted_len = str.len;
-        last_formatted_sec = sec;
-        const n = str.len;
-        @memcpy(buf[0..n], str);
-        time_str = buf[0..n];
-    }
-    return dc.drawSegment(start_x, height, time_str, config.scaledSegmentPadding(height), config.bg, config.fg);
+    const str = try getOrFormatTime(sec, config.clock_format orelse types.DEFAULT_CLOCK_FORMAT);
+    return dc.drawSegment(start_x, height, str, config.scaledSegmentPadding(height), config.bg, config.fg);
 }
 
 fn currentEpochSeconds() i64 {
-    var ts: Timespec = undefined;
-    _ = c.clock_gettime(c.CLOCK_REALTIME, @ptrCast(&ts));
-    return ts.tv_sec;
+    return @intCast(utils.realtimeNs() / ns_per_s);
 }
 
 fn realtimeMs() i64 {
-    var ts: Timespec = undefined;
-    _ = c.clock_gettime(c.CLOCK_REALTIME, @ptrCast(&ts));
-    return ts.tv_sec * 1000 + @divTrunc(ts.tv_nsec, 1_000_000);
+    return @intCast(utils.realtimeNs() / 1_000_000);
 }
 
 /// Formats `sec` (seconds since the Unix epoch) into `buf` using `fmt` as a

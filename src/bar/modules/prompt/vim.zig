@@ -9,16 +9,14 @@ const xcb = core.xcb;
 pub const XK = core.XK;
 
 // Private integer aliases so switch arms can match against raw xcb_keysym_t values.
-// `pub` so prompt.zig's basic insert handler can match on the same values.
-pub const XK_BackSpace = @intFromEnum(XK.BackSpace);
-pub const XK_Return = @intFromEnum(XK.Return);
-pub const XK_Escape = @intFromEnum(XK.Escape);
-pub const XK_Delete = @intFromEnum(XK.Delete);
-pub const XK_Left = @intFromEnum(XK.Left);
-pub const XK_Right = @intFromEnum(XK.Right);
-pub const XK_Home = @intFromEnum(XK.Home);
-pub const XK_End = @intFromEnum(XK.End);
-
+const XK_BackSpace = @intFromEnum(XK.BackSpace);
+const XK_Return = @intFromEnum(XK.Return);
+const XK_Escape = @intFromEnum(XK.Escape);
+const XK_Delete = @intFromEnum(XK.Delete);
+const XK_Left = @intFromEnum(XK.Left);
+const XK_Right = @intFromEnum(XK.Right);
+const XK_Home = @intFromEnum(XK.Home);
+const XK_End = @intFromEnum(XK.End);
 // Public constants
 
 pub const default_max_input: usize = 512;
@@ -38,12 +36,8 @@ pub const Mode = enum(u2) {
     replace = 3,
 
     pub fn label(self: Mode) []const u8 {
-        return switch (self) {
-            .insert => "[INSERT]",
-            .normal => "[NORMAL]",
-            .visual => "[VISUAL]",
-            .replace => "[REPLACE]",
-        };
+        const labels = [_][]const u8{ "[INSERT]", "[NORMAL]", "[VISUAL]", "[REPLACE]" };
+        return labels[@intFromEnum(self)];
     }
 };
 
@@ -52,9 +46,8 @@ const DotKind = enum { none, direct, op_motion, op_line, insert_session };
 
 /// Record of the last atomic change for `.` repeat.
 ///
-/// `dot_insert_buf` / `dot_insert_len` live directly on `VimState` (see
-/// below) so that the allocation is not lost when `vs.dot` is overwritten
-/// with a union literal.
+/// `dot_insert_buf`/`dot_insert_len` live on `VimState` (below) so the
+/// allocation survives `vs.dot` being overwritten with a new union literal.
 const DotRecord = union(DotKind) {
     none: void,
 
@@ -65,18 +58,7 @@ const DotRecord = union(DotKind) {
         sym: xcb.xcb_keysym_t = 0,
     },
 
-    op_motion: struct {
-        op: u8 = 0,
-        op_count: u32 = 1,
-        motion_count: u32 = 1,
-        has_g_prefix: bool = false, // ge / gE
-        find_kind: u8 = 0, // f/F/t/T motion (0 = none)
-        find_ch: u8 = 0,
-        tobj_kind: u8 = 0,
-        tobj_delim: u8 = 0,
-
-        motion_sym: xcb.xcb_keysym_t = 0,
-    },
+    op_motion: DotOpMotion,
 
     op_line: struct {
         op: u8 = 0,
@@ -85,8 +67,21 @@ const DotRecord = union(DotKind) {
     insert_session: void,
 };
 
+const DotOpMotion = struct {
+    op: u8 = 0,
+    op_count: u32 = 1,
+    motion_count: u32 = 1,
+    has_g_prefix: bool = false, // ge / gE
+    find_kind: u8 = 0, // f/F/t/T motion (0 = none)
+    find_ch: u8 = 0,
+    tobj_kind: u8 = 0,
+    tobj_delim: u8 = 0,
+
+    motion_sym: xcb.xcb_keysym_t = 0,
+};
+
 /// Result returned by motion functions.
-pub const MotionResult = struct {
+const MotionResult = struct {
     // Destination cursor position
     pos: usize,
 
@@ -106,9 +101,8 @@ pub const UndoEntry = struct {
 
 /// A fixed-capacity ring-buffer stack of `UndoEntry` snapshots.
 ///
-/// `entries` is a heap-allocated slice (length = capacity).
-/// `top`     is the number of valid entries currently stored.
-/// `base`    is the index of the oldest entry (advances when the ring is full).
+/// `entries` is a heap-allocated slice (length = capacity); `top` is the
+/// number of valid entries; `base` is the oldest entry (advances when full).
 pub const RingStack = struct {
     entries: []UndoEntry = &.{},
     top: usize = 0,
@@ -117,10 +111,11 @@ pub const RingStack = struct {
 
 // Internal types
 
-/// What the engine is waiting for between keystrokes.
-/// Exactly one state is active at a time; the union makes that exclusivity structural.
-/// Adding a new pending state requires one new tag here — not a new boolean,
-/// a new `if` block, and a new bail-out condition in `resolveMotionKey`.
+const colon_buf_size = 4;
+
+/// What the engine is waiting for between keystrokes; the union makes the
+/// "exactly one" exclusivity structural, so a new pending state is one new tag
+/// rather than new booleans, `if` blocks, and bail-out conditions.
 const Awaiting = union(enum) {
     none,
     find_char: u8, // the f/F/t/T kind byte
@@ -144,9 +139,13 @@ const PendingCmd = struct {
 
     // colon_buf/colon_len are only meaningful in the .colon_cmd state;
     // kept flat here to avoid nesting.
-    colon_buf: [4]u8 = .{ 0, 0, 0, 0 },
+    colon_buf: [colon_buf_size]u8 = .{ 0, 0, 0, 0 },
     colon_len: u8 = 0,
 };
+
+// Comptime list of editing-buffer field names shared by init, deinit, and
+// reset so adding a buffer only requires touching one place.
+const buf_fields = .{ "buf", "yank_buf", "replace_origin_buf", "insert_rec_buf", "dot_insert_buf" };
 
 // Public state type
 
@@ -209,7 +208,7 @@ pub const VimState = struct {
         // Allocate all five same-sized editing buffers in a single loop so that
         // adding or removing a buffer only requires touching this list and the
         // matching list in `deinit` — the compiler enforces symmetry at a glance.
-        inline for (.{ "buf", "yank_buf", "replace_origin_buf", "insert_rec_buf", "dot_insert_buf" }) |field| {
+        inline for (buf_fields) |field| {
             @field(vs, field) = try allocator.alloc(u8, max_input);
         }
         vs.undo.entries = try allocator.alloc(UndoEntry, undo_max);
@@ -224,29 +223,26 @@ pub const VimState = struct {
     /// Reset all editing state for a new editing session, preserving heap
     /// allocations (buf, yank_buf, undo/redo entries, etc.).
     pub fn reset(vs: *VimState) void {
-        const allocator = vs.allocator;
-        const max_input = vs.max_input;
-        const undo_max = vs.undo_max;
-        const buf = vs.buf;
-        const yank_buf = vs.yank_buf;
-        const replace_origin_buf = vs.replace_origin_buf;
-        const insert_rec_buf = vs.insert_rec_buf;
-        const dot_insert_buf = vs.dot_insert_buf;
-        const undo_entries = vs.undo.entries;
-        const redo_entries = vs.redo.entries;
+        var saved_bufs: [buf_fields.len][]u8 = undefined;
+        inline for (buf_fields, 0..) |field, i| {
+            saved_bufs[i] = @field(vs, field);
+        }
+        const saved_allocator = vs.allocator;
+        const saved_max_input = vs.max_input;
+        const saved_undo_max = vs.undo_max;
+        const saved_undo_entries = vs.undo.entries;
+        const saved_redo_entries = vs.redo.entries;
 
-        vs.* = .{
-            .allocator = allocator,
-            .max_input = max_input,
-            .undo_max = undo_max,
-            .buf = buf,
-            .yank_buf = yank_buf,
-            .replace_origin_buf = replace_origin_buf,
-            .insert_rec_buf = insert_rec_buf,
-            .dot_insert_buf = dot_insert_buf,
-            .undo = .{ .entries = undo_entries },
-            .redo = .{ .entries = redo_entries },
-        };
+        vs.* = .{};
+
+        vs.allocator = saved_allocator;
+        vs.max_input = saved_max_input;
+        vs.undo_max = saved_undo_max;
+        inline for (buf_fields, 0..) |field, i| {
+            @field(vs, field) = saved_bufs[i];
+        }
+        vs.undo.entries = saved_undo_entries;
+        vs.redo.entries = saved_redo_entries;
     }
 
     /// Free all heap buffers.  The `VimState` must not be used after this call.
@@ -257,8 +253,8 @@ pub const VimState = struct {
         for (vs.redo.entries) |*e| vs.allocator.free(e.buf);
         vs.allocator.free(vs.redo.entries);
 
-        // Mirror of the init loop — same field order in reverse; keep in sync.
-        inline for (.{ "dot_insert_buf", "insert_rec_buf", "replace_origin_buf", "yank_buf", "buf" }) |field| {
+        // Mirror of the init loop — same field order; keep in sync.
+        inline for (buf_fields) |field| {
             vs.allocator.free(@field(vs, field));
         }
         vs.* = .{}; // poison all fields
@@ -268,8 +264,15 @@ pub const VimState = struct {
 // Public helpers
 
 /// Reset all in-progress command state (counts, pending operators, prefix flags).
-pub fn resetPendingCmd(vs: *VimState) void {
+fn resetPendingCmd(vs: *VimState) void {
     vs.pending = .{};
+}
+
+/// Shared tail of the single-char pending handlers: clear pending command
+/// state and report no action.
+inline fn pendingDone(vs: *VimState) Action {
+    resetPendingCmd(vs);
+    return .none;
 }
 
 /// Called by prompt.zig when the prompt is deactivated.
@@ -283,7 +286,7 @@ pub fn onDeactivate(vs: *VimState) void {
 
 /// Enter INSERT mode.  `push_undo` = true for standalone commands (i/a/I/A/S);
 /// false for c-operators that already pushed an undo snapshot before deleting.
-pub fn enterInsert(vs: *VimState, push_undo: bool) void {
+fn enterInsert(vs: *VimState, push_undo: bool) void {
     if (!vs.is_replaying_dot) {
         if (push_undo) undoPush(vs);
         vs.insert_rec_len = 0;
@@ -340,17 +343,20 @@ pub fn handleCtrl(vs: *VimState, sym: xcb.xcb_keysym_t) Action {
             applyHistoryStep(vs, &vs.redo, &vs.undo),
         'w' => if (vs.mode == .insert) ctrlW(vs),
         'u' => if (vs.mode == .insert) ctrlU(vs),
-        'a' => if (vs.mode == .normal) {
-            ctrlAdjustNumber(vs, 1);
-            resetPendingCmd(vs);
-        },
-        'x' => if (vs.mode == .normal) {
-            ctrlAdjustNumber(vs, -1);
+        'a', 'x' => if (vs.mode == .normal) {
+            ctrlAdjustNumber(vs, if (sym == 'a') 1 else -1);
             resetPendingCmd(vs);
         },
         else => {},
     }
     return .none;
+}
+
+/// Leave insert/replace mode for normal mode, clamping the cursor to a valid
+/// normal-mode position.
+inline fn exitToNormal(vs: *VimState) void {
+    clampCursorForNormal(vs);
+    vs.mode = .normal;
 }
 
 /// Handles a key press in insert mode. Returns the Action the caller should take.
@@ -363,8 +369,7 @@ pub fn handleInsert(vs: *VimState, sym: xcb.xcb_keysym_t) Action {
                 @memcpy(vs.dot_insert_buf[0..vs.insert_rec_len], vs.insert_rec_buf[0..vs.insert_rec_len]);
                 vs.dot_insert_len = vs.insert_rec_len;
             }
-            clampCursorForNormal(vs);
-            vs.mode = .normal;
+            exitToNormal(vs);
             resetPendingCmd(vs);
         },
         else => return insertKey(vs, sym),
@@ -432,15 +437,12 @@ fn handleReplaceCharPending(vs: *VimState, sym: xcb.xcb_keysym_t) Action {
         undoPush(vs);
         applyReplaceChar(vs, ch, cnt);
     }
-    resetPendingCmd(vs);
-    return .none;
+    return pendingDone(vs);
 }
 
-/// Handles input while collecting an ex-command after ':'.
-///   :w  -> spawn_keep (execute, keep prompt open)   :q  -> deactivate (cancel)
-///   :wq -> spawn      (execute, close)              :x  -> spawn      (execute, close)
-/// Escape cancels; any unrecognised command is silently discarded.
-/// Call only when vs.pending.awaiting == .colon_cmd.
+/// Handles input while collecting an ex-command after ':' — :w → spawn_keep,
+/// :q → deactivate, :wq/:x → spawn; Escape cancels, unknown commands are
+/// silently discarded. Call only when vs.pending.awaiting == .colon_cmd.
 fn handleColonCmdPending(vs: *VimState, sym: xcb.xcb_keysym_t) Action {
     switch (sym) {
         XK_Escape => {
@@ -493,8 +495,7 @@ fn handleTextObjPending(vs: *VimState, sym: xcb.xcb_keysym_t) Action {
             applyOperator(vs, vs.pending.op, mr);
         }
     }
-    resetPendingCmd(vs);
-    return .none;
+    return pendingDone(vs);
 }
 
 /// Records the cursor position under mark `sym` (a-z only).
@@ -502,8 +503,7 @@ fn handleTextObjPending(vs: *VimState, sym: xcb.xcb_keysym_t) Action {
 fn handleMarkSetPending(vs: *VimState, sym: xcb.xcb_keysym_t) Action {
     if (sym >= 'a' and sym <= 'z')
         vs.marks[@as(usize, @intCast(sym - 'a'))] = vs.cursor;
-    resetPendingCmd(vs);
-    return .none;
+    return pendingDone(vs);
 }
 
 /// Jumps to (or applies the pending operator up to) mark `sym`.
@@ -515,8 +515,7 @@ fn handleMarkJumpPending(vs: *VimState, sym: xcb.xcb_keysym_t) Action {
             if (vs.pending.op != 0) applyOperator(vs, vs.pending.op, mr) else setCursor(vs, mr);
         }
     }
-    resetPendingCmd(vs);
-    return .none;
+    return pendingDone(vs);
 }
 
 /// Arms an operator (d/c/y) on the first press, or — on a doubled press
@@ -558,14 +557,14 @@ fn execNormalKey(vs: *VimState, sym: xcb.xcb_keysym_t, cnt: u32) Action {
             _ = execDirectSym(vs, @truncate(sym), cnt);
         },
 
-        'p', 'P' => {
-            if (vs.yank_len > 0) {
-                vs.dot = .{ .direct = .{ .sym = sym, .count = cnt } };
-                undoPush(vs);
-                var i: u32 = 0;
-                while (i < cnt) : (i += 1) {
-                    if (sym == 'p') pasteAfter(vs) else pasteBefore(vs);
-                }
+        'p', 'P' => if (vs.yank_len > 0) {
+            vs.dot = .{ .direct = .{ .sym = sym, .count = cnt } };
+            undoPush(vs);
+            var i: u32 = 0;
+            if (sym == 'p') {
+                while (i < cnt) : (i += 1) pasteAfter(vs);
+            } else {
+                while (i < cnt) : (i += 1) pasteBefore(vs);
             }
         },
 
@@ -579,9 +578,7 @@ fn execNormalKey(vs: *VimState, sym: xcb.xcb_keysym_t, cnt: u32) Action {
         'S' => {
             vs.dot = .{ .direct = .{ .sym = 'S', .count = cnt } };
             undoPush(vs);
-            yankRange(vs, 0, vs.len);
-            vs.len = 0;
-            vs.cursor = 0;
+            clearAndYankAll(vs);
             enterInsert(vs, false);
         },
 
@@ -624,11 +621,7 @@ fn execNormalKey(vs: *VimState, sym: xcb.xcb_keysym_t, cnt: u32) Action {
         },
 
         'u' => applyHistoryStep(vs, &vs.undo, &vs.redo),
-        '.' => {
-            replayDot(vs);
-            resetPendingCmd(vs);
-            return .none;
-        },
+        '.' => replayDot(vs),
 
         else => {},
     }
@@ -637,16 +630,42 @@ fn execNormalKey(vs: *VimState, sym: xcb.xcb_keysym_t, cnt: u32) Action {
     return .none;
 }
 
+/// Arms a single-char-target prefix and returns true when `sym` was consumed:
+/// i/a after an operator (text object), r (replace char), m (set mark), '
+/// (jump to mark). Callers fall through to execNormalKey when false.
+fn tryArmSingleChar(vs: *VimState, sym: xcb.xcb_keysym_t) bool {
+    return switch (sym) {
+        'i', 'a' => if (vs.pending.op != 0) blk: {
+            vs.pending.awaiting = .{ .text_obj = @truncate(sym) };
+            break :blk true;
+        } else false,
+        'r', 'm' => if (vs.pending.op == 0) blk: {
+            vs.pending.awaiting = if (sym == 'r') .replace_char else .mark_set;
+            break :blk true;
+        } else false,
+        '\'' => blk: {
+            vs.pending.awaiting = .mark_jump;
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
 /// Handles a key press in normal mode. Returns the Action the caller should take.
 ///
-/// Reads top-to-bottom as the precedence order of normal mode: a pending
-/// single-char target (r{c}, :cmd, text-object, mark) claims the very next
-/// key outright; otherwise a motion is tried; otherwise a prefix key (d/c/y,
-/// i/a after an operator, r/m/') arms pending state for the *next* key;
-/// otherwise the key is a bare command handled by execNormalKey.
+/// Reads top-to-bottom as normal-mode precedence: a pending single-char target
+/// (r{c}, :cmd, text-object, mark) claims the next key; else a motion is
+/// tried; else a prefix key (d/c/y, i/a after an operator, r/m/') arms state
+/// for the *next* key; else execNormalKey handles it as a bare command.
 pub fn handleNormal(vs: *VimState, sym: xcb.xcb_keysym_t) Action {
-    if (vs.pending.awaiting == .replace_char) return handleReplaceCharPending(vs, sym);
-    if (vs.pending.awaiting == .colon_cmd) return handleColonCmdPending(vs, sym);
+    switch (vs.pending.awaiting) {
+        .none, .find_char, .g_prefix => {},
+        .replace_char => return handleReplaceCharPending(vs, sym),
+        .colon_cmd => return handleColonCmdPending(vs, sym),
+        .text_obj => return handleTextObjPending(vs, sym),
+        .mark_set => return handleMarkSetPending(vs, sym),
+        .mark_jump => return handleMarkJumpPending(vs, sym),
+    }
 
     // ':' with no pending operator arms colon command mode.
     if (sym == ':' and vs.pending.op == 0) {
@@ -667,34 +686,11 @@ pub fn handleNormal(vs: *VimState, sym: xcb.xcb_keysym_t) Action {
         return .none;
     }
 
-    // Normal-mode-specific pending states (only reachable when resolveMotionKey
-    // bailed out because one of these flags was set).
-    if (vs.pending.awaiting == .text_obj) return handleTextObjPending(vs, sym);
-    if (vs.pending.awaiting == .mark_set) return handleMarkSetPending(vs, sym);
-    if (vs.pending.awaiting == .mark_jump) return handleMarkJumpPending(vs, sym);
-
     // Operator arming (d/c/y) and doubled-operator line commands (dd/cc/yy).
     if (sym == 'd' or sym == 'c' or sym == 'y') return handleOperatorArm(vs, sym);
 
-    // i/a after an operator arms the text-object resolver.
-    if ((sym == 'i' or sym == 'a') and vs.pending.op != 0) {
-        vs.pending.awaiting = .{ .text_obj = @truncate(sym) };
-        return .none;
-    }
-
-    // r/m/' prefix arming (single-char targets; not consumed by resolveMotionKey).
-    if (sym == 'r' and vs.pending.op == 0) {
-        vs.pending.awaiting = .replace_char;
-        return .none;
-    }
-    if (sym == 'm' and vs.pending.op == 0) {
-        vs.pending.awaiting = .mark_set;
-        return .none;
-    }
-    if (sym == '\'') {
-        vs.pending.awaiting = .mark_jump;
-        return .none;
-    }
+    // Single-char-target arming: i/a after an operator (text object), r/m/'.
+    if (tryArmSingleChar(vs, sym)) return .none;
 
     return execNormalKey(vs, sym, effectiveCount(vs));
 }
@@ -707,6 +703,8 @@ pub fn handleVisual(vs: *VimState, sym: xcb.xcb_keysym_t) Action {
         return .none;
     }
 
+    const sel = visualRange(vs);
+
     switch (sym) {
         XK_Escape, 'v' => exitVisual(vs),
 
@@ -716,7 +714,6 @@ pub fn handleVisual(vs: *VimState, sym: xcb.xcb_keysym_t) Action {
         },
 
         'd', 'x', 'c' => {
-            const sel = visualRange(vs);
             vs.dot = .{ .op_line = .{ .op = if (sym == 'c') @as(u8, 'c') else @as(u8, 'd') } };
             deleteAndYank(vs, sel[0], sel[1]);
             exitVisual(vs);
@@ -724,14 +721,12 @@ pub fn handleVisual(vs: *VimState, sym: xcb.xcb_keysym_t) Action {
         },
 
         'y' => {
-            const sel = visualRange(vs);
             yankRange(vs, sel[0], sel[1]);
             vs.cursor = sel[0];
             exitVisual(vs);
         },
 
         '~' => {
-            const sel = visualRange(vs);
             undoPush(vs);
             var i = sel[0];
             while (i < sel[1]) : (i += 1) vs.buf[i] = toggleCaseChar(vs.buf[i]);
@@ -748,27 +743,24 @@ pub fn handleVisual(vs: *VimState, sym: xcb.xcb_keysym_t) Action {
 pub fn handleReplace(vs: *VimState, sym: xcb.xcb_keysym_t) Action {
     switch (sym) {
         XK_Escape => {
-            clampCursorForNormal(vs);
-            vs.mode = .normal;
+            exitToNormal(vs);
         },
 
         XK_Return => return .spawn,
 
-        XK_BackSpace => blk: {
-            if (vs.cursor <= vs.replace_origin_cursor) break :blk;
+        XK_BackSpace => {
+            if (vs.cursor <= vs.replace_origin_cursor) return .none;
             vs.cursor -= 1;
             if (vs.cursor < vs.replace_origin_len) {
                 vs.buf[vs.cursor] = vs.replace_origin_buf[vs.cursor];
-            } else {
-                if (vs.cursor < vs.len - 1) {
-                    std.mem.copyForwards(u8, vs.buf[vs.cursor .. vs.len - 1], vs.buf[vs.cursor + 1 .. vs.len]);
-                }
-                vs.len -= 1;
+                return .none;
             }
+            if (vs.cursor < vs.len - 1)
+                std.mem.copyForwards(u8, vs.buf[vs.cursor .. vs.len - 1], vs.buf[vs.cursor + 1 .. vs.len]);
+            vs.len -= 1;
         },
 
-        else => blk: {
-            if (!isPrintableAscii(sym)) break :blk;
+        else => if (isPrintableAscii(sym)) {
             const ch: u8 = @truncate(sym);
             if (vs.cursor < vs.len) {
                 vs.buf[vs.cursor] = ch;
@@ -839,13 +831,10 @@ fn resolveGPrefixPos(vs: *VimState, sym: xcb.xcb_keysym_t, cnt: u32) ?usize {
 }
 
 /// Result returned by `resolveMotionKey` when the key was handled in some way.
-/// `mr == null` means the key was consumed (digit accumulated, prefix armed,
-/// or `;`/`,` with no prior find) but produced no motion — the caller just
-/// returns `.none`. `mr != null` carries the resolved motion plus `dot`, an
-/// already-assembled `op_motion` record the caller can store verbatim.
-/// `dot_eligible` is false for `;`/`,` repeats, which do not update the dot record.
-/// A bare `null` from `resolveMotionKey` itself (no `.?`) means the key was
-/// not recognised at all and the caller should keep handling it.
+/// `mr == null`: key consumed (digit, prefix arm, `;`/`,` with no find) but no
+/// motion — caller returns `.none`. `mr != null`: resolved motion plus an
+/// already-assembled `op_motion` `dot` record (store verbatim). `dot_eligible`
+/// is false for `;`/`,` repeats. Bare `null` = key not recognised at all.
 const MotionKeyResult = struct {
     mr: ?MotionResult = null,
     op: u8 = 0,
@@ -853,17 +842,13 @@ const MotionKeyResult = struct {
     dot_eligible: bool = true,
 };
 
-/// Shared motion-key resolution for normal and visual mode.
-/// Handles: pending find, pending g, digit accumulation, ;/,, simple motions,
-/// and prefix arming (f/F/t/T/g).
+/// Shared motion-key resolution for normal and visual mode: pending find,
+/// pending g, digit accumulation, ;/,, simple motions, and prefix arming.
 ///
-/// Captures the current pending operator fields, calls `resetPendingCmd`, and
-/// assembles the base `op_motion` dot record from those fields plus
-/// `motion_sym` (pass 0 when the caller will fill in `find_kind`/`find_ch`
-/// instead). Every arm of `resolveMotionKey` that produces a motion follows
-/// exactly this pattern; the helper ensures the capture, reset, and dot-record
-/// assembly always happen together. Callers only need to set the one or two
-/// fields that differ (e.g. `result.dot.op_motion.has_g_prefix`) before returning.
+/// Captures the pending operator fields, resets `pending`, and assembles the
+/// base `op_motion` dot record from them plus `motion_sym` (0 when the caller
+/// fills in `find_kind`/`find_ch`). All motion-producing arms follow this one
+/// pattern; callers only set the fields that differ (e.g. `has_g_prefix`).
 inline fn commitMotion(vs: *VimState, mr: MotionResult, motion_sym: xcb.xcb_keysym_t) MotionKeyResult {
     const op = vs.pending.op;
     const opc = vs.pending.op_count;
@@ -876,49 +861,15 @@ inline fn commitMotion(vs: *VimState, mr: MotionResult, motion_sym: xcb.xcb_keys
     };
 }
 
-/// Returns a result with `mr` set if a motion was resolved (`pending` already
-/// reset; caller applies the motion then returns `.none`), a result with
-/// `mr == null` if the key was absorbed without producing a motion (digit or
-/// prefix arm; `pending` not reset), or plain `null` if the key was not
-/// handled at all (normal-mode-specific pending state active, or unrecognised).
+/// Returns: `mr` set = motion resolved (`pending` reset; caller applies it),
+/// `mr == null` = key absorbed without motion (digit/prefix arm), or plain
+/// `null` = not handled (normal-mode pending state active, or unrecognised).
 fn resolveMotionKey(vs: *VimState, sym: xcb.xcb_keysym_t) ?MotionKeyResult {
     // Pending find char.
-    if (vs.pending.awaiting == .find_char) {
-        if (isPrintableAscii(sym)) {
-            const ch: u8 = @truncate(sym);
-            const cnt = effectiveCount(vs);
-            const kind = vs.pending.awaiting.find_char;
-            vs.last_find_kind = kind;
-            vs.last_find_ch = ch;
-            const mr = motionFind(vs, kind, ch, cnt);
-            var result = commitMotion(vs, mr, 0);
-            result.dot.op_motion.find_kind = kind;
-            result.dot.op_motion.find_ch = ch;
-            return result;
-        }
-        resetPendingCmd(vs);
-        return .{};
-    }
+    if (vs.pending.awaiting == .find_char) return resolvePendingFindChar(vs, sym);
 
     // Pending g-prefix.
-    if (vs.pending.awaiting == .g_prefix) {
-        const cnt = effectiveCount(vs);
-        if (resolveGPrefixPos(vs, sym, cnt)) |pos| {
-            const mr = MotionResult{ .pos = pos, .inclusive = (sym == 'e' or sym == 'E') };
-            var result = commitMotion(vs, mr, sym);
-            result.dot.op_motion.has_g_prefix = true;
-            return result;
-        }
-        resetPendingCmd(vs);
-        return .{};
-    }
-
-    // Bail out so handleNormal can service its own pending states (text-object,
-    // mark set/jump) before we consume digits or simple motions.
-    switch (vs.pending.awaiting) {
-        .text_obj, .mark_set, .mark_jump => return null,
-        else => {},
-    }
+    if (vs.pending.awaiting == .g_prefix) return resolvePendingGPrefix(vs, sym);
 
     // Digit accumulation.
     if (tryAccumulateDigit(vs, sym)) return .{};
@@ -949,6 +900,39 @@ fn resolveMotionKey(vs: *VimState, sym: xcb.xcb_keysym_t) ?MotionKeyResult {
     return null;
 }
 
+/// Consumes the armed f/F/t/T target key: resolves the find motion, remembers
+/// it for `;`/`,` repetition, and stamps the dot record. A non-printable key
+/// just clears the pending state (mr == null).
+fn resolvePendingFindChar(vs: *VimState, sym: xcb.xcb_keysym_t) ?MotionKeyResult {
+    if (!isPrintableAscii(sym)) {
+        resetPendingCmd(vs);
+        return .{};
+    }
+    const ch: u8 = @truncate(sym);
+    const kind = vs.pending.awaiting.find_char;
+    vs.last_find_kind = kind;
+    vs.last_find_ch = ch;
+    const mr = motionFind(vs, kind, ch, effectiveCount(vs));
+    var result = commitMotion(vs, mr, 0);
+    result.dot.op_motion.find_kind = kind;
+    result.dot.op_motion.find_ch = ch;
+    return result;
+}
+
+/// Consumes the armed g-prefix key: resolves the g motion and stamps the dot
+/// record with the g-prefix flag. A key that isn't a g motion just clears the
+/// pending state (mr == null).
+fn resolvePendingGPrefix(vs: *VimState, sym: xcb.xcb_keysym_t) ?MotionKeyResult {
+    const pos = resolveGPrefixPos(vs, sym, effectiveCount(vs)) orelse {
+        resetPendingCmd(vs);
+        return .{};
+    };
+    const mr = MotionResult{ .pos = pos, .inclusive = (sym == 'e' or sym == 'E') };
+    var result = commitMotion(vs, mr, sym);
+    result.dot.op_motion.has_g_prefix = true;
+    return result;
+}
+
 fn resolveSimpleMotion(vs: *VimState, sym: xcb.xcb_keysym_t, cnt: u32) ?MotionResult {
     return switch (sym) {
         'h', XK_Left => MotionResult{ .pos = vs.cursor -| @as(usize, cnt) },
@@ -973,17 +957,15 @@ fn setCursor(vs: *VimState, mr: MotionResult) void {
     vs.cursor = @min(mr.pos, vs.len -| 1);
 }
 
-/// Low-level deletion ops; `pub` so prompt.zig's basic insert handler reuses them.
-pub fn deleteBefore(vs: *VimState) void {
+/// Low-level deletion ops; used by the insert/replace handlers.
+fn deleteBefore(vs: *VimState) void {
     if (vs.cursor == 0) return;
     vs.cursor -= 1;
     deleteAfter(vs);
 }
 
-pub fn deleteAfter(vs: *VimState) void {
-    if (vs.cursor >= vs.len) return;
-    std.mem.copyForwards(u8, vs.buf[vs.cursor .. vs.len - 1], vs.buf[vs.cursor + 1 .. vs.len]);
-    vs.len -= 1;
+fn deleteAfter(vs: *VimState) void {
+    deleteRange(vs, vs.cursor, vs.cursor + 1);
 }
 
 fn deleteRange(vs: *VimState, from: usize, to: usize) void {
@@ -1009,6 +991,14 @@ fn deleteAndYank(vs: *VimState, from: usize, to: usize) void {
     undoPush(vs);
     yankRange(vs, from, to);
     deleteRange(vs, from, to);
+}
+
+/// Yank the whole buffer, then clear it and move the cursor to 0. Used by
+/// `S` and its dot replay.
+fn clearAndYankAll(vs: *VimState) void {
+    yankRange(vs, 0, vs.len);
+    vs.len = 0;
+    vs.cursor = 0;
 }
 
 fn pasteAfter(vs: *VimState) void {
@@ -1086,21 +1076,14 @@ fn ctrlAdjustNumber(vs: *VimState, delta: i64) void {
 
 /// Apply an operator to the range described by `mr`.
 fn applyOperator(vs: *VimState, op: u8, mr: MotionResult) void {
-    var from: usize = undefined;
-    var to: usize = undefined;
-
-    if (mr.range_start_override) |rso| {
-        from = rso;
-        to = @min(mr.pos, vs.len);
-    } else if (mr.pos >= vs.cursor) {
-        from = vs.cursor;
-        to = @min(mr.pos + @as(usize, @intFromBool(mr.inclusive)), vs.len);
-    } else {
-        from = mr.pos;
-        // For inclusive backward motions (e.g. dF, dB) the cursor character
-        // is part of the range; add 1 and clamp to len.
-        to = @min(vs.cursor + @as(usize, @intFromBool(mr.inclusive)), vs.len);
-    }
+    const from: usize, const to: usize = blk: {
+        if (mr.range_start_override) |rso|
+            break :blk .{ rso, @min(mr.pos, vs.len) };
+        const inc: usize = @intFromBool(mr.inclusive);
+        if (mr.pos >= vs.cursor)
+            break :blk .{ vs.cursor, @min(mr.pos + inc, vs.len) };
+        break :blk .{ mr.pos, @min(vs.cursor + inc, vs.len) };
+    };
 
     if (from >= to) return;
 
@@ -1169,6 +1152,13 @@ fn undoPush(vs: *VimState) void {
 
 // Private — dot repeat
 
+/// After replaying a change operator, re-insert the replacement text captured
+/// when the original command was executed. `op` is the operator char ('c', or
+/// the 'c'-equivalent returned by execDirectSym for s/S/C).
+inline fn replayInsertIfChange(vs: *VimState, op: u8) void {
+    if (op == 'c') insertSlice(vs, vs.dot_insert_buf[0..vs.dot_insert_len]);
+}
+
 fn replayDot(vs: *VimState) void {
     if (vs.dot == .none) return;
 
@@ -1184,18 +1174,13 @@ fn replayDot(vs: *VimState) void {
         .direct => |d| {
             const cnt = d.count;
             switch (d.sym) {
-                'x', 'X', 'D', 'C', 's' => {
-                    const op = execDirectSym(vs, @truncate(d.sym), cnt);
-                    if (op == 'c') insertSlice(vs, vs.dot_insert_buf[0..vs.dot_insert_len]);
-                },
+                'x', 'X', 'D', 'C', 's' => replayInsertIfChange(vs, execDirectSym(vs, @truncate(d.sym), cnt)),
                 'p', 'P' => for (0..cnt) |_| {
                     if (d.sym == 'p') pasteAfter(vs) else pasteBefore(vs);
                 },
                 '~' => for (0..cnt) |_| toggleCaseOnce(vs),
                 'S' => {
-                    yankRange(vs, 0, vs.len);
-                    vs.len = 0;
-                    vs.cursor = 0;
+                    clearAndYankAll(vs);
                     insertSlice(vs, vs.dot_insert_buf[0..vs.dot_insert_len]);
                 },
                 'r' => applyReplaceChar(vs, d.replace_char, cnt),
@@ -1205,35 +1190,36 @@ fn replayDot(vs: *VimState) void {
 
         .op_motion => |om| {
             const cnt: u32 = resolveCount(om.op_count) * resolveCount(om.motion_count);
-            const mr_opt: ?MotionResult =
-                if (om.find_kind != 0)
-                    motionFind(vs, om.find_kind, om.find_ch, cnt)
-                else if (om.tobj_kind != 0)
-                    resolveTextObject(vs, om.tobj_kind, om.tobj_delim)
-                else if (om.has_g_prefix)
-                    if (resolveGPrefixPos(vs, om.motion_sym, cnt)) |pos|
-                        MotionResult{ .pos = pos, .inclusive = (om.motion_sym == 'e' or om.motion_sym == 'E') }
-                    else
-                        null
-                else if (om.motion_sym == '%')
-                    MotionResult{ .pos = motionMatchBracket(vs), .inclusive = true }
-                else
-                    resolveSimpleMotion(vs, om.motion_sym, cnt);
-            if (mr_opt) |mr| {
+            if (resolveDotMotion(vs, om, cnt)) |mr| {
                 applyOperator(vs, om.op, mr);
-                if (om.op == 'c') insertSlice(vs, vs.dot_insert_buf[0..vs.dot_insert_len]);
+                replayInsertIfChange(vs, om.op);
             }
         },
 
         .op_line => |ol| {
             applyOperator(vs, ol.op, .{ .pos = vs.len, .range_start_override = 0 });
-            if (ol.op == 'c') insertSlice(vs, vs.dot_insert_buf[0..vs.dot_insert_len]);
+            replayInsertIfChange(vs, ol.op);
         },
 
         .insert_session => {
             insertSlice(vs, vs.dot_insert_buf[0..vs.dot_insert_len]);
         },
     }
+}
+
+fn resolveDotMotion(vs: *VimState, om: DotOpMotion, cnt: u32) ?MotionResult {
+    if (om.find_kind != 0)
+        return motionFind(vs, om.find_kind, om.find_ch, cnt);
+    if (om.tobj_kind != 0)
+        return resolveTextObject(vs, om.tobj_kind, om.tobj_delim);
+    if (om.has_g_prefix) {
+        if (resolveGPrefixPos(vs, om.motion_sym, cnt)) |pos|
+            return MotionResult{ .pos = pos, .inclusive = (om.motion_sym == 'e' or om.motion_sym == 'E') };
+        return null;
+    }
+    if (om.motion_sym == '%')
+        return MotionResult{ .pos = motionMatchBracket(vs), .inclusive = true };
+    return resolveSimpleMotion(vs, om.motion_sym, cnt);
 }
 
 // Private — count helpers and dot record building
@@ -1347,14 +1333,9 @@ fn motionFind(vs: *VimState, kind: u8, ch: u8, cnt: u32) MotionResult {
             'F', 'T' => {
                 if (p == 0) break;
                 var q = p - 1;
-                while (vs.buf[q] != ch) {
-                    if (q == 0) {
-                        q = vs.len;
-                        break;
-                    }
-                    q -= 1;
-                }
-                if (q < vs.len) p = if (kind == 'T') q + 1 else q else break;
+                while (q > 0 and vs.buf[q] != ch) q -= 1;
+                if (vs.buf[q] != ch) break;
+                p = if (kind == 'T') q + 1 else q;
             },
             else => {},
         }
@@ -1372,6 +1353,24 @@ fn reverseFindKind(kind: u8) u8 {
 
 // Private — bracket matching and text objects
 
+fn scanBracket(comptime forward: bool, buf: []const u8, start: usize, open: u8, close: u8) ?usize {
+    const inc_ch = if (forward) open else close;
+    const dec_ch = if (forward) close else open;
+    var p: isize = @intCast(start);
+    var depth: i32 = 0;
+    while (if (forward) p < @as(isize, @intCast(buf.len)) else p >= 0) {
+        const c = buf[@intCast(p)];
+        if (c == inc_ch) {
+            depth += 1;
+        } else if (c == dec_ch) {
+            depth -= 1;
+            if (depth == 0) return @intCast(p);
+        }
+        if (forward) p += 1 else p -= 1;
+    }
+    return null;
+}
+
 /// Jump to the bracket that matches the one under the cursor.
 fn motionMatchBracket(vs: *VimState) usize {
     if (vs.cursor >= vs.len) return vs.cursor;
@@ -1388,32 +1387,10 @@ fn motionMatchBracket(vs: *VimState) usize {
         else => return vs.cursor,
     };
 
-    var depth: i32 = 0;
-
-    if (pair.forward) {
-        var p = vs.cursor;
-        while (p < vs.len) : (p += 1) {
-            if (vs.buf[p] == pair.open) {
-                depth += 1;
-            } else if (vs.buf[p] == pair.close) {
-                depth -= 1;
-                if (depth == 0) return p;
-            }
-        }
-    } else {
-        var p = vs.cursor;
-        while (true) {
-            if (vs.buf[p] == pair.close) {
-                depth += 1;
-            } else if (vs.buf[p] == pair.open) {
-                depth -= 1;
-                if (depth == 0) return p;
-            }
-            if (p == 0) break;
-            p -= 1;
-        }
-    }
-    return vs.cursor;
+    return (if (pair.forward)
+        scanBracket(true, vs.buf, vs.cursor, pair.open, pair.close)
+    else
+        scanBracket(false, vs.buf, vs.cursor, pair.open, pair.close)) orelse vs.cursor;
 }
 
 fn resolveTextObject(vs: *VimState, kind: u8, delim: u8) ?MotionResult {
@@ -1425,9 +1402,8 @@ fn resolveTextObject(vs: *VimState, kind: u8, delim: u8) ?MotionResult {
         '(', ')', 'b' => textObjBracket(vs, '(', ')', inner),
         '[', ']' => textObjBracket(vs, '[', ']', inner),
         '{', '}', 'B' => textObjBracket(vs, '{', '}', inner),
-        // '<' and '>' are treated symmetrically (same open/close pair) so that
-        // `i<` and `a<` select tag-like content.  Note that in a single-line
-        // prompt buffer these are rare; the behaviour matches vim's `it`/`at`
+        // '<' and '>' share an open/close pair so `i<`/`a<` select tag-like
+        // content; rare in a single-line prompt, this mirrors vim's `it`/`at`
         // in spirit without full XML awareness.
         '<', '>' => textObjBracket(vs, '<', '>', inner),
         else => null,
@@ -1483,7 +1459,16 @@ fn textObjQuote(vs: *VimState, q: u8, inner: bool) ?MotionResult {
 }
 
 fn textObjBracket(vs: *VimState, open: u8, close: u8, inner: bool) ?MotionResult {
-    var lo: ?usize = null;
+    // scanBracket matches the bracket at `start` to its partner. Finding the
+    // pair enclosing the cursor is different: the original counts any closing
+    // bracket at or before the cursor toward the depth and keeps scanning for
+    // the outermost opening bracket (a cursor sitting on a closing bracket
+    // still targets the pair around it, not that bracket's own partner). That
+    // scan cannot be expressed through scanBracket, so it stays here; the
+    // forward (matching-close) scan below is scanBracket's, starting at the
+    // found open so the pair's open is counted toward the depth exactly as the
+    // original's `lv + 1` start with a pre-decrement check did.
+    var open_pos: ?usize = null;
     var depth: i32 = 0;
     var p = vs.cursor;
     while (true) {
@@ -1491,7 +1476,7 @@ fn textObjBracket(vs: *VimState, open: u8, close: u8, inner: bool) ?MotionResult
             depth += 1;
         } else if (vs.buf[p] == open) {
             if (depth == 0) {
-                lo = p;
+                open_pos = p;
                 break;
             }
             depth -= 1;
@@ -1499,28 +1484,14 @@ fn textObjBracket(vs: *VimState, open: u8, close: u8, inner: bool) ?MotionResult
         if (p == 0) break;
         p -= 1;
     }
-    const lv = lo orelse return null;
+    const left = open_pos orelse return null;
 
-    var hi: ?usize = null;
-    depth = 0;
-    p = lv + 1;
-    while (p < vs.len) : (p += 1) {
-        if (vs.buf[p] == open) {
-            depth += 1;
-        } else if (vs.buf[p] == close) {
-            if (depth == 0) {
-                hi = p;
-                break;
-            }
-            depth -= 1;
-        }
-    }
-    const hv = hi orelse return null;
+    const right = scanBracket(true, vs.buf, left, open, close) orelse return null;
 
     if (inner) {
-        if (lv + 1 >= hv) return null;
-        return MotionResult{ .pos = hv, .inclusive = false, .range_start_override = lv + 1 };
+        if (left + 1 >= right) return null;
+        return MotionResult{ .pos = right, .inclusive = false, .range_start_override = left + 1 };
     } else {
-        return MotionResult{ .pos = hv + 1, .inclusive = false, .range_start_override = lv };
+        return MotionResult{ .pos = right + 1, .inclusive = false, .range_start_override = left };
     }
 }

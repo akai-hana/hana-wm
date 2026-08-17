@@ -19,7 +19,8 @@ const bar = @import("bar");
 const prompt = @import("prompt");
 const clock = @import("clock");
 const fullscreen = @import("fullscreen");
-const scale = @import("scale");
+const refresh_rate = @import("refresh_rate");
+const signals = @import("signals");
 
 // Indices into the poll fd array.
 const FD_XCB = 0;
@@ -29,33 +30,40 @@ const FD_SIGNAL = 1;
 /// signal pipe and timer paths get fair scheduling against a chatty client.
 const MAX_EVENTS_PER_BATCH: usize = 128;
 
-// Aliases to canonical definitions in constants.zig.
-const EVENT_DISPATCH_TABLE = constants.Limits.EVENT_DISPATCH_TABLE;
-const MAX_KEYBIND_COOKIES = constants.Limits.MAX_KEYBIND_COOKIES;
-const LOCK_MODIFIERS = constants.LOCK_MODIFIERS;
-
-// Self-pipe for portable signal delivery.
-// Signal handlers write to [1]; the event loop polls [0].
-var signal_pipe: [2]std.posix.fd_t = .{ -1, -1 };
-
 // Dispatch table
 
 const EventHandler = *const fn (event: *anyopaque) void;
 
+/// Casts a `fn(*T) void` event handler to the generic `EventHandler` pointer
+/// type via @ptrCast. Safe only because every registered handler takes a
+/// single pointer argument and returns void, matching EventHandler's shape
+/// exactly; the check below enforces that at comptime so a handler with the
+/// wrong signature fails to build instead of miscompiling through the cast.
 inline fn asHandler(comptime f: anytype) EventHandler {
+    const info = @typeInfo(@TypeOf(f)).@"fn";
+    if (info.params.len != 1)
+        @compileError("event handler must take exactly one parameter, got " ++ @typeName(@TypeOf(f)));
+    if (info.params[0].type == null or @typeInfo(info.params[0].type.?) != .pointer)
+        @compileError("event handler's parameter must be a single-item pointer, got " ++ @typeName(@TypeOf(f)));
+    if (info.return_type != void)
+        @compileError("event handler must return void, got " ++ @typeName(@TypeOf(f)));
     return @ptrCast(&f);
+}
+
+inline fn eventCast(comptime T: type, event: *anyopaque) T {
+    return @ptrCast(@alignCast(event));
 }
 
 /// Fans out PropertyNotify to both bar (title) and window (WM_PROTOCOLS cache).
 fn handlePropertyNotify(event: *anyopaque) void {
-    const e: *xcb.xcb_property_notify_event_t = @ptrCast(@alignCast(event));
+    const e = eventCast(*xcb.xcb_property_notify_event_t, event);
     bar.handlePropertyNotify(e);
     window.handlePropertyNotify(e);
 }
 
 /// Routes ConfigureNotify to the fullscreen deferred-bar-hide/show logic.
 fn handleConfigureNotify(event: *anyopaque) void {
-    const e: *xcb.xcb_configure_notify_event_t = @ptrCast(@alignCast(event));
+    const e = eventCast(*xcb.xcb_configure_notify_event_t, event);
     fullscreen.notifyConfigureIfPending(e.window, e.width, e.height);
 }
 
@@ -63,14 +71,22 @@ fn handleConfigureNotify(event: *anyopaque) void {
 /// This clears any pending deferred bar-show for a window that exits fullscreen
 /// and is then destroyed before it can send a ConfigureNotify.
 fn handleDestroyNotify(event: *anyopaque) void {
-    const e: *xcb.xcb_destroy_notify_event_t = @ptrCast(@alignCast(event));
+    const e = eventCast(*xcb.xcb_destroy_notify_event_t, event);
     fullscreen.onWindowGone(e.window);
     window.handleDestroyNotify(e);
 }
 
+/// Adapts input.handleMappingNotify to the EventHandler shape. The keymap
+/// rebuild it triggers doesn't consult any MappingNotify fields, so the
+/// event pointer is discarded.
+fn handleMappingNotify(event: *anyopaque) void {
+    _ = event;
+    input.handleMappingNotify();
+}
+
 /// O(1) dispatch via a comptime-built table indexed by XCB event type (low 7 bits).
 const dispatch_table = blk: {
-    var table = [_]?EventHandler{null} ** EVENT_DISPATCH_TABLE;
+    var table = [_]?EventHandler{null} ** constants.Limits.EVENT_DISPATCH_TABLE;
 
     table[xcb.XCB_ENTER_NOTIFY] = asHandler(window.handleEnterNotify);
     table[xcb.XCB_LEAVE_NOTIFY] = asHandler(window.handleLeaveNotify);
@@ -82,7 +98,7 @@ const dispatch_table = blk: {
     table[xcb.XCB_CLIENT_MESSAGE] = asHandler(window.handleClientMessage);
 
     table[xcb.XCB_KEY_PRESS] = asHandler(input.handleKeyPress);
-    table[xcb.XCB_MAPPING_NOTIFY] = asHandler(input.handleMappingNotify);
+    table[xcb.XCB_MAPPING_NOTIFY] = asHandler(handleMappingNotify);
     table[xcb.XCB_BUTTON_PRESS] = asHandler(input.handleButtonPress);
     table[xcb.XCB_BUTTON_RELEASE] = asHandler(input.handleButtonRelease);
     table[xcb.XCB_MOTION_NOTIFY] = asHandler(input.handleMotionNotify);
@@ -102,7 +118,7 @@ fn dispatch(event_type: u8, event: *anyopaque) void {
     // this branch such errors would be silently dropped — making real-world
     // X11 failures (bad grabs, stale window ids, wrong atoms) undiagnosable.
     if (event_type == 0) {
-        const e: *xcb.xcb_generic_error_t = @ptrCast(@alignCast(event));
+        const e = eventCast(*xcb.xcb_generic_error_t, event);
         debug.warn("Unchecked XCB request failed: code={} major={} minor={} resource={x}", .{
             e.error_code, e.major_code, e.minor_code, e.resource_id,
         });
@@ -115,9 +131,9 @@ fn dispatch(event_type: u8, event: *anyopaque) void {
     // re-configuration, so any of them triggers re-detection. Extension events
     // sit above the fixed dispatch table and would otherwise be dropped by the
     // bounds guard below.
-    const randr_first = scale.randrFirstEvent();
+    const randr_first = refresh_rate.randrFirstEvent();
     if (randr_first != 0 and idx >= randr_first and idx <= randr_first + 1) {
-        scale.handleRandrNotifyEvent(core.getState().conn);
+        refresh_rate.handleRandrNotifyEvent(core.getState().conn);
         return;
     }
 
@@ -127,80 +143,6 @@ fn dispatch(event_type: u8, event: *anyopaque) void {
     // memory-safety bug — cheap insurance.
     if (idx >= dispatch_table.len) return;
     if (dispatch_table[idx]) |handler| handler(event);
-}
-
-// Signal handling
-
-/// Async-signal-safe handler: writes the signal number as a byte to the pipe.
-fn signalHandler(signo: std.posix.SIG) callconv(.c) void {
-    const byte: u8 = @intCast(@intFromEnum(signo));
-    _ = std.os.linux.write(signal_pipe[1], &[_]u8{byte}, 1);
-}
-
-/// Creates the signal self-pipe and installs handlers for SIGHUP/SIGTERM/SIGINT/SIGCHLD.
-pub fn setupSignalPipe() !void {
-    signal_pipe = try utils.makePipe();
-    utils.setSignalWriteFd(signal_pipe[1]);
-
-    const sa: std.posix.Sigaction = .{
-        .handler = .{ .handler = signalHandler },
-        .mask = std.posix.sigemptyset(),
-        .flags = std.posix.SA.RESTART,
-    };
-
-    // SIGCHLD is reaped in dispatchSignal; the rest control the event loop.
-    inline for (.{ std.posix.SIG.HUP, std.posix.SIG.TERM, std.posix.SIG.INT, std.posix.SIG.CHLD }) |sig|
-        std.posix.sigaction(sig, &sa, null);
-}
-
-/// Closes both ends of the signal pipe.
-pub fn deinitSignalPipe() void {
-    utils.setSignalWriteFd(-1);
-    for (&signal_pipe) |*fd| {
-        if (fd.* == -1) continue;
-        _ = std.os.linux.close(fd.*);
-        fd.* = -1;
-    }
-}
-
-/// Dispatches a single signal byte to the appropriate handler.
-inline fn dispatchSignal(byte: u8) void {
-    switch (@as(std.posix.SIG, @enumFromInt(byte))) {
-        .HUP => utils.reload(),
-        .TERM, .INT => utils.quit(),
-        // SIGCHLD: an intermediate double-fork child has exited.
-        // Reap it with WNOHANG, then immediately drain the spawn pipes so
-        // registerSpawn fires without waiting for the next XCB event batch.
-        .CHLD => {
-            input.reapPendingChildren();
-            input.drainPendingSpawns();
-        },
-        else => {},
-    }
-}
-
-const SIGNAL_DRAIN_BUF = 16; // drain a burst in one syscall rather than one per byte
-
-/// Drains the non-blocking signal pipe and dispatches each signal.
-///
-/// std.os.linux.read returns usize (the raw syscall result); on error the
-/// kernel returns a negative value that wraps to a huge unsigned number, so an
-/// unsigned comparison would never read as negative and could escape unchecked
-/// into @intCast. Bitcast to isize and treat any non-positive result (error or
-/// EOF) as a stop condition.
-fn handleSignalPipe(fd: std.posix.fd_t) void {
-    var buf: [SIGNAL_DRAIN_BUF]u8 = undefined;
-    while (true) {
-        const rc: isize = @bitCast(std.os.linux.read(fd, &buf, buf.len));
-        if (rc <= 0) break; // 0 = EOF on write-end close, negative = error/EAGAIN
-        const n: usize = @intCast(rc);
-        for (buf[0..n]) |byte| {
-            // Wake byte written by utils.reload(): poke the event loop out of
-            // poll, but don't re-dispatch it (see utils.WAKE_BYTE).
-            if (byte == utils.WAKE_BYTE) continue;
-            dispatchSignal(byte);
-        }
-    }
 }
 
 // Keybindings
@@ -217,12 +159,12 @@ fn fillGrabCookies(cookies: []CookieEntry) usize {
 
         // Check once per keybinding that the full lock-modifier set fits.
         // Avoids a per-lock branch and prevents partial grabs if the buffer is nearly full.
-        if (n + LOCK_MODIFIERS.len > cookies.len) {
-            debug.warn("Too many keybindings. Increase MAX_KEYBIND_COOKIES (currently {})", .{MAX_KEYBIND_COOKIES});
+        if (n + constants.LOCK_MODIFIERS.len > cookies.len) {
+            debug.warn("Too many keybindings. Increase MAX_KEYBIND_COOKIES (currently {})", .{constants.Limits.MAX_KEYBIND_COOKIES});
             break;
         }
 
-        for (LOCK_MODIFIERS) |lock| {
+        for (constants.LOCK_MODIFIERS) |lock| {
             cookies[n] = .{
                 .cookie = xcb.xcb_grab_key_checked(
                     cs.conn,
@@ -261,7 +203,7 @@ pub fn grabKeybindings() void {
     const cs = core.getState();
     _ = xcb.xcb_ungrab_key(cs.conn, xcb.XCB_GRAB_ANY, cs.root, xcb.XCB_MOD_MASK_ANY);
 
-    var cookies: [MAX_KEYBIND_COOKIES]CookieEntry = undefined;
+    var cookies: [constants.Limits.MAX_KEYBIND_COOKIES]CookieEntry = undefined;
     const n = fillGrabCookies(&cookies);
 
     const failed = checkGrabCookies(cookies[0..n]);
@@ -275,21 +217,19 @@ pub fn grabKeybindings() void {
 /// Loads and validates a new config, then applies it atomically. On failure
 /// the old config remains active.
 ///
-/// Ordering matters for every step:
-///   1. Keybind resolution and DPI scaling operate on `new_config` and must
-///      run before the swap.
-///   2. The swap happens BEFORE the subsystem reloads (reloadBorders /
-///      reloadConfig / bar.reload) so they rebuild from the NEW config, not
-///      the stale one. (The old ordering kept stale bar/tiling/border settings
-///      and then old_config.deinit() freed the string slices the new bar had
-///      shallow-copied — a use-after-free on the next bar draw.)
-///   3. grabKeybindings() runs after the swap because fillGrabCookies() reads
-///      the live config — grabbing first would re-grab the OLD keycodes.
+/// Ordering is load-bearing:
+///   1. Keybind resolution and DPI scaling run pre-swap on `new_config`.
+///   2. The swap precedes the subsystem reloads (reloadBorders / reloadConfig /
+///      bar.reload) so they rebuild from the NEW config. (The old ordering kept
+///      stale settings, then old_config.deinit() freed string slices the new bar
+///      had shallow-copied — a use-after-free on the next draw.)
+///   3. grabKeybindings() runs post-swap because fillGrabCookies() reads the
+///      live config.
 ///   4. `committed` flips the errdefer: pre-swap failure frees new_config;
 ///      post-swap failure keeps it and frees the displaced old_config. (Every
 ///      post-swap call is void today, so this is latent-but-safe.)
-///   5. applyCarouselSettings() runs after the swap so a rejected reload never
-///      leaks staged carousel settings into effect.
+///   5. applyCarouselSettings() runs post-swap so a rejected reload never leaks
+///      staged carousel settings.
 fn handleConfigReload() !void {
     debug.info("Reload requested", .{});
     const cs = core.getState();
@@ -333,21 +273,6 @@ fn handleConfigReload() !void {
 
 // Event loop
 
-/// Ticks the cursor blink and drains the clock thread's redraw request on
-/// poll timeout, then flushes to the compositor.
-fn handleTimerEvents(cursor_is_blinking: bool) void {
-    // poll() times out for cursor blink and/or the clock's next whole-second
-    // boundary. The clock thread formats the time string and sets a dirty
-    // flag; bar.updateClock() (below) runs the Pango layout for the clock
-    // segment here on the main thread.
-    if (cursor_is_blinking) {
-        prompt.blinkTick();
-        bar.submitDraw();
-        _ = xcb.xcb_flush(core.getState().conn);
-    }
-    _ = bar.updateClock();
-}
-
 /// Drains pending XCB events for this batch, then runs post-batch housekeeping.
 fn handleXcbEvents() void {
     const conn = core.getState().conn;
@@ -357,8 +282,7 @@ fn handleXcbEvents() void {
     // timer paths (clock, cursor blink) indefinitely. Unread events stay in the
     // socket buffer and the fd stays readable, so they're handled on the next
     // poll round.
-    var handled: usize = 0;
-    while (handled < MAX_EVENTS_PER_BATCH) : (handled += 1) {
+    for (0..MAX_EVENTS_PER_BATCH) |_| {
         const event = xcb.xcb_poll_for_event(conn) orelse break;
         defer std.c.free(event);
         dispatch(@as(*u8, @ptrCast(event)).*, event);
@@ -381,17 +305,13 @@ fn handleXcbEvents() void {
     focus.drainTilingOpSettle();
     window.updateWorkspaceBordersIfNeeded();
     bar.updateIfDirty() catch |err| debug.err("Failed to update bar: {}", .{err});
-    // Drain the clock thread's redraw request here too, not only on poll
-    // timeout: a busy main loop that never lets the timeout expire (constant
-    // XCB traffic) would otherwise starve the clock repaint.
-    _ = bar.updateClock();
 
     _ = xcb.xcb_flush(conn);
 }
 
 pub fn run() !void {
     const x_fd: std.posix.fd_t = xcb.xcb_get_file_descriptor(core.getState().conn);
-    const signal_fd: std.posix.fd_t = signal_pipe[0];
+    const signal_fd: std.posix.fd_t = signals.readFd();
 
     var fds = [_]std.posix.pollfd{
         .{ .fd = x_fd, .events = std.posix.POLL.IN, .revents = 0 },
@@ -419,25 +339,28 @@ pub fn run() !void {
         };
 
         if (ready == 0) {
-            handleTimerEvents(cursor_is_blinking);
-            continue;
-        }
-
-        if ((fds[FD_XCB].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP)) != 0) {
+            if (cursor_is_blinking) {
+                prompt.blinkTick();
+                bar.submitDraw();
+                _ = xcb.xcb_flush(core.getState().conn);
+            }
+        } else if ((fds[FD_XCB].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP)) != 0) {
             debug.err("X11 connection error, shutting down", .{});
             break;
+        } else {
+            if ((fds[FD_XCB].revents & std.posix.POLL.IN) != 0) handleXcbEvents();
+
+            if ((fds[FD_SIGNAL].revents & std.posix.POLL.IN) != 0)
+                signals.drainAndDispatch(signal_fd);
+
+            // The reload flag is also set directly by the reload_config keybinding
+            // (which writes a wake byte to the pipe, but the byte can be dropped if
+            // the pipe is full). Consume it every iteration so that path can never
+            // be lost — a flag-only request is picked up on the next poll timeout.
+            if (utils.consumeReload())
+                handleConfigReload() catch |err| debug.err("Reload failed: {}", .{err});
         }
 
-        if ((fds[FD_XCB].revents & std.posix.POLL.IN) != 0) handleXcbEvents();
-
-        if ((fds[FD_SIGNAL].revents & std.posix.POLL.IN) != 0)
-            handleSignalPipe(signal_fd);
-
-        // The reload flag is also set directly by the reload_config keybinding
-        // (which writes a wake byte to the pipe, but the byte can be dropped if
-        // the pipe is full). Consume it every iteration so that path can never
-        // be lost — a flag-only request is picked up on the next poll timeout.
-        if (utils.consumeReload())
-            handleConfigReload() catch |err| debug.err("Reload failed: {}", .{err});
+        _ = bar.updateClock();
     }
 }

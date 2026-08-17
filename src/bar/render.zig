@@ -1,17 +1,13 @@
 //! Text rendering library bindings
 //! Cairo/Pango/GLib C bindings for bar rendering.
 //!
-//! These bindings are declared manually as `pub extern fn` rather than via
-//! `@cImport` because the Cairo/Pango/GLib headers are not guaranteed to be
-//! present in all build environments.  All signatures were verified against:
-//!   cairo  1.18.x  (libcairo2-dev)
-//!   pango  1.52.x  (libpango1.0-dev)
-//!   glib   2.80.x  (libglib2.0-dev)
+//! Declared manually as `pub extern fn` rather than via `@cImport` because the
+//! Cairo/Pango/GLib headers aren't guaranteed present in all build environments.
+//! Signatures were verified against: cairo 1.18.x, pango 1.52.x, glib 2.80.x.
 //!
-//! When updating any signature, cross-check it against the installed headers
-//! and bump the version note above.  A wrong return type (e.g. `?*T` vs `*T`)
-//! is a silent miscompilation in ReleaseFast.  If headers are available in the
-//! build environment, prefer replacing this file with `@cImport`/`@cInclude`.
+//! When updating a signature, cross-check it against the installed headers and
+//! bump the version note — a wrong return type (e.g. `?*T` vs `*T`) is a silent
+//! miscompilation in ReleaseFast. Prefer `@cImport`/`@cInclude` if headers exist.
 
 const core = @import("core");
 const xcb = core.xcb;
@@ -28,10 +24,6 @@ pub const cairo_t = opaque {};
 /// Numeric values match the C ABI; do not change them.
 pub const cairo_format_t = enum(c_int) {
     ARGB32 = 0,
-    A8 = 2,
-    A1 = 3,
-    RGB16_565 = 4,
-    RGB30 = 5,
 };
 
 /// Pixmap must outlive the surface; destroy the surface before freeing the pixmap.
@@ -71,8 +63,6 @@ pub const PANGO_SCALE: c_int = 1024;
 
 pub const PangoEllipsizeMode = enum(c_int) {
     NONE = 0,
-    START = 1,
-    MIDDLE = 2,
     END = 3,
 };
 
