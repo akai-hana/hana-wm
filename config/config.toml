@@ -44,7 +44,7 @@ variants = "lifo" # "lifo"/"fifo"; New window spawns on master (lifo) / stack (f
 [tiling.layouts.monocle]
 # Behavioral variants for monocle:
 #   "gaps"    = honour window gap settings like every other layout
-#   "gapless" = true fullscreen — ignore gap settings (default)
+#   "gapless" = true fullscreen, ignore gap settings (default)
 variants = "gaps"
 
 # Override the 3-character indicator shown in the bar for this layout.
@@ -187,7 +187,7 @@ Mod+Shift+Z = "distrobox enter aur -- ~/Games/factorio-vanilla"
 # Mod+Shift+Z = "pkill isaac-ng"
 
 Mod+X       = "nixVulkanIntel TaterClient-DDNet"
-Mod+Shift+X = "nixVulkanIntel etterna"
+Mod+Shift+X = "nixGL nixVulkanIntel etterna"
 
 # ULTRAKILL
 Mod+C       = "nixGL nixVulkanIntel steam steam://rungameid/1229490"
