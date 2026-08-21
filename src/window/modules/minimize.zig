@@ -5,6 +5,7 @@ const std = @import("std");
 const build = @import("build_options");
 
 const core = @import("core");
+const xcb = core.xcb;
 const utils = @import("utils");
 const debug = @import("debug");
 const window = @import("window");
@@ -14,14 +15,14 @@ const fullscreen = @import("fullscreen");
 const bar = if (build.has_bar) @import("bar") else null;
 const tiling = if (build.has_tiling) @import("tiling") else null;
 
-/// Per-window minimize record.
+// Per-window minimize record.
 const MinimizedEntry = struct {
-    saved_fs: ?core.WindowGeometry, // non-null iff the window was fullscreen when minimized
+    saved_fs: ?utils.Rect, // non-null iff the window was fullscreen when minimized
     workspace_idx: u8, // single workspace only; multi-workspace tagging is handled upstream
     tiling_index: ?usize, // workspace-filtered slot at minimize time to reinsert at original position
 };
 
-/// One slot in the fixed minimize buffer.
+// One slot in the fixed minimize buffer.
 const MinimizedRecord = struct {
     id: u32,
     entry: MinimizedEntry,
@@ -29,9 +30,9 @@ const MinimizedRecord = struct {
 
 // Configurable via build_options.max_minimized_windows (default 32).
 // Exceeding it silently fails with a logged error; see minimizeWindow.
-// Intentionally distinct from constants.Limits.MAX_TILED_WINDOWS: this bounds
+// Intentionally distinct from constants.Limits.max_tiled_windows: this bounds
 // concurrently-minimized windows, not the tiled-window pool.
-const MAX_MINIMIZED: usize = if (@hasDecl(build, "max_minimized_windows"))
+const max_minimized: usize = if (@hasDecl(build, "max_minimized_windows"))
     build.max_minimized_windows
 else
     32;
@@ -40,9 +41,7 @@ else
 // order, so buffer position IS insertion order: items[0] is the oldest
 // minimized window, items[len-1] the most recent. LIFO/FIFO restore read
 // directly off this; which is why removal uses orderedRemove, not swapRemove.
-var g_minimized: utils.BoundedList(MinimizedRecord, MAX_MINIMIZED) = .{};
-
-// Lifecycle
+var g_minimized: utils.BoundedList(MinimizedRecord, max_minimized) = .{};
 
 pub fn init() void {
     g_minimized.clear();
@@ -53,14 +52,13 @@ pub fn deinit() void {
     init();
 }
 
-/// Returns the index into g_minimized for the given window, or null.
 fn findInBuf(win: u32) ?usize {
     return g_minimized.indexOfById(win);
 }
 
-/// Removal that preserves the relative order of the remaining entries (see
-/// g_minimized's doc comment above). Returns true if the window was found
-/// and removed.
+// Removal that preserves the relative order of the remaining entries (see
+// g_minimized's doc comment above). Returns true if the window was found
+// and removed.
 fn removeFromBuf(win: u32) bool {
     if (findInBuf(win)) |i| {
         g_minimized.orderedRemove(i);
@@ -69,7 +67,6 @@ fn removeFromBuf(win: u32) bool {
     return false;
 }
 
-/// Returns true when `win` is currently minimized.
 pub fn isMinimized(win: u32) bool {
     return findInBuf(win) != null;
 }
@@ -84,15 +81,15 @@ pub fn minimizeWindow() void {
 
     // Guard: check capacity before mutating any state so there is no rollback path.
 
-    if (g_minimized.len >= MAX_MINIMIZED) {
-        debug.err("minimize: buffer full ({d} entries), cannot minimize 0x{x}", .{ MAX_MINIMIZED, win });
+    if (g_minimized.len >= max_minimized) {
+        debug.err("minimize: buffer full ({d} entries), cannot minimize 0x{x}", .{ max_minimized, win });
         return;
     }
 
-    // -- Side effects begin here; buffer slot is guaranteed -------------------
+    // Side effects begin here; buffer slot is guaranteed.
 
     // Tear down fullscreen state if needed, saving geometry for later restore.
-    var saved_fs: ?core.WindowGeometry = null;
+    var saved_fs: ?utils.Rect = null;
     fs_blk: {
         const fs_ws = fullscreen.workspaceFor(win) orelse break :fs_blk;
         saved_fs = fullscreen.getForWorkspace(fs_ws).?.saved_geometry;
@@ -124,7 +121,7 @@ pub fn minimizeWindow() void {
     //     workspace switch, before any focus transition has been recorded
     //     for it yet): the first visible window on this workspace in
     //     tracking order.
-    const restore_target = tracking.popFocusMru(ws_idx, tracking.isOnCurrentWorkspaceAndVisible) orelse
+    const restore_target = tracking.popFocusMru(core.WorkspaceId.fromIndex(ws_idx), tracking.isOnCurrentWorkspaceAndVisible) orelse
         focus.findBestAvailable(tracking.isOnCurrentWorkspaceAndVisible);
     const restore_ctx = focus.FocusContext.resolve(restore_target);
 
@@ -142,12 +139,12 @@ pub fn minimizeWindow() void {
     } else if (cs.config.tiling.enabled) {
         if (build.has_tiling) tiling.retileCurrentWorkspace();
     }
-    if (build.has_bar) bar.commitInsideGrab();
+    if (build.has_bar) bar.commitInsideGrab() else utils.ungrabAndFlush(cs.conn);
 }
 
-/// Restore a window that has already been removed from g_minimized.
-/// Precondition: caller must remove the record before calling; asserted below.
-fn restoreWindowImpl(win: u32, saved_fs: ?core.WindowGeometry, tiling_index: ?usize) void {
+// Restore a window that has already been removed from g_minimized.
+// Precondition: caller must remove the record before calling; asserted below.
+fn restoreWindowImpl(win: u32, saved_fs: ?utils.Rect, tiling_index: ?usize) void {
     std.debug.assert(!isMinimized(win));
 
     if (saved_fs) |geom| {
@@ -163,6 +160,8 @@ fn restoreWindowImpl(win: u32, saved_fs: ?core.WindowGeometry, tiling_index: ?us
         // its dimensions but is permanently stuck outside the tiled layout.
         if (tiling_index) |ti| if (build.has_tiling) tiling.addWindowAtFilteredIndex(win, ti);
 
+        _ = xcb.xcb_map_window(core.getState().conn, win);
+
         // enterFullscreen owns its own server grab, so we must not be inside one.
         // Use scheduleRedraw (next event-loop iteration) rather than redrawInsideGrab.
         focus.setFocus(win, .window_spawn);
@@ -171,43 +170,75 @@ fn restoreWindowImpl(win: u32, saved_fs: ?core.WindowGeometry, tiling_index: ?us
         return;
     }
 
-    const conn = core.getState().conn;
-    // Resolve the input model BEFORE the grab: setFocus's blocking WM_PROTOCOLS
-    // reply wait inside the grab would implicitly flush the queued retile
-    // configure_window batch to the compositor mid-grab (see
-    // focus.setFocusWithModel).
+    const cs = core.getState();
+    const conn = cs.conn;
+
+    // Mirror mapWindowToScreen: add + retile OUTSIDE the grab so the
+    // blocking input-model resolve below flushes the configure_window
+    // batch atomically before the grab applies border width, map, and focus.
+    if (cs.config.tiling.enabled) {
+        if (tiling_index) |ti| {
+            // Restore at the original layout slot so a former master returns to
+            // master rather than being appended to the stack end. Pass
+            // focus_override so monocle (which picks its visible window from
+            // the layout context) treats the restored window as focused on the
+            // first retile — same convention as mapWindowToScreen.
+            if (build.has_tiling) {
+                tiling.addWindowAtFilteredIndex(win, ti);
+                // No blanket geom-cache invalidation here: the retile's cache
+                // diff configures only windows whose rect actually changed
+                // (same as mapWindowToScreen), and raiseBar below forces the
+                // compositor to recomposite the scene.
+                tiling.retileCurrentWorkspaceWithOpts(.{ .focus_override = win });
+            }
+        }
+    }
+
+    // Resolve the input model AFTER the retile but BEFORE the grab: the
+    // blocking WM_PROTOCOLS reply wait implicitly flushes the retile's
+    // configure_window batch (same hazard as mapWindowToScreen).
     const focus_ctx = focus.FocusContext.resolve(win);
     utils.grabServer(conn);
 
-    if (core.getState().config.tiling.enabled) {
-        if (tiling_index) |ti| {
-            // Restore at the original layout slot so a former master returns to
-            // master rather than being appended to the stack end.
-            if (build.has_tiling) tiling.addWindowAtFilteredIndex(win, ti);
-            // Move focus BEFORE the retile: layouts that pick their visible window
-            // from focus.getFocused() at retile time (monocle) would otherwise
-            // retile against the still-focused old window with no follow-up retile
-            // once focus lands on `win`.
-            focus.setFocusWithModel(win, .window_spawn, focus_ctx.model.?);
-            if (build.has_tiling) tiling.retileCurrentWorkspace();
-        } else {
+    // -- Inside the grab: atomic border, map, focus -------------------------
+    if (cs.config.tiling.enabled) {
+        if (tiling_index != null) {
+            // Apply border width atomically with the map/focus, matching
+            // mapWindowToScreen's grab body. configureWithHints sends
+            // X/Y/W/H but not BORDER_WIDTH; the X server retains the
+            // value between configures, but a client may have changed it
+            // while offscreen and untiled (handleConfigureRequest honours
+            // non-tiled clients). Re-apply to guarantee consistency.
+            window.applyBorder(win);
+        }
+    }
+
+    _ = xcb.xcb_map_window(conn, win);
+
+    if (cs.config.tiling.enabled) {
+        if (tiling_index == null) {
             // Window was floating when minimized (not in the tiling pool);
             // restore its floating geometry instead of adding it to tiling.
             window.restoreFloatGeom(win);
-            focus.setFocusWithModel(win, .window_spawn, focus_ctx.model.?);
         }
     } else {
         window.restoreFloatGeom(win);
-        focus.setFocusWithModel(win, .window_spawn, focus_ctx.model.?);
     }
 
-        if (build.has_bar) bar.commitInsideGrab();
+    focus.setFocusWithModel(win, .window_spawn, focus_ctx.model.?);
+    // raiseBar forces the compositor to recomposite the full scene,
+    // matching workspace-switch which also calls raiseBar inside its
+    // grab before commit. Without this the compositor may skip
+    // compositing the restored window that just moved from offscreen.
+    if (build.has_bar) bar.raiseBar();
+
+    if (build.has_bar) bar.commitInsideGrab() else utils.ungrabAndFlush(cs.conn);
 }
 
 pub const RestoreOrder = enum { lifo, fifo };
 
-/// Remove the minimized record at `idx` and restore the window.
-/// Precondition: `idx` is a valid index into g_minimized.
+// Remove the minimized record at `idx` and restore the window.
+// Precondition: `idx` is a valid index into g_minimized.
 fn unminimizeAtIndex(idx: usize) void {
     const rec = g_minimized.items[idx];
     const win = rec.id;
@@ -245,8 +276,8 @@ pub fn unminimizeSpecific(win: u32) void {
 }
 
 const Partitioned = struct {
-    plain: [MAX_MINIMIZED]MinimizedRecord = undefined,
-    fs: [MAX_MINIMIZED]MinimizedRecord = undefined,
+    plain: [max_minimized]MinimizedRecord = undefined,
+    fs: [max_minimized]MinimizedRecord = undefined,
     plain_len: usize = 0,
     fs_len: usize = 0,
 
@@ -273,19 +304,11 @@ fn partitionByFullscreen(snapshot: []const MinimizedRecord) Partitioned {
     return result;
 }
 
-/// Restore a batch of plain (non-fullscreen) minimized windows back into the
-/// tiling layout, sorted by original tiling index so lower-index slots are
-/// inserted first. Caller must already hold the server grab and have resolved
-/// the focus input model.
-fn restorePlainWindowsTiling(plain_wins: []MinimizedRecord, focus_target: u32, focus_model: window.InputModel) void {
-    // Re-sort by tiling_index ascending (nulls last) before inserting.
-    // Inserting at index i shifts every slot > i by 1, so lower-index
-    // windows must go first to avoid displacing higher-index targets.
-    //
-    // Example ([X, A, B, Z], A at ti=1, B at ti=2, minimized to [X, Z]):
-    //   insert A@1 -> [X, A, Z]
-    //   insert B@2 -> [X, A, B, Z]  <- correct
-    //   (reversed order would mis-place A at index 2)
+/// Re-sort by tiling_index ascending (nulls last) and re-insert each window
+/// into the tiling pool (or restore floating geometry). Must be called
+/// OUTSIDE the server grab so the retile's configure_window batch can be
+/// flushed by the subsequent blocking input-model resolve.
+fn preparePlainWindowsRestore(plain_wins: []MinimizedRecord) void {
     std.sort.pdq(MinimizedRecord, plain_wins, {}, struct {
         fn lt(_: void, a: MinimizedRecord, b: MinimizedRecord) bool {
             if (a.entry.tiling_index == null) return false; // nulls last
@@ -295,14 +318,8 @@ fn restorePlainWindowsTiling(plain_wins: []MinimizedRecord, focus_target: u32, f
     }.lt);
     for (plain_wins) |rec| {
         if (rec.entry.tiling_index) |ti|
-            if (build.has_tiling) tiling.addWindowAtFilteredIndex(rec.id, ti)
-        else
-            window.restoreFloatGeom(rec.id);
+            if (build.has_tiling) tiling.addWindowAtFilteredIndex(rec.id, ti) else window.restoreFloatGeom(rec.id);
     }
-    // Focus must move to focus_target BEFORE the retile; see the
-    // matching comment in restoreWindowImpl.
-    focus.setFocusWithModel(focus_target, .window_spawn, focus_model);
-    if (build.has_tiling) tiling.retileCurrentWorkspace();
 }
 
 pub fn unminimizeAll() void {
@@ -311,8 +328,8 @@ pub fn unminimizeAll() void {
     // Snapshot this workspace's records before mutating the buffer. Buffer
     // order is insertion order (FIFO), and this single forward pass over
     // g_minimized preserves that order in the snapshot.
-    comptime std.debug.assert(MAX_MINIMIZED <= 256); // ensure snapshot fits on the stack
-    var snapshot: [MAX_MINIMIZED]MinimizedRecord = undefined;
+    comptime std.debug.assert(max_minimized <= 256); // ensure snapshot fits on the stack
+    var snapshot: [max_minimized]MinimizedRecord = undefined;
     var count: usize = 0;
 
     for (g_minimized.constSlice()) |rec| {
@@ -336,19 +353,33 @@ pub fn unminimizeAll() void {
         // captured before the tiling-index sort below reorders the array.
         const focus_target = plain_wins[plain_wins.len - 1].id;
 
-        const conn = core.getState().conn;
-        // Resolve the input model BEFORE the grab; see restoreWindowImpl.
+        const cs = core.getState();
+        const conn = cs.conn;
+
+        // Mirror mapWindowToScreen: add + retile OUTSIDE the grab so the
+        // blocking input-model resolve flushes configure_window atomically.
+        if (cs.config.tiling.enabled) {
+            preparePlainWindowsRestore(plain_wins);
+            if (build.has_tiling) tiling.retileCurrentWorkspaceWithOpts(.{ .focus_override = focus_target });
+        }
+
         const focus_ctx = focus.FocusContext.resolve(focus_target);
         utils.grabServer(conn);
 
-        if (core.getState().config.tiling.enabled) {
-            restorePlainWindowsTiling(plain_wins, focus_target, focus_ctx.model.?);
+        if (cs.config.tiling.enabled) {
+            for (plain_wins) |rec| {
+                window.applyBorder(rec.id);
+                _ = xcb.xcb_map_window(conn, rec.id);
+            }
         } else {
-            for (plain_wins) |rec| window.restoreFloatGeom(rec.id);
-            focus.setFocusWithModel(focus_target, .window_spawn, focus_ctx.model.?);
+            for (plain_wins) |rec| {
+                _ = xcb.xcb_map_window(conn, rec.id);
+                window.restoreFloatGeom(rec.id);
+            }
         }
+        focus.setFocusWithModel(focus_target, .window_spawn, focus_ctx.model.?);
 
-    if (build.has_bar) bar.commitInsideGrab();
+        if (build.has_bar) bar.commitInsideGrab() else utils.ungrabAndFlush(conn);
     }
 
     // Each fullscreen window needs its own grab (enterFullscreen owns it).
@@ -373,8 +404,8 @@ pub fn untrackWindow(win: u32) void {
 }
 
 /// Called by workspaces.zig when a minimized window is moved to another workspace.
-pub fn moveToWorkspace(win: u32, new_ws: u8) void {
+pub fn moveToWorkspace(win: u32, new_ws: core.WorkspaceId) void {
     if (findInBuf(win)) |i| {
-        g_minimized.items[i].entry.workspace_idx = new_ws;
+        g_minimized.items[i].entry.workspace_idx = new_ws.index;
     }
 }
