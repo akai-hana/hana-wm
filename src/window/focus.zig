@@ -21,7 +21,10 @@ const tiling = if (build_options.has_tiling) @import("tiling") else null;
 // multi-context support.
 
 const State = struct {
-    focused_window: ?u32 = null,
+    /// A3/P1: focus TRUTH is `model.focused`; this is a private protocol-side
+    /// cache of the last window we APPLIED X input focus to (dedupe + grab
+    /// bookkeeping). Not a second store — readers go through getFocused().
+    last_applied: ?u32 = null,
     suppress_reason: core.FocusSuppressReason = .none,
 
     // Most recent X event timestamp, maintained for external consumers that
@@ -86,8 +89,15 @@ pub fn deinit() void {
     state = .{};
 }
 
+/// Focus truth (A3/P1): reads model.focused; falls back to the protocol
+/// cache only before pipeline.init (boot).
 pub inline fn getFocused() ?u32 {
-    return state.?.focused_window;
+    const pl = @import("pipeline");
+    if (pl.initialized) {
+        if (pl.model().focused) |w| return @intCast(w);
+        return null;
+    }
+    return state.?.last_applied;
 }
 
 pub inline fn getSuppressReason() core.FocusSuppressReason {
@@ -252,7 +262,7 @@ const CommitFlags = struct {
 /// Preconditions (enforced by callers): `win` is a valid managed window,
 /// `win` != focused_window, and any stale confirm cookie has been cancelled.
 fn commitFocusTransition(old: ?u32, win: u32, flags: CommitFlags) void {
-    state.?.focused_window = win;
+    state.?.last_applied = win;
     state.?.suppress_reason = flags.new_suppress;
 
     grabButtons(win, true);
@@ -290,8 +300,8 @@ fn commitFocusTransition(old: ?u32, win: u32, flags: CommitFlags) void {
         state.?.confirm_win = win;
     }
 
-    if (build_options.has_tiling) tiling.updateWindowFocus(old, win);
-    if (build_options.has_bar) bar.carouselNotifyFocusChanged(win);
+    // WP6: legacy pool focus bookkeeping (updateWindowFocus) deleted — the
+    // model owns window state; nothing reads the pool anymore.
     if (flags.schedule_bar) if (build_options.has_bar) bar.scheduleFocusRedraw(win);
 
     advertiseActiveWindow(win);
@@ -315,7 +325,7 @@ pub fn isWindowMapped(conn: core.Connection, win: u32) bool {
 
 pub fn setFocus(win: u32, reason: Reason) void {
     if (window.isInvalidWindow(win)) return;
-    if (state.?.focused_window == win) return;
+    if (state.?.last_applied == win) return;
 
     const conn = core.getState().conn;
 
@@ -369,7 +379,7 @@ fn focusWithModelImpl(
     known_take_focus: ?bool,
 ) void {
     if (window.isInvalidWindow(win)) return;
-    if (state.?.focused_window == win) return;
+    if (state.?.last_applied == win) return;
     if (input_model == .no_input) return;
 
     // Invariant: focused_window must be null or on the current workspace;
@@ -400,7 +410,7 @@ fn focusWithModelImpl(
 
     cancelPendingConfirm();
 
-    const old = state.?.focused_window;
+    const old = state.?.last_applied;
     commitFocusTransition(old, win, .{
         .set_input_focus = input_model != .globally_active,
         .raise = shouldRaise(reason, win),
@@ -410,6 +420,24 @@ fn focusWithModelImpl(
         .schedule_bar = true,
         .new_suppress = suppressionFor(reason, state.?.suppress_reason),
     });
+
+    // PIPELINE (fix P1-4): focus transitions change the border color. Legacy
+    // swept borders here; the model path diffs colors in sync — schedule a
+    // coalesced end-of-dispatch reconcile so hover/click refocuses repaint
+    // borders without an action-driven retile.
+    //
+    // Also mirror the transition INTO the model (fix P2-8 companion): every
+    // focus source — hover, click, EWMH — lands here, so m.focused and the
+    // per-workspace MRU stay true single-source-of-truth state. Idempotent
+    // when actions already called setFocus for this transition.
+    {
+        const pipeline = @import("pipeline");
+        if (pipeline.initialized) {
+            const mm = pipeline.model();
+            @import("model").setFocus(mm, win);
+        }
+        pipeline.scheduleReconcile();
+    }
 }
 
 /// Drain the deferred focus-confirm reply, if one is pending. Must be called
@@ -508,7 +536,7 @@ pub fn handleFocusIn(event: *const xcb.xcb_focus_in_event_t) void {
     const is_offscreen_steal = !window.isInvalidWindow(event.event) and
         !tracking.isOnCurrentWorkspace(event.event);
 
-    const prev = state.?.focused_window orelse {
+    const prev = state.?.last_applied orelse {
         if (is_offscreen_steal) {
             focusNow(cs.conn, cs.root);
             advertiseActiveWindow(xcb.XCB_WINDOW_NONE);
@@ -545,24 +573,21 @@ pub fn findBestAvailable(visible: *const fn (u32) bool) ?u32 {
     return null;
 }
 
-/// Focus the first available window on the current workspace. Fallback for
-/// callers that just cleared focus. No-op if the workspace is empty.
-pub fn focusBestAvailable() void {
-    if (findBestAvailable(tracking.isOnCurrentWorkspaceAndVisible)) |win|
-        setFocus(win, .tiling_operation);
-}
-
 pub fn clearFocus() void {
-    if (state.?.focused_window) |old_win| {
+    // A3/P1: model is truth — clear it here so every clearFocus caller gets
+    // one-store semantics without a separate model call.
+    {
+        const pl = @import("pipeline");
+        if (pl.initialized) @import("model").clearFocus(pl.model());
+    }
+    if (state.?.last_applied) |old_win| {
         grabButtons(old_win, false);
-        if (build_options.has_tiling) tiling.updateWindowFocus(old_win, null);
     }
     cancelPendingConfirm();
-    state.?.focused_window = null;
+    state.?.last_applied = null;
     state.?.suppress_reason = .none;
     const cs = core.getState();
     focusNow(cs.conn, cs.root);
-    if (build_options.has_bar) bar.carouselNotifyFocusChanged(null);
     if (build_options.has_bar) bar.scheduleFocusRedraw(null);
     advertiseActiveWindow(xcb.XCB_WINDOW_NONE);
 }
@@ -615,7 +640,9 @@ inline fn advertiseActiveWindow(win: u32) void {
 /// pairs that confuse Electron's internal focus state machine.
 inline fn shouldRaise(reason: Reason, win: u32) bool {
     return switch (reason) {
-        .mouse_click, .user_command, .pointer_sync => !(build_options.has_tiling and tiling.isWindowActiveTiled(win)),
+        // Tiled windows get their stacking from sync's raise-the-winner pass
+        // during the post-transition reconcile; everything else raises here.
+        .mouse_click, .user_command, .pointer_sync => !tracking.isTiledMode(win),
         .mouse_enter, .tiling_operation, .window_spawn, .workspace_switch => false,
     };
 }
@@ -708,8 +735,8 @@ pub fn drainTilingOpSettle() void {
 // Window focus cycling
 //
 // Scratch buffer for collectVisibleWindows, module-level so it isn't
-// stack-allocated on every key press. Sized to tracking.Tracking.capacity
-// (the max tiled windows across the whole WM, not per workspace).
+// stack-allocated on every key press. Sized to the max tiled windows across
+// the whole WM (not per workspace).
 
 var cycle_buf: [constants.Limits.max_tiled_windows]u32 = undefined;
 
@@ -724,21 +751,12 @@ inline fn appendVisible(w: u32, len: *usize) void {
 
 /// Build an ordered list of currently-visible windows for cycling.
 ///
-/// Prefers the tiling module's window list when tiling is active; it matches
-/// on-screen order (master first, then stack); else falls back to the
-/// tracking table in iteration order. Both paths emit only windows that are on
-/// the current workspace and not minimized. Returns the count written into
+/// All visible windows in tracking-table order (WP6: the legacy tiling-pool
+/// branch is gone — the pool list is never fed). Emits only windows that are
+/// on the current workspace and not minimized. Returns the count written into
 /// `cycle_buf`, or 0 if none.
 fn collectVisibleWindows() usize {
     var len: usize = 0;
-
-    if (build_options.has_tiling and tiling.isEnabled()) {
-        for (if (build_options.has_tiling) tiling.getTiledWindows() else &.{}) |w| appendVisible(w, &len);
-        if (len > 0) return len;
-    }
-
-    // Fallback: all visible windows in tracking-table order. No pre-insertion
-    // or dedup needed; focusCycle locates the focused window via indexOfScalar.
     for (tracking.allWindows()) |entry| appendVisible(entry.win, &len);
     return len;
 }
@@ -758,7 +776,7 @@ fn focusCycle(comptime forward: bool) void {
     // When the focused window isn't in the visible list, wrap so the very next
     // step lands on wins[0] (forward) or wins[len-1] (backward).
     const sentinel: usize = if (comptime forward) len - 1 else 0;
-    const idx = if (state.?.focused_window) |w|
+    const idx = if (getFocused()) |w|
         std.mem.indexOfScalar(u32, wins, w) orelse sentinel
     else
         sentinel;
@@ -772,25 +790,4 @@ pub fn focusNext() void {
 /// Cycle focus to the previous visible window (Mod+j, moves left/backward).
 pub fn focusPrev() void {
     focusCycle(false);
-}
-
-/// Shared implementation for moving the focused window through the cycle.
-/// Swaps it with the neighbour in the given direction.
-fn moveWindowCycle(comptime forward: bool) void {
-    const len = collectVisibleWindows();
-    if (len < 2) return;
-    const wins = cycle_buf[0..len];
-    const focused = state.?.focused_window orelse return;
-    const idx = std.mem.indexOfScalar(u32, wins, focused) orelse return;
-    const target = wins[cycleIndex(forward, idx, len)];
-    if (build_options.has_tiling) tiling.swapWindowsById(focused, target);
-}
-
-/// Move the focused window one step forward in the cycle (Mod+Shift+k).
-pub fn moveWindowNext() void {
-    moveWindowCycle(true);
-}
-/// Move the focused window one step backward in the cycle (Mod+Shift+j).
-pub fn moveWindowPrev() void {
-    moveWindowCycle(false);
 }

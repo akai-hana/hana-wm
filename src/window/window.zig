@@ -16,8 +16,11 @@ const workspaces = @import("workspaces");
 const build_options = @import("build_options");
 const bar = if (build_options.has_bar) @import("bar") else null;
 const tiling = if (build_options.has_tiling) @import("tiling") else null;
+const wincache = @import("wincache");
 const floating = if (build_options.has_floating) @import("floating") else null;
 const borders = @import("borders");
+const pipeline = @import("pipeline");
+const actions = @import("actions");
 
 // XSizeHints flags (ICCCM §4.1.2.3)
 const p_max_size: u32 = 0x20;
@@ -92,14 +95,8 @@ pub inline fn getStateOpt() ?*State {
 }
 
 // Geometry cache: last-known window geometry for workspace-switch and
-// minimize/restore. Owned by tiling.zig, the single source of truth for both
+// minimize/restore. Owned by wincache.zig, the single source of truth for both
 // tiled and floating windows.
-
-/// Save `rect` as the last-known geometry for `win`. Delegates to tiling,
-/// which owns the one geometry cache shared by tiled and floating windows alike.
-pub fn saveWindowGeom(win: u32, rect: utils.Rect) void {
-    if (build_options.has_tiling) tiling.saveWindowGeom(win, rect);
-}
 
 /// Screen-space position of a window's top-left corner.
 /// X11 coordinates are signed (windows may be partially off-screen or on a
@@ -107,35 +104,12 @@ pub fn saveWindowGeom(win: u32, rect: utils.Rect) void {
 /// the XCB wire type for X/Y configure values.
 const Pos = struct { x: i16, y: i16 };
 
-pub fn floatDefaultPos() Pos {
-    const screen = core.getState().screen;
-    return .{
-        .x = @intCast(@min(screen.width_in_pixels / 4, std.math.maxInt(i16))),
-        .y = @intCast(@min(screen.height_in_pixels / 4, std.math.maxInt(i16))),
-    };
-}
-
-/// Restore `win` to its saved geometry, or move it to the float default
-/// position when no geometry has been saved. Only X/Y are updated in the
-/// fallback case; the window keeps whatever size the server already knows.
-///
-/// This is the shared implementation of the "restore floating window"
-/// pattern that appears in minimize, workspaces, and fullscreen modules.
-pub fn restoreFloatGeom(win: u32) void {
-    const conn = core.getState().conn;
-    if (if (build_options.has_tiling) tiling.getWindowGeom(win) else null) |rect| {
-        utils.configureWindow(conn, win, rect);
-    } else {
-        moveFloatToDefaultPos(win);
-    }
-}
-
 /// Moves, resizes, and sets border_width atomically,
 /// preventing a one-frame flash on fullscreen enter/exit or workspace switch.
 pub fn configureWindowGeom(conn: core.Connection, win: u32, geom: utils.Rect) void {
     // Raw BORDER_WIDTH send bypassing borders.applyWidth; keep the dedup
     // cache truthful about what the server now holds.
-    if (build_options.has_tiling) _ = tiling.cacheBorderWidth(win, geom.border_width);
+    _ = wincache.cacheBorderWidth(win, geom.border_width);
     _ = xcb.xcb_configure_window(
         conn,
         win,
@@ -152,35 +126,15 @@ pub fn configureWindowGeom(conn: core.Connection, win: u32, geom: utils.Rect) vo
     );
 }
 
-/// Flush border geometry for every floating window while the server grab is
-/// held, then clear the pending-flush flag so the next loop tick doesn't
-/// re-sweep. The bar is NOT redrawn here: redrawInsideGrab performed a full
-/// bar render (captureStateIntoSlot + batchFetchWindowInfosInto + Pango draw)
-/// for every window that mapped, causing O(N²) property queries and Pango
-/// renders inside server grabs during rapid window opening. The bar's
-/// post_batch hook (updateIfDirty) handles the redraw after the entire event
-/// batch is processed. Callers must be inside a grab.
-pub fn flushGrabBorders() void {
-    updateFloatingWindowBorders();
-    markBordersFlushed();
-}
-
 pub fn markBordersFlushed() void {
     state.?.borders_flushed_this_batch = true;
-}
-
-/// Shared by restoreFloatGeom and fullscreen.restoreFloatingWindows.
-pub fn moveFloatToDefaultPos(win: u32) void {
-    const conn = core.getState().conn;
-    const pos = floatDefaultPos();
-    _ = xcb.xcb_configure_window(conn, win, xcb.XCB_CONFIG_WINDOW_X | xcb.XCB_CONFIG_WINDOW_Y, &[_]u32{ utils.toXcbCoord(pos.x), utils.toXcbCoord(pos.y) });
 }
 
 /// Returns null if the window does not exist or is not yet mapped.
 pub fn getGeometry(conn: core.Connection, win: u32) ?utils.Rect {
     const reply = xcb.xcb_get_geometry_reply(conn, xcb.xcb_get_geometry(conn, win), null) orelse return null;
     defer std.c.free(reply);
-    return utils.Rect.fromXcb(reply);
+    return utils.rectFromXcb(reply);
 }
 
 // ICCCM focus property cache
@@ -626,8 +580,7 @@ pub fn init(alloc: std.mem.Allocator) !void {
     state.?.alloc = alloc;
     tracking.init(alloc);
     focus.init();
-    // tiling must precede workspaces: workspaces.init() calls tiling.getState().
-    if (build_options.has_tiling) tiling.init();
+    wincache.init(alloc);
     fullscreen.init();
     try workspaces.init();
     minimize.init();
@@ -646,7 +599,7 @@ pub fn deinit() void {
     // then InputModelCache torn down before focus and tracking (they may sweep
     // managed windows and must not encounter a partially-valid cache), then
     // the remaining subsystems in reverse-init order.
-    if (build_options.has_tiling) tiling.deinit();
+    wincache.deinit();
     fullscreen.deinit();
     workspaces.deinit();
     minimize.deinit();
@@ -828,114 +781,6 @@ pub fn registerSpawn(workspace: core.WorkspaceId, pid: u32) void {
     };
 }
 
-// Pointer snapshot for spawn-crossing suppression.
-//
-// mapWindowToScreen fires+drains xcb_query_pointer synchronously (MapRequest
-// is once-per-window, so the round trip isn't perceptible). Don't reach for
-// prefetch/caching here, that's for genuinely hot paths like dragging and
-// retiling.
-
-/// Record the cursor position from a drained pointer reply for later
-/// spawn-crossing suppression checks. The caller owns the reply memory;
-/// this function only reads from it.
-///
-/// When `ptr_reply` is null, the suppression flag is cleared rather than
-/// leaving `state.spawn_cursor` at its previous value (which could be {0,0}
-/// on startup and cause false suppression for windows at the screen origin).
-fn snapshotSpawnCursorFromReply(ptr_reply: ?*xcb.xcb_query_pointer_reply_t, suppress_reason: core.FocusSuppressReason) void {
-    if (suppress_reason != .window_spawn) return;
-    const ptr = ptr_reply orelse {
-        // No valid cursor position: disable suppression so the stale
-        // state.spawn_cursor cannot block legitimate focus events.
-        focus.setSuppressReason(.none);
-        return;
-    };
-    state.?.spawn_cursor.x = ptr.*.root_x;
-    state.?.spawn_cursor.y = ptr.*.root_y;
-}
-
-/// Map a newly adopted window that is on the current workspace.
-///
-/// The server grab is kept as narrow as possible:
-///
-///   Before the grab: no reply needed, so the compositor keeps compositing:
-///   - tiling.addWindow + retileCurrentWorkspace: configure_window for every
-///     managed window. Can take 5-20 ms on weak hardware; running it outside
-///     the grab avoids a compositor stall on every spawn.
-///   - xcb_query_pointer, fired and drained synchronously.
-///
-///   Inside the grab (atomic, compositor-locked):
-///   - applyBorderWidth + xcb_map_window + setFocus + border sweep + bar --
-///     must land in a single frame to avoid a flash of an unfocused or
-///     unbordered window.
-fn mapWindowToScreen(win: u32) void {
-    const cs = core.getState();
-    const conn = cs.conn;
-
-    const ptr_reply = xcb.xcb_query_pointer_reply(conn, xcb.xcb_query_pointer(conn, cs.root), null);
-    defer if (ptr_reply) |r| std.c.free(r);
-
-    // -- Outside the grab: expensive layout work -----------------------------
-    //
-    // The configure_window calls from retile are pure fire-and-forget output;
-    // the compositor may composite an intermediate frame (a window briefly at
-    // its old position), but the grab below immediately issues the final
-    // geometry atomically before the first MapNotify, so no incorrect frame is
-    // ever displayed.
-    //
-    // focus.setFocus(win, ...) hasn't run yet, so focus.getFocused() still
-    // reports the previously-focused window. Pass `win` as the pending focus
-    // target so focus-driven layouts (e.g. monocle) treat the new window as
-    // focused immediately instead of lagging by one retile.
-    if (tilingActive()) {
-        if (build_options.has_tiling) tiling.addWindow(win);
-        if (build_options.has_tiling) tiling.retileCurrentWorkspaceWithOpts(.{ .focus_override = win });
-    } else {
-        if (fullscreen.hasAnyFullscreen()) {
-            // Leave it offscreen, restoreFloatGeom would immediately move it
-            // back to a visible position, undoing the push above.
-            utils.pushWindowOffscreen(conn, win);
-        } else {
-            restoreFloatGeom(win);
-        }
-    }
-
-    // -- Inside the grab: atomic map, focus, borders -------------------------
-    //
-    // Resolve the input model BEFORE the grab: getInputModel's blocking
-    // WM_PROTOCOLS reply wait would implicitly flush the queued retile batch
-    // to the compositor mid-grab (same hazard the pre-drained pointer query
-    // avoids). setFocusWithModel re-applies setFocus's own short-circuits.
-    const spawn_input_model = getInputModel(conn, win);
-    utils.grabServer(conn);
-
-    applyBorderWidth(win);
-    _ = xcb.xcb_map_window(conn, win);
-
-    focus.setFocusWithModel(win, .window_spawn, spawn_input_model);
-    // Re-check the suppress reason *after* setFocus: setFocus is what arms
-    // .window_spawn (via suppressionFor), so reading it before, when it's
-    // almost always .none, would skip this snapshot on virtually every spawn.
-    snapshotSpawnCursorFromReply(ptr_reply, focus.getSuppressReason());
-
-    // Tiled-window borders were already updated by configureWithHints during
-    // the retile, so only floating windows need sweeping here.
-    flushGrabBorders();
-
-    // No xcb_flush here: the event-loop end-of-batch flush covers this.
-    utils.ungrabServer(conn);
-}
-
-fn registerWindowOffscreen(win: u32) void {
-    if (tilingActive()) if (build_options.has_tiling) tiling.addWindow(win);
-
-    applyBorder(win);
-    focus.initWindowGrabs(win);
-
-    // No xcb_flush here: the event-loop end-of-batch flush covers this.
-    if (build_options.has_bar) bar.scheduleRedraw();
-}
-
 /// Handles a MapRequest by querying the properties it needs one at a time:
 /// fire the request, then immediately drain the reply, rather than batching
 /// every cookie up front the way a hot path (dragging, retiling) would.
@@ -949,7 +794,7 @@ pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t) void {
 
     // Double-manage guard: a window can send multiple MapRequest events (e.g.
     // an unmap+remap race while the first is still processing); without it,
-    // tiling.addWindow and the property queries below would fire twice.
+    // the model registration and property queries below would fire twice.
     if (tracking.isManaged(win)) return;
 
     // getCurrentWorkspace() returns ?u8; the value is already bounded to [0,255]
@@ -966,16 +811,7 @@ pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t) void {
     const target_ws = resolveTargetWorkspace(win, current_ws);
     const on_current = target_ws.eql(current_ws);
 
-    workspaces.moveWindowTo(win, target_ws) catch |err| {
-        debug.logError(err, win);
-        // Nothing has been fired yet beyond what resolveTargetWorkspace already
-        // drained, so there is no cookie left to discard here.
-        return;
-    };
-
-    // Pipeline all three property queries before draining any reply: the
-    // server processes them in parallel while the atom lookups below run, so
-    // the first xcb_get_property_reply is usually already buffered.
+    // Same pipelined property queries the legacy tail ran.
     const normal_hints_cookie = xcb.xcb_get_property(
         conn,
         property_no_delete,
@@ -985,8 +821,6 @@ pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t) void {
         0,
         wm_normal_hints_long_length,
     );
-    // WM_PROTOCOLS is interned at startup; the atom-0 fallback keeps the
-    // dual-cookie discard in populateFocusCacheFromCookies symmetric if not.
     const protocols_cookie = fireWMProtocolsQuery(conn, win) orelse
         xcb.xcb_get_property(conn, property_no_delete, win, 0, xcb.XCB_ATOM_ATOM, 0, max_property_length);
     const hints_cookie = xcb.xcb_get_property(
@@ -1000,45 +834,13 @@ pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t) void {
     );
     parseSizeHintsIntoCache(win, normal_hints_cookie);
     populateFocusCacheFromCookies(conn, win, protocols_cookie, hints_cookie);
-
-    if (on_current) mapWindowToScreen(win) else registerWindowOffscreen(win);
-}
-
-const PreGrabState = struct {
-    ptr_reply: ?*xcb.xcb_query_pointer_reply_t,
-    target: ?DestroyFocusTarget,
-    model: ?InputModel,
-};
-
-fn resolvePreGrabState(was_focused: bool, conn: core.Connection) PreGrabState {
-    if (!was_focused) return .{ .ptr_reply = null, .target = null, .model = null };
-
-    const ptr_reply = xcb.xcb_query_pointer_reply(
-        conn,
-        xcb.xcb_query_pointer(conn, core.getState().root),
-        null,
-    );
-
-    const target = resolveDestroyFocusTarget(ptr_reply);
-    const model: ?InputModel = if (target) |t| blk: {
-        if (t.reason == .pointer_sync and !focus.isWindowMapped(conn, t.win)) break :blk null;
-        break :blk getInputModel(conn, t.win);
-    } else null;
-
-    return .{ .ptr_reply = ptr_reply, .target = target, .model = model };
+    var actx: actions.Ctx = .{ .focused_window_id = focus.getFocused() };
+    actions.mapRequest(&actx, win, target_ws.index, on_current);
 }
 
 fn unmanageWindow(win: u32) void {
-    const cs = core.getState();
-    const fs_ws = fullscreen.workspaceFor(win);
-    if (fs_ws) |ws| fullscreen.removeForWorkspace(ws);
-    const was_fullscreen = fs_ws != null;
-
-    const was_focused = (focus.getFocused() == win);
-
-    const window_workspace = tracking.getWorkspaceForWindow(win);
-    const current_ws = tracking.getCurrentWorkspace();
-
+    // Fullscreen truth is model-side (actions.unmanage reads it); no legacy
+    // record-store bookkeeping remains.
     if (state.?.cache_ready) {
         if (state.?.cache_slots.indexOfById(win)) |i| state.?.cache_slots.swapRemove(i);
     }
@@ -1049,50 +851,20 @@ fn unmanageWindow(win: u32) void {
     evictChildCache(win);
 
     // -- Local bookkeeping, before the grab ---------------------------------
-    // tiling.removeWindow unconditionally evicts the combined cache entry
+    // wincache.removeWindow unconditionally evicts the combined cache entry
     // (geometry + border + size hints). All three removes are pure local
     // bookkeeping (no X requests), so they run pre-grab, letting the
     // post-close focus target be resolved against win-free tracking state,
     // with its input model queried BEFORE the grab.
-    if (build_options.has_tiling) tiling.removeWindow(win);
-    minimize.untrackWindow(win);
+    wincache.removeWindow(win);
     workspaces.removeWindow(win);
 
-    const pre_grab = resolvePreGrabState(was_focused, cs.conn);
-    defer if (pre_grab.ptr_reply) |r| std.c.free(r);
-
-    utils.grabServer(cs.conn);
-
-    if (was_fullscreen) if (build_options.has_bar) bar.setBarState(.show_fullscreen);
-
-    if (was_focused) {
-        // Resolve the real post-close focus BEFORE retiling: tiling.removeWindow
-        // already dropped `win` from the workspace list, but focus.getFocused()
-        // still returns it until clearFocus/setFocus runs. A retile in between
-        // would read that stale ID, focus-driven layouts (monocle) fall back
-        // to an arbitrary window, and nothing retiles again once focus lands.
-        focus.clearFocus();
-        // pre_grab.target is null only when the liveness guard failed above;
-        // in that case skip focus, matching setFocus's early return.
-        if (pre_grab.target) |t| {
-            if (pre_grab.model) |model| {
-                focus.setFocusWithModel(t.win, t.reason, model);
-            }
-        }
-        if (tilingActive()) if (build_options.has_tiling) tiling.retileIfDirty();
-    } else if (!was_fullscreen and tilingActive() and build_options.has_tiling) {
-        if (window_workspace) |ws| if (current_ws == ws)
-            tiling.retileIfDirty()
-        else
-            tiling.retileInactiveWorkspace(core.WorkspaceId.fromIndex(ws));
-    }
-
-    // Tiled-window borders are already current after retileIfDirty (handled by
-    // configureWithHints), so only float windows need a sweep here.
-    flushGrabBorders();
-
-    // No xcb_flush here: the event-loop end-of-batch flush covers this.
-    utils.ungrabServer(cs.conn);
+    // PIPELINE (train d / fix P0-1): drop the MODEL entry, resolve the
+    // post-close focus target (BC06 tiers) and reconcile under one grab.
+    // Idempotent: a window withdrawn via unmap+destroy runs this once per
+    // event; unregister/fallback no-op on the second pass.
+    var actx: actions.Ctx = .{ .focused_window_id = focus.getFocused() };
+    actions.unmanage(&actx, win);
 }
 
 pub fn handleUnmapNotify(event: *const xcb.xcb_unmap_notify_event_t) void {
@@ -1120,39 +892,6 @@ pub fn handleDestroyNotify(event: *const xcb.xcb_destroy_notify_event_t) void {
 /// pre-drained pointer reply (null if the query failed or window was not
 /// focused); the caller owns its memory, accepting the reply instead of the
 /// cookie prevents an implicit XCB output-buffer flush inside the grab.
-fn resolveDestroyFocusTarget(ptr_reply: ?*xcb.xcb_query_pointer_reply_t) ?DestroyFocusTarget {
-    // Scroll layout: windows can be off-screen, so the pointer is often not
-    // over any managed window. Bypass pointer-based focus entirely and use the
-    // focus history recorded by tiling.updateWindowFocus.
-    // takePrevFocusedForScroll is a no-op (returns null) in all other layouts.
-    if ((if (build_options.has_tiling) tiling.takePrevFocusedForScroll() else null)) |prev| {
-        if (tracking.isOnCurrentWorkspaceAndVisible(prev)) {
-            return .{ .win = prev, .reason = .tiling_operation };
-        }
-    }
-
-    // xcb_query_pointer's `child` may be a non-managed toolkit sub-window, not
-    // the managed toplevel: resolve it via findManagedWindow. child == 0
-    // means the pointer is over no window; skip the tree walk and fall through.
-    if (ptr_reply) |reply| {
-        if (reply.*.child != 0) {
-            const child = findManagedWindow(core.getState().conn, reply.*.child, tracking.isManaged);
-            if (tracking.isOnCurrentWorkspaceAndVisible(child)) {
-                return .{ .win = child, .reason = .pointer_sync };
-            }
-        }
-    }
-    if (focus.findBestAvailable(tracking.isOnCurrentWorkspaceAndVisible)) |win| {
-        return .{ .win = win, .reason = .tiling_operation };
-    }
-    return null;
-}
-
-const DestroyFocusTarget = struct {
-    win: u32,
-    reason: focus.Reason,
-};
-
 const geometry_mask: u16 =
     xcb.XCB_CONFIG_WINDOW_X | xcb.XCB_CONFIG_WINDOW_Y |
     xcb.XCB_CONFIG_WINDOW_WIDTH | xcb.XCB_CONFIG_WINDOW_HEIGHT |
@@ -1200,12 +939,13 @@ pub fn geometryFromXcbReply(reply: *xcb.xcb_get_geometry_reply_t) utils.Rect {
 ///
 /// Returns null when even the fallback fails (window gone).
 fn resolveConfigureGeometry(win: u32) ?utils.Rect {
-    if (if (build_options.has_tiling) tiling.getWindowGeom(win) else null) |rect| {
+    // Path 1 (A5): model/sync truth — floating base or last-sent ledger rect.
+    if (@import("sync").truthRect(pipeline.model(), win)) |rect| {
         const border: u16 = (if (build_options.has_tiling) tiling.getBorderWidth() else 0);
         return .{ .x = rect.x, .y = rect.y, .width = rect.width, .height = rect.height, .border_width = border };
     }
 
-    if (fullscreen.isFullscreen(win)) {
+    if (actions.isFullscreenMode(win)) {
         const screen = core.getState().screen;
         return .{
             .x = 0,
@@ -1240,19 +980,13 @@ pub fn handleConfigureRequest(event: *const xcb.xcb_configure_request_event_t) v
     const mask = event.value_mask & geometry_mask;
     if (mask == 0) return;
 
-    const is_tiled = tilingActive() and build_options.has_tiling and tiling.isWindowActiveTiled(win);
-    const is_fullscreen = fullscreen.isFullscreen(win);
-    if (is_tiled or is_fullscreen) {
-        sendSyntheticConfigureNotify(win);
-        return;
-    }
-
     // Deny min-size ConfigureRequests from the window being drag-resized. When
     // the WM sizes a floating window below its WM_NORMAL_HINTS minimum, the
     // client fires a ConfigureRequest back with its minimum dimensions;
     // honouring it races the next MotionNotify and causes visible flicker.
     // Echo the geometry the WM already applied so the client settles without
-    // fighting the drag.
+    // fighting the drag. (Protocol-side guard: must run before the model
+    // decision, which has no view of in-flight drags.)
     if (build_options.has_floating and floating.isResizingWindow(win)) {
         const last = floating.getDragLastRect();
         if (last.width != 0) {
@@ -1263,6 +997,36 @@ pub fn handleConfigureRequest(event: *const xcb.xcb_configure_request_event_t) v
             sendSyntheticConfigureNotify(win);
         }
         return;
+    }
+
+    // DECISION goes through the model's single tested procedure (T13):
+    // tiled/fullscreen/minimized ⇒ deny+echo; floating ⇒ apply into the
+    // model rect (which also stops reconcile snap-backs after a client
+    // self-move); unknown windows stay honored (unmanaged clients are not
+    // the WM's to override). Wire sends + cache recording remain here per
+    // the check-layers allowlist — only the decision is centralized.
+    const managed = pipeline.initialized and tracking.isManaged(win);
+    if (managed) {
+        const req: @import("model").ConfigureReq = .{
+            .x = if (mask & xcb.XCB_CONFIG_WINDOW_X != 0) event.x else null,
+            .y = if (mask & xcb.XCB_CONFIG_WINDOW_Y != 0) event.y else null,
+            .width = if (mask & xcb.XCB_CONFIG_WINDOW_WIDTH != 0) event.width else null,
+            .height = if (mask & xcb.XCB_CONFIG_WINDOW_HEIGHT != 0) event.height else null,
+            .border_width = if (mask & xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH != 0) event.border_width else null,
+        };
+        switch (@import("model").honorConfigureRequest(pipeline.model(), win, req)) {
+            .geometry_applied, .border_only => {},
+            .ignored => {
+                sendSyntheticConfigureNotify(win);
+                return;
+            },
+        }
+        // A border-width component rides along with any honored request;
+        // record it so borders.applyWidth's dedup compares against what the
+        // server now has.
+        if (build_options.has_tiling and mask & xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH != 0)
+            _ = wincache.cacheBorderWidth(win, event.border_width);
+        if (mask == xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH) return;
     }
 
     var values: [5]u32 = undefined;
@@ -1288,26 +1052,6 @@ pub fn handleConfigureRequest(event: *const xcb.xcb_configure_request_event_t) v
         n += 1;
     }
     _ = xcb.xcb_configure_window(core.getState().conn, win, mask, &values);
-
-    // A client-initiated border-width change bypasses borders.applyWidth;
-    // record it so later dedups compare against what the server now has.
-    if (build_options.has_tiling and mask & xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH != 0)
-        _ = tiling.cacheBorderWidth(win, event.border_width);
-
-    // Record the granted geometry so a later restoreFloatGeom/minimize-restore
-    // replays what the client actually has instead of snapping back to a stale
-    // pre-request rect. Fields the request didn't mention keep their cached
-    // values; with no cache entry there is nothing to merge into (and fetching
-    // it would cost this hot path a round trip), so those keep the old
-    // behavior of leaving the cache untouched.
-    if (if (build_options.has_tiling) tiling.getWindowGeom(win) else null) |base| {
-        saveWindowGeom(win, .{
-            .x = if (mask & xcb.XCB_CONFIG_WINDOW_X != 0) event.x else base.x,
-            .y = if (mask & xcb.XCB_CONFIG_WINDOW_Y != 0) event.y else base.y,
-            .width = if (mask & xcb.XCB_CONFIG_WINDOW_WIDTH != 0) event.width else base.width,
-            .height = if (mask & xcb.XCB_CONFIG_WINDOW_HEIGHT != 0) event.height else base.height,
-        });
-    }
 }
 
 inline fn suppressSpawnCrossing(root_x: i16, root_y: i16) bool {
@@ -1479,22 +1223,26 @@ fn parseSizeHintsIntoCache(
         if (max_y > 0) max_aspect = @as(f32, @floatFromInt(max_x)) / @as(f32, @floatFromInt(max_y));
     }
 
-    if (build_options.has_tiling) tiling.cacheSizeHints(win, .{
+    // P1: the MODEL copy of size hints must never go stale — layouts read
+    // Entry.size_hints via engine.HintsView. The wincache entry is only the
+    // pre-registration staging area (actions.mapRequest bridges it into the
+    // freshly created model entry); once registered, this write IS the truth.
+    const hints: @import("model").SizeHints = .{
         .max_width = max_pair.width,
         .max_height = max_pair.height,
         .inc_width = inc_pair.width,
         .inc_height = inc_pair.height,
         .min_aspect = min_aspect,
         .max_aspect = max_aspect,
-    });
+    };
+    wincache.cacheSizeHints(win, hints);
+    if (pipeline.initialized) {
+        if (pipeline.model().store.getPtr(win)) |e| e.size_hints = hints;
+    }
 }
 
 pub inline fn getBorderWidth() u16 {
     return borders.width();
-}
-
-fn applyBorderWidth(win: u32) void {
-    borders.applyWidth(core.getState().conn, win);
 }
 
 pub fn applyBorder(win: u32) void {
@@ -1519,14 +1267,14 @@ fn sweepWorkspaceBorders(comptime skip_tiled: bool) void {
         if (entry.mask & cur_bit == 0) continue;
         const color = borders.color(win);
         if (comptime skip_tiled) {
-            if (tilingActive() and build_options.has_tiling and tiling.isWindowTiled(win)) continue;
+            if (build_options.has_tiling and tilingActive() and tracking.isTiledMode(win)) continue;
             // Same CacheMap dedup as the tiled sweep: floating windows with a
             // cache entry skip the XCB call when their color is unchanged;
             // uncached ones get an entry created and colored in one step.
-            if (build_options.has_tiling and tiling.sendBorderColorIfChanged(win, color)) continue;
+            if (wincache.sendBorderColorIfChanged(win, color)) continue;
         } else {
             // Dedup via the tiling CacheMap: skip the XCB call when unchanged.
-            if (build_options.has_tiling and tiling.sendBorderColorIfChanged(win, color)) continue;
+            if (wincache.sendBorderColorIfChanged(win, color)) continue;
         }
         utils.setBorderPixel(conn, win, color);
     }
@@ -1574,7 +1322,7 @@ pub fn handleClientMessage(event: *const xcb.xcb_client_message_event_t) void {
     if (!isValidManagedWindow(win)) return;
 
     const action = event.data.data32[0];
-    const is_fs = fullscreen.isFullscreen(win);
+    const is_fs = actions.isFullscreenMode(win);
     const should_enter = switch (action) {
         1 => true, // _NET_WM_STATE_ADD
         0 => false, // _NET_WM_STATE_REMOVE
@@ -1582,13 +1330,10 @@ pub fn handleClientMessage(event: *const xcb.xcb_client_message_event_t) void {
         else => return,
     };
     if (should_enter == is_fs) return;
-    if (should_enter)
-        fullscreen.enterFullscreen(win, null)
-    else
-        // Use the per-window exit path, not toggle() (which acts on whatever
-        // the fullscreen module deems "current"), multiple workspaces can
-        // each hold a fullscreen window.
-        fullscreen.exitFullscreen(win);
+    // PIPELINE (fix P0-3): model-path transition — the legacy enter/exit
+    // fullscreen machinery bypassed (and fought) the single source of truth.
+    var actx: actions.Ctx = .{ .focused_window_id = focus.getFocused() };
+    actions.fullscreenToggleWindow(&actx, win);
 }
 
 /// Called on config reload.
