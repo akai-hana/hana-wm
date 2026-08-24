@@ -129,7 +129,7 @@ fn initDefaultBarLayout(allocator: std.mem.Allocator, cfg: *types.Config) !void 
     }
 }
 
-const max_file_bytes = 1024 * 1024;
+pub const max_file_bytes = 1024 * 1024;
 
 const default_tiling_layout = (types.TilingConfig{}).layout;
 
@@ -137,40 +137,48 @@ const default_tiling_layout = (types.TilingConfig{}).layout;
 /// `error.FileTooLarge` when it exceeds `max_file_bytes`. Allocates the full
 /// ceiling up front and reallocs down; loading is startup/reload-only, so a
 /// stat-then-allocate dance (and its TOCTOU re-check) isn't worth it.
-fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const io = std.Options.debug_io;
     const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| {
         if (err == error.FileNotFound) debug.info("Not found: {s}", .{path});
         return err;
     };
     defer file.close(io);
-    const stat = file.stat(io) catch {
-        // stat failed: fall back to a smaller initial buffer with growth.
-        var buf = try allocator.alloc(u8, 64 * 1024);
+    // A successful stat reporting size 0 is as untrustworthy as a failed one:
+    // procfs/sysfs/pipes report 0 while carrying content, so they take the
+    // same read-with-growth path (pinned by C5 in src/test/config_test.zig).
+    const stat: ?std.Io.File.Stat = file.stat(io) catch null;
+    const known_size: usize = if (stat) |st| size: {
+        if (st.size > max_file_bytes) return error.FileTooLarge;
+        if (st.size == 0) break :size 0;
+        break :size @intCast(st.size);
+    } else 0;
+
+    if (stat != null and known_size > 0) {
+        // Direct path: allocate the reported size, read, hand ownership to
+        // the caller.
+        const buf = try allocator.alloc(u8, known_size);
         errdefer allocator.free(buf);
-        var total: usize = 0;
-        while (true) {
-            const n = try file.readPositionalAll(io, buf[total..], total);
-            total = n;
-            if (n < buf.len) break;
-            if (n > max_file_bytes) {
-                allocator.free(buf);
-                return error.FileTooLarge;
-            }
-            const new_buf = try allocator.realloc(buf, buf.len * 2);
-            buf = new_buf;
-        }
-        return allocator.realloc(buf, total) catch buf[0..total];
-    };
-    if (stat.size > max_file_bytes) return error.FileTooLarge;
-    const buf = try allocator.alloc(u8, stat.size);
-    errdefer allocator.free(buf);
-    const n = try file.readPositionalAll(io, buf, 0);
-    if (n > max_file_bytes) {
-        allocator.free(buf);
-        return error.FileTooLarge;
+        const n = try file.readPositionalAll(io, buf, 0);
+        return if (n == buf.len) buf else (allocator.realloc(buf, n) catch buf[0..n]);
     }
-    return if (n == buf.len) buf else (allocator.realloc(buf, n) catch buf[0..n]);
+    // Growth path (stat failed or reported zero). Single ownership throughout
+    // — the armed errdefer frees the whole buffer exactly once on every error
+    // path, and the success path hands ownership to the caller.
+    var buf = try allocator.alloc(u8, 64 * 1024);
+    errdefer allocator.free(buf);
+    var total: usize = 0;
+    while (true) {
+        if (total == buf.len) {
+            if (buf.len > max_file_bytes) return error.FileTooLarge;
+            buf = try allocator.realloc(buf, buf.len * 2);
+        }
+        const n = try file.readPositionalAll(io, buf[total..], total);
+        if (n == 0) break; // EOF
+        total += n;
+    }
+    if (total > max_file_bytes) return error.FileTooLarge;
+    return allocator.realloc(buf, total) catch buf[0..total];
 }
 
 /// Reads and parses the .toml at `path`, returning null for an empty file.
@@ -1235,6 +1243,8 @@ fn parseBar(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *types.Con
     inline for (bar_color_fields) |field_name|
         @field(cfg.bar, field_name) = getColor(section, field_name, @field(cfg.bar, field_name));
     try assignStrKey(allocator, section, "clock_format", &cfg.bar.clock_format);
+    cfg.bar.carousel_enabled = getInRange(bool, section, "carousel_enabled", cfg.bar.carousel_enabled, null, null);
+    cfg.bar.carousel_speed_px_s = getInRange(u16, section, "carousel_speed_px_s", cfg.bar.carousel_speed_px_s, 1, 1000);
     try assignStrKey(allocator, section, "drun_prompt", &cfg.bar.drun_prompt);
     if (section.getString("indicator_location")) |loc_str| {
         cfg.bar.indicator_location = types.IndicatorLocation.fromString(loc_str) orelse blk: {
