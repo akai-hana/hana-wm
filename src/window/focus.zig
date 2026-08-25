@@ -11,7 +11,6 @@ const window = @import("window");
 const tracking = @import("tracking");
 const build_options = @import("build_options");
 const bar = if (build_options.has_bar) @import("bar") else null;
-const tiling = if (build_options.has_tiling) @import("tiling") else null;
 
 // Module state
 //
@@ -21,7 +20,7 @@ const tiling = if (build_options.has_tiling) @import("tiling") else null;
 // multi-context support.
 
 const State = struct {
-    /// A3/P1: focus TRUTH is `model.focused`; this is a private protocol-side
+    /// Focus TRUTH is `model.focused`; this is a private protocol-side
     /// cache of the last window we APPLIED X input focus to (dedupe + grab
     /// bookkeeping). Not a second store — readers go through getFocused().
     last_applied: ?u32 = null,
@@ -58,11 +57,6 @@ const State = struct {
 
 var state: ?State = null;
 
-pub inline fn getState() *State {
-    if (state) |*s| return s;
-    @panic("focus: getState() called before init()");
-}
-
 pub fn init() void {
     // Reset every field so a deinit()+init() cycle starts from a clean slate.
     state = .{};
@@ -85,7 +79,7 @@ pub fn deinit() void {
     state = .{};
 }
 
-/// Focus truth (A3/P1): reads model.focused; falls back to the protocol
+/// Focus truth: reads model.focused; falls back to the protocol
 /// cache only before pipeline.init (boot).
 pub inline fn getFocused() ?u32 {
     const pl = @import("pipeline");
@@ -246,6 +240,135 @@ const CommitFlags = struct {
     new_suppress: core.FocusSuppressReason,
 };
 
+// Two-phase focus protocol (Gap 1 atomicity fix)
+//
+// Some actions need focus protocol + geometry to land under one server grab.
+// The existing `setFocus`/`clearFocus` path does round trips (input-model
+// resolve) that cannot run inside a grab. Split into two phases:
+//
+//   Phase 1 (outside grab): prepareFocus / prepareClearFocus
+//     - Round trips: isWindowMapped, getInputModelResolved
+//     - Returns a FocusTransition descriptor (no X traffic)
+//
+//   Phase 2 (inside grab): applyPendingFocus
+//     - Fire-and-forget XCB only: set_input_focus, grab_buttons, raise,
+//       WM_TAKE_FOCUS, _NET_ACTIVE_WINDOW, bar dirty flag
+//     - No round trips, no model updates, no scheduleReconcile
+//
+// The caller owns the model update (model.setFocus / model.clearFocus)
+// and does it BEFORE the grab, so the model is consistent when the
+// reconcile runs inside the grab.
+
+pub const SetFocusIntent = struct {
+    win: u32,
+    old: ?u32,
+    flags: CommitFlags,
+};
+
+pub const ClearFocusIntent = struct {
+    old: ?u32,
+};
+
+pub const FocusTransition = union(enum) {
+    set: SetFocusIntent,
+    clear: ClearFocusIntent,
+    none: void,
+};
+
+/// Phase 1: resolve input model via round trips (outside grab).
+/// Returns a FocusTransition that can be committed inside the grab.
+/// Returns .none when focus should not change (invalid window, same window,
+/// unmapped liveness guard, or no_input model).
+pub fn prepareFocus(win: u32, reason: Reason) FocusTransition {
+    if (window.isInvalidWindow(win)) return .none;
+    if (state.?.last_applied == win) return .none;
+
+    const conn = core.getState().conn;
+
+    // Liveness guard: same as setFocus (mouse_click/user_command/pointer_sync
+    // must not focus a destroyed window).
+    if ((reason == .mouse_click or reason == .user_command or reason == .pointer_sync) and
+        !isWindowMapped(conn, win)) return .none;
+
+    const resolved = window.getInputModelResolved(conn, win);
+    if (resolved.model == .no_input) return .none;
+
+    // Cancel any stale confirm cookie (client-side, no round trip).
+    cancelPendingConfirm();
+
+    // Discard any stale pre-protocols cookie.
+    discardOptCookie(state.?.pre_protocols_cookie);
+    state.?.pre_protocols_cookie = null;
+
+    const old = state.?.last_applied;
+    return .{ .set = .{
+        .win = win,
+        .old = old,
+        .flags = .{
+            .set_input_focus = resolved.model != .globally_active,
+            .raise = shouldRaise(reason, win),
+            .send_wm_take_focus = true,
+            .take_focus_known = resolved.take_focus,
+            .arm_confirm = reason == .pointer_sync,
+            .schedule_bar = true,
+            .new_suppress = suppressionFor(reason, state.?.suppress_reason),
+        },
+    } };
+}
+
+/// Phase 1: prepare a focus-clear transition (outside grab).
+/// Returns .none when there is no X focus to clear.
+pub fn prepareClearFocus() FocusTransition {
+    if (state.?.last_applied == null) return .none;
+    cancelPendingConfirm();
+    return .{ .clear = .{ .old = state.?.last_applied } };
+}
+
+/// Phase 2: apply a prepared focus transition with fire-and-forget XCB only.
+/// Safe to call inside a server grab (no round trips, no model updates,
+/// no scheduleReconcile).
+pub fn applyPendingFocus(t: FocusTransition) void {
+    switch (t) {
+        .set => |intent| {
+            state.?.last_applied = intent.win;
+            state.?.suppress_reason = intent.flags.new_suppress;
+
+            grabButtons(intent.win, true);
+            if (intent.old) |o| grabButtons(o, false);
+
+            const conn = core.getState().conn;
+
+            if (intent.flags.set_input_focus) focusNow(conn, intent.win);
+            if (intent.flags.raise) utils.raiseWindow(conn, intent.win);
+
+            if (intent.flags.send_wm_take_focus) {
+                if (intent.flags.take_focus_known) |advertises| {
+                    window.sendWMTakeFocusKnown(conn, intent.win, 0, advertises);
+                }
+            }
+
+            if (intent.flags.arm_confirm) {
+                state.?.confirm_cookie = xcb.xcb_get_input_focus(conn);
+                state.?.confirm_win = intent.win;
+            }
+
+            if (intent.flags.schedule_bar) if (build_options.has_bar) bar.scheduleFocusRedraw(intent.win);
+
+            advertiseActiveWindow(intent.win);
+        },
+        .clear => |intent| {
+            if (intent.old) |old_win| grabButtons(old_win, false);
+            state.?.last_applied = null;
+            state.?.suppress_reason = .none;
+            const cs = core.getState();
+            focusNow(cs.conn, cs.root);
+            if (build_options.has_bar) bar.scheduleFocusRedraw(null);
+            advertiseActiveWindow(xcb.XCB_WINDOW_NONE);
+        },
+        .none => {},
+    }
+}
+
 /// Core focus-transition implementation shared by all focus paths.
 /// NOTE: handleFocusIn does NOT call this; it delegates to
 /// sendFocusProtocol, which operates on different invariants (no grab
@@ -296,7 +419,7 @@ fn commitFocusTransition(old: ?u32, win: u32, flags: CommitFlags) void {
         state.?.confirm_win = win;
     }
 
-    // WP6: legacy pool focus bookkeeping (updateWindowFocus) deleted — the
+    // Legacy pool focus bookkeeping (updateWindowFocus) deleted — the
     // model owns window state; nothing reads the pool anymore.
     if (flags.schedule_bar) if (build_options.has_bar) bar.scheduleFocusRedraw(win);
 
@@ -305,7 +428,7 @@ fn commitFocusTransition(old: ?u32, win: u32, flags: CommitFlags) void {
 
 /// True if `win` currently has map_state == Viewable. Guards destroy/unmap
 /// races on paths that can't guarantee the window is still alive.
-pub fn isWindowMapped(conn: core.Connection, win: u32) bool {
+inline fn isWindowMapped(conn: core.Connection, win: u32) bool {
     const reply = xcb.xcb_get_window_attributes_reply(
         conn,
         xcb.xcb_get_window_attributes(conn, win),
@@ -334,34 +457,7 @@ pub fn setFocus(win: u32, reason: Reason) void {
     const resolved = window.getInputModelResolved(conn, win);
     if (resolved.model == .no_input) return;
 
-    setFocusResolved(win, reason, resolved.model, resolved.take_focus);
-}
-
-/// Focus `win` using a caller-resolved input model, skipping the two blocking
-/// round trips setFocus performs (the isWindowMapped liveness guard and
-/// getInputModel's WM_PROTOCOLS query).
-///
-/// Intended for server-grab-held callers: they resolve the window and its
-/// input model BEFORE xcb_grab_server so the grab body stays fire-and-forget;
-/// a blocking reply wait inside the grab would implicitly flush the queued
-/// configure/set_input_focus batch to the compositor mid-grab, breaking the
-/// grab's atomicity. The caller must already have validated the window's
-/// liveness for .mouse_click/.user_command/.pointer_sync; setFocus's guard is
-/// deliberately NOT repeated here.
-pub fn setFocusWithModel(win: u32, reason: Reason, input_model: window.InputModel) void {
-    focusWithModelImpl(win, reason, input_model, null);
-}
-
-/// Like setFocusWithModel, but dispatches WM_TAKE_FOCUS from a known
-/// advertisement instead of firing the pipelined protocol cookie. Used by
-/// setFocus, which already holds the answer from its own live query.
-pub fn setFocusResolved(
-    win: u32,
-    reason: Reason,
-    input_model: window.InputModel,
-    take_focus: bool,
-) void {
-    focusWithModelImpl(win, reason, input_model, take_focus);
+    focusWithModelImpl(win, reason, resolved.model, resolved.take_focus);
 }
 
 fn focusWithModelImpl(
@@ -413,12 +509,12 @@ fn focusWithModelImpl(
         .new_suppress = suppressionFor(reason, state.?.suppress_reason),
     });
 
-    // PIPELINE (fix P1-4): focus transitions change the border color. Legacy
+    // PIPELINE: focus transitions change the border color. Legacy
     // swept borders here; the model path diffs colors in sync — schedule a
     // coalesced end-of-dispatch reconcile so hover/click refocuses repaint
     // borders without an action-driven retile.
     //
-    // Also mirror the transition INTO the model (fix P2-8 companion): every
+    // Also mirror the transition INTO the model: every
     // focus source — hover, click, EWMH — lands here, so m.focused and the
     // per-workspace MRU stay true single-source-of-truth state. Idempotent
     // when actions already called setFocus for this transition.
@@ -498,20 +594,20 @@ fn cancelPendingConfirm() void {
 /// so EWMH clients stay in sync.
 fn sendFocusProtocol(win: u32) void {
     const conn = core.getState().conn;
-    // take_focus is checked live twice here (getInputModel, then again inside
-    // sendWMTakeFocus); same "not worth entangling to save one round trip"
-    // reasoning as setFocus, just unpipelined since this path fires on focus
-    // steals, not on every event.
-    const model = window.getInputModel(conn, win);
-    if (model == .no_input) return;
-    if (model != .globally_active) {
+    // Single round trip: getInputModelResolved answers both the input model
+    // and the take_focus advertisement from one WM_PROTOCOLS query, so
+    // sendWMTakeFocusKnown can dispatch the ClientMessage without a second
+    // round trip.
+    const resolved = window.getInputModelResolved(conn, win);
+    if (resolved.model == .no_input) return;
+    if (resolved.model != .globally_active) {
         focusNow(conn, win);
     }
     // Always advertise the active window, regardless of input model.
     // Without this, a globally_active window that has stolen focus would leave
     // _NET_ACTIVE_WINDOW pointing at the thief even after we re-assert `win`.
     advertiseActiveWindow(win);
-    window.sendWMTakeFocus(conn, win, 0);
+    window.sendWMTakeFocusKnown(conn, win, 0, resolved.take_focus);
 }
 
 /// DWM's focusin: translated exactly. No mode/detail/managed filtering.
@@ -548,25 +644,8 @@ pub fn handleFocusIn(event: *const xcb.xcb_focus_in_event_t) void {
     sendFocusProtocol(prev);
 }
 
-/// Returns the first window satisfying `visible`, walking the tracking list.
-/// Pure, no side effects, so grab-held callers can resolve the target and
-/// pre-query its input model before xcb_grab_server, keeping the grab body
-/// fire-and-forget (see setFocusWithModel).
-///
-/// This is the resolver behind the dwm focus(NULL) idiom; callers that need to
-/// focus "whatever is best after X happened" use this instead of rolling their
-/// own scan + setFocus sequence. The `visible` predicate decouples workspace
-/// visibility from focus mechanics (e.g. pass
-/// tracking.isOnCurrentWorkspaceAndVisible for normal post-action re-focus).
-pub fn findBestAvailable(visible: *const fn (u32) bool) ?u32 {
-    for (tracking.allWindows()) |entry| {
-        if (visible(entry.win)) return entry.win;
-    }
-    return null;
-}
-
 pub fn clearFocus() void {
-    // A3/P1: model is truth — clear it here so every clearFocus caller gets
+    // Model is truth — clear it here so every clearFocus caller gets
     // one-store semantics without a separate model call.
     {
         const pl = @import("pipeline");
@@ -583,37 +662,6 @@ pub fn clearFocus() void {
     if (build_options.has_bar) bar.scheduleFocusRedraw(null);
     advertiseActiveWindow(xcb.XCB_WINDOW_NONE);
 }
-
-/// Focus `target` with `model` when both are present, else clear focus when
-/// `target` is null. `target` non-null with a null `model` is a no-op (the
-/// caller decided not to focus, mirroring the inline `if (model) |m|` pattern
-/// it replaces).
-pub fn focusOrClear(target: ?u32, model: ?window.InputModel, reason: Reason) void {
-    if (target) |t| {
-        if (model) |m| setFocusWithModel(t, reason, m);
-        return;
-    }
-    clearFocus();
-}
-
-/// Pre-grab focus resolution: bundles a window target with its input
-/// model, resolved before `xcb_grab_server` so the grab body stays
-/// fire-and-forget. Use with `focusOrClear` to apply in one call.
-pub const FocusContext = struct {
-    target: ?u32,
-    model: ?window.InputModel,
-
-    pub fn resolve(target: ?u32) FocusContext {
-        return .{
-            .target = target,
-            .model = if (target) |t| window.getInputModel(core.getState().conn, t) else null,
-        };
-    }
-
-    pub fn apply(self: FocusContext, reason: Reason) void {
-        focusOrClear(self.target, self.model, reason);
-    }
-};
 
 /// Write `_NET_ACTIVE_WINDOW` to the root window so EWMH clients stay in sync.
 /// No-ops when the atom was not resolved at init time.
@@ -743,7 +791,7 @@ inline fn appendVisible(w: u32, len: *usize) void {
 
 /// Build an ordered list of currently-visible windows for cycling.
 ///
-/// All visible windows in tracking-table order (WP6: the legacy tiling-pool
+/// All visible windows in tracking-table order (the legacy tiling-pool
 /// branch is gone — the pool list is never fed). Emits only windows that are
 /// on the current workspace and not minimized. Returns the count written into
 /// `cycle_buf`, or 0 if none.
