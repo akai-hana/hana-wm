@@ -7,6 +7,7 @@ const core = @import("core");
 const xcb = core.xcb;
 const utils = @import("utils");
 const constants = @import("constants");
+const x11_masks = @import("x11_masks");
 
 const debug = @import("debug");
 const config = @import("config");
@@ -14,7 +15,7 @@ const input = @import("input");
 const window = @import("window");
 const focus = @import("focus");
 
-const fullscreen = @import("fullscreen");
+const fullscreen = if (build_options.has_fullscreen) @import("fullscreen") else null;
 const refresh_rate = @import("refresh_rate");
 const signals = @import("signals");
 const pipeline = @import("pipeline");
@@ -68,7 +69,7 @@ fn handlePropertyNotify(event: *anyopaque) void {
 // Routes ConfigureNotify to the fullscreen deferred-bar-hide/show logic.
 fn handleConfigureNotify(event: *anyopaque) void {
     const e = eventCast(*xcb.xcb_configure_notify_event_t, event);
-    fullscreen.notifyConfigureIfPending(e.window, e.width, e.height);
+    if (build_options.has_fullscreen) fullscreen.notifyConfigureIfPending(e.window, e.width, e.height);
 }
 
 // Notifies fullscreen of the destroyed window before delegating to window.zig.
@@ -76,7 +77,7 @@ fn handleConfigureNotify(event: *anyopaque) void {
 // and is then destroyed before it can send a ConfigureNotify.
 fn handleDestroyNotify(event: *anyopaque) void {
     const e = eventCast(*xcb.xcb_destroy_notify_event_t, event);
-    fullscreen.onWindowGone(e.window);
+    if (build_options.has_fullscreen) fullscreen.onWindowGone(e.window);
     window.handleDestroyNotify(e);
 }
 
@@ -147,7 +148,6 @@ fn dispatch(event_type: u8, event: *anyopaque) void {
     // memory-safety bug; cheap insurance.
     if (idx >= dispatch_table.len) return;
     if (dispatch_table[idx]) |handler| handler(event);
-    pipeline.postDispatch(); // PIPELINE:
 }
 
 const CookieEntry = struct { cookie: xcb.xcb_void_cookie_t, keycode: u8 };
@@ -160,12 +160,12 @@ fn fillGrabCookies(cookies: []CookieEntry) usize {
 
         // Check once per keybinding that the full lock-modifier set fits.
         // Avoids a per-lock branch and prevents partial grabs if the buffer is nearly full.
-        if (n + constants.lock_modifiers.len > cookies.len) {
+        if (n + x11_masks.lock_modifiers.len > cookies.len) {
             debug.warn("Too many keybindings. Increase max_keybind_cookies (currently {})", .{constants.Limits.max_keybind_cookies});
             break;
         }
 
-        for (constants.lock_modifiers) |lock| {
+        for (x11_masks.lock_modifiers) |lock| {
             cookies[n] = .{
                 .cookie = xcb.xcb_grab_key_checked(
                     cs.conn,

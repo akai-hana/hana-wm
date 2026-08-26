@@ -5,9 +5,6 @@ const utils = @import("utils");
 const model = @import("model");
 const engine = @import("engine");
 
-const View = engine.View;
-const List = engine.List;
-
 // CALLER DUTIES: before compute(), the caller must replicate on
 // params.scroll_offset / params.scroll_prev_count:
 //   1. if (n > scroll_prev_count) scroll_offset = maxOffset(n, slotWidth(wa.w), wa.w);
@@ -32,7 +29,11 @@ pub inline fn maxOffset(n: usize, slot_w: i32, screen_w: u16) i32 {
     return @max(0, n_i32 * slot_w - sw_i32);
 }
 
-pub fn compute(v: View, out: *List) void {
+/// Compute scroll layout. Origin top-left, y-down. Each slot is half the
+/// screen width; full gap at screen edges, half-gap at interior slot
+/// boundaries. Off-viewport slots are hidden. Scroll offset is
+/// caller-managed. All dims u16, clamped to min_dim.
+pub fn compute(v: engine.View, out: *engine.List) void {
     const windows = v.order;
 
     const m = v.env.margins;
@@ -44,9 +45,14 @@ pub fn compute(v: View, out: *List) void {
 
     const sw_i32: i32 = @intCast(screen_w);
 
-    // Caller pre-clamped (see header); consumed read-only.
-    const scroll: i32 = v.params.scroll_offset;
+    // Clamp internally so compute is self-contained; callers that pre-clamp
+    // (pipeline.preReconcileDuties) are still correct but no longer required.
+    const scroll: i32 = @max(0, @min(v.params.scroll_offset, maxOffset(windows.len, slot_w, screen_w)));
 
+    // Border is subtracted here (once) from the full screen height. emitView
+    // calls applyHints which only applies ICCCM constraints (inc snap,
+    // max-size clamp, aspect ratio) — it does NOT touch border, so there is
+    // no double-subtraction.
     const content_h: u16 = engine.shrinkClamped(screen_h, m.gap *| 2 +| m.border *| 2, v.env.min_dim);
     const win_y: i32 = @as(i32, @intCast(engine.waY(&v))) + @as(i32, @intCast(m.gap));
 

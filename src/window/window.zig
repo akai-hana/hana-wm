@@ -7,12 +7,13 @@ const core = @import("core");
 const xcb = core.xcb;
 const utils = @import("utils");
 const constants = @import("constants");
+const x11_masks = @import("x11_masks");
 const debug = @import("debug");
 const tracking = @import("tracking");
 const focus = @import("focus");
-const fullscreen = @import("fullscreen");
-const minimize = @import("minimize");
-const workspaces = @import("workspaces");
+const fullscreen = if (build_options.has_fullscreen) @import("fullscreen") else null;
+const minimize = if (build_options.has_minimize) @import("minimize") else null;
+const workspaces = if (build_options.has_workspaces) @import("workspaces") else null;
 const build_options = @import("build_options");
 const bar = if (build_options.has_bar) @import("bar") else null;
 const tiling = if (build_options.has_tiling) @import("tiling") else null;
@@ -193,7 +194,7 @@ fn fireWMProtocolsQuery(
 /// Drains the WM_HINTS cookie and returns the ICCCM input flag. Returns true
 /// when absent, when the flag is unset, or when the field is explicitly True,
 /// matching ICCCM §4.1.2.4 defaults.
-inline fn extractWMHintsInput(
+fn extractWMHintsInput(
     conn: core.Connection,
     hints_cookie: xcb.xcb_get_property_cookie_t,
 ) bool {
@@ -267,18 +268,7 @@ pub fn supportsWMDeleteCached(conn: core.Connection, win: u32) bool {
     return getOrQueryCachedProps(conn, win).wm_delete;
 }
 
-/// Used by focus.zig to overlap the round-trip latency of the WM_TAKE_FOCUS
-/// check with local focus-transition bookkeeping.
-/// Returns null when the WM_PROTOCOLS atom is not yet interned.
-pub fn fireTakeFocusCookie(
-    conn: core.Connection,
-    win: u32,
-) ?xcb.xcb_get_property_cookie_t {
-    return fireWMProtocolsQuery(conn, win);
-}
-
-/// Called by both `sendWMTakeFocusWithCookie` (pre-fired cookie path) and
-/// `sendWMTakeFocus` (live round-trip path) to keep the send logic in one place.
+/// Called by `sendWMTakeFocus` (live round-trip path) to keep the send logic in one place.
 fn dispatchTakeFocusMessage(
     conn: core.Connection,
     win: u32,
@@ -316,8 +306,8 @@ fn sendTakeFocusEvent(
 
 /// Dispatches WM_TAKE_FOCUS from an already-known advertisement bit — the one
 /// returned by `getInputModelResolved` alongside the input model. Skips the
-/// WM_PROTOCOLS round trip entirely; used by focus.setFocus so a keyboard
-/// focus change costs one protocol query instead of two.
+/// WM_PROTOCOLS round trip entirely; used by the grab-wrapped focus path so a
+/// keyboard focus change costs one protocol query instead of two.
 pub fn sendWMTakeFocusKnown(
     conn: core.Connection,
     win: u32,
@@ -358,27 +348,13 @@ fn dispatchTakeFocus(
     dispatchTakeFocusMessage(conn, win, time, protocols_atom, take_focus_atom, u32Values(proto_reply)[0..@intCast(proto_reply.*.value_len)]);
 }
 
-/// The X server has been processing the property request since before
-/// commitFocusTransition ran its bookkeeping, so by the time this is called
-/// the reply is typically already in the XCB receive buffer.
-pub fn sendWMTakeFocusWithCookie(
-    conn: core.Connection,
-    win: u32,
-    time: u32,
-    cookie: xcb.xcb_get_property_cookie_t,
-) void {
-    dispatchTakeFocus(conn, win, time, cookie);
-}
-
 /// Sends a WM_TAKE_FOCUS client message (ICCCM §4.1.7) iff `win` advertises
 /// WM_TAKE_FOCUS in WM_PROTOCOLS. Checked live on every call, matching dwm's
 /// sendevent(), this one flag is never cached (see the "ICCCM focus property
 /// cache" note: Electron/GTK apps can set WM_PROTOCOLS before we subscribe to
 /// PropertyNotify, permanently staling a cached value).
 ///
-/// Hot paths (setFocus) use fireTakeFocusCookie / sendWMTakeFocusWithCookie to
-/// pipeline the round trip; this is the fallback for callers that don't
-/// pre-fire the cookie (drainPendingConfirm).
+/// Fallback for callers that don't pre-fire the cookie (drainPendingConfirm).
 pub fn sendWMTakeFocus(conn: core.Connection, win: u32, time: u32) void {
     dispatchTakeFocus(conn, win, time, null);
 }
@@ -387,7 +363,7 @@ pub fn sendWMTakeFocus(conn: core.Connection, win: u32, time: u32) void {
 
 /// See ICCCM §4.1.7: the matrix of (accepts_input x supports_take_focus)
 /// determines which focus delivery mechanism the WM must use.
-inline fn inputModelFrom(supports_take_focus: bool, accepts_input: bool) InputModel {
+fn inputModelFrom(supports_take_focus: bool, accepts_input: bool) InputModel {
     return if (supports_take_focus)
         (if (accepts_input) .locally_active else .globally_active)
     else
@@ -398,7 +374,7 @@ const WMProtocolsProps = struct { take_focus: bool = false, wm_delete: bool = fa
 
 /// Shared by queryWMProtocolsProps (live query) and populateFocusCacheFromCookies
 /// (cookie path).
-inline fn scanProtocolAtoms(protocol_atoms: []const u32, take_focus_atom: u32, wm_delete_atom: u32) WMProtocolsProps {
+fn scanProtocolAtoms(protocol_atoms: []const u32, take_focus_atom: u32, wm_delete_atom: u32) WMProtocolsProps {
     var props: WMProtocolsProps = .{};
     for (protocol_atoms) |atom| {
         if (atom == take_focus_atom) props.take_focus = true;
@@ -409,13 +385,13 @@ inline fn scanProtocolAtoms(protocol_atoms: []const u32, take_focus_atom: u32, w
 }
 
 /// Alignment-cast to the u32 value array of a format-32 get_property reply.
-inline fn u32Values(r: *xcb.xcb_get_property_reply_t) [*]const u32 {
+fn u32Values(r: *xcb.xcb_get_property_reply_t) [*]const u32 {
     return @ptrCast(@alignCast(xcb.xcb_get_property_value(r)));
 }
 
 /// Shared by queryWMProtocolsProps (live query) and populateFocusCacheFromCookies
 /// (cookie path); the caller owns `reply`'s memory.
-inline fn protocolPropsFromReply(
+fn protocolPropsFromReply(
     reply: *xcb.xcb_get_property_reply_t,
     take_focus_atom: u32,
     wm_delete_atom: u32,
@@ -545,9 +521,9 @@ pub fn init(alloc: std.mem.Allocator) !void {
     tracking.init(alloc);
     focus.init();
     wincache.init(alloc);
-    fullscreen.init();
-    try workspaces.init();
-    minimize.init();
+    if (build_options.has_fullscreen) fullscreen.init();
+    if (build_options.has_workspaces) try workspaces.init();
+    if (build_options.has_minimize) minimize.init();
     // Pre-allocate spawn queue capacity for the common case (a handful of
     // concurrent spawns). Failure is non-fatal; the list grows on demand.
     state.?.spawn_queue.ensureTotalCapacity(alloc, 16) catch |err| {
@@ -564,9 +540,9 @@ pub fn deinit() void {
     // managed windows and must not encounter a partially-valid cache), then
     // the remaining subsystems in reverse-init order.
     wincache.deinit();
-    fullscreen.deinit();
-    workspaces.deinit();
-    minimize.deinit();
+    if (build_options.has_fullscreen) fullscreen.deinit();
+    if (build_options.has_workspaces) workspaces.deinit();
+    if (build_options.has_minimize) minimize.deinit();
     // Free heap-backed state before the reset below wipes the struct: a
     // bare `state = .{}` would leak the spawn queue's and rules map's
     // backing memory rather than freeing it.
@@ -697,23 +673,16 @@ fn findSpawnQueueWorkspace(
     return ws;
 }
 
-/// Queries are fire-then-drain, not pipelined (see handleMapRequest below for
-/// why), and WM_CLASS / _NET_WM_PID are only fired when actually needed, so
-/// there's nothing to discard on paths that skip them.
-fn resolveTargetWorkspace(win: u32, current_ws: core.WorkspaceId) core.WorkspaceId {
+/// Drains pre-fired WM_CLASS / _NET_WM_PID cookies to resolve the target
+/// workspace. Cookies are fired by the caller (handleMapRequest) together with
+/// the other three property queries so the X server can process all five in
+/// parallel; this function only drains the two workspace-resolution replies.
+fn resolveTargetWorkspace(
+    current_ws: core.WorkspaceId,
+    c_wm_class: ?xcb.xcb_get_property_cookie_t,
+    c_net_wm_pid: ?xcb.xcb_get_property_cookie_t,
+) core.WorkspaceId {
     const cs = core.getState();
-
-    // Pipeline: fire both property requests before draining either reply.
-    // The server processes them in parallel while we check conditions below.
-    var c_wm_class: ?xcb.xcb_get_property_cookie_t = null;
-    if (cs.config.workspaces.rules.items.len > 0 and utils.getAtomOrZero("WM_CLASS") != 0) {
-        c_wm_class = xcb.xcb_get_property(cs.conn, property_no_delete, win, utils.getAtomOrZero("WM_CLASS"), xcb.XCB_ATOM_STRING, 0, constants.property_max_length);
-    }
-
-    var c_net_wm_pid: ?xcb.xcb_get_property_cookie_t = null;
-    if (state.?.spawn_queue.items.len > 0) {
-        c_net_wm_pid = xcb.xcb_get_property(cs.conn, property_no_delete, win, utils.getAtomOrZero("_NET_WM_PID"), xcb.XCB_ATOM_CARDINAL, 0, 1);
-    }
 
     // Drain replies: WM_CLASS first, then _NET_WM_PID.
     if (c_wm_class) |cookie| {
@@ -744,16 +713,14 @@ pub fn registerSpawn(workspace: core.WorkspaceId, pid: u32) void {
     };
 }
 
-/// Handles a MapRequest by querying the properties it needs one at a time:
-/// fire the request, then immediately drain the reply, rather than batching
-/// every cookie up front the way a hot path (dragging, retiling) would.
-/// MapRequest happens once per window creation, so the extra round trips
-/// aren't perceptible, and querying only once the window is confirmed to
-/// belong on some workspace means there's nothing to discard on the
-/// early-return error path below.
+/// Handles a MapRequest by firing ALL property query cookies up-front, then
+/// draining replies sequentially. Firing all five cookies before draining any
+/// lets the X server process them in parallel, saving 2-3 blocking round trips
+/// compared to the previous fire-then-drain-per-property approach.
 pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t) void {
     const win = event.window;
     const conn = core.getState().conn;
+    const cs = core.getState();
 
     // Double-manage guard: a window can send multiple MapRequest events (e.g.
     // an unmap+remap race while the first is still processing); without it,
@@ -768,13 +735,25 @@ pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t) void {
         conn,
         win,
         xcb.XCB_CW_EVENT_MASK,
-        &[_]u32{constants.EventMasks.managed_window},
+        &[_]u32{x11_masks.EventMasks.managed_window},
     );
 
-    const target_ws = resolveTargetWorkspace(win, current_ws);
-    const on_current = target_ws.eql(current_ws);
+    // ── Fire ALL property cookies before draining any reply ──────────
+    // The server processes all five requests in parallel while we do pure
+    // local bookkeeping below.
 
-    // Same pipelined property queries the legacy tail ran.
+    // Workspace resolution cookies (conditional).
+    var c_wm_class: ?xcb.xcb_get_property_cookie_t = null;
+    if (cs.config.workspaces.rules.items.len > 0 and utils.getAtomOrZero("WM_CLASS") != 0) {
+        c_wm_class = xcb.xcb_get_property(conn, property_no_delete, win, utils.getAtomOrZero("WM_CLASS"), xcb.XCB_ATOM_STRING, 0, constants.property_max_length);
+    }
+
+    var c_net_wm_pid: ?xcb.xcb_get_property_cookie_t = null;
+    if (state.?.spawn_queue.items.len > 0) {
+        c_net_wm_pid = xcb.xcb_get_property(conn, property_no_delete, win, utils.getAtomOrZero("_NET_WM_PID"), xcb.XCB_ATOM_CARDINAL, 0, 1);
+    }
+
+    // Property cookies (always fired).
     const normal_hints_cookie = xcb.xcb_get_property(
         conn,
         property_no_delete,
@@ -795,8 +774,22 @@ pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t) void {
         0,
         wm_hints_long_length,
     );
+
+    // ── Drain replies sequentially ───────────────────────────────────
+    const target_ws = resolveTargetWorkspace(current_ws, c_wm_class, c_net_wm_pid);
+    const on_current = target_ws.eql(current_ws);
+
     parseSizeHintsIntoCache(win, normal_hints_cookie);
     populateFocusCacheFromCookies(conn, win, protocols_cookie, hints_cookie);
+
+    // Proactively cache the child → parent mapping so findManagedWindow
+    // can skip the X11 tree walk for this window's sub-windows.  The
+    // parent is known from the MapRequest event; if it is a managed
+    // toplevel, future EnterNotify/ButtonNotify events on children of
+    // this window resolve in O(1) instead of O(depth) blocking round
+    // trips.
+    cacheChildWindow(event.window, event.parent);
+
     actions.mapRequest(win, target_ws.index, on_current);
 }
 
@@ -831,7 +824,7 @@ fn unmanageWindow(win: u32) void {
         .withdrawn_fullscreen_ws = if (pipeline.initialized) @import("model").fullscreenWsOf(pipeline.model(), win) else null,
         .withdrawn_was_focused = pipeline.initialized and pipeline.model().focused == win,
     };
-    workspaces.removeWindow(win);
+    if (build_options.has_workspaces) workspaces.removeWindow(win);
 
     // PIPELINE (train d): drop the MODEL entry, resolve the
     // post-close focus target (fallback tiers) and reconcile under one grab.
@@ -947,7 +940,7 @@ pub fn handleConfigureRequest(event: *const xcb.xcb_configure_request_event_t) v
     if (build_options.has_floating and floating.isResizingWindow(win)) {
         const last = floating.getDragLastRect();
         if (last.width != 0) {
-            sendConfigureNotify(win, .{ .x = last.x, .y = last.y, .width = last.width, .height = last.height, .border_width = getBorderWidth() });
+            sendConfigureNotify(win, .{ .x = last.x, .y = last.y, .width = last.width, .height = last.height, .border_width = borders.width() });
         } else {
             // No motion event yet in this drag, get_geometry round-trip so we
             // echo an accurate current size.
@@ -1036,21 +1029,23 @@ inline fn suppressSpawnCrossing(root_x: i16, root_y: i16) bool {
     // only when the cursor had moved would instead suppress all future
     // hover-focus events if the cursor stayed at the exact spawn pixel.
     focus.setSuppressReason(.none);
-    // Legacy compared against a spawn_cursor record that was never written
-    // (always {0,0}); the observable predicate is therefore "cursor parked at
-    // the exact screen origin", kept as-is.
+    // Legacy artifact: `spawn_cursor` was originally a {x,y} record written at
+    // spawn time so the first crossing at that position could be suppressed,
+    // but the record was never implemented — spawn_cursor was never written.
+    // The comparison against (0,0) therefore only fires when the cursor is
+    // parked at the exact screen origin. Kept as-is (harness-pinned: S16).
     return root_x == 0 and root_y == 0;
 }
 
 /// Attempt to focus `win` via the hover (EnterNotify) path.
 ///
 /// Guards against workspace membership and minimize state before calling
-/// focus.setFocus(.mouse_enter). The .mouse_enter reason is the direct
+/// focus.grabFocus(.mouse_enter). The .mouse_enter reason is the direct
 /// EnterNotify path: lightweight, no raise, no confirm.
 inline fn maybeFocusWindow(win: u32) void {
-    if (!isOnCurrentWorkspace(win) or minimize.isMinimized(win)) return;
+    if (!isOnCurrentWorkspace(win) or (build_options.has_minimize and minimize.isMinimized(win))) return;
     debug.info("[MAYBE_FOCUS] 0x{x}", .{win});
-    focus.setFocus(win, .mouse_enter);
+    focus.grabFocus(win, .mouse_enter);
 }
 
 pub fn handleEnterNotify(event: *const xcb.xcb_enter_notify_event_t) void {
@@ -1079,6 +1074,35 @@ pub fn handleLeaveNotify(event: *const xcb.xcb_leave_notify_event_t) void {
     maybeFocusWindow(findManagedWindow(core.getState().conn, event.child, tracking.isManaged));
 }
 
+/// Refresh one half of CachedProps after a PropertyNotify, keeping the other
+/// half from cache to avoid a redundant round-trip.  When the old half is not
+/// cached (window not yet in the cache), both halves are queried live — the
+/// fallback is correct at the cost of one extra XCB call, which only happens
+/// once per window before populateFocusCacheFromCookies seeds the cache.
+fn refreshCachedPropHalf(conn: core.Connection, win: u32, atom: u32) void {
+    const is_protocols = atom == utils.getAtomOrZero("WM_PROTOCOLS");
+
+    const existing: ?CachedProps = if (!state.?.cache_ready) null else blk: {
+        break :blk if (state.?.cache_slots.indexOfById(win)) |i| state.?.cache_slots.items[i].props else null;
+    };
+
+    const wm_delete = if (is_protocols)
+        queryWMProtocolsProps(conn, win).wm_delete
+    else if (existing) |p|
+        p.wm_delete
+    else
+        queryWMProtocolsProps(conn, win).wm_delete;
+
+    const accepts_input = if (!is_protocols)
+        queryWMHintsAcceptsInput(conn, win)
+    else if (existing) |p|
+        p.accepts_input
+    else
+        queryWMHintsAcceptsInput(conn, win);
+
+    putCachedProps(win, .{ .accepts_input = accepts_input, .wm_delete = wm_delete });
+}
+
 pub fn handlePropertyNotify(event: *const xcb.xcb_property_notify_event_t) void {
     if (!isValidManagedWindow(event.window)) return;
     const conn = core.getState().conn;
@@ -1093,23 +1117,9 @@ pub fn handlePropertyNotify(event: *const xcb.xcb_property_notify_event_t) void 
     }
 
     if (event.atom == utils.getAtomOrZero("WM_PROTOCOLS")) {
-        // Only WM_PROTOCOLS changed: re-query wm_delete, keep accepts_input
-        // from cache to avoid a redundant WM_HINTS round-trip.
-        const existing: ?CachedProps = if (!state.?.cache_ready) null else blk: {
-            break :blk if (state.?.cache_slots.indexOfById(event.window)) |i| state.?.cache_slots.items[i].props else null;
-        };
-        const wm_delete = queryWMProtocolsProps(conn, event.window).wm_delete;
-        const accepts_input = if (existing) |p| p.accepts_input else queryWMHintsAcceptsInput(conn, event.window);
-        putCachedProps(event.window, .{ .accepts_input = accepts_input, .wm_delete = wm_delete });
+        refreshCachedPropHalf(conn, event.window, event.atom);
     } else if (event.atom == xcb.XCB_ATOM_WM_HINTS) {
-        // Only WM_HINTS changed: re-query accepts_input, keep wm_delete
-        // from cache to avoid a redundant WM_PROTOCOLS round-trip.
-        const existing: ?CachedProps = if (!state.?.cache_ready) null else blk: {
-            break :blk if (state.?.cache_slots.indexOfById(event.window)) |i| state.?.cache_slots.items[i].props else null;
-        };
-        const accepts_input = queryWMHintsAcceptsInput(conn, event.window);
-        const wm_delete = if (existing) |p| p.wm_delete else queryWMProtocolsProps(conn, event.window).wm_delete;
-        putCachedProps(event.window, .{ .accepts_input = accepts_input, .wm_delete = wm_delete });
+        refreshCachedPropHalf(conn, event.window, event.atom);
     }
 }
 
@@ -1122,7 +1132,7 @@ inline fn clampToU16(v: u32) u16 {
 // share the same 2-field pattern.
 const SizePair = struct { width: u16, height: u16 };
 
-inline fn extractFieldPair(fields: [*]const u32, field_count: u32, want: bool, comptime off: usize) SizePair {
+fn extractFieldPair(fields: [*]const u32, field_count: u32, want: bool, comptime off: usize) SizePair {
     if (want and field_count >= off + 2) return .{ .width = clampToU16(fields[off]), .height = clampToU16(fields[off + 1]) };
     return .{ .width = 0, .height = 0 };
 }
@@ -1203,14 +1213,6 @@ fn parseSizeHintsIntoCache(
     if (pipeline.initialized) {
         if (pipeline.model().store.getPtr(win)) |e| e.size_hints = hints;
     }
-}
-
-pub inline fn getBorderWidth() u16 {
-    return borders.width();
-}
-
-pub fn applyBorder(win: u32) void {
-    borders.apply(core.getState().conn, win);
 }
 
 /// Refresh border colors for all windows on the current workspace. Shared
@@ -1321,5 +1323,5 @@ pub fn handleClientMessage(event: *const xcb.xcb_client_message_event_t) void {
 
 /// Called on config reload.
 pub fn reloadBorders() void {
-    for (tracking.allWindows()) |entry| applyBorder(entry.win);
+    for (tracking.allWindows()) |entry| borders.apply(core.getState().conn, entry.win);
 }
