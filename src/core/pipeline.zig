@@ -3,10 +3,10 @@
 //! reconcile slots entry points call.
 //!
 //! Call sites (all marked `// PIPELINE:`):
-//!   src/main.zig    startup        → init(alloc)
-//!   input.zig       finishTilingOp → tilingOpFinished()
-//!   floating.zig    updateDrag     → dragTick()
-//!   window.zig      unmanage/EWMH  → actions.unmanage / fullscreenToggleWindow
+//!   src/main.zig    startup calls init(alloc)
+//!   input.zig       finishTilingOp calls tilingOpFinished()
+//!   floating.zig    updateDrag calls dragTick()
+//!   window.zig      unmanage/EWMH call actions.unmanage / fullscreenToggleWindow
 
 const std = @import("std");
 const model_mod = @import("model");
@@ -15,10 +15,23 @@ const core = @import("core");
 const utils = @import("utils");
 const borders = @import("borders");
 const focus = @import("focus");
-const xcb_sink = @import("wire");
+const xcb_sink = @import("sink");
+const screen = @import("screen");
 const types = @import("types");
+const debug = @import("debug");
 const build_options = @import("build_options");
-const bar = if (build_options.has_bar) @import("bar") else null;
+// The fullscreen EWMH/bar-arming hooks are reached through the build-generated
+// `window_modules` registry (never by naming a sub-system module here),
+// mirroring the surfaces seam. `window_mods` is the auto-discovered
+// `[N]WindowModule` array; a tree without fullscreen simply has no module
+// providing these hooks, so the uniform loop below no-ops for it.
+const window_mods = @import("window_modules").modules;
+
+/// Layout registry (build-generated); the active layout is a `u8` index into
+/// it (see model.LayoutParams.kind). Empty when the tiling subsystem is
+/// absent. Gated on has_tiling so tree variants without tiling compile.
+const tiling_mods = @import("plugin").tiling_mods;
+const tiling = if (build_options.has_tiling) @import("tiling") else struct {};
 
 /// True after init(); tracking's facade gates every model access on this so
 /// boot order never touches the undefined global instance.
@@ -35,16 +48,21 @@ pub inline fn model() *model_mod.Model {
     return &instance;
 }
 
-/// Returns the current tiling layout from the live model state.
-/// Falls back to config pre-init.
-pub inline fn getCurrentLayout() types.Layout {
-    if (initialized) {
-        const mm = model();
-        const p = &mm.ws[mm.current].params;
-        return @enumFromInt(@intFromEnum(p.kind));
-    }
+/// Returns the current tiling layout (a registry index, see
+/// model.LayoutParams.kind) from the live model state. Falls back to config
+/// name resolution pre-init. An unresolvable config name (removed module,
+/// unknown spelling) is loud, never silent.
+pub inline fn getCurrentLayout() u8 {
+    if (initialized) return model().ws[model().current].params.kind;
     const cs = core.getState();
-    return std.meta.stringToEnum(types.Layout, cs.config.tiling.layout) orelse types.layout_table[0].tag;
+    if (!build_options.has_tiling) return 0;
+    return @intCast(tiling.layoutByName(cs.config.tiling.layout) orelse blk: {
+        debug.warn("Config: layout name '{s}' did not resolve to a registered layout; using default layout '{s}'", .{
+            cs.config.tiling.layout,
+            tiling.moduleName(tiling.defaultKind()),
+        });
+        break :blk tiling.defaultKind();
+    });
 }
 
 var g_sink: ?xcb_sink.XcbSink = null;
@@ -57,6 +75,7 @@ fn ctx() *sync.Ctx {
     const cs = core.getState();
     if (g_sink == null) g_sink = .{ .conn = cs.conn };
     const screen_h = cs.screen.height_in_pixels;
+    const p = &model().ws[model().current].params;
     g_ctx = .{
         .sink = (&g_sink.?).sink(),
         .screen = .{
@@ -65,12 +84,7 @@ fn ctx() *sync.Ctx {
             .width = cs.screen.width_in_pixels,
             .height = screen_h,
         },
-        .workarea = if (build_options.has_bar) bar.workAreaRect() else .{
-            .x = 0,
-            .y = 0,
-            .width = cs.screen.width_in_pixels,
-            .height = screen_h,
-        },
+        .workarea = screen.workArea(cs.screen),
         .cfg_bw = borders.width(),
         .env = .{
             .margins = .{
@@ -78,29 +92,23 @@ fn ctx() *sync.Ctx {
                 .border = utils.scaling.scaleBorderWidth(cs.config.tiling.border_width, screen_h),
             },
             .min_dim = cs.config.tiling.min_window_dim,
-            .master_on_right = cs.config.tiling.master_side == .right,
-            // Variant booleans resolve from the CURRENT workspace's model
-            // params: per-ws overrides and stepVariant must reach the engine,
-            // which takes booleans caller-side.
-            .grid_relaxed = variantBool(.grid),
-            .monocle_gaps = variantBool(.monocle),
+            .primary_on_right = cs.config.tiling.master_side == .right,
+            // The model already stores the variant index for the current
+            // workspace's layout params; pass it through generically. Each
+            // layout MODULE translates this index to its own behavior
+            // (e.g. monocle.gap_variant, grid.relax_variant) inside its own
+            // file — the core carries no layout-feature booleans.
+            .variant_idx = p.variant_idx,
         },
         .color_of = colorOf,
-        .bar_win = if (build_options.has_bar and bar.isVisible()) bar.getBarWindow() else null,
+        .bar_win = screen.mappedSurfaceWindow(),
     };
     return &g_ctx;
 }
 
-/// Variant boolean for the current workspace's params: the engine takes
-/// resolved booleans caller-side.
-fn variantBool(comptime kind: model_mod.LayoutKind) bool {
-    const p = &model().ws[model().current].params;
-    return p.kind == kind and p.variant_idx == 1;
-}
-
 /// Ported from borders.color minus its fullscreen check: fullscreen windows
 /// get bw=0/pixel=0 through the fullscreen branch policy in sync instead.
-/// Reads MODEL focus — focus.zig mirrors every transition into m.focused,
+/// Reads MODEL focus; focus.zig mirrors every transition into m.focused,
 /// so this is the same single source of truth.
 fn colorOf(win: model_mod.WindowId, m: *const model_mod.Model) u32 {
     const cfg = &core.getState().config.tiling;
@@ -115,40 +123,37 @@ pub inline fn dragTick() void {
 }
 
 /// Scroll viewport caller duties applied at the single reconcile choke
-/// point: snap right when the visible count grew since the last retile
-/// (spawn/restore/tag-add), then clamp to content.
+/// point, dispatched through the active layout module's preReconcile hook
+/// (the scroll addon registers snap-right-on-growth + clamp; a layout that
+/// provides no hook has no pre-reconcile duty).
 fn preReconcileDuties() void {
     if (!build_options.has_tiling) return;
-    if (!build_options.has_layout_scroll) return;
-    const algo_scroll = @import("scroll");
     const m = model();
     const p = &m.ws[m.current].params;
-    if (p.kind != .scroll) return;
+    if (p.kind >= tiling_mods.len) return;
+    const md = tiling_mods[p.kind];
+    if (md.preReconcile == null) return;
     var n: usize = 0;
     for (m.ws[m.current].tiled_order.constSlice()) |w| {
         const e = m.store.get(w) orelse continue;
         if (e.mask & @import("model").bit(m.current) == 0) continue;
         n += 1;
     }
-    const wa = if (build_options.has_bar) bar.workAreaRect() else return;
-    const slot_w = algo_scroll.slotWidth(wa.width);
-    const max_off = algo_scroll.maxOffset(n, slot_w, wa.width);
-    if (n > p.scroll_prev_count) p.scroll_offset = max_off;
-    p.scroll_offset = std.math.clamp(p.scroll_offset, 0, max_off);
-    p.scroll_prev_count = @intCast(n);
+    const wa = screen.workArea(core.getState().screen);
+    md.preReconcile.?(@ptrCast(p), n, wa.width);
 }
 
-/// Grab server → reconcile → ungrabAndFlush, atomically.
+/// Grab server, reconcile, then ungrabAndFlush, atomically.
 pub inline fn reconcileUnderGrabNow(o: sync.ReconcileOpts) void {
     preReconcileDuties();
     sync.reconcileUnderGrab(&instance, ctx(), o);
 }
 
-/// Grab server → focus transition → reconcile → ungrabAndFlush (or the
-/// reverse order) atomically. When `focus_before` is true, focus lands
-/// BEFORE geometry — most actions where the target window is already
+/// Grab server, run the focus transition, reconcile, then ungrabAndFlush (or
+/// the reverse order) atomically. When `focus_before` is true, focus lands
+/// BEFORE geometry, which most actions want when the target window is already
 /// mapped and focus must precede the retile. When false, focus lands
-/// AFTER geometry — mapRequest where the window must be mapped (by
+/// AFTER geometry; used on mapRequest where the window must be mapped (by
 /// reconcile) before xcb_set_input_focus can target it without BadMatch.
 pub inline fn reconcileGrabFocus(o: sync.ReconcileOpts, t: focus.FocusTransition, focus_before: bool) void {
     preReconcileDuties();
@@ -160,7 +165,7 @@ pub inline fn reconcileGrabFocus(o: sync.ReconcileOpts, t: focus.FocusTransition
     if (!focus_before) focus.applyPendingFocus(t);
 }
 
-/// Grab server → commit focus transition → reconcile → ungrabAndFlush,
+/// Grab server, commit focus transition, reconcile, then ungrabAndFlush,
 /// atomically. Focus lands BEFORE geometry: for most actions where the target
 /// window is already mapped and focus must precede the retile so border colors
 /// and stacking are correct on the first frame.
@@ -168,7 +173,7 @@ pub inline fn reconcileUnderGrabNowWithFocus(o: sync.ReconcileOpts, t: focus.Foc
     reconcileGrabFocus(o, t, true);
 }
 
-/// Grab server → reconcile → commit focus transition → ungrabAndFlush,
+/// Grab server, reconcile, commit focus transition, then ungrabAndFlush,
 /// atomically. Focus lands AFTER geometry: for mapRequest where the window
 /// must be mapped (by reconcile) before xcb_set_input_focus can target it
 /// without BadMatch. Both map+focus under one grab eliminates the atomicity
@@ -177,7 +182,7 @@ pub inline fn reconcileUnderGrabNowWithFocusAfter(o: sync.ReconcileOpts, t: focu
     reconcileGrabFocus(o, t, false);
 }
 
-/// Grab server → reconcile → EWMH + bar arming → ungrabAndFlush, atomically.
+/// Grab server, reconcile, do EWMH + bar arming, then ungrabAndFlush, atomically.
 /// Specialised for the fullscreen toggle path where EWMH writes and deferred
 /// bar state must land inside the same grab as geometry (Gap 2 atomicity).
 pub inline fn reconcileUnderGrabNowFullscreen(
@@ -194,17 +199,28 @@ pub inline fn reconcileUnderGrabNowFullscreen(
     sync.reconcile(&instance, c, o);
     // EWMH advertisement inside the grab: clear for whoever left
     // fullscreen, set for entrant. All fire-and-forget (xcb_change_property).
-    if (build_options.has_fullscreen) {
-        const fullscreen = @import("fullscreen");
-        if (was_switch) {
-            if (prev_fs_win) |old| fullscreen.setEwmhFullscreenState(old, false);
+    // Uniform loop over the sub-system set: each module that provides the
+    // hook runs it. In practice only fullscreen does, preserving the old
+    // gated single hook call exactly; the loop just makes the dispatch
+    // mechanism uniform rather than a merged struct. Ordering and
+    // the was_switch/was_exit/instance.focused logic are unchanged.
+    for (window_mods) |m| {
+        if (m.setEwmhFullscreenState) |f| {
+            if (was_switch) {
+                if (prev_fs_win) |old| f(old, false);
+            }
+            f(win, !was_exit);
         }
-        fullscreen.setEwmhFullscreenState(win, !was_exit);
-        // Deferred bar state inside the grab: pure flag sets, no X traffic.
-        if (!was_exit) {
-            fullscreen.armPendingBarHide(win);
-        } else if (instance.focused) |w| {
-            fullscreen.armPendingBarShow(w);
+    }
+    // Deferred bar state inside the grab: pure flag sets, no X traffic.
+    // was_exit is binary, so each module runs at most one of the two arms,
+    // preserving the original if/else-if exclusion per module.
+    for (window_mods) |m| {
+        if (m.armPendingBarHide) |f| {
+            if (!was_exit) f(win);
+        }
+        if (m.armPendingBarShow) |show| {
+            if (was_exit) if (instance.focused) |w| show(w);
         }
     }
 }

@@ -1,11 +1,5 @@
-//! Per-window border/hints cache (re-homed out of modules/tiling).
-//!
-//! This is shared WM infrastructure, not tiling state: border-color and
-//! BORDER_WIDTH dedup for sync, and WM_NORMAL_HINTS bridged into the model
-//! at registration. Geometry is NOT cached here: truth lives in the model
-//! (floating base) and the sync sent-ledger (last-sent rects) — see
-//! sync.truthRect. One open-addressing table keyed by X window id; entries
-//! are evicted in window.zig's unmanage path.
+//! Per-window border/hints cache.
+//! Dedupes border color/width for sync and bridges WM_NORMAL_HINTS into the model; geometry lives in the model/sync ledger instead.
 
 const std = @import("std");
 
@@ -76,15 +70,9 @@ fn getOrPutDefault(win: u32) !*WindowData {
     return gop.value_ptr;
 }
 
-fn isEmptySizeHints(hints: SizeHints) bool {
-    return hints.max_width == 0 and hints.max_height == 0 and
-        hints.inc_width == 0 and hints.inc_height == 0 and
-        hints.min_aspect == 0.0 and hints.max_aspect == 0.0;
-}
-
 /// No-op if every field is zero (nothing declared).
 pub fn cacheSizeHints(win: u32, hints: SizeHints) void {
-    if (isEmptySizeHints(hints)) return;
+    if (hints.isEmpty()) return;
     const wd = getOrPutDefault(win) catch return; // OOM: leave hints uncached.
     wd.hints = hints;
 }
