@@ -351,9 +351,10 @@ pub fn toggleFloating(win: model_mod.WindowId) void {
             // tiling-invisible window that this very toggle could never fix
             // again.
             if (model_mod.findHome(m, win) == null) {
-                const h: model_mod.WSId = model_mod.lowestBit(e.mask);
-                _ = m.ws[h].tiled_order.append(win);
-                e.home_ws = h;
+                if (model_mod.lowestBit(e.mask)) |h| {
+                    _ = m.ws[h].tiled_order.append(win);
+                    e.home_ws = h;
+                }
             }
         },
     }
@@ -639,10 +640,8 @@ pub fn seedParamsFromConfig() void {
     for (cfg.workspace_layout_overrides.items, 0..) |o, oi| {
         if (o.workspace_idx < max_ws) layout_lookup[o.workspace_idx] = oi;
     }
-    var count_lookup: [max_ws]?u8 = .{null} ** max_ws;
-    for (cfg.workspace_master_count_overrides.items) |o| {
-        if (o.workspace_idx < max_ws) count_lookup[o.workspace_idx] = o.count;
-    }
+    // Last-wins master-count lookup (shared rule on TilingConfig).
+    const count_lookup = cfg.masterCountLookup();
 
     const m = pipeline.model();
     for (&m.ws, 0..) |*s, i| {

@@ -25,22 +25,42 @@ pub fn Store(comptime K: type, comptime V: type, comptime capacity: usize) type 
         fn binarySearch(self: *const Self, comptime mode: enum { exact, lower_bound }, k: K) if (mode == .exact) ?usize else usize {
             var lo: usize = 0;
             var hi: usize = self.len;
-            while (lo < hi) {
-                const mid = lo + (hi - lo) / 2;
-                if (mode == .exact and self.keys[mid] == k) return mid;
-                if (self.keys[mid] < k) {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
+            if (mode == .exact) {
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (self.keys[mid] == k) return mid;
+                    if (self.keys[mid] < k) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
                 }
+                return null;
+            } else {
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (self.keys[mid] < k) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                return lo;
             }
-            if (mode == .exact) return null else return lo;
         }
 
         pub fn getPtr(self: *Self, k: K) ?*V {
             if (self.binarySearch(.exact, k)) |i| return &self.vals[i];
             return null;
         }
+
+        // Pointer-relocation contract: the Store is a contiguous array, so a
+        // *V returned by getPtr/put remains valid across get/put/remove of
+        // OTHER keys (those shift slots but never reallocate). It is
+        // invalidated ONLY by put(k) on a different entry, remove(k), or
+        // clear() -- each of which may move the slot that k occupies -- or by
+        // a reload into self.keys/self.vals wholesale. Callers must not cache
+        // a *V across such an operation on its own key.
 
         pub fn get(self: *const Self, k: K) ?V {
             if (self.binarySearch(.exact, k)) |i| return self.vals[i];
