@@ -15,8 +15,8 @@ const std = @import("std");
 const constants = @import("constants");
 const masks = @import("masks");
 
-const proc = @import("proc.zig");
-const bounded = @import("bounded.zig");
+const proc = @import("proc");
+const bounded = @import("bounded");
 const x11wire = @import("wire");
 
 // --- process lifecycle (re-exports) --------------------------------------
@@ -50,8 +50,56 @@ pub inline fn monotonicNs() u64 {
     return clockNs(.MONOTONIC);
 }
 
+/// Monotonic milliseconds (wall-independent; for deltas and deadlines).
+pub inline fn monotonicMs() i64 {
+    return @intCast(monotonicNs() / std.time.ns_per_ms);
+}
+
+/// Wall-clock milliseconds (for timestamps/expiry, not deltas).
+pub inline fn realtimeMs() i64 {
+    return @intCast(realtimeNs() / std.time.ns_per_ms);
+}
+
 pub inline fn realtimeNs() u64 {
     return clockNs(.REALTIME);
+}
+
+/// Rolling windowed latency profiler sharing one shape across the key-dispatch
+/// and retile paths: accumulates `ns` samples up to `window_size`, then logs a
+/// summary via `logFn(fmt, .{ count, avg_ns, min_ns, max_ns })`. Compiles out
+/// entirely when `enabled` is false (callers still reference `.enabled`).
+pub fn WindowedProfiler(
+    comptime enabled_flag: bool,
+    comptime tag: []const u8,
+    comptime fmt: []const u8,
+    comptime logFn: anytype,
+) type {
+    _ = tag;
+    return struct {
+        pub const enabled = enabled_flag;
+        var count: u64 = 0;
+        var total_ns: i128 = 0;
+        var min_ns: i128 = std.math.maxInt(i128);
+        var max_ns: i128 = 0;
+        const window_size: u64 = 200;
+
+        fn note(ns: i128) void {
+            if (ns < min_ns) min_ns = ns;
+            if (ns > max_ns) max_ns = ns;
+            total_ns += ns;
+            count += 1;
+            if (count >= window_size) flush();
+        }
+
+        fn flush() void {
+            const avg: f64 = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(count));
+            logFn(fmt, .{ count, avg, min_ns, max_ns });
+            count = 0;
+            total_ns = 0;
+            min_ns = std.math.maxInt(i128);
+            max_ns = 0;
+        }
+    };
 }
 
 // --- bounded collections (re-exports) ---------------------------------------
@@ -66,6 +114,7 @@ pub const fetchPropertyToBuffer = x11wire.fetchPropertyToBuffer;
 pub const collectPropertyReply = x11wire.collectPropertyReply;
 pub const collectGeometryReply = x11wire.collectGeometryReply;
 pub const configureWindow = x11wire.configureWindow;
+pub const configureWindowStackMode = x11wire.configureWindowStackMode;
 pub const raiseWindow = x11wire.raiseWindow;
 pub const setBorderPixel = x11wire.setBorderPixel;
 pub const grabServer = x11wire.grabServer;
@@ -76,7 +125,8 @@ pub const rectFromXcb = x11wire.rectFromXcb;
 // ---------------------------------------------------------------------------
 // Pure geometry & scaling (xcb-free; safe for model/tiling)
 
-/// Position and dimensions of a managed window, relative to the root window (the total display area).
+/// Position and dimensions of a managed window, relative to the root window
+/// (the total display area).
 pub const Rect = struct {
     x: i16,
     y: i16,
@@ -85,7 +135,8 @@ pub const Rect = struct {
     border_width: u16 = 0,
 
     pub inline fn eql(self: Rect, other: Rect) bool {
-        return self.x == other.x and self.y == other.y and self.width == other.width and self.height == other.height and self.border_width == other.border_width;
+        return self.x == other.x and self.y == other.y and self.width == other.width and
+            self.height == other.height and self.border_width == other.border_width;
     }
 };
 
@@ -139,5 +190,9 @@ pub const scaling = struct {
     pub inline fn roundToU16(v: f32, min: f32) u16 {
         const clamped = std.math.clamp(@round(v), min, @as(f32, std.math.maxInt(u16)));
         return @intFromFloat(clamped);
+    }
+    /// Clamps a u32 into the u16 range.
+    pub inline fn clampToU16(v: u32) u16 {
+        return @intCast(std.math.clamp(v, 0, std.math.maxInt(u16)));
     }
 };

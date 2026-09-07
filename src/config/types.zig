@@ -2,10 +2,10 @@
 //! Defines all types used to represent the WM configuration schema.
 
 const std = @import("std");
+const constants = @import("constants");
+const debug = @import("debug");
 const parser = @import("parser");
 const xkbcommon = @import("xkbcommon");
-const debug = @import("debug");
-const constants = @import("constants");
 
 /// X11 color value packed as 0x00RRGGBB into 32 bits.
 /// The high byte is unused; values match what XCB expects for pixel/color fields.
@@ -113,15 +113,13 @@ pub const KeybindResolver = struct {
     /// rebuilds the dispatch map (see rebuildDispatchMap). Call once at
     /// startup (config.load) and again on every config reload
     /// (events.applyConfig).
-    pub fn build(self: *KeybindResolver, keybindings: []Keybind, xkb_state: *xkbcommon.XkbState, allocator: std.mem.Allocator) void {
-        for (keybindings) |*kb| {
-            kb.keycode = xkb_state.keysymToKeycode(kb.keysym);
-            if (kb.keycode == null) {
-                var name_buf: [64]u8 = undefined;
-                const name = xkbcommon.keysymGetName(kb.keysym, &name_buf);
-                debug.warn("Keybinding mods=0x{x:0>4} keysym={s} (0x{x}) resolves to no base keycode and will NOT be grabbed, shifted symbols such as \"@\" must be bound via their unshifted key name (e.g. \"2\")", .{ kb.modifiers, name, kb.keysym });
-            }
-        }
+    pub fn build(
+        self: *KeybindResolver,
+        keybindings: []Keybind,
+        xkb_state: *xkbcommon.XkbState,
+        allocator: std.mem.Allocator,
+    ) void {
+        resolveKeycodes(keybindings, xkb_state);
         self.rebuildDispatchMap(keybindings, allocator);
     }
 
@@ -129,17 +127,26 @@ pub const KeybindResolver = struct {
     /// is keyed on) and rebuilds the dispatch map from scratch. Split out
     /// from `build` so it can be exercised without a live XkbState/X
     /// connection.
-    pub fn rebuildDispatchMap(self: *KeybindResolver, keybindings: []Keybind, allocator: std.mem.Allocator) void {
+    pub fn rebuildDispatchMap(
+        self: *KeybindResolver,
+        keybindings: []Keybind,
+        allocator: std.mem.Allocator,
+    ) void {
         self.map.clearRetainingCapacity();
         self.seen.clearRetainingCapacity();
         for (keybindings, 0..) |*kb, i| {
             const key = dispatchKey(kb.modifiers, kb.keysym);
             if (self.seen.get(key)) |first_idx| {
-                debug.warn("Keybinding conflict: #{} and #{} share mods=0x{x:0>4} keysym=0x{x}, second wins", .{ first_idx + 1, i + 1, kb.modifiers, kb.keysym });
+                debug.warn(
+                    "Keybinding conflict: #{} and #{} share mods=0x{x:0>4} " ++
+                        "keysym=0x{x}, second wins",
+                    .{ first_idx + 1, i + 1, kb.modifiers, kb.keysym },
+                );
             } else {
                 self.seen.put(allocator, key, i) catch {};
             }
-            self.map.put(allocator, key, &kb.action) catch |e| debug.warnOnErr(e, "keybind map build");
+            self.map.put(allocator, key, &kb.action) catch |e|
+                debug.warnOnErr(e, "keybind map build");
         }
     }
 
@@ -152,12 +159,27 @@ pub const KeybindResolver = struct {
     /// Releases the dispatch map. Called from Config.deinit, before the
     /// keybindings whose Actions this map's entries point into are freed.
     pub fn deinit(self: *KeybindResolver, allocator: std.mem.Allocator) void {
-        self.map.deinit(allocator);
+        inline for (.{ &self.map, &self.seen }) |m| m.deinit(allocator);
         self.map = .empty;
-        self.seen.deinit(allocator);
         self.seen = .empty;
     }
 };
+
+pub fn resolveKeycodes(keybindings: []Keybind, state: *xkbcommon.XkbState) void {
+    for (keybindings) |*kb| {
+        kb.keycode = state.keysymToKeycode(kb.keysym);
+        if (kb.keycode == null) {
+            var name_buf: [64]u8 = undefined;
+            const name = xkbcommon.keysymGetName(kb.keysym, &name_buf);
+            debug.warn(
+                "Keybinding mods=0x{x:0>4} keysym={s} (0x{x}) resolves to no base " ++
+                    "keycode and will NOT be grabbed, shifted symbols such as \"@\" " ++
+                    "must be bound via their unshifted key name (e.g. \"2\")",
+                .{ kb.modifiers, name, kb.keysym },
+            );
+        }
+    }
+}
 
 // Tiling layout types
 
@@ -189,15 +211,21 @@ pub fn lowerStringCI(comptime max_len: usize, str: []const u8) LowerResult(max_l
     return result;
 }
 
+/// Inlined so the lowercased buffer lives in the caller's frame: use the
+/// result immediately (null when `str` is too long).
+pub inline fn lowerSlice(comptime max_len: usize, str: []const u8) ?[]const u8 {
+    return switch (lowerStringCI(max_len, str)) {
+        .too_long => null,
+        .ok => |r| r.slice(),
+    };
+}
+
 /// Case-insensitive enum lookup shared by enums that expose a `string_map` decl.
 /// Lowercases `str` into a 32-byte stack buffer and probes the map.
 /// Returns null when `str` exceeds the buffer or the key is not found.
-fn fromStringCI(comptime T: type, str: []const u8) ?T {
+pub fn enumFromString(comptime T: type, str: []const u8) ?T {
     const map = T.string_map;
-    return switch (lowerStringCI(32, str)) {
-        .too_long => null,
-        .ok => |r| map.get(r.slice()),
-    };
+    return map.get(lowerSlice(32, str) orelse return null);
 }
 
 pub const MasterSide = enum {
@@ -210,12 +238,6 @@ pub const MasterSide = enum {
         .{ "r", .right },
         .{ "right", .right },
     });
-
-    /// Lowercases str into a stack buffer and looks it up in string_map.
-    /// Returns null if str exceeds 32 bytes or is unrecognized.
-    pub inline fn fromString(str: []const u8) ?MasterSide {
-        return fromStringCI(MasterSide, str);
-    }
 };
 
 /// Window placement policy for the master-stack layout is now expressed as
@@ -292,14 +314,7 @@ pub const TilingConfig = struct {
     pub fn deinit(self: *TilingConfig, allocator: std.mem.Allocator) void {
         for (self.layouts.items) |layout| allocator.free(layout);
         self.layouts.deinit(allocator);
-        {
-            var it = self.variants.iterator();
-            while (it.next()) |e| {
-                allocator.free(e.key_ptr.*);
-                allocator.free(e.value_ptr.*);
-            }
-            self.variants.deinit(allocator);
-        }
+        freeStringMap(&self.variants, allocator, false);
         for (self.workspace_layout_overrides.items) |o| {
             if (o.variant) |v| allocator.free(v);
         }
@@ -337,21 +352,17 @@ pub const IndicatorLocation = enum {
     down_left,
     down_right,
 
-    // Accepts hyphens or underscores and both orderings of diagonal names (e.g. "left-up" == "up-left").
-    // Cardinal entries + diagonal entries generated at comptime from a compact table.
+    // Accepts hyphens or underscores and both orderings of diagonal names
+    // (e.g. "left-up" == "up-left"). Cardinal entries + diagonal entries are
+    // generated at comptime from a compact table.
     const string_map = blk: {
         @setEvalBranchQuota(2000);
         const cardinals = [_]struct { []const u8, IndicatorLocation }{
-            .{ "up", .up },
-            .{ "down", .down },
-            .{ "left", .left },
-            .{ "right", .right },
+            .{ "up", .up }, .{ "down", .down }, .{ "left", .left }, .{ "right", .right },
         };
         const diags = [_]struct { []const u8, []const u8, IndicatorLocation }{
-            .{ "up", "left", .up_left },
-            .{ "up", "right", .up_right },
-            .{ "down", "left", .down_left },
-            .{ "down", "right", .down_right },
+            .{ "up", "left", .up_left }, .{ "up", "right", .up_right },
+            .{ "down", "left", .down_left }, .{ "down", "right", .down_right },
         };
         var kvs: [cardinals.len + diags.len * 4]struct { []const u8, IndicatorLocation } = undefined;
         var n: usize = 0;
@@ -359,25 +370,14 @@ pub const IndicatorLocation = enum {
             kvs[n] = c;
             n += 1;
         }
-        for (diags) |d| {
-            const a = d[0];
-            const b = d[1];
-            const v = d[2];
-            kvs[n] = .{ a ++ "-" ++ b, v };
+        for (diags) |d| for (.{ "-", "_" }) |sep| {
+            kvs[n] = .{ d[0] ++ sep ++ d[1], d[2] };
             n += 1;
-            kvs[n] = .{ a ++ "_" ++ b, v };
+            kvs[n] = .{ d[1] ++ sep ++ d[0], d[2] };
             n += 1;
-            kvs[n] = .{ b ++ "-" ++ a, v };
-            n += 1;
-            kvs[n] = .{ b ++ "_" ++ a, v };
-            n += 1;
-        }
+        };
         break :blk std.StaticStringMap(IndicatorLocation).initComptime(kvs[0..n]);
     };
-    /// Case-insensitive parse. Returns null if str exceeds 32 bytes or is unrecognized.
-    pub inline fn fromString(str: []const u8) ?IndicatorLocation {
-        return fromStringCI(IndicatorLocation, str);
-    }
 };
 
 /// Vertical placement of the bar on screen: top or bottom edge.
@@ -417,9 +417,32 @@ pub const default_indicator_unfocused: []const u8 = "□";
 /// Frees every owned string in `list`, then either deinits or clears the
 /// list depending on `retain_capacity`. Shared by `BarConfig.deinit`
 /// (full teardown) and config reload (reuse backing storage).
-pub inline fn freeStrings(list: *std.ArrayList([]const u8), allocator: std.mem.Allocator, retain_capacity: bool) void {
+pub inline fn freeStrings(
+    list: *std.ArrayList([]const u8),
+    allocator: std.mem.Allocator,
+    retain_capacity: bool,
+) void {
     for (list.items) |s| allocator.free(s);
     if (retain_capacity) list.clearRetainingCapacity() else list.deinit(allocator);
+}
+
+/// Frees one heap-dup'd key/value pair, shared by every tiling.variants
+/// teardown path.
+pub inline fn freeStringPair(allocator: std.mem.Allocator, key: []const u8, value: []const u8) void {
+    allocator.free(key);
+    allocator.free(value);
+}
+
+/// Frees every heap-dup'd key/value in a tiling.variants-style string map,
+/// then either deinits or clears it depending on `retain_capacity`.
+pub fn freeStringMap(
+    map: *std.StringHashMapUnmanaged([]const u8),
+    allocator: std.mem.Allocator,
+    retain_capacity: bool,
+) void {
+    var it = map.iterator();
+    while (it.next()) |e| freeStringPair(allocator, e.key_ptr.*, e.value_ptr.*);
+    if (retain_capacity) map.clearRetainingCapacity() else map.deinit(allocator);
 }
 
 pub const BarConfig = struct {
@@ -489,21 +512,17 @@ pub const BarConfig = struct {
         freeStrings(&self.fonts, allocator, false);
         for (self.layout.items) |*item| item.deinit(allocator);
         self.layout.deinit(allocator);
-        if (self.clock_format) |s| allocator.free(s);
-        if (self.drun_prompt) |s| allocator.free(s);
-        if (self.indicator_focused) |s| allocator.free(s);
-        if (self.indicator_unfocused) |s| allocator.free(s);
+        inline for (.{ &self.clock_format, &self.drun_prompt,
+            &self.indicator_focused, &self.indicator_unfocused }) |f| if (f.*) |s| allocator.free(s);
     }
 
-    pub inline fn drunBg(self: *const BarConfig) Color {
-        return self.drun_bg orelse self.bg;
+    fn drunColor(self: *const BarConfig, comptime color_field: []const u8, comptime fallback_field: []const u8) Color {
+        return @field(self, color_field) orelse @field(self, fallback_field);
     }
-    pub inline fn drunFg(self: *const BarConfig) Color {
-        return self.drun_fg orelse self.fg;
-    }
-    pub inline fn drunPromptColor(self: *const BarConfig) Color {
-        return self.drun_prompt_color orelse self.accent_color;
-    }
+
+    pub inline fn drunBg(self: *const BarConfig) Color { return self.drunColor("drun_bg", "bg"); }
+    pub inline fn drunFg(self: *const BarConfig) Color { return self.drunColor("drun_fg", "fg"); }
+    pub inline fn drunPromptColor(self: *const BarConfig) Color { return self.drunColor("drun_prompt_color", "accent_color"); }
 
     /// Derives horizontal segment padding from font_size.
     /// Percentage path: margin = (bar_height - font_height) / 2, scaled.

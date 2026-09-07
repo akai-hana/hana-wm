@@ -7,7 +7,7 @@
 //! applyModelLevel() restores model-level fields (current/ws params/orders/
 //! focused). home_ws and count_minimized are derived and NOT serialized.
 //!
-//! Tier 1 seam: each WindowRecord now carries `presence` (model.Presence) and
+//! Seam: each WindowRecord carries `presence` (model.Presence) and
 //! an opaque `ext` blob. Only `presence` and the identity/mode survive in the
 //! model; `ext` is feature-owned bytes carried verbatim and handed back to
 //! the owning module (via the window_modules registry) during adoption/wire
@@ -23,24 +23,29 @@
 //! workspace that was never saved.
 
 const std = @import("std");
-const model = @import("model");
-const debug = @import("debug");
-const constants = @import("constants");
 const build_options = @import("build_options");
 const config_mod = @import("config");
-// The per-feature serialization hooks live on the build-generated
-// `window_modules` registry (never by naming a sub-system module here): a
-// tree without a feature simply has no module providing serializeWindow, so
-// the loop below no-ops for it.
-const window_mods = @import("window_modules").modules;
+const constants = @import("constants");
+const debug = @import("debug");
+const model = @import("model");
 /// Layout registry (build-generated); the active layout is a `u8` index into
 /// it (see model.LayoutParams.kind). Empty when the tiling subsystem is
 /// absent. Gated on has_tiling so tree variants without tiling compile (the
 /// scenario matrix removes src/tiling entirely).
 const tiling_mods = @import("plugin").tiling_mods;
-const tiling = if (build_options.has_tiling) @import("tiling") else struct {};
+/// Shared config-layout-name resolver (registry index or neutral default);
+/// see pipeline.defaultIndexForLayoutName.
+const pipeline_mod = @import("pipeline");
+// Per-feature serialization hooks live on the build-generated `window_modules`
+// registry; a tree without a feature has no serializeWindow provider, so the
+// loop below no-ops for it.
+const window_mods = @import("window_modules").modules;
 
 const MAX_WS = constants.max_workspaces;
+
+/// Wire-format revision of the restore file. Failed or older revisions are
+/// rejected in loadToGlobal rather than migrated.
+const persist_version: u32 = 4;
 
 /// Per-window record: identity + anchor, matched by XID during adoption.
 /// `presence` restores visibility semantics across the re-exec (parked /
@@ -69,7 +74,7 @@ pub const WsRecord = struct {
 
 /// Top-level serialized state file.
 pub const StateFile = struct {
-    version: u32 = 4,
+    version: u32 = persist_version,
     current: u8,
     focused: ?u32,
     all_view_active: bool,
@@ -77,74 +82,10 @@ pub const StateFile = struct {
     windows: []const WindowRecord,
 };
 
-/// Version-1 window mode: old files may contain a `.minimized` variant
-/// that the current anchor-based record cannot hold. The payload is absorbed
-/// as an empty struct (lenient parse) and conversion re-homes it visible.
-/// `fullscreen` is shadowed as a plain struct; the payload maps to the
-/// underlying anchor.
-const ModeV1 = union(enum) {
-    base: model.BaseMode,
-    fullscreen: struct { ws: u8, base: model.BaseMode },
-    minimized: struct {},
-};
-
-/// Version-1 window record (win/mask/mode only; no presence/ext).
-const WindowRecordV1 = struct {
-    win: u32,
-    mask: model.Mask,
-    mode: ModeV1,
-};
-
-/// Version-1 state file (kept only for upgrade tolerance).
-const StateFileV1 = struct {
-    version: u32 = 1,
-    current: u8,
-    focused: ?u32,
-    all_view_active: bool,
-    next_seq: u32,
-    workspaces: [MAX_WS]WsRecord,
-    windows: []const WindowRecordV1,
-};
-
-/// Version-2 (Tier-1 dev-only intermediate): `mode` field instead of
-/// `anchor`. Tolerated so a mid-refactor session file never bricks the boot.
-const ModeV2 = union(enum) {
-    base: model.BaseMode,
-    fullscreen: struct { ws: u8, base: model.BaseMode },
-};
-
-/// Version-2 window record (win/mask/mode/presence/ext).
-const WindowRecordV2 = struct {
-    win: u32,
-    mask: model.Mask,
-    mode: ModeV2,
-    presence: model.Presence = .present,
-    ext: ?[]const u8 = null,
-};
-
-/// Version-2 state file.
-const StateFileV2 = struct {
-    version: u32 = 2,
-    current: u8,
-    focused: ?u32,
-    all_view_active: bool,
-    workspaces: [MAX_WS]WsRecord,
-    windows: []const WindowRecordV2,
-};
-
 /// Parsed restore file, if loadToGlobal succeeded. Module-owned: its arena
 /// holds every slice the records reference; freed and replaced by the next
 /// loadToGlobal call. Single-threaded (event-loop thread), like the model.
 var loaded_parsed: ?std.json.Parsed(StateFile) = null;
-
-/// (v1/v2) upgrade path storage: the converted records and the
-/// arena that owns their workspace slices. Both are module-owned and kept for
-/// the process lifetime (or until the next loadToGlobal replaces them).
-var g_legacy_active: bool = false;
-var g_legacy_state: StateFile = undefined;
-var g_legacy_windows: [model.store_capacity]WindowRecord = undefined;
-var g_legacy_v1: ?std.json.Parsed(StateFileV1) = null;
-var g_legacy_v2: ?std.json.Parsed(StateFileV2) = null;
 
 /// Default restore path: XDG_RUNTIME_DIR is already per-user, so
 /// `$XDG_RUNTIME_DIR/hana-restore.json` needs no uid suffix; the /tmp
@@ -213,7 +154,7 @@ pub fn save(allocator: std.mem.Allocator, m: *const model.Model, path: []const u
     }
 
     const state = StateFile{
-        .version = 4,
+        .version = persist_version,
         .current = @intCast(m.current),
         .focused = m.focused,
         .all_view_active = m.all_view_active,
@@ -279,22 +220,18 @@ pub fn loadToGlobal(allocator: std.mem.Allocator, path: []const u8) !bool {
     defer allocator.free(raw);
 
     var parsed = std.json.parseFromSlice(StateFile, allocator, raw, .{}) catch {
-        // Format tolerance: a version-1 file written by a pre-Tier-1
-        // build may carry `.minimized` window modes (and `next_seq`) that the
-        // current anchor-based record cannot hold, and a version-2 (Tier-1
-        // dev-only intermediate) file may carry a `.mode` field instead of
-        // `.anchor`. Parse them against the appropriate shadow records and
-        // convert (see loadLegacy).
-        return try loadLegacy(allocator, raw);
+        debug.warn("persist: restore file unparseable; booting fresh", .{});
+        return false;
     };
-    if (parsed.value.version != 4) {
+    if (parsed.value.version != persist_version) {
+        const ver = parsed.value.version;
         parsed.deinit();
-        return try loadLegacy(allocator, raw);
+        debug.warn("persist: unsupported restore version {}; booting fresh", .{ver});
+        return false;
     }
 
     if (loaded_parsed) |old| old.deinit();
     loaded_parsed = parsed;
-    g_legacy_active = false;
     debug.info("persist: loaded session state ({} windows, {d} workspaces)", .{
         loaded_parsed.?.value.windows.len,
         loaded_parsed.?.value.workspaces.len,
@@ -302,100 +239,8 @@ pub fn loadToGlobal(allocator: std.mem.Allocator, path: []const u8) !bool {
     return true;
 }
 
-/// Parses a version-1/version-2 restore file and converts it into the
-/// current (v3) StateFile shape. Two older formats are tolerated:
-///   - v1 (pre-Tier-1): `.minimized` modes + `next_seq`; converted with
-///     presence = .present and minimized windows re-homed visible (the old
-///     payload has no module-blob equivalent).
-///   - v2 (Tier-1 dev-only intermediate): a `.mode` field instead of
-///     `.anchor`; presence/ext are carried through verbatim so the module
-///     blobs replay their re-park/cover exactly as a fresh v3 file would.
-/// The converted windows array is copied into static storage (model store
-/// capacity); the workspace slices alias the parse arena and are kept
-/// alive by `g_legacy_v1`/`g_legacy_v2`.
-fn loadLegacy(allocator: std.mem.Allocator, raw: []const u8) !bool {
-    if (g_legacy_v1) |old| { old.deinit(); g_legacy_v1 = null; }
-    if (g_legacy_v2) |old| { old.deinit(); g_legacy_v2 = null; }
-    var v1 = std.json.parseFromSlice(StateFileV1, allocator, raw, .{}) catch null;
-    if (v1) |*p| {
-        if (p.value.version == 1) {
-            const f = p.value;
-            const n = @min(f.windows.len, g_legacy_windows.len);
-            for (f.windows[0..n], 0..) |r, i| {
-                g_legacy_windows[i] = .{
-                    .win = r.win,
-                    .mask = r.mask,
-                    .anchor = switch (r.mode) {
-                        .base => |b| b,
-                        .fullscreen => |fs| fs.base,
-                        .minimized => .tiled,
-                    },
-                    .presence = .present,
-                    .ext = null,
-                };
-            }
-            g_legacy_state = .{
-                .version = 4,
-                .current = f.current,
-                .focused = f.focused,
-                .all_view_active = f.all_view_active,
-                .workspaces = f.workspaces,
-                .windows = g_legacy_windows[0..n],
-            };
-            g_legacy_v1 = v1;
-            g_legacy_active = true;
-            debug.info("persist: loaded v1 session state ({} windows, {d} workspaces)", .{
-                n,
-                f.workspaces.len,
-            });
-            return true;
-        }
-        p.deinit();
-    }
-
-    var v2 = std.json.parseFromSlice(StateFileV2, allocator, raw, .{}) catch |err| {
-        debug.warn("persist: restore file unparseable ({s}); booting fresh", .{@errorName(err)});
-        return false;
-    };
-    if (v2.value.version != 2) {
-        debug.warn("persist: unsupported restore version {}; booting fresh", .{v2.value.version});
-        v2.deinit();
-        return false;
-    }
-    const g = v2.value;
-    const n2 = @min(g.windows.len, g_legacy_windows.len);
-    for (g.windows[0..n2], 0..) |r, i| {
-        g_legacy_windows[i] = .{
-            .win = r.win,
-            .mask = r.mask,
-            .anchor = switch (r.mode) {
-                .base => |b| b,
-                .fullscreen => |fs| fs.base,
-            },
-            .presence = r.presence,
-            .ext = r.ext,
-        };
-    }
-    g_legacy_state = .{
-        .version = 4,
-        .current = g.current,
-        .focused = g.focused,
-        .all_view_active = g.all_view_active,
-        .workspaces = g.workspaces,
-        .windows = g_legacy_windows[0..n2],
-    };
-    g_legacy_v2 = v2;
-    g_legacy_active = true;
-    debug.info("persist: loaded v2 session state ({} windows, {d} workspaces)", .{
-        n2,
-        g.workspaces.len,
-    });
-    return true;
-}
-
 /// The parsed restore file, if loadToGlobal succeeded.
 pub fn loaded() ?*const StateFile {
-    if (g_legacy_active) return &g_legacy_state;
     if (loaded_parsed) |*p| return &p.value;
     return null;
 }
@@ -408,7 +253,18 @@ pub fn loaded() ?*const StateFile {
 fn resumableDefaultKind() u8 {
     if (!build_options.has_tiling) return 0;
     const layout_name = @import("core").getState().config.tiling.layout;
-    return @intCast(tiling.layoutByName(config_mod.canonicalLayoutName(layout_name)) orelse 0);
+    return pipeline_mod.defaultIndexForLayoutName(config_mod.canonicalLayoutName(layout_name));
+}
+
+/// Clears `list` and repopulates it from `src`, skipping unregistered windows
+/// and honoring `cap`. Shared by the tiled_order and focus_mru restore loops.
+fn restoreMembers(list: anytype, src: []const u32, m: *const model.Model, cap: usize) void {
+    list.clear();
+    for (src) |w| {
+        if (!m.store.has(w)) continue;
+        if (list.len >= cap) break;
+        _ = list.append(w);
+    }
 }
 
 /// Restores model-level fields into the model: current/focused/all_view,
@@ -423,16 +279,10 @@ pub fn applyModelLevel(m: *model.Model) void {
     const f = loaded() orelse return;
 
     // Restore the model-authoritative covering intent (presence + covering_ws)
-    // from the window records, independent of module blobs. The covering
-    // window's fullscreen blob is absent whenever it was parked at save time
-    // (parked ⇒ minimize owns the slot, so the fullscreen module refused to
-    // serialize and the module did not reconstruct its record during adoption).
-    // Persisting `covering_ws` directly on the model makes the covering
-    // identity survive that gap: the model entry stays the single authority on
-    // the capture target even when no module blob existed. Idempotent with what
-    // the fullscreen module's deserializeWindow already applied (same values);
-    // a `.parked` record that still carries covering_ws (minimized-from-
-    // fullscreen) keeps presence intact while restoring the capture target.
+    // from the window records, independent of module blobs. A `.parked` record
+    // that still carries covering_ws (minimized-from-fullscreen) keeps presence
+    // intact while restoring the capture target. Idempotent with what the
+    // fullscreen module's deserializeWindow already applied.
     for (f.windows) |r| {
         if (r.covering_ws == null and r.presence != .covering) continue;
         const e = m.store.getPtr(r.win) orelse continue;
@@ -449,34 +299,23 @@ pub fn applyModelLevel(m: *model.Model) void {
     for (&m.ws, 0..) |*s, i| {
         const r = &f.workspaces[i];
         s.params = r.params;
-        // Registry-driven layout kind (D8): a persisted index that no longer
-        // resolves (a layout module was removed between runs) falls back to
-        // the config-driven default layout (the canonical default name
-        // resolved by name, index 0 as the neutral last resort) instead of
-        // leaving the workspace with an unresolvable dispatch id. Loud:
-        // the degraded path must not replace a layout silently.
+        // Registry-driven layout kind: a persisted index that no longer
+        // resolves (a layout module was removed between runs) falls back to the
+        // config default kind (index 0 as the neutral last resort) instead of
+        // leaving an unresolvable dispatch id. Loud, so the degradation is never
+        // silent.
         if (s.params.kind >= tiling_mods.len and tiling_mods.len > 0) {
             const fallback = resumableDefaultKind();
-            debug.warn("persist: restoring persisted layout kind {} which no longer resolves ({} registered layouts); using default layout kind {}", .{
-                s.params.kind,
-                tiling_mods.len,
-                fallback,
-            });
+            debug.warn(
+                "persist: restoring persisted layout kind {} which no " ++
+                    "longer resolves ({} registered); using default kind {}",
+                .{ s.params.kind, tiling_mods.len, fallback },
+            );
             s.params.kind = fallback;
             s.params.variant_idx = 0;
         }
-        s.tiled_order.clear();
-        for (r.tiled) |w| {
-            if (!m.store.has(w)) continue;
-            if (s.tiled_order.len >= model.max_tiled_per_ws) break;
-            _ = s.tiled_order.append(w);
-        }
-        s.focus_mru.clear();
-        for (r.mru) |w| {
-            if (!m.store.has(w)) continue;
-            if (s.focus_mru.len >= model.mru_capacity) break;
-            _ = s.focus_mru.append(w);
-        }
+        restoreMembers(&s.tiled_order, r.tiled, m, model.max_tiled_per_ws);
+        restoreMembers(&s.focus_mru, r.mru, m, model.mru_capacity);
     }
 
     // Membership repair: the adoption pass registered every surviving window

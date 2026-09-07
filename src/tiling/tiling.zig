@@ -22,9 +22,14 @@ pub const List = plugin.List;
 
 /// Prefer `v.focused` when it appears in `windows`, else `fallback`
 /// (verbatim port of layouts.focusedElse).
-pub fn focusedElse(v: *const View, windows: []const model.WindowId, fallback: model.WindowId) model.WindowId {
-    if (v.focused) |f| if (std.mem.indexOfScalar(model.WindowId, windows, f) != null) return f;
-    return fallback;
+pub fn focusedElse(
+    v: *const View,
+    windows: []const model.WindowId,
+    fallback: model.WindowId,
+) model.WindowId {
+    const f = v.focused orelse return fallback;
+    if (std.mem.indexOfScalar(model.WindowId, windows, f) == null) return fallback;
+    return f;
 }
 
 /// Shrinks `dim` by `margin` (gap/border), floored to `min_dim` so a layout
@@ -33,15 +38,23 @@ pub inline fn shrinkClamped(dim: u16, margin: u16, min_dim: u16) u16 {
     return if (dim > margin) dim - margin else min_dim;
 }
 
-/// Clamp a signed y coordinate to a non-negative u16 (y_offset
-/// threading: every layout positions windows relative to screen top).
+/// Full-rect inset by `margin` (shrinkClamped width/height at fixed origin).
+pub inline fn insetRect(x: i32, y: i32, w: u16, h: u16, margin: u16, min_dim: u16) utils.Rect {
+    return .{
+        .x = @intCast(x),
+        .y = @intCast(y),
+        .width = shrinkClamped(w, margin, min_dim),
+        .height = shrinkClamped(h, margin, min_dim),
+    };
+}
+
+/// Clamp a signed y coordinate to a non-negative u16.
 inline fn clampYToU16(y: i32) u16 {
     return @intCast(@max(y, 0));
 }
 
-/// Work-area rect inset by the outer gap (verbatim port of layouts.outerArea).
-/// x/y are i32 (some tiling layouts thread i32 coords through their recursion),
-/// w/h u16.
+/// Work-area rect inset by the outer gap; x/y are i32, w/h u16
+/// (threaded through some layouts' recursion).
 pub inline fn outerArea(wa: utils.Rect, gap: u16) struct { x: i32, y: i32, w: u16, h: u16 } {
     return .{
         .x = @intCast(gap),
@@ -51,17 +64,16 @@ pub inline fn outerArea(wa: utils.Rect, gap: u16) struct { x: i32, y: i32, w: u1
     };
 }
 
-/// Work-area origin y clamped to >= 0, as u16 (`y_offset` threading:
-/// every layout positions windows relative to the screen top, not the root).
+/// Work-area origin y clamped to >= 0, as u16.
 pub inline fn waY(v: *const View) u16 {
     return clampYToU16(v.workarea.y);
 }
 
-/// Emit a placement with the window's size hints applied to `rect`.
-inline fn emit(v: *const View, out: *List, win: model.WindowId, rect: utils.Rect, visible: bool) void {
+/// Append one placement (shared append + overflow-assert tail of every emit).
+inline fn appendPlacement(out: *List, win: model.WindowId, rect: utils.Rect, visible: bool) void {
     const ok = out.append(.{
         .win = win,
-        .rect = if (visible) applyHints(rect, v.hints.forWin(win)) else parked_rect,
+        .rect = rect,
         .visible = visible,
     });
     if (std.debug.runtime_safety) {
@@ -69,11 +81,28 @@ inline fn emit(v: *const View, out: *List, win: model.WindowId, rect: utils.Rect
     }
 }
 
+/// Emit a placement with the window's size hints applied to `rect`.
+inline fn emit(
+    v: *const View,
+    out: *List,
+    win: model.WindowId,
+    rect: utils.Rect,
+    visible: bool,
+) void {
+    appendPlacement(out, win, if (visible) applyHints(rect, v.hints.forWin(win)) else parked_rect, visible);
+}
+
 /// Emit a parked placement (the pushWindowOffscreenAndInvalidate transform).
 inline fn emitParked(out: *List, win: model.WindowId) void {
-    const ok = out.append(.{ .win = win, .rect = parked_rect, .visible = false });
-    if (std.debug.runtime_safety) {
-        std.debug.assert(ok);
+    appendPlacement(out, win, parked_rect, false);
+}
+
+/// Emit every window in `windows` parked except `top` (raised by the caller):
+/// the monocle "show one, hide the rest" and fibonacci overflow-share shapes.
+pub inline fn showOneHideRest(out: *List, windows: []const model.WindowId, top: model.WindowId) void {
+    for (windows) |w| {
+        if (w == top) continue;
+        emitParked(out, w);
     }
 }
 
@@ -81,24 +110,15 @@ inline fn emitParked(out: *List, win: model.WindowId) void {
 /// is a `u8` index into this table; the engine never owns a closed enum.
 const tiling_mods = @import("tiling_modules").modules;
 
-/// Lowercased-name lookup over the registry (exact match on module names).
-fn indexOfName(lower: []const u8) ?usize {
-    for (tiling_mods, 0..) |m, i| {
-        if (std.mem.eql(u8, lower, m.name)) return i;
-    }
-    return null;
-}
-
 /// Resolve a config layout name (case-insensitive) to its registry index.
-/// Config-parsed names are canonicalized at the config boundary
-/// (config.canonicalLayoutName), so this is an exact lowercased match on
-/// module names; the "master-stack"/"master_stack" alias spellings never
-/// reach the engine.
+/// Names are canonicalized at the config boundary, so this is an exact
+/// lowercased match on module names.
 pub fn layoutByName(name: []const u8) ?usize {
     if (name.len > 64) return null;
     var buf: [64]u8 = undefined;
     const lower = std.ascii.lowerString(buf[0..name.len], name);
-    return indexOfName(lower);
+    for (tiling_mods, 0..) |m, i| if (std.mem.eql(u8, lower, m.name)) return i;
+    return null;
 }
 
 /// Neutral last-resort default layout: the first registered module (index 0).
@@ -129,31 +149,14 @@ pub fn variantCount(kind: u8) u8 {
 pub fn cycleKind(cur: u8, dir: i32, names: []const []const u8) u8 {
     var indices: [256]u8 = undefined;
     var n: usize = 0;
-    for (names) |nm| {
-        if (layoutByName(nm)) |idx| {
-            if (n < indices.len) {
-                indices[n] = @intCast(idx);
-                n += 1;
-            }
-        }
-    }
+    for (names) |nm| if (layoutByName(nm)) |idx| {
+        if (n < indices.len) { indices[n] = @intCast(idx); n += 1; }
+    };
     if (n == 0) return cur;
-    var pos: usize = 0;
-    var found = false;
-    for (indices[0..n], 0..) |idx, i| {
-        if (idx == cur) {
-            pos = i;
-            found = true;
-            break;
-        }
-    }
-    const next: usize = if (found)
-        @intCast(@mod(@as(i32, @intCast(pos)) + dir, @as(i32, @intCast(n))))
-    else if (dir >= 0)
-        0
-    else
-        n - 1;
-    return indices[next];
+    for (indices[0..n], 0..) |idx, i| if (idx == cur) {
+        return indices[@intCast(@mod(@as(i32, @intCast(i)) + dir, @as(i32, @intCast(n))))];
+    };
+    return indices[if (dir >= 0) 0 else n - 1];
 }
 
 /// Compute `kind`'s layout into `out` (cleared first). Each layout module
@@ -164,6 +167,11 @@ pub fn cycleKind(cur: u8, dir: i32, names: []const []const u8) u8 {
 pub fn compute(kind: u8, v: View, out: *List) void {
     out.clear();
     if (kind >= tiling_mods.len) return;
+    // Empty workspace emits nothing; layouts assume a non-empty order (grid
+    // divides by its shape, monocle indexes order[len - 1]), and sync's
+    // per-reconcile compute runs on an empty one, so it is a supported input
+    // short-circuited here once for every module.
+    if (v.order.len == 0) return;
     if (tiling_mods[kind].compute) |f| f(&v, out);
 }
 
@@ -196,4 +204,12 @@ pub fn variantParse(comptime names: []const []const u8) fn ([]const u8) ?u8 {
             return null;
         }
     }.parse;
+}
+
+pub fn layoutModule(comptime name: []const u8, comptime icon: []const u8, comptime f: anytype, comptime extra: plugin.Layout) plugin.Layout {
+    var m = extra;
+    m.name = name;
+    m.icon = icon;
+    m.compute = computeHook(f);
+    return m;
 }

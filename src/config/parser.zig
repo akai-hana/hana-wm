@@ -18,6 +18,14 @@ pub const ScalableValue = struct {
     }
 };
 
+/// Frees every owned value in `arr` (its elements' strings/arrays) and then
+/// the array's backing storage, in that order. Shared by Value.deinit and the
+/// errdefer teardown of the partially built arrays in merging and parsing.
+pub fn deinitValues(arr: *std.ArrayList(Value), allocator: std.mem.Allocator) void {
+    for (arr.items) |*item| item.deinit(allocator);
+    arr.deinit(allocator);
+}
+
 pub const Value = union(enum) {
     integer: i64,
     boolean: bool,
@@ -34,7 +42,10 @@ pub const Value = union(enum) {
     // last-element descent.
     fn lastScalar(self: Value) ?Value {
         return switch (self) {
-            .array => |arr| if (arr.items.len > 0) arr.items[arr.items.len - 1].lastScalar() else null,
+            .array => |arr| if (arr.items.len > 0)
+                arr.items[arr.items.len - 1].lastScalar()
+            else
+                null,
             else => self,
         };
     }
@@ -67,35 +78,17 @@ pub const Value = union(enum) {
             else => @compileError("asScalar: unsupported type " ++ @typeName(T)),
         };
     }
-    pub fn asInt(self: Value) ?i64 {
-        return self.asScalar(i64);
-    }
-    pub fn asBool(self: Value) ?bool {
-        return self.asScalar(bool);
-    }
-    pub fn asString(self: Value) ?[]const u8 {
-        return self.asScalar([]const u8);
-    }
-    pub fn asColor(self: Value) ?u32 {
-        return self.asScalar(u32);
-    }
     pub inline fn asArray(self: Value) ?[]const Value {
         return switch (self) {
             .array => |arr| arr.items,
             else => null,
         };
     }
-    pub fn asScalable(self: Value) ?ScalableValue {
-        return self.asScalar(ScalableValue);
-    }
 
     pub fn deinit(self: *Value, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .string => |s| allocator.free(s),
-            .array => |*arr| {
-                for (arr.items) |*item| item.deinit(allocator);
-                arr.deinit(allocator);
-            },
+            .array => |*arr| deinitValues(arr, allocator),
             else => {},
         }
     }
@@ -160,7 +153,10 @@ pub const Section = struct {
         var iter = self.pairs.iterator();
         while (iter.next()) |entry| {
             if (!self.consumed.contains(entry.key_ptr.*)) {
-                debug.warn("Unrecognized key '{s}' in section [{s}]; ignoring", .{ entry.key_ptr.*, section_name });
+                debug.warn(
+                    "Unrecognized key '{s}' in section [{s}]; ignoring",
+                    .{ entry.key_ptr.*, section_name },
+                );
             }
         }
     }
@@ -170,35 +166,18 @@ pub const Section = struct {
         return self.pairs.get(key);
     }
 
-    // Generic typed getter: dispatches to the matching `Value.asXxx()` accessor
-    // for the requested type. All five typed getters below are thin wrappers
-    // around this single function so the dispatch logic lives in one place.
+    // Generic typed getter: dispatches to the matching `Value.asScalar`
+    // accessor for the requested type.
     pub fn getAs(self: *Section, comptime T: type, key: []const u8) ?T {
         const v = self.get(key) orelse return null;
         return switch (T) {
-            i64 => v.asInt(),
-            bool => v.asBool(),
-            []const u8 => v.asString(),
+            i64 => v.asScalar(i64),
+            bool => v.asScalar(bool),
+            []const u8 => v.asScalar([]const u8),
             []const Value => v.asArray(),
-            ScalableValue => v.asScalable(),
+            ScalableValue => v.asScalar(ScalableValue),
             else => @compileError("Section.getAs: unsupported type " ++ @typeName(T)),
         };
-    }
-
-    pub fn getInt(self: *Section, key: []const u8) ?i64 {
-        return self.getAs(i64, key);
-    }
-    pub fn getBool(self: *Section, key: []const u8) ?bool {
-        return self.getAs(bool, key);
-    }
-    pub fn getString(self: *Section, key: []const u8) ?[]const u8 {
-        return self.getAs([]const u8, key);
-    }
-    pub fn getArray(self: *Section, key: []const u8) ?[]const Value {
-        return self.getAs([]const Value, key);
-    }
-    pub fn getScalable(self: *Section, key: []const u8) ?ScalableValue {
-        return self.getAs(ScalableValue, key);
     }
 };
 
@@ -256,10 +235,7 @@ fn deepCopyValue(allocator: std.mem.Allocator, val: Value) std.mem.Allocator.Err
         .string => |s| .{ .string = try allocator.dupe(u8, s) },
         .array => |arr| blk: {
             var new_arr = try std.ArrayList(Value).initCapacity(allocator, arr.items.len);
-            errdefer {
-                for (new_arr.items) |*item| item.deinit(allocator);
-                new_arr.deinit(allocator);
-            }
+            errdefer deinitValues(&new_arr, allocator);
             for (arr.items) |item| new_arr.appendAssumeCapacity(try deepCopyValue(allocator, item));
             break :blk .{ .array = new_arr };
         },
@@ -272,10 +248,7 @@ fn deepCopyValue(allocator: std.mem.Allocator, val: Value) std.mem.Allocator.Err
 fn ensureArray(allocator: std.mem.Allocator, old_val: *Value) !void {
     if (old_val.* == .array) return;
     var arr = try std.ArrayList(Value).initCapacity(allocator, 1);
-    errdefer {
-        for (arr.items) |*item| item.deinit(allocator);
-        arr.deinit(allocator);
-    }
+    errdefer deinitValues(&arr, allocator);
     arr.appendAssumeCapacity(old_val.*);
     old_val.* = .{ .array = arr };
 }
@@ -286,7 +259,12 @@ fn ensureArray(allocator: std.mem.Allocator, old_val: *Value) !void {
 // flattened. Scalar getters resolve to the LAST element (later files win);
 // asArray sees the full accumulation so keybinds, `include`, `layouts`, etc.
 // chain.
-fn accumulate(allocator: std.mem.Allocator, old_val: *Value, incoming: Value, comptime do_copy: bool) !void {
+fn accumulate(
+    allocator: std.mem.Allocator,
+    old_val: *Value,
+    incoming: Value,
+    comptime do_copy: bool,
+) !void {
     try ensureArray(allocator, old_val);
     if (incoming == .array) {
         var inc = incoming;
@@ -355,7 +333,11 @@ fn mergeSectionsInto(allocator: std.mem.Allocator, dst: *Section, src: *const Se
 // overwriting, equivalent to writing all pairs in one file. Scalar reads
 // resolve to the last element (later files win); array reads see every
 // declaration.
-pub fn mergeDocumentsInto(allocator: std.mem.Allocator, dst: *Document, src: *const Document) !void {
+pub fn mergeDocumentsInto(
+    allocator: std.mem.Allocator,
+    dst: *Document,
+    src: *const Document,
+) !void {
     try mergeSectionsInto(allocator, &dst.root, &src.root);
 
     var iter = src.sections.iterator();
@@ -495,7 +477,10 @@ const Parser = struct {
 
     fn parseString(self: *Parser) ParseError![]const u8 {
         const quote = self.consume().?;
-        var result = std.ArrayList(u8).initCapacity(self.allocator, 32) catch return ParseError.OutOfMemory;
+        var result = std.ArrayList(u8).initCapacity(
+            self.allocator,
+            32,
+        ) catch return ParseError.OutOfMemory;
         errdefer result.deinit(self.allocator);
         while (self.peek()) |c| {
             if (c == quote) {
@@ -529,7 +514,10 @@ const Parser = struct {
         self.array_depth += 1;
         defer self.array_depth -= 1;
         if (self.array_depth > max_array_depth) {
-            debug.warn("Array nesting too deep (> {}) at line {}, treating as invalid", .{ max_array_depth, self.line });
+            debug.warn(
+                "Array nesting too deep (> {}) at line {}, treating as invalid",
+                .{ max_array_depth, self.line },
+            );
             return ParseError.InvalidValue;
         }
 
@@ -538,10 +526,7 @@ const Parser = struct {
 
         _ = self.consume();
         var array = try std.ArrayList(Value).initCapacity(self.allocator, 8);
-        errdefer {
-            for (array.items) |*item| item.deinit(self.allocator);
-            array.deinit(self.allocator);
-        }
+        errdefer deinitValues(&array, self.allocator);
 
         while (true) {
             self.skipWhitespaceAndNewlines();
@@ -612,7 +597,10 @@ const Parser = struct {
         if (boolean_keywords.get(raw)) |b| return .{ .boolean = b };
 
         if (raw.len > 1 and raw[raw.len - 1] == '%') {
-            const f = std.fmt.parseFloat(f32, raw[0 .. raw.len - 1]) catch return ParseError.InvalidValue;
+            const f = std.fmt.parseFloat(
+                f32,
+                raw[0 .. raw.len - 1],
+            ) catch return ParseError.InvalidValue;
             if (!std.math.isFinite(f)) return ParseError.InvalidValue;
             return .{ .scalable = ScalableValue.percentage(f) };
         }
@@ -647,10 +635,7 @@ const Parser = struct {
     // belong to parseArray); semicolons are likewise left to the pair parser.
     fn parseBareValues(self: *Parser) ParseError!Value {
         var items: std.ArrayList(Value) = .empty;
-        errdefer {
-            for (items.items) |*v| v.deinit(self.allocator);
-            items.deinit(self.allocator);
-        }
+        errdefer deinitValues(&items, self.allocator);
 
         while (true) {
             self.skipWhitespace();
@@ -742,18 +727,25 @@ const Parser = struct {
             }
 
             self.skipWhitespace();
-            const next = self.peek();
-            if (next == ';') _ = self.consume();
-            self.skipWhitespace();
-            const trail = self.peek();
-            if (trail == '\n' or trail == '#' or trail == null) {
-                self.skipLineEnd(trail);
-                break;
-            }
-            debug.warn("Unexpected character at line {}", .{self.line});
-            self.skipToNewline();
-            break;
+            if (!self.advanceAfterPair()) break;
         }
+    }
+
+    // Advances past the end of one pair: an optional ';' terminator, trailing
+    // whitespace, and any line-end comment or newline. Returns false (stop
+    // the pair loop) on a terminator or an unexpected trailing character.
+    fn advanceAfterPair(self: *Parser) bool {
+        const next = self.peek();
+        if (next == ';') _ = self.consume();
+        self.skipWhitespace();
+        const trail = self.peek();
+        if (trail == '\n' or trail == '#' or trail == null) {
+            self.skipLineEnd(trail);
+            return false;
+        }
+        debug.warn("Unexpected character at line {}", .{self.line});
+        self.skipToNewline();
+        return false;
     }
 };
 

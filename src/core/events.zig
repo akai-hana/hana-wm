@@ -22,19 +22,13 @@ const actions = @import("actions");
 const restart = @import("restart");
 const persist = @import("persist");
 const build_options = @import("build_options");
-// Core's reach into the compiled-in chrome surface (the bar) lives in the
-// `surfaces` composition root, not here. `surfaces` is the bar's hook set
-// when present, and the comptime `null` type when absent, so every
-// `if (build_options.has_bar)` call below compiles away. This file never
-// names the bar module directly. The `build_options` import stays for the
-// `has_bar` compile-time guards used below.
+// The bar's hook set lives in the `surfaces` composition root (comptime `null`
+// when absent), so every `if (build_options.has_bar)` call below compiles away.
 const surfaces = @import("plugins").Surfaces;
-// Window sub-system event hooks (pending bar hide/show, destroy handling)
-// are reached through the build-generated `window_modules` registry (never
-// by naming a sub-system module directly), the same seam discipline as
-// `surfaces` above. `window_mods` is the auto-discovered `[N]WindowModule`
-// array; absent modules aren't in it, so the uniform loops below no-op for a
-// tree without a given sub-system.
+// Window sub-system event hooks are reached through the build-generated
+// `window_modules` registry; `window_mods` is the auto-discovered
+// `[N]WindowModule` array, and the uniform loops below no-op for a tree
+// without a given sub-system.
 const window_mods = @import("window_modules").modules;
 
 const fd_xcb = 0;
@@ -64,9 +58,15 @@ const EventHandler = *const fn (event: *anyopaque) void;
 inline fn asHandler(comptime f: anytype) EventHandler {
     const info = @typeInfo(@TypeOf(f)).@"fn";
     if (info.params.len != 1)
-        @compileError("event handler must take exactly one parameter, got " ++ @typeName(@TypeOf(f)));
+        @compileError(
+            "event handler must take exactly one parameter, got " ++
+                @typeName(@TypeOf(f)),
+        );
     if (info.params[0].type == null or @typeInfo(info.params[0].type.?) != .pointer)
-        @compileError("event handler's parameter must be a single-item pointer, got " ++ @typeName(@TypeOf(f)));
+        @compileError(
+            "event handler's parameter must be a single-item pointer, got " ++
+                @typeName(@TypeOf(f)),
+        );
     if (info.return_type != void)
         @compileError("event handler must return void, got " ++ @typeName(@TypeOf(f)));
     return @ptrCast(&f);
@@ -139,6 +139,23 @@ const dispatch_table = blk: {
     break :blk table;
 };
 
+/// True for the RandR extension-event window (base and base+1): screen/CRTC/
+/// output change notifications. Bar render pacing must track monitor
+/// re-configuration, so any of them triggers re-detection.
+///
+/// The range test uses the RAW type byte, BEFORE the 0x7F mask (both callers
+/// strip send_event afterwards): the synthetic-event bit is only meaningful
+/// for core events, and an extension base can legitimately be >= 0x80 (the
+/// server allocates bases at/after 0x80 precisely to leave bit 7 free for
+/// SendEvent on core codes). Masking first would alias such a base onto a low
+/// core code (e.g. 0x85 -> 0x85 & 0x7f == 5) and break the test, silently
+/// disabling refresh re-detection, misrouting the event in dispatch, and
+/// reclassifying a RandR event as a coalesceable motion in isMotion.
+fn isRandrEvent(t: u8) bool {
+    const r = refresh.randrFirstEvent();
+    return (r != 0 and t >= r and t <= r + 1);
+}
+
 fn dispatch(event_type: u8, event: *anyopaque) void {
     // Type 0 is an X error pseudo-event produced for a failed *unchecked*
     // request. Nothing else in this codebase subscribes to type-0, so without
@@ -146,26 +163,14 @@ fn dispatch(event_type: u8, event: *anyopaque) void {
     // X11 failures (bad grabs, stale window ids, wrong atoms) undiagnosable.
     if (event_type == 0) {
         const e = eventCast(*xcb.xcb_generic_error_t, event);
-        debug.warn("Unchecked XCB request failed: code={} major={} minor={} resource={x}", .{
-            e.error_code, e.major_code, e.minor_code, e.resource_id,
-        });
+        debug.warn("Unchecked XCB request failed: code={} major={} minor={} resource={x}", .{ e.error_code, e.major_code, e.minor_code, e.resource_id });
         return;
     }
 
-    // RandR extension events (base and base+1): screen/CRTC/output change
-    // notifications. Bar render pacing must track monitor
-    // re-configuration, so any of them triggers re-detection. Extension events
-    // sit above the fixed dispatch table and would otherwise be dropped by the
-    // bounds guard below.
-    //
-    // The range test uses the RAW type byte, BEFORE the 0x7F mask below: the
-    // synthetic-event bit is only meaningful for core events, and an extension
-    // base can legitimately be >= 0x80 (the server allocates bases at/after
-    // 0x80 precisely to leave bit 7 free for SendEvent on core codes). Masking
-    // first would alias such a base onto a low core code and break the test,
-    // silently disabling refresh re-detection (and misrouting the event).
-    const randr_first = refresh.randrFirstEvent();
-    if (randr_first != 0 and event_type >= randr_first and event_type <= randr_first + 1) {
+    // RandR extension events (base and base+1) trigger refresh re-detection
+    // here; they sit above the fixed dispatch table and would otherwise be
+    // dropped by the bounds guard below.
+    if (isRandrEvent(event_type)) {
         refresh.handleRandrNotifyEvent(core.getState().conn);
         return;
     }
@@ -191,7 +196,10 @@ fn fillGrabCookies(cookies: []CookieEntry) usize {
         // Check once per keybinding that the full lock-modifier set fits.
         // Avoids a per-lock branch and prevents partial grabs if the buffer is nearly full.
         if (n + masks.lock_modifiers.len > cookies.len) {
-            debug.warn("Too many keybindings. Increase max_keybind_cookies (currently {})", .{constants.Limits.max_keybind_cookies});
+            debug.warn(
+                "Too many keybindings. Increase max_keybind_cookies (currently {})",
+                .{constants.Limits.max_keybind_cookies},
+            );
             break;
         }
 
@@ -346,12 +354,9 @@ fn takeEvent(pending: *?*xcb.xcb_generic_event_t, conn: core.Connection) ?*xcb.x
 
 fn isMotion(e: *xcb.xcb_generic_event_t) bool {
     const t = @as(*u8, @ptrCast(e)).*;
-    // Same masking hazard as dispatch: a RandR extension base >= 0x80
-    // (e.g. 0x85 -> 0x85 & 0x7f == 5) would alias onto MOTION_NOTIFY and some
-    // RandR event would be reclassified as a coalesceable motion. Exclude the
-    // RandR window (raw compare) before stripping the send_event bit.
-    const r = refresh.randrFirstEvent();
-    if (r != 0 and t >= r and t <= r + 1) return false;
+    // Exclude the RandR window before stripping the send_event bit; see
+    // isRandrEvent for the raw-compare-before-mask rationale.
+    if (isRandrEvent(t)) return false;
     return (t & 0x7f) == xcb.XCB_MOTION_NOTIFY;
 }
 
@@ -383,10 +388,7 @@ fn handleXcbEvents() void {
             // signal pipe and timer paths the cap exists to protect.
             while (dispatched + coalesced < max_events_per_batch) {
                 const next = xcb.xcb_poll_for_event(conn) orelse break;
-                if (!isMotion(next)) {
-                    pending = next; // dispatched on a later iteration
-                    break;
-                }
+                if (!isMotion(next)) { pending = next; break; }
                 std.c.free(event);
                 event = next; // keep only the newest motion of the run
                 coalesced += 1;
@@ -411,7 +413,8 @@ fn handleXcbEvents() void {
     // spawn queue entry.
     @import("spawn").drainPendingSpawns();
 
-    if (build_options.has_bar) surfaces.updateIfDirty() catch |err| debug.err("Bar post-batch update failed: {}", .{err});
+    if (build_options.has_bar)
+        surfaces.updateIfDirty() catch |err| debug.err("Bar post-batch update failed: {}", .{err});
     focus.drainPendingConfirm();
     focus.drainPointerSync();
     // Must run after the event-draining loop above: any EnterNotify a tiling
@@ -500,6 +503,7 @@ pub fn run() !void {
         // event dispatch, never mid-batch.
         refresh.runPendingRedetect(cs.conn);
 
-        if (build_options.has_bar) _ = surfaces.updateClock(); // return value reserved, currently unused
+        // Return value reserved, currently unused.
+        if (build_options.has_bar) _ = surfaces.updateClock();
     }
 }

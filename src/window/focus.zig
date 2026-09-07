@@ -65,19 +65,13 @@ pub fn init() void {
     state.?.net_active_window = utils.getAtomCached("_NET_ACTIVE_WINDOW") catch 0;
 }
 
-/// Discard an optional XCB cookie without blocking.
-/// All XCB cookie types share a `.sequence` field, so anytype covers all of them.
-fn discardOptCookie(opt: anytype) void {
-    if (opt) |ck| xcb.xcb_discard_reply(core.getState().conn, ck.sequence);
-}
-
 pub fn deinit() void {
     // Discard pending cookies so they don't accumulate across a deinit()+init()
     // cycle; at process exit the connection close handles this implicitly.
-    discardOptCookie(state.?.pre_protocols_cookie);
-    discardOptCookie(state.?.confirm_cookie);
-    discardOptCookie(state.?.pointer_cookie);
-    discardOptCookie(state.?.tiling_op_cookie);
+    window.discardProtocolCookie(core.getState().conn, state.?.pre_protocols_cookie);
+    window.discardProtocolCookie(core.getState().conn, state.?.confirm_cookie);
+    window.discardProtocolCookie(core.getState().conn, state.?.pointer_cookie);
+    window.discardProtocolCookie(core.getState().conn, state.?.tiling_op_cookie);
     state = null;
 }
 
@@ -137,20 +131,10 @@ pub inline fn setLastEventTime(t: u32) void {
 /// Sets X input focus to `win`, always with CurrentTime (0), see
 /// "Timestamp handling" above.
 ///
-/// A plain xcb_set_input_focus is all that is required here. An earlier
-/// revision wrapped this call in a momentary xcb_grab_keyboard/ungrab_keyboard
-/// hoping to break active keyboard grabs held by other clients (e.g. SDL
-/// fullscreen). That was ineffective — XGrabKeyboard returns AlreadyGrabbed
-/// when another client holds the grab, so it never actually steals input — and
-/// it was actively harmful: the transient active grab re-routes every key
-/// event away from our passive key grabs and, when released while the shortcut
-/// key is still physically held, the server drops the pending KeyRelease of
-/// that key (X11 drops KeyRelease events pending at grab deactivation). The
-/// miss then leaves the held-key ledger in input.zig marked as "held", so the
-/// binding's next press is silently suppressed — the "every second keybind
-/// doesn't respond" symptom. Setting input focus alone never interferes with
-/// passive key grabs, so the KeyRelease reliably reaches handleKeyRelease and
-/// the ledger clears correctly.
+/// A plain xcb_set_input_focus is sufficient; an earlier momentary
+/// xcb_grab_keyboard wrapper was both ineffective (XGrabKeyboard returns
+/// AlreadyGrabbed) and harmful (the transient grab re-routes keys and drops
+/// the held key's KeyRelease, so the next press is silently suppressed).
 inline fn focusNow(conn: core.Connection, win: u32) void {
     _ = xcb.xcb_set_input_focus(conn, xcb.XCB_INPUT_FOCUS_POINTER_ROOT, win, 0);
 }
@@ -297,6 +281,20 @@ pub const FocusTransition = union(enum) {
     none: void,
 };
 
+/// Discard a pending confirm reply without acting on it, using the
+/// non-blocking xcb_discard_reply. Safe to call when no confirm is pending.
+fn cancelPendingConfirm() void {
+    const cookie = state.?.confirm_cookie orelse return;
+    state.?.confirm_cookie = null;
+    state.?.confirm_win = null;
+    xcb.xcb_discard_reply(core.getState().conn, cookie.sequence);
+}
+
+fn resetStaleProtocols() void {
+    window.discardProtocolCookie(core.getState().conn, state.?.pre_protocols_cookie);
+    state.?.pre_protocols_cookie = null;
+}
+
 /// Phase 1: resolve input model via round trips (outside grab).
 /// Returns a FocusTransition that can be committed inside the grab.
 /// Returns .none when focus should not change (invalid window, same window,
@@ -306,57 +304,68 @@ pub const FocusTransition = union(enum) {
 /// `win` (pipelined focus prep — see switchTo). When provided it is consumed
 /// for the input-model resolve or discarded on an early return, so ownership
 /// is fully transferred here regardless of the outcome.
+/// Discard an optional pre-fired WM_PROTOCOLS cookie and return a no-op
+/// transition. Shared early-exit tail of prepareFocus.
+fn noneWithDiscard(
+    conn: core.Connection,
+    cookie: ?xcb.xcb_get_property_cookie_t,
+) FocusTransition {
+    window.discardProtocolCookie(conn, cookie);
+    return .none;
+}
+
+/// Build a `.set` FocusTransition from a resolved input model.
+/// Shares the flags-construction boilerplate between prepareFocus and
+/// grabFocusReassert; `opts` carries the per-call-site differences.
+fn setIntent(win: u32, old: ?u32, resolved: anytype, opts: struct {
+    raise: bool,
+    arm_confirm: bool,
+    new_suppress: core.FocusSuppressReason,
+}) FocusTransition {
+    return .{ .set = .{
+        .win = win,
+        .old = old,
+        .flags = .{
+            .set_input_focus = resolved.model != .globally_active,
+            .raise = opts.raise,
+            .send_wm_take_focus = true,
+            .take_focus_known = resolved.take_focus,
+            .arm_confirm = opts.arm_confirm,
+            .schedule_bar = true,
+            .new_suppress = opts.new_suppress,
+        },
+    } };
+}
+
 pub fn prepareFocus(
     win: u32,
     reason: Reason,
     pre_protocols_cookie: ?xcb.xcb_get_property_cookie_t,
 ) FocusTransition {
     const conn = core.getState().conn;
-    if (window.isInvalidWindow(win)) {
-        window.discardProtocolCookie(conn, pre_protocols_cookie);
-        return .none;
-    }
-    if (state.?.last_applied == win) {
-        window.discardProtocolCookie(conn, pre_protocols_cookie);
-        return .none;
-    }
+    if (window.isInvalidWindow(win)) return noneWithDiscard(conn, pre_protocols_cookie);
+    if (state.?.last_applied == win) return noneWithDiscard(conn, pre_protocols_cookie);
 
     // Liveness guard: same as setFocus (mouse_click/user_command/pointer_sync
     // must not focus a destroyed window).
     // .user_command is excluded: collectVisibleWindows already confirmed the
     // window is on the current workspace and visible, so the blocking
     // xcb_get_window_attributes round-trip is redundant.
-    if ((reason == .mouse_click or reason == .pointer_sync) and
-        !isWindowMapped(conn, win))
-    {
-        window.discardProtocolCookie(conn, pre_protocols_cookie);
-        return .none;
-    }
+    if ((reason == .mouse_click or reason == .pointer_sync) and !isWindowMapped(conn, win))
+        return noneWithDiscard(conn, pre_protocols_cookie);
 
     const resolved = window.getInputModelResolvedConsume(conn, win, pre_protocols_cookie);
     if (resolved.model == .no_input) return .none;
 
     // Cancel any stale confirm cookie (client-side, no round trip).
     cancelPendingConfirm();
+    resetStaleProtocols();
 
-    // Discard any stale pre-protocols cookie.
-    discardOptCookie(state.?.pre_protocols_cookie);
-    state.?.pre_protocols_cookie = null;
-
-    const old = state.?.last_applied;
-    return .{ .set = .{
-        .win = win,
-        .old = old,
-        .flags = .{
-            .set_input_focus = resolved.model != .globally_active,
-            .raise = shouldRaise(reason, win),
-            .send_wm_take_focus = true,
-            .take_focus_known = resolved.take_focus,
-            .arm_confirm = reason == .pointer_sync,
-            .schedule_bar = true,
-            .new_suppress = suppressionFor(reason, state.?.suppress_reason),
-        },
-    } };
+    return setIntent(win, state.?.last_applied, resolved, .{
+        .raise = shouldRaise(reason, win),
+        .arm_confirm = reason == .pointer_sync,
+        .new_suppress = suppressionFor(reason, state.?.suppress_reason),
+    });
 }
 
 /// Phase 1: prepare a focus-clear transition (outside grab).
@@ -365,6 +374,17 @@ pub fn prepareClearFocus() FocusTransition {
     if (state.?.last_applied == null) return .none;
     cancelPendingConfirm();
     return .{ .clear = .{ .old = state.?.last_applied } };
+}
+
+/// Shared shutdown tail of the focus-clear paths (applyPendingFocus's `.clear`
+/// limb and clearFocus): drop applied focus, reset suppression, refocus root.
+fn clearTail() void {
+    state.?.last_applied = null;
+    state.?.suppress_reason = .none;
+    const cs = core.getState();
+    focusNow(cs.conn, cs.root);
+    core.bumpFocus();
+    advertiseActiveWindow(xcb.XCB_WINDOW_NONE);
 }
 
 /// Phase 2: apply a prepared focus transition with fire-and-forget XCB only.
@@ -384,10 +404,8 @@ pub fn applyPendingFocus(t: FocusTransition) void {
             if (intent.flags.raise) utils.raiseWindow(conn, intent.win);
 
             if (intent.flags.send_wm_take_focus) {
-                if (intent.flags.take_focus_known) |advertises| {
-                    window.sendWMTakeFocusKnown(conn, intent.win, 0, advertises);
-                }
-            }
+        if (intent.flags.take_focus_known) |advertises| window.sendWMTakeFocusKnown(conn, intent.win, 0, advertises);
+    }
 
             if (intent.flags.arm_confirm) {
                 state.?.confirm_cookie = xcb.xcb_get_input_focus(conn);
@@ -400,12 +418,7 @@ pub fn applyPendingFocus(t: FocusTransition) void {
         },
         .clear => |intent| {
             if (intent.old) |old_win| grabButtons(old_win, false);
-            state.?.last_applied = null;
-            state.?.suppress_reason = .none;
-            const cs = core.getState();
-            focusNow(cs.conn, cs.root);
-            core.bumpFocus();
-            advertiseActiveWindow(xcb.XCB_WINDOW_NONE);
+            clearTail();
         },
         .none => {},
     }
@@ -414,49 +427,69 @@ pub fn applyPendingFocus(t: FocusTransition) void {
 /// True if `win` currently has map_state == Viewable. Guards destroy/unmap
 /// races on paths that can't guarantee the window is still alive.
 inline fn isWindowMapped(conn: core.Connection, win: u32) bool {
-    const reply = xcb.xcb_get_window_attributes_reply(
-        conn,
-        xcb.xcb_get_window_attributes(conn, win),
-        null,
-    ) orelse return false;
+    const reply = xcb.xcb_get_window_attributes_reply(conn, xcb.xcb_get_window_attributes(conn, win), null) orelse return false;
     defer std.c.free(reply);
     return reply.*.map_state == xcb.XCB_MAP_STATE_VIEWABLE;
 }
 
-/// Drain the deferred focus-confirm reply, if one is pending. Must be called
-/// from the event loop before processing the next event; in the common case
-/// (focus landed, compliant client, already topmost) it completes in
-/// microseconds.
-///
-/// If focus did not land on `confirm_win`, retry xcb_set_input_focus with
-/// CurrentTime and re-send WM_TAKE_FOCUS, without raising (a raise generates
-/// synthetic FocusOut/FocusIn pairs that reset Electron's internal focus
-/// state). ONE-SHOT: the retry fires once and never re-arms; an infinite retry
-/// loop would thrash the X server. Safe to call when nothing is pending.
-pub fn drainPendingConfirm() void {
-    const cookie = state.?.confirm_cookie orelse return;
-    const win = state.?.confirm_win.?; // invariant: always set/cleared together with confirm_cookie
+/// Non-blocking cookie poll shared by the deferred async drains. Returns:
+///  - `.pending` reply not ready; cookie kept alive for the next batch
+///  - `.error`   request failed; the error was already freed, cookie consumed
+///  - `.raw`     a ready reply (heap), cookie consumed; the caller must free it
+const PollResult = struct {
+    pending: bool = true,
+    errored: bool = false,
+    raw: ?*anyopaque = null,
+};
 
-    const conn = core.getState().conn;
+/// Non-blocking cookie poll. Never blocks; `pending` keeps the cookie alive.
+fn pollCookie(conn: core.Connection, seq: u32) PollResult {
     var reply: ?*anyopaque = null;
     var err: ?*xcb.xcb_generic_error_t = null;
-    _ = xcb.xcb_poll_for_reply(conn, cookie.sequence, &reply, &err);
-
-    if (reply == null and err == null) {
-        // Not ready yet; keep the cookie alive for next batch
-        return;
-    }
-
-    // Reply ready or error: consume and clear state
-    clearConfirmState();
-
+    _ = xcb.xcb_poll_for_reply(conn, seq, &reply, &err);
+    if (reply == null and err == null) return .{};
     if (err) |e| {
         std.c.free(e);
-        return;
+        return .{ .pending = false, .errored = true };
     }
+    return .{ .pending = false, .raw = reply };
+}
 
-    const focus_reply: ?*xcb.xcb_get_input_focus_reply_t = if (reply) |r| @ptrCast(@alignCast(r)) else null;
-    defer if (focus_reply) |r| std.c.free(r);
+/// Typed, defer-freed accessor for a ready poll reply.
+fn typedReply(comptime T: type, res: PollResult) ?*T {
+    const r = res.raw orelse return null;
+    const t: *T = @ptrCast(@alignCast(r));
+    defer std.c.free(t);
+    return t;
+}
+
+/// Shared drain preamble for the deferred async reply fields. Polls the
+/// cookie in `field`; on a ready/errored reply clears the field (the cookie
+/// is then consumed) and returns the outcome. When nothing is pending or the
+/// reply hasn't arrived, `pending` is set and the cookie stays in flight.
+fn drainCookie(comptime T: type, field: *?T) PollResult {
+    const cookie = field.* orelse return .{ .pending = true, .errored = true };
+    const res = pollCookie(core.getState().conn, cookie.sequence);
+    if (res.pending) return res;
+    field.* = null;
+    return res;
+}
+
+/// Drain the deferred focus-confirm reply, if one is pending. Must be called
+/// from the event loop before the next event; the common case completes in
+/// microseconds. If focus did not land on `confirm_win`, retry
+/// xcb_set_input_focus + WM_TAKE_FOCUS once without raising (a raise generates
+/// synthetic FocusOut/In pairs that reset Electron's internal focus state).
+/// ONE-SHOT: never re-arms. Safe when nothing is pending.
+pub fn drainPendingConfirm() void {
+    const win = state.?.confirm_win orelse return; // invariant: set/cleared with confirm_cookie
+    const res = drainCookie(xcb.xcb_get_input_focus_cookie_t, &state.?.confirm_cookie);
+    if (res.pending) return;
+
+    const conn = core.getState().conn;
+    // Reply ready or error: consume and clear state
+    state.?.confirm_win = null;
+    if (res.errored) return;
 
     if (!window.isValidManagedWindow(win)) return;
 
@@ -467,7 +500,7 @@ pub fn drainPendingConfirm() void {
     const input_model = window.getInputModel(conn, win);
     if (input_model == .no_input) return;
 
-    const c = focus_reply orelse return;
+    const c = typedReply(xcb.xcb_get_input_focus_reply_t, res) orelse return;
 
     // Consider focus landed if ANY real window has it (focus > 1): Electron/Qt
     // respond to WM_TAKE_FOCUS by focusing an internal child widget, so
@@ -477,24 +510,13 @@ pub fn drainPendingConfirm() void {
 
     // Log the retry so failed confirmations are visible in debug sessions
     // rather than silently degrading into an unresponsive window.
-    std.log.debug("focus: confirm retry for 0x{x}: focus={} (expected > 1), retrying once", .{ win, c.*.focus });
+    std.log.debug(
+        "focus: confirm retry for 0x{x}: focus={} (expected > 1), retrying once",
+        .{ win, c.*.focus },
+    );
 
     focusNow(conn, win);
     window.sendWMTakeFocus(conn, win, 0);
-}
-
-/// Clear the paired confirm cookie and window together.
-fn clearConfirmState() void {
-    state.?.confirm_cookie = null;
-    state.?.confirm_win = null;
-}
-
-/// Discard a pending confirm reply without acting on it, using the
-/// non-blocking xcb_discard_reply. Safe to call when no confirm is pending.
-fn cancelPendingConfirm() void {
-    const cookie = state.?.confirm_cookie orelse return;
-    clearConfirmState();
-    xcb.xcb_discard_reply(core.getState().conn, cookie.sequence);
 }
 
 /// DWM's focusin: translated exactly. No mode/detail/managed filtering.
@@ -504,11 +526,8 @@ fn cancelPendingConfirm() void {
 /// never rejects it. Filtering mode/detail was incorrect: it allowed Electron's
 /// internal focus steals to slip through unchallenged.
 pub fn handleFocusIn(event: *const xcb.xcb_focus_in_event_t) void {
-    if (state.?.confirm_win) |exp| {
-        if (event.event == exp) cancelPendingConfirm();
-    }
-    const is_offscreen_steal = !window.isInvalidWindow(event.event) and
-        !tracking.isOnCurrentWorkspace(event.event);
+    if (state.?.confirm_win) |exp| if (event.event == exp) cancelPendingConfirm();
+    const is_offscreen_steal = !window.isInvalidWindow(event.event) and !tracking.isOnCurrentWorkspace(event.event);
 
     const prev = state.?.last_applied orelse {
         if (is_offscreen_steal) grabFocusClear();
@@ -527,16 +546,12 @@ pub fn clearFocus() void {
         const pl = @import("pipeline");
         if (pl.initialized) @import("model").clearFocus(pl.model());
     }
-    if (state.?.last_applied) |old_win| {
-        grabButtons(old_win, false);
+    const ft = prepareClearFocus();
+    if (ft == .none) {
+        clearTail();
+        return;
     }
-    cancelPendingConfirm();
-    state.?.last_applied = null;
-    state.?.suppress_reason = .none;
-    const cs = core.getState();
-    focusNow(cs.conn, cs.root);
-    core.bumpFocus();
-    advertiseActiveWindow(xcb.XCB_WINDOW_NONE);
+    applyPendingFocus(ft);
 }
 
 /// Write `_NET_ACTIVE_WINDOW` to the root window so EWMH clients stay in sync.
@@ -563,7 +578,10 @@ inline fn shouldRaise(reason: Reason, win: u32) bool {
     };
 }
 
-inline fn suppressionFor(reason: Reason, current: core.FocusSuppressReason) core.FocusSuppressReason {
+inline fn suppressionFor(
+    reason: Reason,
+    current: core.FocusSuppressReason,
+) core.FocusSuppressReason {
     return switch (reason) {
         // workspace_switch clears too: crossing events generated by windows
         // mapping/unmapping during the switch must not be masked.
@@ -624,22 +642,13 @@ pub fn grabFocusReassert(prev: u32, is_offscreen_steal: bool) void {
     }
 
     cancelPendingConfirm();
-    discardOptCookie(state.?.pre_protocols_cookie);
-    state.?.pre_protocols_cookie = null;
+    resetStaleProtocols();
 
-    const ft: FocusTransition = .{ .set = .{
-        .win = prev,
-        .old = state.?.last_applied,
-        .flags = .{
-            .set_input_focus = resolved.model != .globally_active,
-            .raise = false,
-            .send_wm_take_focus = true,
-            .take_focus_known = resolved.take_focus,
-            .arm_confirm = false,
-            .schedule_bar = true,
-            .new_suppress = .none,
-        },
-    } };
+    const ft = setIntent(prev, state.?.last_applied, resolved, .{
+        .raise = false,
+        .arm_confirm = false,
+        .new_suppress = .none,
+    });
 
     const pl = @import("pipeline");
     @import("model").setFocus(pl.model(), prev);
@@ -657,7 +666,7 @@ pub fn grabFocusReassert(prev: u32, is_offscreen_steal: bool) void {
 /// workspace switches so a stale pre-switch pointer position cannot redirect
 /// focus back to an off-workspace window via drainPointerSync.
 pub fn cancelPointerSync() void {
-    discardOptCookie(state.?.pointer_cookie);
+    window.discardProtocolCookie(core.getState().conn, state.?.pointer_cookie);
     state.?.pointer_cookie = null;
 }
 
@@ -665,29 +674,11 @@ pub fn cancelPointerSync() void {
 /// managed window is currently under the pointer. Called from the event loop;
 /// safe to call when no query is pending.
 pub fn drainPointerSync() void {
-    const cookie = state.?.pointer_cookie orelse return;
-
     const cs = core.getState();
-    var reply: ?*anyopaque = null;
-    var err: ?*xcb.xcb_generic_error_t = null;
-    _ = xcb.xcb_poll_for_reply(cs.conn, cookie.sequence, &reply, &err);
+    const res = drainCookie(xcb.xcb_query_pointer_cookie_t, &state.?.pointer_cookie);
+    if (res.pending or res.errored) return;
 
-    if (reply == null and err == null) {
-        // Not ready yet; keep the cookie alive for next batch
-        return;
-    }
-
-    state.?.pointer_cookie = null;
-
-    if (err) |e| {
-        std.c.free(e);
-        return;
-    }
-
-    const pointer_reply: ?*xcb.xcb_query_pointer_reply_t = if (reply) |r| @ptrCast(@alignCast(r)) else null;
-    defer if (pointer_reply) |r| std.c.free(r);
-
-    const p = pointer_reply orelse return;
+    const p = typedReply(xcb.xcb_query_pointer_reply_t, res) orelse return;
     const child = p.*.child;
     if (child == 0 or child == cs.root) return;
     // Same ownership predicate as a workspace switch's pointer pick: the
@@ -700,22 +691,12 @@ pub fn drainPointerSync() void {
 }
 
 /// Fire an async "has the server caught up" round trip that defers lifting
-/// EnterNotify suppression until any crossing events generated by a tiling
-/// reflow have been delivered and filtered.
-///
-/// Used by tiling operations that must NOT re-sync focus to wherever the
-/// pointer ends up afterward (e.g. toggle_floating_window via
-/// withTilingGrabKeepFocus); unlike beginPointerSync, this never calls
-/// setFocus itself. The reflow's configure_window calls flush only at the
-/// caller's ungrabAndFlush, so windows that slid under a stationary cursor can
-/// generate real EnterNotify events afterward; cleared suppression would let
-/// those crossings silently reassign keyboard focus. xcb_get_input_focus is
-/// queued in the same flush as the reflow, and X delivers any event generated
-/// by a request before the reply to a later request; so when
-/// drainTilingOpSettle() consumes this reply, the crossings are already
-/// drained and filtered (suppression is still active).
+/// EnterNotify suppression until crossing events from the tiling reflow have
+/// been delivered and filtered. Used by tiling ops that must NOT re-sync
+/// focus to wherever the pointer ends up; unlike beginPointerSync it never
+/// calls setFocus itself. The reflow's events precede this reply in XCB order.
 pub fn beginTilingOpSettle() void {
-    discardOptCookie(state.?.tiling_op_cookie);
+    window.discardProtocolCookie(core.getState().conn, state.?.tiling_op_cookie);
     const cs = core.getState();
     state.?.tiling_op_cookie = xcb.xcb_get_input_focus(cs.conn);
 }
@@ -726,28 +707,13 @@ pub fn beginTilingOpSettle() void {
 /// Only clears suppression while it is still .tiling_operation, so a different
 /// reason set meanwhile (e.g. window_spawn) is never clobbered.
 pub fn drainTilingOpSettle() void {
-    const cookie = state.?.tiling_op_cookie orelse return;
-
-    const cs = core.getState();
-    var reply: ?*anyopaque = null;
-    var err: ?*xcb.xcb_generic_error_t = null;
-    _ = xcb.xcb_poll_for_reply(cs.conn, cookie.sequence, &reply, &err);
-
-    if (reply == null and err == null) {
-        // Not ready yet; keep the cookie alive for next batch
-        return;
-    }
-
-    state.?.tiling_op_cookie = null;
+    const res = drainCookie(xcb.xcb_get_input_focus_cookie_t, &state.?.tiling_op_cookie);
+    if (res.pending or res.errored) return;
 
     // The reply's content is unused; only its arrival signals that the server
     // has processed everything queued before it. It must be consumed to drain
     // the XCB queue.
-    if (reply) |r| std.c.free(r);
-    if (err) |e| {
-        std.c.free(e);
-        return;
-    }
+    if (res.raw) |r| std.c.free(r);
     if (state.?.suppress_reason == .tiling_operation) state.?.suppress_reason = .none;
 }
 
@@ -770,9 +736,9 @@ inline fn appendVisible(w: u32, len: *usize) void {
 
 /// Build an ordered list of currently-visible windows for cycling.
 ///
-/// All visible windows in tracking-table order; the pool list is never fed. Emits only windows that are
-/// on the current workspace and not minimized. Returns the count written into
-/// `cycle_buf`, or 0 if none.
+/// All visible windows in tracking-table order; the pool list is never fed.
+/// Emits only windows that are on the current workspace and not minimized.
+/// Returns the count written into `cycle_buf`, or 0 if none.
 fn collectVisibleWindows() usize {
     var len: usize = 0;
     for (tracking.allWindows()) |entry| appendVisible(entry.win, &len);
@@ -781,19 +747,19 @@ fn collectVisibleWindows() usize {
 
 /// Returns the next (forward=true) or previous (forward=false) index in a
 /// circular list of `len` elements, starting from `idx`.
-inline fn cycleIndex(comptime forward: bool, idx: usize, len: usize) usize {
+inline fn cycleIndex(forward: bool, idx: usize, len: usize) usize {
     return if (forward) (idx + 1) % len else (idx + len - 1) % len;
 }
 
 /// Shared implementation for focus cycling.
 /// forward=true -> next (Mod+k, ascending), forward=false -> prev (Mod+j).
-fn focusCycle(comptime forward: bool) void {
+fn focusCycle(forward: bool) void {
     const len = collectVisibleWindows();
     if (len == 0) return;
     const wins = cycle_buf[0..len];
     // When the focused window isn't in the visible list, wrap so the very next
     // step lands on wins[0] (forward) or wins[len-1] (backward).
-    const sentinel: usize = if (comptime forward) len - 1 else 0;
+    const sentinel: usize = if (forward) len - 1 else 0;
     const idx = if (getFocused()) |w|
         std.mem.indexOfScalar(u32, wins, w) orelse sentinel
     else
@@ -801,11 +767,5 @@ fn focusCycle(comptime forward: bool) void {
     grabFocus(wins[cycleIndex(forward, idx, len)], .user_command);
 }
 
-/// Cycle focus to the next visible window (Mod+k, moves right/forward).
-pub fn focusNext() void {
-    focusCycle(true);
-}
-/// Cycle focus to the previous visible window (Mod+j, moves left/backward).
-pub fn focusPrev() void {
-    focusCycle(false);
-}
+pub fn focusNext() void { focusCycle(true); }
+pub fn focusPrev() void { focusCycle(false); }

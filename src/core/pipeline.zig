@@ -4,7 +4,6 @@
 //!
 //! Call sites (all marked `// PIPELINE:`):
 //!   src/main.zig    startup calls init(alloc)
-//!   input.zig       finishTilingOp calls tilingOpFinished()
 //!   floating.zig    updateDrag calls dragTick()
 //!   window.zig      unmanage/EWMH call actions.unmanage / fullscreenToggleWindow
 
@@ -13,7 +12,7 @@ const model_mod = @import("model");
 const sync = @import("sync");
 const core = @import("core");
 const utils = @import("utils");
-const borders = @import("borders");
+const wincache = @import("wincache");
 const focus = @import("focus");
 const xcb_sink = @import("sink");
 const screen = @import("screen");
@@ -21,11 +20,9 @@ const types = @import("types");
 const debug = @import("debug");
 const build_options = @import("build_options");
 const surfaces = @import("plugins").Surfaces;
-// The fullscreen EWMH/bar-arming hooks are reached through the build-generated
-// `window_modules` registry (never by naming a sub-system module here),
-// mirroring the surfaces seam. `window_mods` is the auto-discovered
-// `[N]WindowModule` array; a tree without fullscreen simply has no module
-// providing these hooks, so the uniform loop below no-ops for it.
+// Fullscreen EWMH/bar-arming hooks are reached through the build-generated
+// `window_modules` registry; `window_mods` is the auto-discovered
+// `[N]WindowModule` array, and the uniform loop below no-ops without fullscreen.
 const window_mods = @import("window_modules").modules;
 
 /// Layout registry (build-generated); the active layout is a `u8` index into
@@ -57,11 +54,23 @@ pub inline fn getCurrentLayout() u8 {
     if (initialized) return model().ws[model().current].params.kind;
     const cs = core.getState();
     if (!build_options.has_tiling) return 0;
-    return @intCast(tiling.layoutByName(cs.config.tiling.layout) orelse blk: {
-        debug.warn("Config: layout name '{s}' did not resolve to a registered layout; using default layout '{s}'", .{
-            cs.config.tiling.layout,
-            tiling.moduleName(tiling.defaultKind()),
-        });
+    return defaultIndexForLayoutName(cs.config.tiling.layout);
+}
+
+/// Resolves a config layout name to a registry index (see
+/// model.LayoutParams.kind), collapsing to the neutral default (index 0) when
+/// the name does not resolve. Loud, never silent: an unresolvable/removed
+/// layout name is a config bug. Shared by getCurrentLayout (pre-init fallback)
+/// and persist's restored-layout degradation, so both site types resolve
+/// config names identically.
+pub fn defaultIndexForLayoutName(name: []const u8) u8 {
+    if (!build_options.has_tiling) return 0;
+    return @intCast(tiling.layoutByName(name) orelse blk: {
+        debug.warn(
+            "Config: layout name '{s}' did not resolve to a registered " ++
+                "layout; using default layout '{s}'",
+            .{ name, tiling.moduleName(tiling.defaultKind()) },
+        );
         break :blk tiling.defaultKind();
     });
 }
@@ -79,7 +88,7 @@ var g_ctx: sync.Ctx = undefined;
 
 /// Builds the per-retile Ctx from live state: workarea via bar's helper,
 /// margins/min_dim and variant booleans from config, border width from
-/// borders.width(), colors from config.tiling. Only valid after init().
+/// wincache.width(), colors from config.tiling. Only valid after init().
 fn ctx() *sync.Ctx {
     const cs = core.getState();
     const screen_h = cs.screen.height_in_pixels;
@@ -93,7 +102,7 @@ fn ctx() *sync.Ctx {
             .height = screen_h,
         },
         .workarea = screen.workArea(cs.screen),
-        .cfg_bw = borders.width(),
+        .cfg_bw = wincache.width(),
         .env = .{
             .margins = .{
                 .gap = utils.scaling.scaleBorderWidth(cs.config.tiling.gap_width, screen_h),
@@ -114,7 +123,7 @@ fn ctx() *sync.Ctx {
     return &g_ctx;
 }
 
-/// Ported from borders.color minus its fullscreen check: fullscreen windows
+/// Ported from wincache.color minus its fullscreen check: fullscreen windows
 /// get bw=0/pixel=0 through the fullscreen branch policy in sync instead.
 /// Reads MODEL focus; focus.zig mirrors every transition into m.focused,
 /// so this is the same single source of truth.
@@ -123,9 +132,6 @@ fn colorOf(win: model_mod.WindowId, m: *const model_mod.Model) u32 {
     return if (m.focused == win) cfg.border_focused else cfg.border_unfocused;
 }
 
-pub inline fn tilingOpFinished() void {
-    reconcileUnderGrabNow(.{});
-}
 var drag_tick_sum_ns: u64 = 0;
 var drag_tick_count: u64 = 0;
 
@@ -157,12 +163,7 @@ fn preReconcileDuties() void {
     if (p.kind >= tiling_mods.len) return;
     const md = tiling_mods[p.kind];
     if (md.preReconcile == null) return;
-    var n: usize = 0;
-    for (m.ws[m.current].tiled_order.constSlice()) |w| {
-        const e = m.store.get(w) orelse continue;
-        if (e.mask & @import("model").bit(m.current) == 0) continue;
-        n += 1;
-    }
+    const n = model_mod.tiledCountOnWs(m, m.current);
     const wa = screen.workArea(core.getState().screen);
     md.preReconcile.?(@ptrCast(p), n, wa.width);
 }
@@ -175,11 +176,13 @@ pub inline fn reconcileUnderGrabNow(o: sync.ReconcileOpts) void {
 
 /// Grab server, run the focus transition, reconcile, then ungrabAndFlush (or
 /// the reverse order) atomically. When `focus_before` is true, focus lands
-/// BEFORE geometry, which most actions want when the target window is already
-/// mapped and focus must precede the retile. When false, focus lands
-/// AFTER geometry; used on mapRequest where the window must be mapped (by
-/// reconcile) before xcb_set_input_focus can target it without BadMatch.
-pub inline fn reconcileGrabFocus(o: sync.ReconcileOpts, t: focus.FocusTransition, focus_before: bool) void {
+/// before geometry (most actions); when false it lands after (mapRequest,
+/// where the window must be mapped before xcb_set_input_focus targets it).
+pub inline fn reconcileGrabFocus(
+    o: sync.ReconcileOpts,
+    t: focus.FocusTransition,
+    focus_before: bool,
+) void {
     preReconcileDuties();
     const c = ctx();
     c.sink.grabServer();
@@ -189,33 +192,28 @@ pub inline fn reconcileGrabFocus(o: sync.ReconcileOpts, t: focus.FocusTransition
     if (!focus_before) focus.applyPendingFocus(t);
 }
 
-/// Grab server, commit focus transition, reconcile, then ungrabAndFlush,
-/// atomically. Focus lands BEFORE geometry: for most actions where the target
-/// window is already mapped and focus must precede the retile so border colors
-/// and stacking are correct on the first frame.
+/// Grab server, commit focus transition, reconcile, then ungrabAndFlush
+/// atomically. Focus lands before geometry so border colors and stacking are
+/// correct on the first frame.
 pub inline fn reconcileUnderGrabNowWithFocus(o: sync.ReconcileOpts, t: focus.FocusTransition) void {
     reconcileGrabFocus(o, t, true);
 }
 
-/// Grab server, reconcile, commit focus transition, then ungrabAndFlush,
-/// atomically. Focus lands AFTER geometry: for mapRequest where the window
-/// must be mapped (by reconcile) before xcb_set_input_focus can target it
-/// without BadMatch. Both map+focus under one grab eliminates the atomicity
-/// gap where a client could observe the mapped-but-unfocused window.
-pub inline fn reconcileUnderGrabNowWithFocusAfter(o: sync.ReconcileOpts, t: focus.FocusTransition) void {
+/// Focus lands after geometry, for mapRequest: the window must be mapped (by
+/// reconcile) before xcb_set_input_focus can target it without BadMatch.
+/// Both map+focus under one grab eliminates the atomicity gap where a client
+/// could observe the mapped-but-unfocused window.
+pub inline fn reconcileUnderGrabNowWithFocusAfter(
+    o: sync.ReconcileOpts,
+    t: focus.FocusTransition,
+) void {
     reconcileGrabFocus(o, t, false);
 }
 
 /// Grab server, reconcile, do EWMH + bar hide, then ungrabAndFlush, atomically.
-/// Specialised for the fullscreen toggle path where EWMH writes and bar state
-/// must land inside the same grab as geometry (Gap 2 atomicity).
-///
-/// Enter-fullscreen optimization: the bar unmap happens immediately inside this
-/// grab (via the `hideBarForFullscreen` seam) rather than deferring until the
-/// next ConfigureNotify, eliminating one full grab/reconcile cycle. The
-/// fullscreen client is already mapped + raised + sized to screen by
-/// sync.reconcile, so it will be stacked above the bar before the unmap reaches
-/// the server — no visual gap.
+/// Specialised for the fullscreen toggle path so EWMH writes and the bar
+/// unmap/hide land inside the same grab as geometry (Gap 2 atomicity); the
+/// enter path unmaps the bar immediately rather than deferring to ConfigureNotify.
 pub inline fn reconcileUnderGrabNowFullscreen(
     o: sync.ReconcileOpts,
     win: model_mod.WindowId,
@@ -253,8 +251,6 @@ pub inline fn reconcileUnderGrabNowFullscreen(
     // EXIT: arm the deferred show. The bar reappears after the client's
     // ConfigureNotify confirms non-fullscreen dimensions.
     if (!was_exit) {
-        // Cancel any stale pending bar show from a previous exit.
-        for (window_mods) |m| _ = m.armPendingBarShow;
         // Immediate bar unmap when fullscreen claims the screen.
         if (build_options.has_bar) surfaces.hideBarForFullscreen();
     } else {

@@ -41,8 +41,12 @@ const drawing = @import("drawing");
 const segmod = @import("segment");
 const barwin = @import("win");
 
+// Bar visibility subsystem (pure decisions only; bar.zig keeps the wire glue).
+const visibility = @import("visibility");
+
 // Window-addon registry (generated): the fullscreen-hide decision is routed
-// through the coverageOn seam instead of naming the fullscreen module (D12).
+// through the isWindowHidden/collectHiddenSet seams instead of naming the
+// minimize or fullscreen module directly (D12).
 const window_mods = @import("window_modules").modules;
 
 // Registry-resolved segment identity (comptime): the bar locates modules by
@@ -57,8 +61,21 @@ const registry_empty = registry_len == 0;
 const self_ticking_role: ?usize = segmod.findByCapability(&bar_mods, .{ .self_ticking = true });
 const center_slot_role: ?usize = segmod.findByCapability(&bar_mods, .{ .center_slot = true });
 
+/// Registry index for `name`, or null when absent (also when the registry is
+/// empty: `bar_mods` is then a zero-length slice and idByName finds nothing,
+/// so the empty-registry case needs no separate comptime guard at call sites).
 inline fn segId(name: []const u8) ?usize {
+    if (comptime registry_empty) return null;
     return segmod.idByName(&bar_mods, name);
+}
+
+fn runVoidHook(comptime hook: []const u8) void {
+    inline for (bar_mods) |m| if (@field(m, hook)) |h| h();
+}
+
+fn anyBoolHook(comptime hook: []const u8, args: anytype) bool {
+    inline for (bar_mods) |m| if (@field(m, hook)) |h| if (@call(.auto, h, args)) return true;
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -75,11 +92,15 @@ const min_bar_height: u32 = scale.bar_min_height_px;
 const max_bar_height: u32 = 200;
 const default_bar_height: u32 = 24;
 
-fn measureFontMetrics() ?struct { asc: i32, desc: i32 } {
+fn probeMetrics(size_override: ?u16) ?struct { asc: i32, desc: i32 } {
     const cs = core.getState();
-    const sized = drawing.buildSizedFontList(cs.alloc, null) catch return null;
+    const sized = drawing.buildSizedFontList(cs.alloc, size_override) catch return null;
     defer drawing.freeSizedFontList(cs.alloc, sized);
-    const m = drawing.probeFontMetrics(cs.alloc, core.dpi_info.load(.acquire), sized) orelse return null;
+    const m = drawing.probeFontMetrics(
+        cs.alloc,
+        core.dpi_info.load(.acquire),
+        sized,
+    ) orelse return null;
     return .{ .asc = m.ascent, .desc = m.descent };
 }
 
@@ -88,10 +109,9 @@ fn resolvePercentageFontSize(bar_height: u16) ?u16 {
     // there is no save/mutate/restore round on cs.config.
     const trial_pt: u16 = 100;
     const cs = core.getState();
-    const sized = drawing.buildSizedFontList(cs.alloc, trial_pt) catch return null;
-    defer drawing.freeSizedFontList(cs.alloc, sized);
-    const m = drawing.probeFontMetrics(cs.alloc, core.dpi_info.load(.acquire), sized) orelse return null;
-    const px_per_pt: f32 = @as(f32, @floatFromInt(@max(1, m.ascent + m.descent))) / @as(f32, @floatFromInt(trial_pt));
+    const m = probeMetrics(trial_pt) orelse return null;
+    const px_per_pt: f32 = @as(f32, @floatFromInt(@max(1, m.asc + m.desc))) /
+        @as(f32, @floatFromInt(trial_pt));
     const max_size_pt = @as(f32, @floatFromInt(bar_height)) / px_per_pt;
     const cfg_pct = cs.config.bar.font_size.value / 100.0;
     return @max(1, @as(u16, @intFromFloat(@round(max_size_pt * cfg_pct))));
@@ -107,8 +127,12 @@ fn calcBarHeightAndFontSize() !u16 {
         }
         return height;
     }
-    const m = measureFontMetrics() orelse return default_bar_height;
-    return @intCast(std.math.clamp(@max(1, m.asc + m.desc), @as(i32, @intCast(min_bar_height)), @as(i32, @intCast(max_bar_height))));
+    const m = probeMetrics(null) orelse return default_bar_height;
+    return @intCast(std.math.clamp(
+        @max(1, m.asc + m.desc),
+        @as(i32, @intCast(min_bar_height)),
+        @as(i32, @intCast(max_bar_height)),
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -117,9 +141,7 @@ fn calcBarHeightAndFontSize() !u16 {
 /// blink, marquee repaint-marking, ...) then submits a draw. The bar never
 /// names a segment.
 pub fn onPollWakeup() void {
-    for (bar_mods) |m| {
-        if (m.onPollWakeup) |h| h();
-    }
+    runVoidHook("onPollWakeup");
     // A module's poll hook (e.g. the prompt's caret-blink toggle) must reach
     // the draw's repaint gate: fold any queued module redraw request into the
     // force flag, exactly as the X-batch update path (updateIfDirty) does, so
@@ -153,17 +175,13 @@ pub fn pollTimeoutMs() i32 {
     return timeout;
 }
 
-fn monotonicMs() i64 {
-    return @intCast(utils.monotonicNs() / std.time.ns_per_ms);
-}
-
 /// Routes a keypress through every module that consumes one (the chrome
 /// overlay segment).
-pub fn chromeHandleKeypress(event: *const xcb.xcb_key_press_event_t, matched: ?*const types.Action) bool {
-    for (bar_mods) |m| {
-        if (m.handleKeypress) |h| if (h(event, matched)) return true;
-    }
-    return false;
+pub fn chromeHandleKeypress(
+    event: *const xcb.xcb_key_press_event_t,
+    matched: ?*const types.Action,
+) bool {
+    return anyBoolHook("handleKeypress", .{ event, matched });
 }
 
 /// Toggles the chrome overlay. Routed through the resolved title module's
@@ -205,10 +223,6 @@ const Bar = struct {
     title_data_changed: bool = false,
 };
 
-// PATTERN: Module-global state with explicit init/deinit lifecycle.
-// This avoids allocator threading through every function call.
-// The init/deinit pair is called from main.zig's startup/shutdown sequence.
-// All functions operate on `g` directly, with no passing state as parameters.
 var gBar: Bar = .{};
 
 /// Bar-provided service handles for mechanism segments (the prompt), owned for
@@ -303,6 +317,11 @@ const State = struct {
     ws_has_windows: [constants.max_workspaces]bool = @splat(false),
     wins: [max_frame_windows]u32 = undefined,
     wins_len: usize = 0,
+    /// Per-frame title rendering context from the last draw, reused for
+    /// post-draw click hit-testing (backing buffers are stable for the rest
+    /// of the event-loop batch: any title-data refetch redraws before the
+    /// next dispatch).
+    last_ctx: segmod.DrawCtx = undefined,
 
     // -- Title data scratch --
 
@@ -403,9 +422,7 @@ const State = struct {
         try s.focused_title.ensureTotalCapacity(allocator, 256);
         // Width caches for size-varying segments (workspaces/layout/variants)
         // are invalidated per bar creation via their uniform invalidate hooks.
-        for (bar_mods) |m| {
-            if (m.invalidate) |iv| iv();
-        }
+        runVoidHook("invalidate");
         return s;
     }
 
@@ -424,7 +441,6 @@ const State = struct {
     }
 
     fn clearSegmentDirty(self: *State, name: []const u8) void {
-        if (comptime registry_empty) return;
         if (segId(name)) |id| self.segment_dirty[id] = false;
     }
 
@@ -433,7 +449,6 @@ const State = struct {
     /// declared contract capability, not a name-keyed lookup.
     fn markDirtySource(self: *State, source: segmod.DirtySourcesSource) void {
         self.is_dirty = true;
-        if (comptime registry_empty) return;
         for (bar_mods, 0..) |m, i| {
             if (segmod.hasSource(m.dirty_sources, source)) self.segment_dirty[i] = true;
         }
@@ -445,7 +460,6 @@ const State = struct {
     /// only advances while the segment is drawn, so change detection must
     /// not skip it). Uniform: resolved by registry, never by segment name.
     fn isSegmentRepaintable(self: *const State, name: []const u8) bool {
-        if (comptime registry_empty) return false;
         const id = segId(name) orelse return false;
         if (self.segment_dirty[id]) return true;
         if (bar_mods[id].needsRepaint) |q| return q();
@@ -471,7 +485,6 @@ const State = struct {
     /// redoing the layout. Called unconditionally for every segment; segments
     /// whose module declares `clickable == false` (the clock) are skipped.
     fn recordClickBound(self: *State, name: []const u8, x: u16, w: u16) void {
-        if (comptime registry_empty) return;
         const id = segId(name) orelse return;
         if (!bar_mods[id].clickable) return;
         if (self.bounds_len >= max_click_bounds) return;
@@ -486,63 +499,21 @@ const State = struct {
         return null;
     }
 
-    /// True when `name` resolves to the segment claiming the reserved center
-    /// slot (name-free; the role is the title capability today).
-    fn isCenterSlot(self: *const State, name: []const u8) bool {
+    /// True when `name` resolves to the segment claiming the registry role
+    /// `role` (name-free; roles are the self-ticking clock and the reserved
+    /// center slot/title capabilities today).
+    fn isRole(self: *const State, name: []const u8, comptime role: ?usize) bool {
         _ = self;
-        if (comptime registry_empty) return false;
         const id = segId(name) orelse return false;
-        return center_slot_role != null and id == center_slot_role.?;
-    }
-
-    /// True when `name` resolves to the self-ticking segment (name-free; the
-    /// role is the clock capability today).
-    fn isSelfTicking(self: *const State, name: []const u8) bool {
-        _ = self;
-        if (comptime registry_empty) return false;
-        const id = segId(name) orelse return false;
-        return self_ticking_role != null and id == self_ticking_role.?;
+        return role != null and id == role.?;
     }
 
     /// Measures a segment's natural (reserved) width via its uniform
     /// naturalWidth hook, or 0 for an unknown/removed segment name.
     fn measureSegmentWidth(self: *State, frame: *const segmod.Frame, name: []const u8) u16 {
-        if (comptime registry_empty) return 0;
         const id = segId(name) orelse return 0;
         if (bar_mods[id].naturalWidth) |nw| return nw(frame, self.clock_width);
         return 0;
-    }
-
-    /// Stable per-call title rendering context for post-draw hit testing.
-    fn titleCtx(self: *const State, x: u16, w: u16) segmod.TitleRenderContext {
-        return .{
-            .dc = self.render.dc,
-            .config = self.render.config,
-            .height = self.render.height,
-            .start_x = x,
-            .width = w,
-            .conn = self.win.conn,
-        };
-    }
-
-    /// Builds the title segment's view of the live frame from scratch state.
-    /// All backing memory lives on State (titles arena, focused-title buffer),
-    /// valid for the rest of the frame AND for post-draw click handling.
-    fn titleSnapshot(self: *const State) segmod.TitleSnapshot {
-        const wins_slice = self.wins[0..self.wins_len];
-        // Title of the minimized window, used in the single-window title case.
-        var minimized_title: []const u8 = "";
-        if (wins_slice.len > 0 and self.minimized.contains(wins_slice[0]) and self.fetched_len > 0)
-            minimized_title = self.titles_buf[0];
-        return .{
-            .focused_window = focus.getFocused(),
-            .focused_title = self.focused_title.items,
-            .minimized_title = minimized_title,
-            .current_ws_wins = wins_slice,
-            .minimized_set = &self.minimized,
-            .titles = self.titles_buf[0..self.fetched_len],
-            .geoms = self.geoms_buf[0..self.fetched_len],
-        };
     }
 
     /// Fills the shared per-frame DrawCtx the bar hands to every segment's
@@ -559,7 +530,11 @@ const State = struct {
         // addon that owns it (D12). All hooks null => empty api => scanLiveFrame
         // no-ops, matching prior boot ordering.
         ctx.minimized_api = minimizedApiFromRegistry();
+        // All backing memory lives on State (titles arena, focused-title
+        // buffer), valid for the rest of the frame AND for post-draw click
+        // handling through the cached `last_ctx`.
         const wins_slice = self.wins[0..self.wins_len];
+        // Title of the minimized window, used in the single-window title case.
         var minimized_title: []const u8 = "";
         if (wins_slice.len > 0 and self.minimized.contains(wins_slice[0]) and self.fetched_len > 0)
             minimized_title = self.titles_buf[0];
@@ -601,13 +576,16 @@ const State = struct {
             var combined_mask: u64 = 0;
             for (tracking.allWindows()) |entry| {
                 combined_mask |= entry.mask;
-                if (cur_bit != 0 and entry.mask & cur_bit != 0 and self.wins_len < max_frame_windows) {
+                if (cur_bit != 0 and entry.mask & cur_bit != 0 and
+                    self.wins_len < max_frame_windows)
+                {
                     self.wins[self.wins_len] = entry.win;
                     self.wins_len += 1;
                 }
             }
             for (0..self.ws_count) |i| {
-                self.ws_has_windows[i] = combined_mask & tracking.workspaceBit(@as(u8, @intCast(i))) != 0;
+                self.ws_has_windows[i] = combined_mask &
+                    tracking.workspaceBit(@as(u8, @intCast(i))) != 0;
             }
         }
 
@@ -620,8 +598,11 @@ const State = struct {
                 (if (self.minimized_api.is_minimized) |f| f(m, self.wins[i]) else false)
             else
                 false;
-            if (!changed and (self.fetch_key_ids[i] != self.wins[i] or self.fetch_key_minimized[i] != minf))
+            if (!changed and (self.fetch_key_ids[i] != self.wins[i] or
+                self.fetch_key_minimized[i] != minf))
+            {
                 changed = true;
+            }
             self.fetch_key_ids[i] = self.wins[i];
             self.fetch_key_minimized[i] = minf;
         }
@@ -649,7 +630,6 @@ const State = struct {
         }
 
         const alloc = self.render.allocator;
-        const bench_start = utils.monotonicNs();
 
         // Commit any in-flight async prefetch whose replies have arrived
         // (non-blocking on the normal path; forced on reload/prompt paths).
@@ -657,11 +637,7 @@ const State = struct {
 
         // Start a fetch when the window set changed and none is in flight.
         if (self.fetch_dirty and self.pending_prefetch == null) {
-            if (force) {
-                self.refetchBatchedTitleData();
-            } else {
-                _ = self.fireAsyncPrefetch();
-            }
+            if (force) self.refetchBatchedTitleData() else _ = self.fireAsyncPrefetch();
         }
         self.fetch_dirty = false;
 
@@ -678,23 +654,26 @@ const State = struct {
                 if (!(fw == self.focused_title_window and !gBar.title_data_changed)) {
                     // Focused title data is stale (focus moved or renamed): resolve.
                     var resolved = false;
-                    if (self.fetched_len > 0) {
-                        for (self.wins[0..self.wins_len], 0..) |w, i| {
-                            if (w == f and i < self.fetched_len) {
-                                // Reuse the batched title for this window (already
-                                // fetched for this or a prior frame): no redundant
-                                // standalone property round-trip.
-                                self.focused_title.clearRetainingCapacity();
-                                self.focused_title.appendSlice(alloc, self.titles_buf[i]) catch {};
-                                self.focused_title_window = fw;
-                                resolved = true;
-                                break;
-                            }
+                    for (self.wins[0..self.wins_len], 0..) |w, i| {
+                        if (w == f and i < self.fetched_len) {
+                            // Reuse the batched title for this window (already
+                            // fetched for this or a prior frame): no redundant
+                            // standalone property round-trip.
+                            self.focused_title.clearRetainingCapacity();
+                            self.focused_title.appendSlice(alloc, self.titles_buf[i]) catch {};
+                            self.focused_title_window = fw;
+                            resolved = true;
+                            break;
                         }
                     }
                     if (!resolved) {
                         self.focused_title.clearRetainingCapacity();
-                        segmod.fetchWindowTitleInto(self.win.conn, f, &self.focused_title, alloc) catch {};
+                        segmod.fetchWindowTitleInto(
+                            self.win.conn,
+                            f,
+                            &self.focused_title,
+                            alloc,
+                        ) catch {};
                         self.focused_title_window = fw;
                     }
                 }
@@ -703,13 +682,13 @@ const State = struct {
             }
             gBar.title_data_changed = false;
         }
+    }
 
-        const bench_ns = utils.monotonicNs() - bench_start;
-        if (bench_ns > 0) {
-            std.debug.print(
-                "[titleprefetch] refreshTitleData={d}us wins={d} force={} pending={}\n",
-                .{ bench_ns / std.time.ns_per_us, self.wins_len, force, self.pending_prefetch != null },
-            );
+    /// Pad failed live geometry replies with the off-screen sentinel so a dead
+    /// window sorts last instead of vanishing from the split view.
+    fn padFailedGeoms(self: *State) void {
+        for (self.geoms_buf[0..self.fetched_len]) |*g| {
+            if (g.* == null) g.* = segmod.offscreen_rect;
         }
     }
 
@@ -725,7 +704,7 @@ const State = struct {
             return false;
         }
         var pb = segmod.PendingPrefetch.init(self.win.conn, self.render.allocator);
-        pb.fire(self.wins[0..self.wins_len], &self.minimized);
+        pb.fireAsync(self.wins[0..self.wins_len], &self.minimized);
         self.pending_prefetch = pb;
         return true;
     }
@@ -751,11 +730,7 @@ const State = struct {
         )) {
             self.fetched_len = self.wins_len;
             self.pending_prefetch = null;
-            // Pad failed live geometry replies with the off-screen sentinel so
-            // a dead window sorts last instead of vanishing from the split view.
-            for (self.geoms_buf[0..self.fetched_len]) |*g| {
-                if (g.* == null) g.* = segmod.offscreen_rect;
-            }
+            self.padFailedGeoms();
             // A normal-path commit happened outside a render: schedule the
             // fresh frame (the current render was deferred on fire).
             if (!force) self.is_dirty = true;
@@ -780,11 +755,7 @@ const State = struct {
             self.titles_arena.allocator(),
         );
         self.fetched_len = self.wins_len;
-        // Pad failed live geometry replies with the off-screen sentinel so a
-        // dead window sorts last instead of vanishing from the split view.
-        for (self.geoms_buf[0..self.fetched_len]) |*g| {
-            if (g.* == null) g.* = segmod.offscreen_rect;
-        }
+        self.padFailedGeoms();
     }
 
     // -- Drawing ---------------------------------------------------------------
@@ -792,7 +763,13 @@ const State = struct {
     /// Draws a segment by registry dispatch, catching and logging errors
     /// instead of propagating them. On failure returns `x` unchanged (the
     /// "drew nothing" signal) so a broken segment can't corrupt the layout.
-    fn drawSegmentSafe(self: *State, ctx: *segmod.DrawCtx, name: []const u8, x: u16, width: ?u16) u16 {
+    fn drawSegmentSafe(
+        self: *State,
+        ctx: *segmod.DrawCtx,
+        name: []const u8,
+        x: u16,
+        width: ?u16,
+    ) u16 {
         return self.drawSegment(ctx, name, x, width) catch |e| {
             debug.warnOnErr(e, "bar drawSegment");
             return x;
@@ -800,7 +777,6 @@ const State = struct {
     }
 
     fn drawSegment(self: *State, ctx: *segmod.DrawCtx, name: []const u8, x: u16, width: ?u16) !u16 {
-        if (comptime registry_empty) return error.DrewInvalidSegment;
         const id = segId(name) orelse return error.DrewInvalidSegment;
         if (bar_mods[id].draw == null) return error.DrewInvalidSegment;
         // The DrawCtx is shared mutable scratch: pin the reserved width into it
@@ -823,7 +799,7 @@ const State = struct {
         omit_gap_after_title: bool,
         scaled_spacing: u16,
     ) u16 {
-        const omit_gap = omit_gap_after_title and self.isCenterSlot(name);
+        const omit_gap = omit_gap_after_title and self.isRole(name, center_slot_role);
         const x_before = x;
         const drawn_x = self.drawSegmentSafe(ctx, name, x, w);
         const drew = drawn_x != x_before;
@@ -845,7 +821,13 @@ const State = struct {
     }
 
     fn paintGap(self: *State, gap_x: u16, scaled_spacing: u16) void {
-        self.render.dc.fillRect(gap_x, 0, scaled_spacing, self.render.height, self.render.config.bg);
+        self.render.dc.fillRect(
+            gap_x,
+            0,
+            scaled_spacing,
+            self.render.height,
+            self.render.config.bg,
+        );
     }
 
     fn drawRightSegments(
@@ -869,12 +851,18 @@ const State = struct {
             right_x -= seg_w;
             if (pending_gap) right_x -= scaled_spacing;
 
-            if (self.isSelfTicking(names[i])) self.clock_x = right_x;
+            if (self.isRole(names[i], self_ticking_role)) self.clock_x = right_x;
             self.recordClickBound(names[i], right_x, seg_w);
 
             if (self.isSegmentRepaintable(names[i])) {
                 if (!is_full_redraw) {
-                    self.render.dc.fillRect(right_x, 0, seg_w, self.render.height, self.render.config.bg);
+                    self.render.dc.fillRect(
+                        right_x,
+                        0,
+                        seg_w,
+                        self.render.height,
+                        self.render.config.bg,
+                    );
                 }
                 const drew = self.drawSegmentSafe(ctx, names[i], right_x, null) != right_x;
                 if (drew) {
@@ -937,28 +925,39 @@ const State = struct {
                     // Available horizontal space before the right cluster.
                     const avail = r.width -| x -| right_total;
                     const remaining = if (lay.position == .center)
-                        // Clamp the reserved title width to the space actually
-                        // available so a tight right+left row can't overflow the
-                        // title into the right-segment area (min_width is a floor
-                        // only when the space exists; otherwise it shrinks).
-                        @min(@max(segmod.title_min_width, avail -| scaled_spacing), avail)
+                        // Clamp to available space so a tight right+left row
+                        // can't overflow into the right-segment area.
+                        @min(
+                            @max(segmod.title_min_width, avail -| scaled_spacing),
+                            avail,
+                        )
                     else
                         0;
                     for (lay.segments.items) |seg| {
-                        const is_center = self.isCenterSlot(seg);
+                        const is_center = self.isRole(seg, center_slot_role);
                         const omit_gap = (lay.position == .center) and is_center;
-                        const w = if (is_center) remaining else self.measureSegmentWidth(frame, seg);
+                        const w = if (is_center)
+                            remaining
+                        else
+                            self.measureSegmentWidth(frame, seg);
                         self.recordClickBound(seg, x, w);
                         // clock_x must be recorded for a self-ticking segment
                         // in ANY cluster (not just right): drawClockOnly relies
                         // on it regardless of where the clock is laid out.
-                        if (self.isSelfTicking(seg)) self.clock_x = x;
+                        if (self.isRole(seg, self_ticking_role)) self.clock_x = x;
                         if (self.isSegmentRepaintable(seg)) {
                             if (!is_full_redraw) {
                                 const clear_w = if (omit_gap) w else w + scaled_spacing;
                                 r.dc.fillRect(x, 0, clear_w, r.height, r.config.bg);
                             }
-                            x = self.drawRowSegment(ctx, seg, x, w, lay.position == .center, scaled_spacing);
+                            x = self.drawRowSegment(
+                                ctx,
+                                seg,
+                                x,
+                                w,
+                                lay.position == .center,
+                                scaled_spacing,
+                            );
                             self.clearSegmentDirty(seg);
                         } else {
                             x += w;
@@ -967,7 +966,10 @@ const State = struct {
                     }
                 },
                 .right => {
-                    const ws = if (right_measured) right_widths[right_ridx..][0..lay.segments.items.len] else null;
+                    const ws = if (right_measured)
+                        right_widths[right_ridx..][0..lay.segments.items.len]
+                    else
+                        null;
                     self.drawRightSegments(ctx, lay.segments.items, ws, is_full_redraw);
                     right_ridx += lay.segments.items.len;
                 },
@@ -981,14 +983,7 @@ const State = struct {
         const clock_x = self.clock_x orelse return;
         const cid = self_ticking_role orelse return;
         if (bar_mods[cid].draw == null) return;
-        var ctx = segmod.DrawCtx{
-            .dc = self.render.dc,
-            .config = self.render.config,
-            .height = self.render.height,
-            .conn = self.win.conn,
-            .allocator = self.render.allocator,
-            .frame = .{},
-        };
+        var ctx = frameCtx(self);
         const drawn_end = bar_mods[cid].draw.?(&ctx, clock_x) catch |e| {
             debug.warnOnErr(e, "drawClockOnly");
             return;
@@ -1008,6 +1003,20 @@ const State = struct {
 };
 
 // Draw submission
+
+/// Shared per-frame DrawCtx skeleton: dc/config/height/conn/allocator from the
+/// live render context plus a defaulted frame. Callers fill the title-snapshot
+/// slots afterward via `fillDrawCtx` (the clock-only path leaves them empty).
+fn frameCtx(s: *State) segmod.DrawCtx {
+    return .{
+        .dc = s.render.dc,
+        .config = s.render.config,
+        .height = s.render.height,
+        .conn = s.win.conn,
+        .allocator = s.render.allocator,
+        .frame = .{},
+    };
+}
 
 /// Collects live state, repaints every segment into the off-screen pixmap,
 /// and queues the single xcb_copy_area blit (cairo_surface_flush included,
@@ -1034,20 +1043,13 @@ fn performDraw() void {
         return;
     }
 
-    var ctx = segmod.DrawCtx{
-        .dc = s.render.dc,
-        .config = s.render.config,
-        .height = s.render.height,
-        .conn = s.win.conn,
-        .allocator = s.render.allocator,
-        .frame = .{},
-    };
+var ctx = frameCtx(s);
     s.fillDrawCtx(&ctx);
-    s.drawAllInner(&ctx);
     // Cache the minimized-state service (built by fillDrawCtx from the window
     // module registry) so scanLiveFrame can synthesize the set each frame
     // (D12). Guarded so an empty api still leaves the prior snapshot intact.
     if (ctx.minimized_api.is_minimized != null) s.minimized_api = ctx.minimized_api;
+    s.last_ctx = ctx;
     s.render.dc.queueBlit();
     gBar.force = false;
 }
@@ -1083,8 +1085,20 @@ fn createBar(height: u16, y_pos: i16) !BarSetup {
     barwin.setWindowProperties(setup.win_id, height);
     const dc = try barwin.createDrawContext(setup, height);
     errdefer dc.deinit();
-    debug.info("Bar transparency: {s}", .{if (setup.has_argb) "enabled (ARGB)" else "disabled (opaque)"});
-    const state = try State.init(cs.alloc, cs.conn, setup.win_id, setup.colormap, cs.screen.width_in_pixels, height, dc, cs.config.bar);
+    debug.info(
+        "Bar transparency: {s}",
+        .{if (setup.has_argb) "enabled (ARGB)" else "disabled (opaque)"},
+    );
+    const state = try State.init(
+        cs.alloc,
+        cs.conn,
+        setup.win_id,
+        setup.colormap,
+        cs.screen.width_in_pixels,
+        height,
+        dc,
+        cs.config.bar,
+    );
     return .{ .setup = setup, .dc = dc, .state = state };
 }
 
@@ -1157,9 +1171,7 @@ fn applyReload(old: *State, height: u16) !void {
     // config; the new one is live from here on either way, so drop them up
     // front, including on the failure path below, where the surviving bar
     // re-points at the NEW live config too.
-    for (bar_mods) |m| {
-        if (m.invalidateReloadCaches) |h| h();
-    }
+    runVoidHook("invalidateReloadCaches");
     const new_bar = createBar(height, barwin.calcBarYPos(height)) catch |err| {
         // The caller has already swapped cs.config to the new config and frees
         // the OLD config when this returns. The old bar survives this failed
@@ -1192,8 +1204,10 @@ fn applyReload(old: *State, height: u16) !void {
 /// the empty api, so the bar's synthesis loops no-op.
 fn minimizedApiFromRegistry() segmod.MinimizedApi {
     var api: segmod.MinimizedApi = .{};
-    if (@import("plugin").providerOf(window_mods[0..], .isWindowHidden) != null) api.is_minimized = minimizedIsHidden;
-    if (@import("plugin").providerOf(window_mods[0..], .collectHiddenSet) != null) api.collect = minimizedCollect;
+    if (@import("plugin").providerOf(window_mods[0..], .isWindowHidden) != null)
+        api.is_minimized = minimizedIsHidden;
+    if (@import("plugin").providerOf(window_mods[0..], .collectHiddenSet) != null)
+        api.collect = minimizedCollect;
     return api;
 }
 
@@ -1202,22 +1216,21 @@ fn minimizedApiFromRegistry() segmod.MinimizedApi {
 /// `*const anyopaque` (type-free seam, D3).
 fn minimizedIsHidden(m: *const anyopaque, win: u32) bool {
     const mm: *const model.Model = @ptrCast(@alignCast(m));
-    if (@import("plugin").providerOf(window_mods[0..], .isWindowHidden)) |wm| return wm.isWindowHidden.?(mm, @intCast(win));
+    if (@import("plugin").providerOf(window_mods[0..], .isWindowHidden)) |wm|
+        return wm.isWindowHidden.?(mm, @intCast(win));
     return false;
 }
 
 /// Full hidden-set synthesis forwarded to the hide-family provider
 /// (DrawCtx api signature, D12).
-fn minimizedCollect(m: *const anyopaque, set: *std.AutoHashMapUnmanaged(u32, void), allocator: std.mem.Allocator) void {
+fn minimizedCollect(
+    m: *const anyopaque,
+    set: *std.AutoHashMapUnmanaged(u32, void),
+    allocator: std.mem.Allocator,
+) void {
     const mm: *const model.Model = @ptrCast(@alignCast(m));
-    if (@import("plugin").providerOf(window_mods[0..], .collectHiddenSet)) |wm| wm.collectHiddenSet.?(mm, set, allocator);
-}
-
-/// Whether a window module (the fullscreen addon) claims the screen on `ws`
-/// via the core model helper (coveringOccupantOnWs). Non-null means the bar
-/// must hide to share the screen.
-fn fullscreenScreenClaimer(ws: u8) ?u32 {
-    return model.coveringOccupantOnWs(pipeline.model(), @intCast(ws));
+    if (@import("plugin").providerOf(window_mods[0..], .collectHiddenSet)) |wm|
+        wm.collectHiddenSet.?(mm, set, allocator);
 }
 
 pub fn toggleBarSegmentAnchor() void {
@@ -1233,14 +1246,19 @@ pub fn toggleBarSegmentAnchor() void {
     s.markDirty();
     s.clock_x = null;
     utils.grabServer(cs.conn);
-    _ = xcb.xcb_configure_window(cs.conn, s.win.win_id, xcb.XCB_CONFIG_WINDOW_Y, &[_]u32{utils.toXcbCoord(new_y)});
+    _ = xcb.xcb_configure_window(
+        cs.conn,
+        s.win.win_id,
+        xcb.XCB_CONFIG_WINDOW_Y,
+        &[_]u32{utils.toXcbCoord(new_y)},
+    );
     const current_ws = tracking.getCurrentWorkspace() orelse {
         window.updateWorkspaceBorders();
         window.markBordersFlushed();
         ungrabAndFlush();
         return;
     };
-    const no_fullscreen = if (build_options.has_fullscreen) fullscreenScreenClaimer(current_ws) == null else true;
+    const no_fullscreen = !visibility.barForcedHiddenByFullscreen(current_ws);
     // The bar's edge changed; update its claim so the reconcile below
     // re-derives every placement from the new usable area.
     syncScreenClaim();
@@ -1315,7 +1333,12 @@ pub fn redrawInsideGrab() void {
 
 pub fn raiseBar() void {
     if (gBar.state) |s|
-        _ = xcb.xcb_configure_window(s.win.conn, s.win.win_id, xcb.XCB_CONFIG_WINDOW_STACK_MODE, &[_]u32{xcb.XCB_STACK_MODE_ABOVE});
+        _ = xcb.xcb_configure_window(
+            s.win.conn,
+            s.win.win_id,
+            xcb.XCB_CONFIG_WINDOW_STACK_MODE,
+            &[_]u32{xcb.XCB_STACK_MODE_ABOVE},
+        );
 }
 
 /// Forces the bar to the absolute top of the stacking order and guarantees it
@@ -1329,7 +1352,7 @@ pub fn raiseBar() void {
 /// video. Pair with `dismissAfterPrompt` so the bar returns to its prior state.
 pub fn presentForPrompt() void {
     const s = gBar.state orelse return;
-    if (!s.is_visible) {
+    if (visibility.promptNeedsForcedShow(s.is_visible)) {
         // The bar is hidden; draw fresh content into it before mapping
         // (same ordering setBarState's show path uses) so the compositor
         // never shows a blank or stale bar for a frame.
@@ -1358,8 +1381,7 @@ pub fn dismissAfterPrompt() void {
     if (!gBar.prompt_forced_visible) return;
     gBar.prompt_forced_visible = false;
     const current_ws = tracking.getCurrentWorkspace() orelse 0;
-    const no_fullscreen = if (build_options.has_fullscreen) fullscreenScreenClaimer(current_ws) == null else true;
-    const should_show = no_fullscreen and s.is_globally_visible;
+    const should_show = visibility.keepPromptOverride(current_ws, s.is_globally_visible);
     if (should_show) return; // conditions changed while the prompt was open; stay visible
     s.is_visible = false;
     _ = xcb.xcb_unmap_window(s.win.conn, s.win.win_id);
@@ -1376,6 +1398,27 @@ pub fn setBarState(action: types.Action) void {
     applyFullscreenVisibility();
 }
 
+/// Applies a decided visibility change: updates `is_visible`, draws when
+/// shown, maps/unmaps, and re-derives the screen claim. `do_reconcile`
+/// additionally grabs the server, reconciles (the usable area changed with
+/// the claim) and flushes -- used by the fullscreen-fact reaction path, not
+/// by the workspace-switch path whose caller runs its own reconcile.
+fn applyVisibility(s: *State, should_be_visible: bool, do_reconcile: bool) void {
+    s.is_visible = should_be_visible;
+    if (should_be_visible) {
+        gBar.skip_title_refetch = true;
+        submitDrawBlockingFull();
+    }
+    const conn = core.getState().conn;
+    if (do_reconcile) utils.grabServer(conn);
+    _ = if (should_be_visible) xcb.xcb_map_window(conn, s.win.win_id) else xcb.xcb_unmap_window(conn, s.win.win_id);
+    syncScreenClaim();
+    if (do_reconcile) {
+        pipeline.reconcileNow();
+        ungrabAndFlush();
+    }
+}
+
 /// Pre-computes and applies the bar's visibility state for `ws` (X11
 /// map/unmap + screen claim) WITHOUT triggering a reconcile. Used by the
 /// workspace-switch path so the bar's screen claim (and thus the workarea
@@ -1385,20 +1428,10 @@ pub fn setBarState(action: types.Action) void {
 /// reconcile; the bar merely updates its occupancy state here.
 pub fn updateBarVisibilityForWorkspace(ws: u8) void {
     const s = gBar.state orelse return;
-    const bar_forced_hidden_by_fullscreen = if (build_options.has_fullscreen) fullscreenScreenClaimer(ws) != null else false;
-    const should_be_visible = !bar_forced_hidden_by_fullscreen and s.is_globally_visible;
-    if (s.is_visible == should_be_visible) return;
-    s.is_visible = should_be_visible;
-    if (should_be_visible) {
-        gBar.skip_title_refetch = true;
-        submitDrawBlockingFull();
-    }
-    const conn = core.getState().conn;
-    if (should_be_visible) _ = xcb.xcb_map_window(conn, s.win.win_id) else _ = xcb.xcb_unmap_window(conn, s.win.win_id);
-    // The bar's screen occupancy changed with its visibility; update the claim
-    // so the caller's switch reconcile re-derives placement from the new area.
-    syncScreenClaim();
-    debug.info("Bar {s} for workspace {}", .{ if (should_be_visible) "shown" else "hidden", ws });
+    const decision = visibility.desiredVisibility(ws, s.is_visible, s.is_globally_visible);
+    if (!decision.needs_change) return;
+    applyVisibility(s, decision.should_be_visible, false);
+    debug.info("Bar {s} for workspace {}", .{ if (decision.should_be_visible) "shown" else "hidden", ws });
 }
 
 /// Immediately unmaps the bar and updates the screen claim, without a
@@ -1407,7 +1440,7 @@ pub fn updateBarVisibilityForWorkspace(ws: u8) void {
 /// is already hidden or not initialised.
 pub fn hideBarForFullscreen() void {
     const s = gBar.state orelse return;
-    if (!s.is_visible) return;
+    if (!visibility.barNeedsFullscreenHide(s.is_visible)) return;
     s.is_visible = false;
     const conn = core.getState().conn;
     _ = xcb.xcb_unmap_window(conn, s.win.win_id);
@@ -1424,24 +1457,13 @@ pub fn hideBarForFullscreen() void {
 pub fn applyFullscreenVisibility() void {
     const s = gBar.state orelse return;
     const current_ws = tracking.getCurrentWorkspace() orelse 0;
-    const bar_forced_hidden_by_fullscreen = if (build_options.has_fullscreen) fullscreenScreenClaimer(current_ws) != null else false;
-    const should_be_visible = !bar_forced_hidden_by_fullscreen and s.is_globally_visible;
-    if (s.is_visible == should_be_visible) return;
-    s.is_visible = should_be_visible;
-    if (should_be_visible) {
-        gBar.skip_title_refetch = true;
-        submitDrawBlockingFull();
-    }
-
-    const conn = core.getState().conn;
-    utils.grabServer(conn);
-    if (should_be_visible) _ = xcb.xcb_map_window(conn, s.win.win_id) else _ = xcb.xcb_unmap_window(conn, s.win.win_id);
-    // The bar's screen occupancy changed with its visibility; update the
-    // claim so the reconcile below re-derives placement from the new area.
-    syncScreenClaim();
-    pipeline.reconcileNow();
-    ungrabAndFlush();
-    debug.info("Bar {s} due to fullscreen-occupancy fact change", .{if (should_be_visible) "shown" else "hidden"});
+    const decision = visibility.desiredVisibility(current_ws, s.is_visible, s.is_globally_visible);
+    if (!decision.needs_change) return;
+    applyVisibility(s, decision.should_be_visible, true);
+    debug.info(
+        "Bar {s} due to fullscreen-occupancy fact change",
+        .{if (decision.should_be_visible) "shown" else "hidden"},
+    );
 }
 
 pub fn updateIfDirty() !void {
@@ -1501,10 +1523,12 @@ pub fn updateIfDirty() !void {
 /// Asks each module whether it queued a redraw request the bar should honour
 /// (e.g. the prompt's blink-tick reactivity).
 fn barModsConsumeRedrawRequest() bool {
-    for (bar_mods) |m| {
-        if (m.consumeRedrawRequest) |h| if (h()) return true;
-    }
-    return false;
+    return anyBoolHook("consumeRedrawRequest", .{});
+}
+
+fn cs_configClockFormat() []const u8 {
+    const cs = core.getState();
+    return cs.config.bar.clock_format orelse types.default_clock_format;
 }
 
 /// Redraws just the clock segment when its on-screen content is stale
@@ -1527,11 +1551,6 @@ pub fn updateClock() bool {
     if (!redraw_clock) return false;
     s.drawClockOnly();
     return true;
-}
-
-fn cs_configClockFormat() []const u8 {
-    const cs = core.getState();
-    return cs.config.bar.clock_format orelse types.default_clock_format;
 }
 
 pub fn handleExpose(event: *const xcb.xcb_expose_event_t) void {
@@ -1590,7 +1609,6 @@ pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t) void {
     const h = for (s.bounds[0..s.bounds_len]) |b| {
         if (b.contains(x)) break b;
     } else return;
-    if (comptime registry_empty) return;
     const id = segId(h.name) orelse return;
     if (bar_mods[id].onClick == null) return;
     _ = bar_mods[id].onClick.?(x - h.x, left, right, s, titleClickTrampoline, redrawInsideGrab);
@@ -1607,24 +1625,27 @@ pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t) void {
 ///   - otherwise -> focuses it
 fn handleTitleClick(s: *State, offset: u16) void {
     if (s.wins_len == 0) return;
-    if (comptime registry_empty) return;
     const center_id = center_slot_role orelse return;
     const tb = s.recordedBound(bar_mods[center_id].name) orelse return;
 
-    const target = (segmod.hitTest(s.titleCtx(tb.x, tb.w), s.titleSnapshot(), s.render.allocator, offset) catch |e| {
+    const target = (segmod.hitTest(
+        s.last_ctx.titleRenderContext(tb.x, tb.w),
+        s.last_ctx.titleSnapshot(),
+        s.render.allocator,
+        offset,
+    ) catch |e| {
         debug.warnOnErr(e, "bar title click hitTest");
         return;
     }) orelse return;
 
     // `target.minimized` comes from the title snapshot's minimized set, which
     // the title addon synthesizes fresh (D12); bar.zig never names minimize.
-    if (target.minimized) {
-        actions.restore(target.window);
-    } else if (focus.getFocused() == target.window) {
-        actions.minimize(target.window);
-    } else {
+    if (target.minimized)
+        actions.restore(target.window)
+    else if (focus.getFocused() == target.window)
+        actions.minimize(target.window)
+    else
         focus.grabFocus(target.window, .mouse_click);
-    }
 }
 
 fn titleClickTrampoline(ptr: *anyopaque, offset: u16) void {

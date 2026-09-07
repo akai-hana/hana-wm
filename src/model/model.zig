@@ -1,28 +1,7 @@
 //! Single source of truth for management state.
-//!
-//! Layer rule (pure core): imports are std + utils + constants ONLY. No X11
-//! access and NO feature-specific imports -- the model depends on nothing
-//! feature-related and is never affected by adding/removing feature plugin
-//! files.
-//!
-//! Threading model: the Model is single-threaded, accessed only from the
-//! event-loop thread. All mutations happen sequentially, so no locks or
-//! atomics are needed on Model fields.
-//!
-//! Architecture (plugins over the model): per-feature state transitions
-//! (parking, screen coverage, floating geometry, tag sets) live in the
-//! wire-side plugin modules under src/window/modules/, one file per feature.
-//! Those plugins import this model one-way and draw on its types/helpers.
-//! THIS file stays the pure core and exports only:
-//!   - shared vocabulary types (Entry/WsState/RestoreOrder/ConfigureReq/
-//!     HonorDecision/...),
-//!   - the substrate + reuse helpers (register/unregister/findHome/removeValue/
-//!     removeFromMruAll),
-//!   - shared queries (visibleOn/tiledCountOnWs),
-//!   - the core intrinsics that only touch focus and tiling params
-//!     (setFocus/clearFocus/fallbackFocusCandidate and reorderTiled/swapPrimary/
-//!     cycleLayout/variantCount/adjustPrimaryWidth/applyConfigReload).
-//! The model contains no feature transition LOGIC.
+//! Layer rule: pure core (no X11, no feature imports). Single-threaded.
+//! Feature transitions live in src/window/modules/; this file exports only
+//! shared vocabulary types, queries, and core focus/tiling intrinsics.
 const std = @import("std");
 const utils = @import("utils");
 const constants = @import("constants");
@@ -44,8 +23,7 @@ const MAX_WS = constants.max_workspaces;
 
 pub const ALL_MASK: Mask = ~@as(Mask, 0);
 
-/// Single canonical size-hints record (the former layouts.SizeHints copy and
-/// its migration bridge are gone). Do NOT import layouts from here (layer rule).
+/// Single canonical size-hints record. Do NOT import layouts from here (layer rule).
 pub const SizeHints = struct {
     max_width: u16 = 0, // PMaxSize limit
     max_height: u16 = 0,
@@ -56,9 +34,8 @@ pub const SizeHints = struct {
 
     /// True when every field is zero (no constraints declared).
     pub fn isEmpty(self: SizeHints) bool {
-        return self.max_width == 0 and self.max_height == 0 and
-            self.inc_width == 0 and self.inc_height == 0 and
-            self.min_aspect == 0.0 and self.max_aspect == 0.0;
+        return self.max_width == 0 and self.max_height == 0 and self.inc_width == 0 and
+            self.inc_height == 0 and self.min_aspect == 0.0 and self.max_aspect == 0.0;
     }
 };
 
@@ -86,15 +63,9 @@ pub const BaseMode = union(enum) {
     floating: utils.Rect,
 };
 
-/// Open visibility pattern the model names:
-///   `present`  -- visible/layoutable window,
-///   `parked`   -- hidden by an extension (e.g. minimized),
-///   `covering` -- owns the screen on some workspace (e.g. fullscreen); the
-///                 layout layer parks everyone else while a covering window
-///                 holds the screen.
-/// This enumerates PATTERNS, not features: the model never names a feature,
-/// so a parked or covering window keeps its `anchor` and `mask` unchanged and
-/// the owning extension decides how it behaves once restored.
+/// Open visibility pattern: `present` (visible/layoutable), `parked` (hidden
+/// by an extension), `covering` (owns the screen on a workspace). Enumerates
+/// PATTERNS, not features; a parked/covering window keeps its `anchor`/`mask`.
 pub const Presence = enum { present, parked, covering };
 
 pub const Entry = struct {
@@ -102,17 +73,12 @@ pub const Entry = struct {
     anchor: BaseMode,
     size_hints: SizeHints = .{},
     /// Cached workspace whose tiled_order holds this window (single-membership
-    /// invariant). Updated by every transition that mutates tiled_order. Null
-    /// when the window has no tiled slot (floating or parked).
+    /// invariant); null when the window has no tiled slot.
     home_ws: ?WSId = null,
     presence: Presence = .present,
-    /// Core covering intent: the workspace this window's screen-covering
-    /// capture anchors to, present iff `presence == .covering`. This is a
-    /// PATTERN intent, not a feature: a covering window owns the screen on a
-    /// workspace, and the target is authoritative here so core (sync, bar,
-    /// persistence) can answer "who owns the screen on ws" without naming any
-    /// optional subsystem. The owning extension writes it when it claims and
-    /// clears it when it releases. Null when the window is not covering.
+    /// Core covering intent: the workspace this window's coverage anchors to,
+    /// present iff `presence == .covering`. The owning extension writes and
+    /// clears it; core reads it without naming any optional subsystem.
     covering_ws: ?WSId = null,
 };
 
@@ -153,17 +119,11 @@ pub fn removeValue(list: anytype, win: WindowId) void {
     if (list.indexOfScalar(win)) |i| list.orderedRemove(i);
 }
 
-fn removeFromMruAll(m: *Model, win: WindowId) void {
-    for (&m.ws) |*s| removeValue(&s.focus_mru, win);
-}
-
 /// The workspace whose tiled_order holds win (single-membership invariant).
 /// Uses the cached home_ws when available; falls back to scanning when the
 /// cache is null (e.g. a freshly adopted window not yet home-assigned).
 pub fn findHome(m: *const Model, win: WindowId) ?WSId {
-    if (m.store.get(win)) |e| {
-        if (e.home_ws) |h| return h;
-    }
+    if (m.store.get(win)) |e| if (e.home_ws) |h| return h;
     for (0..m.ws.len) |i| {
         if (m.ws[i].tiled_order.indexOfScalar(win) != null) return @intCast(i);
     }
@@ -174,16 +134,8 @@ pub fn register(m: *Model, win: WindowId, hint_ws: ?WSId) error{CapacityFull}!vo
     if (m.store.has(win)) return;
     const target: WSId = hint_ws orelse m.current;
     // Defined-capacity refusal with rollback, BEFORE any observable state change.
-    const ptr = m.store.put(win, .{
-        .mask = bit(target),
-        .anchor = .tiled,
-    }) catch return error.CapacityFull;
-    // Defensive: BoundedList.append returns a bool; the catch-style guard
-    // would only be needed for a future allocator-backed list.
-    if (!m.ws[target].tiled_order.append(win)) {
-        _ = m.store.remove(win);
-        return error.CapacityFull;
-    }
+    const ptr = m.store.put(win, .{ .mask = bit(target), .anchor = .tiled }) catch return error.CapacityFull;
+    if (!m.ws[target].tiled_order.append(win)) { _ = m.store.remove(win); return error.CapacityFull; }
     // home_ws cache: set AFTER tiled_order append succeeds so the cache
     // is only valid when the window actually has a tiled slot.
     ptr.home_ws = target;
@@ -194,7 +146,7 @@ pub fn register(m: *Model, win: WindowId, hint_ws: ?WSId) error{CapacityFull}!vo
 pub fn unregister(m: *Model, win: WindowId) void {
     if (m.store.getPtr(win) == null) return;
     if (findHome(m, win)) |h| removeValue(&m.ws[h].tiled_order, win);
-    removeFromMruAll(m, win);
+    for (&m.ws) |*s| removeValue(&s.focus_mru, win);
     if (m.focused == win) m.focused = null;
     _ = m.store.remove(win);
 }
@@ -221,14 +173,22 @@ pub fn tiledCountOnWs(m: *const Model, ws: WSId) usize {
     return n;
 }
 
-/// The covering occupant owning the screen on `ws`, if any: a covering entry
-/// whose capture anchors to `ws`, OR a covering entry visible on `ws`
-/// (multi-tag). Pure core computation -- no feature import -- so core layers
-/// (sync, bar) can resolve the screen owner against only the model's core
-/// intent, never by enumerating optional subsystems. A covering window is
-/// never `.parked` (minimize remaps it to `.parked`), so walked-ghosts are
-/// excluded by construction. At most one covering occupant per ws is guaranteed
-/// by the reconciler.
+/// Index of `win` within `ws`'s mask-visible tiled placements, or null when
+/// it has no tiled slot on `ws`. Same mask-visible scan as tiledCountOnWs.
+pub fn tiledIndexOnWs(m: *const Model, ws: WSId, win: WindowId) ?usize {
+    for (m.ws[ws].tiled_order.constSlice(), 0..) |w, i| {
+        const e = m.store.get(w) orelse continue;
+        if (e.mask & bit(ws) == 0) continue;
+        if (w == win) return i;
+    }
+    return null;
+}
+
+/// The covering occupant owning the screen on `ws`: a covering entry whose
+/// capture anchors to `ws`, or a covering entry visible on `ws` (multi-tag).
+/// Pure core computation, so sync/bar resolve the screen owner without
+/// enumerating optional subsystems. At most one occupant per ws by the
+/// reconciler.
 pub fn coveringOccupantOnWs(m: *const Model, ws: WSId) ?WindowId {
     for (0..m.store.count()) |k| {
         const it = m.store.at(k);
@@ -329,6 +289,22 @@ pub fn reorderTiled(m: *Model, win: WindowId, idx_in: usize) void {
     const idx = @min(idx_in, list.len - 1);
     list.orderedRemove(from);
     _ = list.insert(idx, win); // cannot fail: removal freed a slot
+}
+
+/// Moves `win` one slot in `dir` within its home workspace's tiled order,
+/// wrapping around either edge (dwm-style stack rotate, mirroring the focus
+/// cycle's modulo wrap). Unknown windows and lone tiled windows are no-ops.
+pub fn stepTiled(m: *Model, win: WindowId, dir: i32) void {
+    const h = findHome(m, win) orelse return;
+    const list = &m.ws[h].tiled_order;
+    const len = list.len;
+    if (len < 2) return;
+    const idx = list.indexOfScalar(win) orelse return;
+    const next: usize = @intCast(@mod(
+        @as(i64, @intCast(idx)) + dir,
+        @as(i64, @intCast(len)),
+    ));
+    reorderTiled(m, win, next);
 }
 
 /// Slot swap: exchanges the first two tiled slots of the current workspace

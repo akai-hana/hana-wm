@@ -1,5 +1,6 @@
 //! Per-window border/hints cache.
-//! Dedupes border color/width for sync and bridges WM_NORMAL_HINTS into the model; geometry lives in the model/sync ledger instead.
+//! Dedupes border color/width for sync and bridges WM_NORMAL_HINTS into the
+//! model; geometry lives in the model/sync ledger instead.
 
 const std = @import("std");
 
@@ -106,18 +107,19 @@ pub fn removeWindow(window_id: u32) void {
     _ = live().remove(window_id);
 }
 
-fn updateBorderColor(conn: core.Connection, win: u32, color: u32, comptime create_if_missing: bool) bool {
-    if (create_if_missing) {
+fn updateBorderColor(
+    conn: core.Connection,
+    win: u32,
+    color: u32,
+    comptime create_if_missing: bool,
+) bool {
+    const wd = if (create_if_missing)
         // Bounded by max_entries like every other writer: refuse to grow past
         // the ceiling so WM-churn of distinct windows can't bloat the cache
         // (the caller falls back to an unconditional send in that case).
-        const wd = getOrPutDefault(win) catch return false;
-        if (wd.border == color) return true;
-        wd.border = color;
-        utils.setBorderPixel(conn, win, color);
-        return true;
-    }
-    const wd = live().getPtr(win) orelse return false;
+        getOrPutDefault(win) catch return false
+    else
+        live().getPtr(win) orelse return false;
     if (wd.border == color) return true;
     wd.border = color;
     utils.setBorderPixel(conn, win, color);
