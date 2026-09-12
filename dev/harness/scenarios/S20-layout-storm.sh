@@ -1,11 +1,12 @@
 # S20 - layout-storm: rapid layout cycling plus master-count extremes.
-# Additive yardstick (SW-9 / S14F10): every kind transition must keep all
+# Additive yardstick: every kind transition must keep all
 # windows mapped and the focused window unchanged; master count clamps at
-# both bounds (ND-22 upper clamp, lower bound 1).
+# both bounds (upper clamp, lower bound 1).
 spawn_client A
 spawn_client B
 spawn_client C
 dump three-tiled
+check_borders 4 A B C  # T10: server-truth border widths at the storm baseline
 
 key super+space      # toggle_layout forward
 settle 300

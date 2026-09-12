@@ -1,12 +1,15 @@
-//! Bounded collections (D6 split from utils.zig).
+//! Bounded collections.
 //!
-//! Shared shape used by window.zig's caches, minimize.zig's minimized-window
-//! record, and spawn.zig's pending-spawn table: a fixed-capacity array plus
-//! a length, with linear-scan find, append, and remove-and-compact.
+//! Shared shape used by the window module's caches, the minimize module's
+//! minimized-window record, and the spawn module's pending-spawn table: a
+//! fixed-capacity array plus a length, with linear-scan find, append, and
+//! remove-and-compact.
 //!
 //! Layer note: xcb-free by construction, safe for model/tiling to import.
 
 const std = @import("std");
+
+const debug = @import("debug");
 
 /// Generic fixed-capacity, allocation-free collection backed by a plain
 /// array. Linear scan is the right tool at the counts these call sites deal
@@ -78,7 +81,7 @@ pub fn BoundedList(comptime T: type, comptime capacity: usize) type {
         pub fn append(self: *Self, item: T) bool {
             if (self.len >= capacity) {
                 if (std.debug.runtime_safety) {
-                    std.log.warn("BoundedList overflow: capacity={d}", .{capacity});
+                    debug.warn("BoundedList overflow: capacity={d}", .{capacity});
                 }
                 return false;
             }

@@ -3,9 +3,9 @@
 //! reconcile slots entry points call.
 //!
 //! Call sites (all marked `// PIPELINE:`):
-//!   src/main.zig    startup calls init(alloc)
-//!   floating.zig    updateDrag calls dragTick()
-//!   window.zig      unmanage/EWMH call actions.unmanage / fullscreenToggleWindow
+//!   startup        calls init(alloc)
+//!   floating       updateDrag calls dragTick()
+//!   window         unmanage/EWMH call actions.unmanage / fullscreenToggleWindow
 
 const std = @import("std");
 const model_mod = @import("model");
@@ -38,11 +38,32 @@ pub var initialized: bool = false;
 var instance: model_mod.Model = undefined;
 pub fn init(_: std.mem.Allocator) void {
     instance = .{}; // bounded lists: no allocator inside the model
+    g_sink = .{ .conn = core.getState().conn };
     initialized = true;
     sync.init();
 }
-pub inline fn model() *model_mod.Model {
+/// READ-ONLY access to the WM model (single source of truth). The return type
+/// is `*const`, so any attempt to write through this handle is a compile
+/// error: the compiler is the mutation tripwire. A MUTABLE handle requires
+/// the transition-layer gate (`pipeline.mut`); only modules that own model
+/// transitions declare a private `Gate` (actions/window/focus/tracking).
+pub inline fn model() *const model_mod.Model {
     if (!initialized) @panic("pipeline.model() called before init()");
+    return &instance;
+}
+
+/// Capability gate for mutable model access (see `mut`). Accident-resistant,
+/// not adversarial: declaring a fresh Gate compiles, but no module does so by
+/// accident -- the read-only `model()` handle is the default.
+pub const Gate = struct {};
+
+/// MUTABLE access to the WM model. Requires a `Gate` value, which only the
+/// transition layer declares privately; every other module sees only the
+/// read-only `model()` handle. Zero-cost: the empty gate is compile-time
+/// discarded.
+pub inline fn mut(g: *const Gate) *model_mod.Model {
+    _ = g;
+    if (!initialized) @panic("pipeline.mut() called before init()");
     return &instance;
 }
 
@@ -75,13 +96,11 @@ pub fn defaultIndexForLayoutName(name: []const u8) u8 {
     });
 }
 
-var g_sink: ?xcb_sink.XcbSink = null;
+var g_sink: xcb_sink.XcbSink = undefined;
 
-/// Lazily-build the shared XCB sink. Cache hit after first build: pure pointer
-/// deref + vtable copy, no syscalls, no config/screen reads.
+/// The shared XCB sink: inited once in init(), then free across every use.
 inline fn sink() sync.Sink {
-    if (g_sink == null) g_sink = .{ .conn = core.getState().conn };
-    return (&g_sink.?).sink();
+    return (&g_sink).sink();
 }
 
 var g_ctx: sync.Ctx = undefined;
@@ -102,7 +121,7 @@ fn ctx() *sync.Ctx {
             .height = screen_h,
         },
         .workarea = screen.workArea(cs.screen),
-        .cfg_bw = wincache.width(),
+        .cfg_bw = core.borderWidth(),
         .env = .{
             .margins = .{
                 .gap = utils.scaling.scaleBorderWidth(cs.config.tiling.gap_width, screen_h),
@@ -132,24 +151,8 @@ fn colorOf(win: model_mod.WindowId, m: *const model_mod.Model) u32 {
     return if (m.focused == win) cfg.border_focused else cfg.border_unfocused;
 }
 
-var drag_tick_sum_ns: u64 = 0;
-var drag_tick_count: u64 = 0;
-
-/// Per-tick latency instrumentation for the drag reconcile (targeted path).
-/// Measured from just before reconcileDragTick to just after it returns
-/// (all work is in-process: one queued XCB configure, no round trip).
 pub inline fn dragTick(win: model_mod.WindowId) void {
-    const s = sink();
-    const t0 = utils.monotonicNs();
-    sync.reconcileDragTick(&instance, s, win);
-    drag_tick_sum_ns += utils.monotonicNs() - t0;
-    drag_tick_count += 1;
-}
-
-/// Running average of the per-tick drag reconcile latency, in nanoseconds.
-pub fn dragTickLatency() ?struct { avg_ns: u64, count: u64 } {
-    if (drag_tick_count == 0) return null;
-    return .{ .avg_ns = drag_tick_sum_ns / drag_tick_count, .count = drag_tick_count };
+    sync.reconcileDragTick(&instance, sink(), win);
 }
 
 /// Scroll viewport caller duties applied at the single reconcile choke
@@ -158,14 +161,17 @@ pub fn dragTickLatency() ?struct { avg_ns: u64, count: u64 } {
 /// provides no hook has no pre-reconcile duty).
 fn preReconcileDuties() void {
     if (!build_options.has_tiling) return;
-    const m = model();
-    const p = &m.ws[m.current].params;
+    // Internal choke point: touches the private `instance` directly (not via
+    // model()/mut()) because this is the model owner applying the active
+    // layout's pure pre-reconcile delta (value-in, value-out -- no layout
+    // module receives a mutable pointer into the model anymore).
+    const p = &instance.ws[instance.current].params;
     if (p.kind >= tiling_mods.len) return;
     const md = tiling_mods[p.kind];
     if (md.preReconcile == null) return;
-    const n = model_mod.tiledCountOnWs(m, m.current);
+    const n = model_mod.tiledCountOnWs(&instance, instance.current);
     const wa = screen.workArea(core.getState().screen);
-    md.preReconcile.?(@ptrCast(p), n, wa.width);
+    p.* = md.preReconcile.?(p.*, n, wa.width);
 }
 
 /// Grab server, reconcile, then ungrabAndFlush, atomically.
@@ -255,9 +261,9 @@ pub inline fn reconcileUnderGrabNowFullscreen(
         if (build_options.has_bar) surfaces.hideBarForFullscreen();
     } else {
         // Exit: deferred bar show (unchanged path).
-        for (window_mods) |m| {
-            if (m.armPendingBarShow) |show| {
-                if (instance.focused) |w| show(w);
+        if (instance.focused) |w| {
+            for (window_mods) |m| {
+                if (m.armPendingBarShow) |show| show(w);
             }
         }
     }
@@ -271,8 +277,9 @@ pub inline fn reconcileNow() void {
 
 /// Run pre-reconcile duties and return the pipeline context for the caller
 /// to manage a manual server grab. The caller MUST call
-/// ctx.sink.ungrabAndFlush() when done (typically via defer). Used by
-/// switchTo where a pointer query must land inside the grab body.
+/// ctx.sink.ungrabAndFlush() when done (typically via defer). A manual-grab
+/// seam for callers needing a bespoke grab body: switchTo and the fullscreen
+/// EWMH write.
 pub fn grabCtx() *sync.Ctx {
     preReconcileDuties();
     return ctx();

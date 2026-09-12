@@ -1,7 +1,8 @@
 //! Single source of truth for management state.
 //! Layer rule: pure core (no X11, no feature imports). Single-threaded.
-//! Feature transitions live in src/window/modules/; this file exports only
-//! shared vocabulary types, queries, and core focus/tiling intrinsics.
+//! Feature transitions live in the window layer's optional modules; this file
+//! exports only shared vocabulary types, queries, and core focus/tiling
+//! intrinsics.
 const std = @import("std");
 const utils = @import("utils");
 const constants = @import("constants");
@@ -88,6 +89,129 @@ pub const WsState = struct {
     params: LayoutParams = .{},
 };
 
+/// Bounded, stack-allocated key-value collection with sorted-key binary search.
+///
+/// Parameterised by key type, value type, and a hard capacity ceiling
+/// (stack-allocated arrays, no heap allocation). Keys are kept in sorted
+/// order at all times: lookups (get, getPtr, has) use O(log n) binary search;
+/// put and remove use binary search for the position and then shift arrays to
+/// maintain sorted order.
+///
+/// Threading model: single-threaded, no locking needed; all access occurs
+/// on the event-loop thread.
+///
+/// When the capacity is reached, put returns error.StoreFull; there is no
+/// eviction or overflow, the ceiling is absolute.
+pub fn Store(comptime K: type, comptime V: type, comptime capacity: usize) type {
+    return struct {
+        const Self = @This();
+        pub const Error = error{StoreFull};
+
+        keys: [capacity]K = undefined,
+        vals: [capacity]V = undefined,
+        len: usize = 0,
+
+        fn exactAt(self: *const Self, k: K) ?usize {
+            var lo: usize = 0;
+            var hi: usize = self.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (self.keys[mid] == k) return mid;
+                if (self.keys[mid] < k) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            return null;
+        }
+
+        fn lowerBound(self: *const Self, k: K) usize {
+            var lo: usize = 0;
+            var hi: usize = self.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (self.keys[mid] < k) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            return lo;
+        }
+
+        pub fn getPtr(self: *Self, k: K) ?*V {
+            if (self.exactAt(k)) |i| return &self.vals[i];
+            return null;
+        }
+
+        // Pointer-relocation contract: the Store is a contiguous array, so a
+        // *V returned by getPtr/put remains valid across get/put/remove of
+        // OTHER keys (those shift slots but never reallocate). It is
+        // invalidated ONLY by put(k) on a different entry, remove(k), or
+        // clear() -- each of which may move the slot that k occupies -- or by
+        // a reload into self.keys/self.vals wholesale. Callers must not cache
+        // a *V across such an operation on its own key.
+
+        pub fn get(self: *const Self, k: K) ?V {
+            if (self.exactAt(k)) |i| return self.vals[i];
+            return null;
+        }
+
+        pub fn has(self: *const Self, k: K) bool {
+            return self.exactAt(k) != null;
+        }
+
+        pub fn put(self: *Self, k: K, v: V) Error!*V {
+            if (self.exactAt(k)) |i| {
+                self.vals[i] = v;
+                return &self.vals[i];
+            }
+            if (self.len == capacity) return Error.StoreFull;
+            const pos = self.lowerBound(k);
+            std.mem.copyBackwards(K, self.keys[pos + 1 .. self.len + 1], self.keys[pos..self.len]);
+            std.mem.copyBackwards(V, self.vals[pos + 1 .. self.len + 1], self.vals[pos..self.len]);
+            self.keys[pos] = k;
+            self.vals[pos] = v;
+            self.len += 1;
+            return &self.vals[pos];
+        }
+
+        /// Sorted-shift-remove: elements after `i` shift left to fill the gap.
+        /// O(n); iteration order stays sorted-by-key.
+        pub fn remove(self: *Self, k: K) bool {
+            if (self.exactAt(k)) |i| {
+                const last = self.len - 1;
+                std.mem.copyForwards(K, self.keys[i..last], self.keys[i + 1 .. self.len]);
+                std.mem.copyForwards(V, self.vals[i..last], self.vals[i + 1 .. self.len]);
+                self.len = last;
+                return true;
+            }
+            return false;
+        }
+
+        pub const Item = struct { key: K, val: *const V };
+
+        /// seq must be < count(). Iterates in sorted-key order.
+        /// seq beyond count() clamps to the last stored row (real check, not a
+        /// debug-only assert), so an off-by-one index can't OOB the backing
+        /// arrays in ReleaseFast. Empty map → row 0 of the fixed-capacity
+        /// storage (always addressable, capacity >= 1).
+        pub fn at(self: *const Self, seq: usize) Item {
+            const idx = @min(seq, self.len -| 1);
+            return .{ .key = self.keys[idx], .val = &self.vals[idx] };
+        }
+
+        pub fn count(self: *const Self) usize {
+            return self.len;
+        }
+
+        pub fn clear(self: *Self) void {
+            self.len = 0;
+        }
+    };
+}
+
 pub const store_capacity = 128;
 pub const mru_capacity = 16;
 /// Bounded per-workspace tiled membership list (defined capacity; total
@@ -95,7 +219,7 @@ pub const mru_capacity = 16;
 pub const max_tiled_per_ws = constants.Limits.max_tiled_windows;
 pub const OrderList = utils.BoundedList(WindowId, max_tiled_per_ws);
 pub const MruList = utils.BoundedList(WindowId, mru_capacity);
-pub const StoreT = @import("store").Store(WindowId, Entry, store_capacity);
+pub const StoreT = Store(WindowId, Entry, store_capacity);
 
 /// Index (workspace id) of the lowest set bit in `m`. Returns null when `m`
 /// is zero (`@ctz(0)` = 64 is out of the [0, MAX_WS) index range).
@@ -135,7 +259,10 @@ pub fn register(m: *Model, win: WindowId, hint_ws: ?WSId) error{CapacityFull}!vo
     const target: WSId = hint_ws orelse m.current;
     // Defined-capacity refusal with rollback, BEFORE any observable state change.
     const ptr = m.store.put(win, .{ .mask = bit(target), .anchor = .tiled }) catch return error.CapacityFull;
-    if (!m.ws[target].tiled_order.append(win)) { _ = m.store.remove(win); return error.CapacityFull; }
+    if (!m.ws[target].tiled_order.append(win)) {
+        _ = m.store.remove(win);
+        return error.CapacityFull;
+    }
     // home_ws cache: set AFTER tiled_order append succeeds so the cache
     // is only valid when the window actually has a tiled slot.
     ptr.home_ws = target;
@@ -167,21 +294,9 @@ pub fn tiledCountOnWs(m: *const Model, ws: WSId) usize {
     var n: usize = 0;
     for (m.ws[ws].tiled_order.constSlice()) |w| {
         const e = m.store.get(w) orelse continue;
-        if (e.mask & bit(ws) == 0) continue;
-        n += 1;
+        if (e.mask & bit(ws) != 0) n += 1;
     }
     return n;
-}
-
-/// Index of `win` within `ws`'s mask-visible tiled placements, or null when
-/// it has no tiled slot on `ws`. Same mask-visible scan as tiledCountOnWs.
-pub fn tiledIndexOnWs(m: *const Model, ws: WSId, win: WindowId) ?usize {
-    for (m.ws[ws].tiled_order.constSlice(), 0..) |w, i| {
-        const e = m.store.get(w) orelse continue;
-        if (e.mask & bit(ws) == 0) continue;
-        if (w == win) return i;
-    }
-    return null;
 }
 
 /// The covering occupant owning the screen on `ws`: a covering entry whose
@@ -225,7 +340,8 @@ pub const HonorDecision = enum { geometry_applied, border_only, ignored };
 // ---------------------------------------------------------------------------
 // Core intrinsics: focus (MRU + fallback) and tiling-param transitions. These
 // are pure model operations and are the ONLY transition logic that lives in
-// the core; every other feature transition lives in src/window/modules/.
+// the core; every other feature transition lives in the window layer's
+// optional modules.
 // ---------------------------------------------------------------------------
 
 pub fn setFocus(m: *Model, win: WindowId) void {
@@ -233,12 +349,10 @@ pub fn setFocus(m: *Model, win: WindowId) void {
     m.focused = win;
     const list = &m.ws[m.current].focus_mru;
     removeValue(list, win);
-    // Newest-first insert; when at capacity, drop the OLDEST (tail) entry so
-    // the newest mru_capacity wins are retained.
-    if (!list.insert(0, win)) {
-        list.orderedRemove(list.len - 1);
-        _ = list.insert(0, win);
-    }
+    // Newest-first insert; insert only fails at capacity, so drop the OLDEST
+    // (tail) entry first, keeping the newest mru_capacity wins retained.
+    if (list.len == mru_capacity) list.orderedRemove(list.len - 1);
+    _ = list.insert(0, win);
 }
 
 /// Model-side focus drop (minimize/close with no eligible successor).
@@ -254,7 +368,7 @@ pub fn clearFocus(m: *Model) void {
 ///   3. any visible floating-base window not in tiled_order.
 /// First visibleOn(ws) candidate wins; null when nothing qualifies.
 pub fn fallbackFocusCandidate(m: *const Model, ws: WSId) ?WindowId {
-    // 1. focus MRU, NEWEST first: mru[0] is the MOST RECENT focus (T15),
+    // 1. focus MRU, NEWEST first: mru[0] is the MOST RECENT focus,
     //    so minimizing the focused window falls back to the previously
     //    focused one. visibleOn rejects parked entries, including the
     //    just-parked window itself.
@@ -300,10 +414,7 @@ pub fn stepTiled(m: *Model, win: WindowId, dir: i32) void {
     const len = list.len;
     if (len < 2) return;
     const idx = list.indexOfScalar(win) orelse return;
-    const next: usize = @intCast(@mod(
-        @as(i64, @intCast(idx)) + dir,
-        @as(i64, @intCast(len)),
-    ));
+    const next = utils.wrapIndex(idx, dir, len);
     reorderTiled(m, win, next);
 }
 
@@ -319,10 +430,10 @@ pub fn swapPrimary(m: *Model) void {
 }
 
 /// Steps the current workspace's primary-column width fraction by `delta`,
-/// clamped to [0.05, 0.95].
+/// clamped to the shared master-width bounds in constants.
 pub fn adjustPrimaryWidth(m: *Model, delta: f32) void {
     const p = &m.ws[m.current].params;
-    p.primary_width = std.math.clamp(p.primary_width + delta, 0.05, 0.95);
+    p.primary_width = std.math.clamp(p.primary_width + delta, constants.min_master_width, constants.max_master_width);
 }
 
 pub fn applyConfigReload(m: *Model, tpl: LayoutParams) void {

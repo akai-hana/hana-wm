@@ -38,6 +38,10 @@ const fd_signal = 1;
 // signal pipe and timer paths get fair scheduling against a chatty client.
 const max_events_per_batch: usize = 128;
 
+// Cap for the post-batch drain of XCB's internal event queue (see the drain
+// loop in handleXcbEvents); a chatty client cannot fill it beyond this.
+const max_queued_drain: usize = 256;
+
 // Module-level carry for the non-motion event stashed while coalescing the
 // LAST batch's motions but not yet dispatched when the batch cap hit. It is
 // owned here (NOT in a stack-local `pending`) so it survives the gap between
@@ -72,24 +76,20 @@ inline fn asHandler(comptime f: anytype) EventHandler {
     return @ptrCast(&f);
 }
 
-inline fn eventCast(comptime T: type, event: *anyopaque) T {
-    return @ptrCast(@alignCast(event));
-}
-
 fn handleExpose(event: *anyopaque) void {
-    const e = eventCast(*xcb.xcb_expose_event_t, event);
+    const e = utils.eventCast(*xcb.xcb_expose_event_t, event);
     if (build_options.has_bar) surfaces.handleExpose(e);
 }
 
 fn handlePropertyNotify(event: *anyopaque) void {
-    const e = eventCast(*xcb.xcb_property_notify_event_t, event);
+    const e = utils.eventCast(*xcb.xcb_property_notify_event_t, event);
     if (build_options.has_bar) surfaces.handlePropertyNotify(e);
     window.handlePropertyNotify(e);
 }
 
 // Routes ConfigureNotify to the fullscreen deferred-bar-hide/show logic.
 fn handleConfigureNotify(event: *anyopaque) void {
-    const e = eventCast(*xcb.xcb_configure_notify_event_t, event);
+    const e = utils.eventCast(*xcb.xcb_configure_notify_event_t, event);
     for (window_mods) |m| if (m.notifyConfigureIfPending) |f| f(e.window, e.width, e.height);
 }
 
@@ -97,7 +97,7 @@ fn handleConfigureNotify(event: *anyopaque) void {
 // This clears any pending deferred bar-show for a window that exits fullscreen
 // and is then destroyed before it can send a ConfigureNotify.
 fn handleDestroyNotify(event: *anyopaque) void {
-    const e = eventCast(*xcb.xcb_destroy_notify_event_t, event);
+    const e = utils.eventCast(*xcb.xcb_destroy_notify_event_t, event);
     for (window_mods) |m| if (m.onWindowGone) |f| f(e.window);
     window.handleDestroyNotify(e);
 }
@@ -162,7 +162,7 @@ fn dispatch(event_type: u8, event: *anyopaque) void {
     // this branch such errors would be silently dropped, making real-world
     // X11 failures (bad grabs, stale window ids, wrong atoms) undiagnosable.
     if (event_type == 0) {
-        const e = eventCast(*xcb.xcb_generic_error_t, event);
+        const e = utils.eventCast(*xcb.xcb_generic_error_t, event);
         debug.warn("Unchecked XCB request failed: code={} major={} minor={} resource={x}", .{ e.error_code, e.major_code, e.minor_code, e.resource_id });
         return;
     }
@@ -171,7 +171,10 @@ fn dispatch(event_type: u8, event: *anyopaque) void {
     // here; they sit above the fixed dispatch table and would otherwise be
     // dropped by the bounds guard below.
     if (isRandrEvent(event_type)) {
-        refresh.handleRandrNotifyEvent(core.getState().conn);
+        // Pass the raw event: a CRTC-change payload carries the active mode id,
+        // letting refresh resolve the rate from its cached mode table with zero
+        // XCB round-trips (see refresh.handleRandrNotifyEvent).
+        refresh.handleRandrNotifyEvent(core.getState().conn, event);
         return;
     }
 
@@ -183,6 +186,14 @@ fn dispatch(event_type: u8, event: *anyopaque) void {
     // memory-safety bug; cheap insurance.
     if (idx >= dispatch_table.len) return;
     if (dispatch_table[idx]) |handler| handler(event);
+}
+
+/// Dispatches an owned event: frees the heap-allocated XCB event after the
+/// handler runs. Every dispatch site in handleXcbEvents owns its event
+/// (stack- or heap-allocated by XCB), so they all funnel through here.
+fn dispatchOwned(event: *anyopaque) void {
+    defer std.c.free(event);
+    dispatch(@as(*u8, @ptrCast(event)).*, event);
 }
 
 const CookieEntry = struct { cookie: xcb.xcb_void_cookie_t, keycode: u8 };
@@ -251,6 +262,69 @@ pub fn grabKeybindings() void {
     _ = xcb.xcb_flush(cs.conn);
 }
 
+// True when `dir_path` holds at least one loadable .toml (the config loader
+// classes a directory with zero .toml files as "no config"). Mirrors the
+// filter in config.loadConfigFromDir.
+fn dirHasToml(io: std.Io, dir_path: []const u8) bool {
+    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch return false) |entry| {
+        if (entry.kind == .directory) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".toml")) continue;
+        if (std.mem.eql(u8, entry.name, "fallback.toml")) continue;
+        return true;
+    }
+    return false;
+}
+
+// True when `path` exists with content (an empty single config file is "no
+// config" to the loader, which falls back on it; see config.loadConfig).
+fn fileHasContent(io: std.Io, path: []const u8) bool {
+    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return false;
+    defer file.close(io);
+    const st = file.stat(io) catch return true; // untrustworthy stat => assume content, as readFileAlloc does
+    return st.size > 0;
+}
+
+// C2 probe: whether a user config exists at all. Duplicates config.
+// loadConfigDefault's documented search order (XDG dir, cwd config dir, XDG
+// config.toml, cwd config.toml) so the reload path can tell "loaded the user
+// config" from "fell back to the embedded fallback" -- loadConfigDefault
+// returns both as a successful load. Every probe failure mode is safe-side:
+// a wrong answer only ever keeps the old config, never swaps in the fallback.
+fn userConfigFound(alloc: std.mem.Allocator) bool {
+    const io = std.Options.debug_io;
+    const home = if (std.c.getenv("HOME")) |h| std.mem.span(h) else "/";
+    const xdg_conf = if (std.c.getenv("XDG_CONFIG_HOME")) |ch| std.mem.span(ch) else null;
+
+    const config_home = if (xdg_conf) |ch|
+        alloc.dupe(u8, ch) catch return false
+    else
+        std.fmt.allocPrint(alloc, "{s}/.config", .{home}) catch return false;
+    defer alloc.free(config_home);
+
+    const xdg_dir = std.fs.path.join(alloc, &.{ config_home, "hana" }) catch return false;
+    defer alloc.free(xdg_dir);
+    if (dirHasToml(io, xdg_dir)) return true;
+
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    _ = std.c.getcwd(&cwd_buf, cwd_buf.len) orelse return false;
+    const cwd = std.mem.sliceTo(&cwd_buf, 0);
+
+    const local_dir = std.fs.path.join(alloc, &.{ cwd, "config" }) catch return false;
+    defer alloc.free(local_dir);
+    if (dirHasToml(io, local_dir)) return true;
+
+    const xdg_path = std.fs.path.join(alloc, &.{ xdg_dir, "config.toml" }) catch return false;
+    defer alloc.free(xdg_path);
+    if (fileHasContent(io, xdg_path)) return true;
+
+    const local = std.fs.path.join(alloc, &.{ cwd, "config.toml" }) catch return false;
+    defer alloc.free(local);
+    return fileHasContent(io, local);
+}
+
 // Loads and validates a new config, then applies it atomically via pointer
 // swap. On failure the old config remains active.
 //
@@ -269,6 +343,19 @@ fn handleConfigReload() !void {
     const cs = core.getState();
 
     const new_config = config.loadConfigDefault(cs.alloc) catch |err| {
+        // C1: a TOML parse error already reported per-line warnings; treat it
+        // as a hard failure and keep the live config rather than swapping in a
+        // partially-merged one. Nothing to deinit here: the load failed before
+        // new_ptr existed, and the load path's own errdefers released its
+        // internals. The early return also skips keybind regrabbing.
+        if (err == error.ConfigParseFailed) {
+            debug.err(
+                "Config reload rejected: parse error in a config file. " ++
+                    "Keeping current config; fix the file, reload again",
+                .{},
+            );
+            return err;
+        }
         debug.err("Failed to load: {}, keeping old", .{err});
         return err;
     };
@@ -277,6 +364,21 @@ fn handleConfigReload() !void {
     const new_ptr = try cs.alloc.create(@TypeOf(new_config));
     new_ptr.* = new_config;
     errdefer new_ptr.deinit(cs.alloc);
+
+    // C2: loadConfigDefault collapses the "no user config found" case into a
+    // successful embedded-fallback load with no distinguishing signal. Boot
+    // keeps that fallback; on RELOAD a missing user config must NOT silently
+    // swap in the fallback. Distinguish the two by probing the same locations
+    // loadConfigDefault searches (see userConfigFound). The errdefer above
+    // frees the fallback Config on this early return.
+    if (!userConfigFound(cs.alloc)) {
+        debug.err(
+            "Config reload rejected: no user config file found. " ++
+                "Keeping current config (the embedded fallback is boot-only)",
+            .{},
+        );
+        return;
+    }
 
     try config.validate(new_ptr);
     const xkb_state = input.getXkbState() orelse {
@@ -295,23 +397,30 @@ fn handleConfigReload() !void {
     const old_ptr = cs.config;
     cs.config = new_ptr;
 
-    if (build_options.has_bar) surfaces.onReload();
-    actions.applyConfigReload();
-    // Borders sweep AFTER applyConfigReload: its reconcile rebuilds geometry,
-    // and sweeping first would send every border twice -- once here, once
-    // again deduped against fresh state. Sweeping last lets borders.apply
-    // dedup against entries the reconcile just wrote.
-    window.reloadBorders();
+    // Per-subsystem change detection: only tear down and rebuild the
+    // subsystems whose config actually changed.  E.g. a bar color tweak
+    // should not regrab keybindings, and a keybinding change should not
+    // rebuild the bar.
+    const changes = config.detectChanges(old_ptr, new_ptr);
+
+    if (build_options.has_bar and changes.bar) surfaces.onReload();
+    if (changes.tiling) {
+        actions.applyConfigReload();
+        // Borders sweep AFTER applyConfigReload: its reconcile rebuilds geometry,
+        // and sweeping first would send every border twice -- once here, once
+        // again deduped against fresh state. Sweeping last lets borders.apply
+        // dedup against entries the reconcile just wrote.
+        window.reloadBorders();
+        // Rebuild after the swap so borrowed key slices point into the new config's memory.
+        window.buildRulesMap();
+    }
 
     // Free the displaced old config after subsystem reloads have moved on.
     old_ptr.deinit(cs.alloc);
 
-    grabKeybindings();
+    if (changes.keys) grabKeybindings();
 
-    // Rebuild after the swap so borrowed key slices point into the new config's memory.
-    window.buildRulesMap();
-
-    debug.info("Reload complete", .{});
+    debug.info("Reload complete (bar={} tiling={} keys={})", .{ changes.bar, changes.tiling, changes.keys });
 }
 
 // Re-exec hand-off, driven by restart.consumeReexec() in run(). The sequence
@@ -364,6 +473,13 @@ fn isMotion(e: *xcb.xcb_generic_event_t) bool {
 fn handleXcbEvents() void {
     const conn = core.getState().conn;
 
+    // P5: snapshot the border-relevant fact revisions so the batch-end border
+    // sweep can be skipped when nothing that affects borders changed this
+    // batch (focus/workspace/tiling/fullscreen). Any bump during dispatch OR
+    // the post-batch drains below (pending focus confirm, tiling settle)
+    // counts, so the comparison runs after the drains.
+    const facts_before = core.getState().facts;
+
     // Cap the number of events dispatched per batch so a chatty client
     // flooding PropertyNotify/ConfigureNotify can't starve the signal pipe and
     // timer paths (clock, cursor blink). Unread events stay in the
@@ -380,22 +496,22 @@ fn handleXcbEvents() void {
     var dispatched: usize = 0;
     while (dispatched < max_events_per_batch) : (dispatched += 1) {
         var event = takeEvent(&pending, conn) orelse break;
-        defer std.c.free(event);
-        var coalesced: usize = 0;
         if (isMotion(event)) {
             // Coalesce the run, but charge every drained motion against the
             // batch budget: an endless motion stream must not starve the
             // signal pipe and timer paths the cap exists to protect.
-            while (dispatched + coalesced < max_events_per_batch) {
+            while (dispatched < max_events_per_batch) {
                 const next = xcb.xcb_poll_for_event(conn) orelse break;
-                if (!isMotion(next)) { pending = next; break; }
+                if (!isMotion(next)) {
+                    pending = next;
+                    break;
+                }
                 std.c.free(event);
                 event = next; // keep only the newest motion of the run
-                coalesced += 1;
+                dispatched += 1;
             }
-            dispatched += coalesced;
         }
-        dispatch(@as(*u8, @ptrCast(event)).*, event);
+        dispatchOwned(event);
     }
 
     // A cap exit can leave a non-motion event held in `pending` (stashed
@@ -405,6 +521,21 @@ fn handleXcbEvents() void {
     // normal (socket-empty) exit path `pending` is always null and nothing is
     // carried.
     if (pending) |p| stashed_event = p;
+
+    // Drain remaining events from XCB's internal event queue. When the
+    // batch cap is hit above, events already buffered inside XCB (but not
+    // in the kernel socket buffer) would otherwise wait for the next
+    // poll() cycle — potentially up to the timer deadline — before being
+    // dispatched. xcb_poll_for_queued_event reads only from the internal
+    // queue without touching the socket, so it surfaces these stranded
+    // events immediately.
+    {
+        var extra: usize = 0;
+        while (extra < max_queued_drain) : (extra += 1) {
+            const event = xcb.xcb_poll_for_queued_event(conn) orelse break;
+            dispatchOwned(event);
+        }
+    }
 
     // Drain any spawn pipes that became readable during this event batch.
     // This catches the common case where SIGCHLD and the MapRequest arrive in
@@ -416,13 +547,23 @@ fn handleXcbEvents() void {
     if (build_options.has_bar)
         surfaces.updateIfDirty() catch |err| debug.err("Bar post-batch update failed: {}", .{err});
     focus.drainPendingConfirm();
-    focus.drainPointerSync();
     // Must run after the event-draining loop above: any EnterNotify a tiling
     // reflow generated has to have already been dispatched (and filtered,
     // since suppression is still active) before this lifts suppression.
     // See beginTilingOpSettle's doc comment in focus.zig.
     focus.drainTilingOpSettle();
-    window.updateWorkspaceBordersIfNeeded();
+    // P5: run the per-batch border sweep only when a border-relevant fact
+    // actually changed this batch; a motion/expose-only batch skips the
+    // unconditional O(N) walk. Wire sends are unchanged either way (the sweep
+    // is CacheMap-dedup'd), so steady-state output is identical.
+    const facts = core.getState().facts;
+    if (facts_before.focus_rev != facts.focus_rev or
+        facts_before.window_rev != facts.window_rev or
+        facts_before.fullscreen_rev != facts.fullscreen_rev or
+        facts_before.layout_rev != facts.layout_rev)
+    {
+        window.updateWorkspaceBordersIfNeeded();
+    }
 
     _ = xcb.xcb_flush(conn);
 }

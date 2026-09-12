@@ -13,6 +13,10 @@ pub const Color = u32;
 
 // Keybinding and action types
 
+pub const Dir = enum { forward, reverse };
+pub const SwapMode = enum { normal, focus_swap };
+pub const RestoreOrder = enum { lifo, fifo };
+
 pub const Action = union(enum) {
     exec: []const u8,
     close_window,
@@ -22,22 +26,16 @@ pub const Action = union(enum) {
     /// Unconditionally re-exec hana (replaces the running binary with the
     /// one at the resolved executable path), regardless of whether it changed.
     reload_hana,
-    toggle_layout,
-    toggle_layout_reverse,
+    cycle_layout: Dir,
     toggle_bar_visibility,
     toggle_bar_position,
-    increase_master,
-    decrease_master,
-    increase_master_count,
-    decrease_master_count,
-    /// Grow the topmost stack slave's share of the column, shrinking the rest evenly (mod+n).
-    grow_stack_top,
-    /// Grow the bottommost stack slave's share of the column, shrinking the rest evenly (mod+o).
-    grow_stack_bottom,
+    set_master_width: Dir,
+    set_master_count: Dir,
+    /// Grow the topmost/bottommost stack slave's share of the column (mod+n/o).
+    grow_stack: Dir,
     toggle_floating_window,
     toggle_fullscreen,
-    swap_master,
-    swap_master_focus_swap,
+    swap_master: SwapMode,
     switch_workspace: u8,
     move_to_workspace: u8,
     toggle_tag: u8,
@@ -45,30 +43,22 @@ pub const Action = union(enum) {
     sequence: []Action,
     dump_state,
     minimize_window,
-    unminimize_lifo,
-    unminimize_fifo,
+    unminimize: RestoreOrder,
     unminimize_all,
-    cycle_layout_variants,
-    cycle_layout_variants_reverse,
+    cycle_variants: Dir,
     toggle_prompt,
     /// Shows all windows from every workspace at once; toggled on/off.
     all_workspaces,
-    /// Pin focused window to every workspace.
-    move_to_all_workspaces,
-    /// Flip between pinned-to-all and current-workspace-only.
-    toggle_tag_all,
-    /// Cycle focus forward / right.
-    focus_next_window,
-    /// Cycle focus backward / left.
-    focus_prev_window,
+    /// Pin/unpin focused window to every workspace.
+    pin_window,
+    /// Cycle focus forward/right or backward/left.
+    cycle_focus: Dir,
     /// Move focused window forward.
     move_window_next,
     /// Move focused window backward.
     move_window_prev,
-    /// Shift scroll-layout viewport left by one slot.
-    scroll_view_left,
-    /// Shift scroll-layout viewport right by one slot.
-    scroll_view_right,
+    /// Shift scroll-layout viewport left/right by one slot.
+    scroll_view: Dir,
 
     pub fn deinit(self: *Action, allocator: std.mem.Allocator) void {
         switch (self.*) {
@@ -183,41 +173,14 @@ pub fn resolveKeycodes(keybindings: []Keybind, state: *xkbcommon.XkbState) void 
 
 // Tiling layout types
 
-/// Result of lowerStringCI: the lowercased string is embedded *by value*
-/// (copied into `buf`, not borrowed from the caller's stack frame), so it's
-/// safe to return this from a function and keep using it afterward.
-pub fn LowerResult(comptime max_len: usize) type {
-    return union(enum) {
-        ok: struct {
-            buf: [max_len]u8,
-            len: usize,
-
-            pub fn slice(self: *const @This()) []const u8 {
-                return self.buf[0..self.len];
-            }
-        },
-        too_long,
-    };
-}
-
-/// Lowercases `str` into a `max_len`-byte stack buffer if it fits, or reports
-/// `.too_long` (distinct from "not found", so callers can warn on overlong
-/// values). Shared by the layout-name and string_map lookups; keyNameToKeysym
-/// bypasses it: the C API needs a verbatim NUL-terminated copy.
-pub fn lowerStringCI(comptime max_len: usize, str: []const u8) LowerResult(max_len) {
-    if (str.len > max_len) return .too_long;
-    var result: LowerResult(max_len) = .{ .ok = .{ .buf = undefined, .len = str.len } };
-    _ = std.ascii.lowerString(result.ok.buf[0..str.len], str);
-    return result;
-}
-
-/// Inlined so the lowercased buffer lives in the caller's frame: use the
-/// result immediately (null when `str` is too long).
-pub inline fn lowerSlice(comptime max_len: usize, str: []const u8) ?[]const u8 {
-    return switch (lowerStringCI(max_len, str)) {
-        .too_long => null,
-        .ok => |r| r.slice(),
-    };
+/// Lowercases `str` into a `max_len`-byte stack buffer if it fits; returns
+/// null when `str` is too long. Shared by the layout-name and string_map
+/// lookups; keyNameToKeysym bypasses it: the C API needs a verbatim
+/// NUL-terminated copy.
+pub inline fn lowerSlice(comptime max_len: usize, buf: *[max_len]u8, str: []const u8) ?[]const u8 {
+    if (str.len > max_len) return null;
+    _ = std.ascii.lowerString(buf[0..str.len], str);
+    return buf[0..str.len];
 }
 
 /// Case-insensitive enum lookup shared by enums that expose a `string_map` decl.
@@ -225,7 +188,8 @@ pub inline fn lowerSlice(comptime max_len: usize, str: []const u8) ?[]const u8 {
 /// Returns null when `str` exceeds the buffer or the key is not found.
 pub fn enumFromString(comptime T: type, str: []const u8) ?T {
     const map = T.string_map;
-    return map.get(lowerSlice(32, str) orelse return null);
+    var buf: [32]u8 = undefined;
+    return map.get(lowerSlice(32, &buf, str) orelse return null);
 }
 
 pub const MasterSide = enum {
@@ -280,9 +244,9 @@ pub const TilingConfig = struct {
     min_window_dim: u16 = constants.min_window_dim,
 
     // Per-layout variant preferences, stored generically as a canonical
-    // layout-name -> VALUE-STRING map. The value-strings are never freed here
-    // (they alias strings parsed by the `parser` Document, or literals), so
-    // deinit only releases the hashmap storage itself.
+    // layout-name -> VALUE-STRING map. Both the key and the value-string are
+    // heap-duped at parse time (setTilingVariant) so they outlive the parsed
+    // document; deinit frees every key and value via freeStringMap.
     variants: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     /// Per-workspace layout assignments parsed from the layouts array.
@@ -307,6 +271,21 @@ pub const TilingConfig = struct {
         for (self.workspace_master_count_overrides.items) |o| {
             if (o.workspace_idx < constants.max_workspaces)
                 lookup[o.workspace_idx] = o.count;
+        }
+        return lookup;
+    }
+
+    /// Resolves the per-workspace layout overrides into a fixed-size,
+    /// workspace-indexed lookup of override indices with last-wins semantics
+    /// (a duplicate entry for one workspace overrides its predecessor).
+    /// `null` at an index means no override for that workspace. Shared by the
+    /// core seed path (actions.seedParamsFromConfig) and the workspaces addon
+    /// (applyWorkspaceOverrides) so the last-wins rule lives in one place.
+    pub fn workspaceLayoutLookup(self: *const TilingConfig) [constants.max_workspaces]?usize {
+        var lookup: [constants.max_workspaces]?usize = .{null} ** constants.max_workspaces;
+        for (self.workspace_layout_overrides.items, 0..) |o, oi| {
+            if (o.workspace_idx < constants.max_workspaces)
+                lookup[o.workspace_idx] = oi;
         }
         return lookup;
     }
@@ -361,7 +340,7 @@ pub const IndicatorLocation = enum {
             .{ "up", .up }, .{ "down", .down }, .{ "left", .left }, .{ "right", .right },
         };
         const diags = [_]struct { []const u8, []const u8, IndicatorLocation }{
-            .{ "up", "left", .up_left }, .{ "up", "right", .up_right },
+            .{ "up", "left", .up_left },     .{ "up", "right", .up_right },
             .{ "down", "left", .down_left }, .{ "down", "right", .down_right },
         };
         var kvs: [cardinals.len + diags.len * 4]struct { []const u8, IndicatorLocation } = undefined;
@@ -384,6 +363,13 @@ pub const IndicatorLocation = enum {
 pub const BarScreenPosition = enum {
     top,
     bottom,
+
+    // Case-insensitive alias map for types.enumFromString, so `bar.position`
+    // accepts any-case "top"/"bottom" (C8).
+    const string_map = std.StaticStringMap(BarScreenPosition).initComptime(.{
+        .{ "top", .top },
+        .{ "bottom", .bottom },
+    });
 };
 
 /// Horizontal anchor for a BarLayout column within the bar.
@@ -395,8 +381,7 @@ pub const BarSegmentAnchor = enum {
 
 /// One column of the bar: an anchor position and an ordered list of segment
 /// names (registry names) to display. Names are resolved against the generated
-/// `bar_modules` registry at layout time; unknown/removed names draw nothing
-/// (D7).
+/// `bar_modules` registry at layout time; unknown/removed names draw nothing.
 pub const BarLayout = struct {
     position: BarSegmentAnchor,
     segments: std.ArrayList([]const u8),
@@ -426,13 +411,6 @@ pub inline fn freeStrings(
     if (retain_capacity) list.clearRetainingCapacity() else list.deinit(allocator);
 }
 
-/// Frees one heap-dup'd key/value pair, shared by every tiling.variants
-/// teardown path.
-pub inline fn freeStringPair(allocator: std.mem.Allocator, key: []const u8, value: []const u8) void {
-    allocator.free(key);
-    allocator.free(value);
-}
-
 /// Frees every heap-dup'd key/value in a tiling.variants-style string map,
 /// then either deinits or clears it depending on `retain_capacity`.
 pub fn freeStringMap(
@@ -441,8 +419,20 @@ pub fn freeStringMap(
     retain_capacity: bool,
 ) void {
     var it = map.iterator();
-    while (it.next()) |e| freeStringPair(allocator, e.key_ptr.*, e.value_ptr.*);
+    while (it.next()) |e| {
+        allocator.free(e.key_ptr.*);
+        allocator.free(e.value_ptr.*);
+    }
     if (retain_capacity) map.clearRetainingCapacity() else map.deinit(allocator);
+}
+
+pub inline fn freeBarLayouts(
+    list: *std.ArrayList(BarLayout),
+    allocator: std.mem.Allocator,
+    retain_capacity: bool,
+) void {
+    for (list.items) |*item| item.deinit(allocator);
+    if (retain_capacity) list.clearRetainingCapacity() else list.deinit(allocator);
 }
 
 pub const BarConfig = struct {
@@ -504,25 +494,25 @@ pub const BarConfig = struct {
 
     transparency: f32 = 1.0,
 
-    // NOTE(I-4): indicator_focused/unfocused are always independently owned
+    // NOTE: indicator_focused/unfocused are always independently owned
     // (each set via schema.assignStr which always dupes). If one mirrors
     // the other, both point to separate allocations. Do not bypass assignStr.
     pub fn deinit(self: *BarConfig, allocator: std.mem.Allocator) void {
         freeStrings(&self.workspace_icons, allocator, false);
         freeStrings(&self.fonts, allocator, false);
-        for (self.layout.items) |*item| item.deinit(allocator);
-        self.layout.deinit(allocator);
-        inline for (.{ &self.clock_format, &self.drun_prompt,
-            &self.indicator_focused, &self.indicator_unfocused }) |f| if (f.*) |s| allocator.free(s);
+        freeBarLayouts(&self.layout, allocator, false);
+        inline for (.{ &self.clock_format, &self.drun_prompt, &self.indicator_focused, &self.indicator_unfocused }) |f| if (f.*) |s| allocator.free(s);
     }
 
-    fn drunColor(self: *const BarConfig, comptime color_field: []const u8, comptime fallback_field: []const u8) Color {
-        return @field(self, color_field) orelse @field(self, fallback_field);
+    pub inline fn drunBg(self: *const BarConfig) Color {
+        return self.drun_bg orelse self.bg;
     }
-
-    pub inline fn drunBg(self: *const BarConfig) Color { return self.drunColor("drun_bg", "bg"); }
-    pub inline fn drunFg(self: *const BarConfig) Color { return self.drunColor("drun_fg", "fg"); }
-    pub inline fn drunPromptColor(self: *const BarConfig) Color { return self.drunColor("drun_prompt_color", "accent_color"); }
+    pub inline fn drunFg(self: *const BarConfig) Color {
+        return self.drun_fg orelse self.fg;
+    }
+    pub inline fn drunPromptColor(self: *const BarConfig) Color {
+        return self.drun_prompt_color orelse self.accent_color;
+    }
 
     /// Derives horizontal segment padding from font_size.
     /// Percentage path: margin = (bar_height - font_height) / 2, scaled.

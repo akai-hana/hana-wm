@@ -12,7 +12,7 @@
 //!     event-driven redraws always show the current position.
 //!   - Frames are requested through pollDeadlineMs(), contributed via the
 //!     bar's poll-timeout minimum; rendering rides the normal redraw path.
-//!   - The math is pure (see src/test/carousel_test.zig); identity is tracked
+//!   - The math is pure (see the carousel unit tests); identity is tracked
 //!     by (window id, title hash) so a newly focused or renamed title always
 //!     restarts from its beginning.
 
@@ -20,6 +20,12 @@ const std = @import("std");
 
 /// Horizontal gap between the repeating copies of a title, in pixels.
 pub const gap_px: u16 = 48;
+
+/// Center-to-center distance between the repeating copies of a title (text
+/// width plus the inter-copy gap): the wrap period of the marquee cycle.
+pub fn cyclePx(text_w: u16) f32 {
+    return @as(f32, @floatFromInt(text_w)) + @as(f32, @floatFromInt(gap_px));
+}
 
 /// Frame cadence follows the detected monitor refresh rate (see
 /// refresh.detectedHz), so each frame advances by one display period
@@ -79,7 +85,7 @@ pub fn offsetFor(
 
     if (dt_ms > 0)
         offset_px += @as(f32, @floatFromInt(speed_px_s)) * @as(f32, @floatFromInt(dt_ms)) / 1000.0;
-    const cycle: f32 = @as(f32, @floatFromInt(text_w)) + @as(f32, @floatFromInt(gap_px));
+    const cycle = cyclePx(text_w);
     offset_px = @mod(offset_px, cycle);
     return offset_px;
 }

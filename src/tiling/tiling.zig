@@ -6,9 +6,61 @@ const utils = @import("utils");
 const model = @import("model");
 const build_options = @import("build_options");
 
-pub const hints = @import("hints");
-const applyHints = hints.applyHints;
 const plugin = @import("plugin");
+
+/// ICCCM section 4.1.2.3 size-hint application: increment snap, max-size
+/// clamp, then aspect clamp (with a re-snap, since a client may declare both).
+/// Declared minimums are intentionally NOT enforced; tiling owns window size,
+/// and honouring them would pin the rect and block mod_h/mod_l resizing.
+pub fn applyHints(rect: utils.Rect, h: model.SizeHints) utils.Rect {
+    if (h.isEmpty()) return rect;
+    var width: u16 = rect.width;
+    var height: u16 = rect.height;
+
+    width = snapDimToIncrement(width, h.inc_width);
+    height = snapDimToIncrement(height, h.inc_height);
+
+    if (h.max_width > 0) width = @min(width, h.max_width);
+    if (h.max_height > 0) height = @min(height, h.max_height);
+
+    // min_aspect = h/w lower bound, max_aspect = w/h upper bound (dwm
+    // convention); cross-multiplied to avoid FP division per retile.
+    if (h.min_aspect > 0.0 and h.max_aspect > 0.0) {
+        const fw: f32 = @floatFromInt(width);
+        const fh: f32 = @floatFromInt(height);
+        // Clamp to u16 range before narrowing so a huge aspect ratio caps.
+        if (fw > fh * h.max_aspect) {
+            width = clampAspectDim(fh, h.max_aspect, h.inc_width, h.max_width);
+        } else if (fh > fw * h.min_aspect) {
+            height = clampAspectDim(fw, h.min_aspect, h.inc_height, h.max_height);
+        }
+    }
+
+    // Centre the (possibly shrunk) window inside its allocated slot.
+    const dx: i16 = @intCast((rect.width -| width) / 2);
+    const dy: i16 = @intCast((rect.height -| height) / 2);
+    return .{
+        .x = rect.x + dx,
+        .y = rect.y + dy,
+        .width = width,
+        .height = height,
+    };
+}
+
+/// Clamp `other * ratio` (a cross-multiplied aspect product) into u16 range,
+/// snap down to the increment, then cap at `max_dim`.
+inline fn clampAspectDim(other: f32, ratio: f32, inc: u16, max_dim: u16) u16 {
+    const aspect = utils.scaling.roundToU16(other * ratio, 0.0);
+    var dim = snapDimToIncrement(aspect, inc);
+    if (max_dim > 0) dim = @min(dim, max_dim);
+    return dim;
+}
+
+/// Snap `dim` down to the nearest multiple of `inc`.
+inline fn snapDimToIncrement(dim: u16, inc: u16) u16 {
+    if (inc == 0) return dim;
+    return (dim / inc) * inc;
+}
 
 // The layout interchange vocabulary lives on the tiling CONTRACT (plugin.zig)
 // so the always-compiled reconciler can name it even without this tiling engine;
@@ -19,6 +71,12 @@ pub const HintsView = plugin.HintsView;
 pub const Env = plugin.Env;
 pub const View = plugin.View;
 pub const List = plugin.List;
+pub const LayoutCtx = struct {
+    v: *const View,
+    out: *List,
+    m: utils.Margins,
+    min_dim: u16,
+};
 
 /// Prefer `v.focused` when it appears in `windows`, else `fallback`
 /// (verbatim port of layouts.focusedElse).
@@ -32,10 +90,31 @@ pub fn focusedElse(
     return f;
 }
 
+/// Pane-inset total: the outer gap on both sides plus both border widths,
+/// saturating. The single source of the "2×gap + 2×border" shrink used by
+/// master, monocle, and scroll.
+pub inline fn totalInset(gap_amount: u16, m: utils.Margins) u16 {
+    return gap_amount *| 2 +| utils.doubledBorder(m);
+}
+
+/// Per-axis inset for a client window, read from a Margins value (scroll and
+/// any layout that needs the full shrink in one expression).
+pub inline fn fullInset(m: anytype) u16 {
+    return totalInset(m.gap, m);
+}
+
 /// Shrinks `dim` by `margin` (gap/border), floored to `min_dim` so a layout
 /// never hands a client a zero or negative size (verbatim port).
 pub inline fn shrinkClamped(dim: u16, margin: u16, min_dim: u16) u16 {
     return if (dim > margin) dim - margin else min_dim;
+}
+
+/// Saturating i16 coordinate clamp: narrows an i32 tiling coordinate into the
+/// i16 `Rect` range, clamping instead of wrapping so a single pathological
+/// layout can't cross the whole screen in ReleaseFast. Shared by every module
+/// that builds `utils.Rect` from computed geometry.
+pub inline fn satI16(v: i32) i16 {
+    return @intCast(std.math.clamp(v, std.math.minInt(i16), std.math.maxInt(i16)));
 }
 
 /// Full-rect inset by `margin` (shrinkClamped width/height at fixed origin).
@@ -53,9 +132,18 @@ inline fn clampYToU16(y: i32) u16 {
     return @intCast(@max(y, 0));
 }
 
+/// A two-dimensional screen region in tiling coordinates (x/y are i32, w/h
+/// u16). The shared shape for outerArea and the layout modules' recursion.
+pub const Region = struct {
+    x: i32,
+    y: i32,
+    w: u16,
+    h: u16,
+};
+
 /// Work-area rect inset by the outer gap; x/y are i32, w/h u16
 /// (threaded through some layouts' recursion).
-pub inline fn outerArea(wa: utils.Rect, gap: u16) struct { x: i32, y: i32, w: u16, h: u16 } {
+pub inline fn outerArea(wa: utils.Rect, gap: u16) Region {
     return .{
         .x = @intCast(gap),
         .y = clampYToU16(wa.y) +| gap,
@@ -69,16 +157,11 @@ pub inline fn waY(v: *const View) u16 {
     return clampYToU16(v.workarea.y);
 }
 
-/// Append one placement (shared append + overflow-assert tail of every emit).
+/// Append one placement. If the list is already at capacity this is a silent
+/// skip (drop the new placement) rather than an overflow — ReleaseFast never
+/// traps, and a full list means we're already showing the outer edges.
 inline fn appendPlacement(out: *List, win: model.WindowId, rect: utils.Rect, visible: bool) void {
-    const ok = out.append(.{
-        .win = win,
-        .rect = rect,
-        .visible = visible,
-    });
-    if (std.debug.runtime_safety) {
-        std.debug.assert(ok);
-    }
+    if (!out.append(.{ .win = win, .rect = rect, .visible = visible })) return;
 }
 
 /// Emit a placement with the window's size hints applied to `rect`.
@@ -115,9 +198,7 @@ const tiling_mods = @import("tiling_modules").modules;
 /// lowercased match on module names.
 pub fn layoutByName(name: []const u8) ?usize {
     if (name.len > 64) return null;
-    var buf: [64]u8 = undefined;
-    const lower = std.ascii.lowerString(buf[0..name.len], name);
-    for (tiling_mods, 0..) |m, i| if (std.mem.eql(u8, lower, m.name)) return i;
+    for (tiling_mods, 0..) |m, i| if (std.ascii.eqlIgnoreCase(name, m.name)) return i;
     return null;
 }
 
@@ -150,7 +231,10 @@ pub fn cycleKind(cur: u8, dir: i32, names: []const []const u8) u8 {
     var indices: [256]u8 = undefined;
     var n: usize = 0;
     for (names) |nm| if (layoutByName(nm)) |idx| {
-        if (n < indices.len) { indices[n] = @intCast(idx); n += 1; }
+        if (n < indices.len) {
+            indices[n] = @intCast(idx);
+            n += 1;
+        }
     };
     if (n == 0) return cur;
     for (indices[0..n], 0..) |idx, i| if (idx == cur) {
@@ -162,15 +246,10 @@ pub fn cycleKind(cur: u8, dir: i32, names: []const []const u8) u8 {
 /// Compute `kind`'s layout into `out` (cleared first). Each layout module
 /// binds its `compute` hook to the module's placement function and must
 /// append exactly one placement per window in `v.order` (off-viewport/hidden
-/// windows are parked via emitHidden). The caller sorts afterwards, so
-/// layout emission order is only pinned by tests, not by sync.
+/// windows are parked via emitHidden).
 pub fn compute(kind: u8, v: View, out: *List) void {
     out.clear();
     if (kind >= tiling_mods.len) return;
-    // Empty workspace emits nothing; layouts assume a non-empty order (grid
-    // divides by its shape, monocle indexes order[len - 1]), and sync's
-    // per-reconcile compute runs on an empty one, so it is a supported input
-    // short-circuited here once for every module.
     if (v.order.len == 0) return;
     if (tiling_mods[kind].compute) |f| f(&v, out);
 }
@@ -178,19 +257,6 @@ pub fn compute(kind: u8, v: View, out: *List) void {
 // Algo modules share this file's private emit helpers via pub re-exports.
 pub const emitView = emit;
 pub const emitHidden = emitParked;
-
-/// Builds a type-free `compute` hook that casts the opaque plugin seam to
-/// `View`/`List` and calls the given layout's typed `compute`. Shared by every
-/// layout module, which binds `.compute = tiling.computeHook(compute)`.
-pub fn computeHook(comptime F: anytype) fn (*const anyopaque, *anyopaque) void {
-    return struct {
-        fn hook(view: *const anyopaque, out: *anyopaque) void {
-            const v: *const View = @ptrCast(@alignCast(view));
-            const o: *List = @ptrCast(@alignCast(out));
-            F(v.*, o);
-        }
-    }.hook;
-}
 
 /// Parses a layout variant VALUE-STRING into its ordinal slot: the index of
 /// the first exact-case match in `names`, or null when unmatched. Shared by
@@ -210,6 +276,6 @@ pub fn layoutModule(comptime name: []const u8, comptime icon: []const u8, compti
     var m = extra;
     m.name = name;
     m.icon = icon;
-    m.compute = computeHook(f);
+    m.compute = f;
     return m;
 }

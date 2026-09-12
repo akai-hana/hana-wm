@@ -84,7 +84,7 @@ const spawn_msg_max: usize = pid_msg_len + 1;
 /// Lifecycle state for a single double-fork spawn.
 const PendingSpawn = struct {
     pid: c_int, // PID of intermediate child; used for targeted waitpid.
-    spawn_fd: c_int, // Read end of the spawn pipe (O_NONBLOCK). -1 once done.
+    spawn_fd: ?c_int, // Read end of the spawn pipe (O_NONBLOCK). null once done.
     buf: [spawn_msg_max]u8 = undefined, // Accumulates bytes until the conversation ends.
     len: usize = 0, // Valid bytes accumulated in buf so far.
     spawn_ws: ?u8, // Target workspace for window.registerSpawn.
@@ -106,14 +106,11 @@ pub fn executeShellCommand(cmd: []const u8) !void {
     var cmd_buf: [stack_cmd_capacity]u8 = undefined;
     var heap_cmd_z: ?[:0]const u8 = null;
     defer if (heap_cmd_z) |h| core.getState().alloc.free(h);
-    const cmd_z: [*:0]const u8 = if (cmd.len < cmd_buf.len) blk: {
-        @memcpy(cmd_buf[0..cmd.len], cmd);
-        cmd_buf[cmd.len] = 0;
-        break :blk @ptrCast(&cmd_buf[0]);
-    } else blk: {
-        const owned = try core.getState().alloc.dupeZ(u8, cmd);
-        heap_cmd_z = owned;
-        break :blk owned.ptr;
+    const cmd_z: [*:0]const u8 = if (cmd.len < cmd_buf.len)
+        std.fmt.bufPrintZ(&cmd_buf, "{s}", .{cmd}) catch unreachable
+    else blk: {
+        heap_cmd_z = try core.getState().alloc.dupeZ(u8, cmd);
+        break :blk heap_cmd_z.?.ptr;
     };
 
     if (g_pending.len >= max_pending_spawns)
@@ -166,26 +163,26 @@ pub fn drainPendingSpawns() void {
     while (i < g_pending.len) {
         const entry = &g_pending.slice()[i];
 
-        if (entry.spawn_fd >= 0) {
-            const n = c.read(entry.spawn_fd, &entry.buf[entry.len], entry.buf.len - entry.len);
+        if (entry.spawn_fd) |fd| {
+            const n = c.read(fd, &entry.buf[entry.len], entry.buf.len - entry.len);
             if (n > 0) {
                 entry.len += @intCast(n);
                 if (entry.len == entry.buf.len) {
                     // Buffer full: both possible messages have necessarily
                     // arrived already; no need to wait for EOF too.
-                    _ = c.close(entry.spawn_fd);
-                    entry.spawn_fd = -1;
+                    _ = c.close(fd);
+                    entry.spawn_fd = null;
                 }
             } else if (n < 0 and std.posix.errno(n) == .AGAIN) {
                 // Not ready yet; retry on the next call.
             } else {
                 // EOF (n == 0) or a hard read error: conversation is over.
-                _ = c.close(entry.spawn_fd);
-                entry.spawn_fd = -1;
+                _ = c.close(fd);
+                entry.spawn_fd = null;
             }
         }
 
-        if (entry.spawn_fd >= 0) {
+        if (entry.spawn_fd != null) {
             i += 1;
             continue;
         }
@@ -207,20 +204,20 @@ fn finishSpawn(entry: *PendingSpawn) void {
     var grandchild: c_int = -1;
     var failed = data.len == 0;
 
-    var idx: usize = 0;
-    while (idx < data.len) {
-        switch (data[idx]) {
+    var rest = data;
+    while (rest.len > 0) {
+        switch (rest[0]) {
             tag_pid => {
-                if (idx + pid_msg_len > data.len) {
+                if (rest.len < pid_msg_len) {
                     failed = true;
                     break;
                 }
-                grandchild = std.mem.bytesToValue(c_int, data[idx + 1 ..][0..@sizeOf(c_int)]);
-                idx += pid_msg_len;
+                grandchild = std.mem.bytesToValue(c_int, rest[1..][0..@sizeOf(c_int)]);
+                rest = rest[pid_msg_len..];
             },
             tag_failed => {
                 failed = true;
-                idx += 1;
+                rest = rest[1..];
             },
             else => {
                 failed = true;

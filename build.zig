@@ -43,86 +43,80 @@ pub fn build(b: *std.Build) !void {
 
     // Build options
     const build_opts = b.addOptions();
-    build_opts.addOption(bool, "has_fallback_toml", fallback_toml != null);
-    // Profile the key-press dispatch hot path (receive -> action dispatch) by
-    // compiling in the nanoTimestamp accumulator in input.handleKeyPress.
     build_opts.addOption(bool, "profile_key", b.option(bool, "profile-key", "Instrument the key dispatch path to log receive->action latency") orelse false);
 
-    // Optional module detection
-    const has_tiling = hasPathOption(b, build_opts, "has_tiling", source_root ++ "tiling");
-    const has_floating = hasPathOption(b, build_opts, "has_floating", source_root ++ "window/modules/floating.zig");
+    // Module discovery — runs before has_* probes so file-existence flags can
+    // be derived from the discovered module set instead of re-probing the
+    // filesystem.
+    var discovery = try Module.DiscoveryContext.run(b, target, optimize, source_root, entry_point_path);
+
+    // Optional module detection — file-based has_* flags are derived from
+    // discovery.modules (which already walked src/) rather than re-probing
+    // the filesystem. Directory and compound checks still use pathExists.
+    const has_tiling = pathExists(b.build_root.handle, b.graph.io, source_root ++ "tiling");
+    build_opts.addOption(bool, "has_tiling", has_tiling);
+    const has_floating = discovery.modules.contains("floating");
+    build_opts.addOption(bool, "has_floating", has_floating);
     if (!has_tiling and !has_floating) {
         @panic("hana requires at least one windowing paradigm: src/tiling/ or src/window/modules/floating.zig");
     }
-    const has_minimize = hasPathOption(b, build_opts, "has_minimize", source_root ++ "window/modules/minimize.zig");
-    const has_fullscreen = hasPathOption(b, build_opts, "has_fullscreen", source_root ++ "window/modules/fullscreen.zig");
-    const has_workspaces = hasPathOption(b, build_opts, "has_workspaces", source_root ++ "window/modules/workspaces.zig");
-    _ = hasPathOption(b, build_opts, "has_vim", source_root ++ "bar/modules/prompt/vim.zig");
+    const has_minimize = discovery.modules.contains("minimize");
+    build_opts.addOption(bool, "has_minimize", has_minimize);
+    const has_fullscreen = discovery.modules.contains("fullscreen");
+    build_opts.addOption(bool, "has_fullscreen", has_fullscreen);
+    const has_workspaces = discovery.modules.contains("workspaces");
+    build_opts.addOption(bool, "has_workspaces", has_workspaces);
 
     // Tier 5: bar internals; if any core internal is missing, forfeit the entire bar.
-    const has_drawing = pathExists(b.build_root.handle, b.graph.io, source_root ++ "bar/drawing.zig");
-    const has_bar_render = pathExists(b.build_root.handle, b.graph.io, source_root ++ "bar/render.zig");
-    const has_bar_win = pathExists(b.build_root.handle, b.graph.io, source_root ++ "bar/win.zig");
-    const has_bar_segment = pathExists(b.build_root.handle, b.graph.io, source_root ++ "bar/segment.zig");
+    const has_drawing = discovery.modules.contains("drawing");
+    const has_bar_win = discovery.modules.contains("win");
+    const has_bar_segment = discovery.modules.contains("segment");
     const has_bar_dir = pathExists(b.build_root.handle, b.graph.io, source_root ++ "bar");
-    const has_bar = has_bar_dir and has_drawing and has_bar_render and has_bar_win and has_bar_segment;
+    const has_bar = has_bar_dir and has_drawing and has_bar_win and has_bar_segment;
     build_opts.addOption(bool, "has_bar", has_bar);
 
-    // Tier 3: individual tiling layout modules
-    _ = hasPathOption(b, build_opts, "has_layout_master", source_root ++ "tiling/modules/master.zig");
-    _ = hasPathOption(b, build_opts, "has_layout_monocle", source_root ++ "tiling/modules/monocle.zig");
-    _ = hasPathOption(b, build_opts, "has_layout_fibonacci", source_root ++ "tiling/modules/fibonacci.zig");
-    _ = hasPathOption(b, build_opts, "has_layout_grid", source_root ++ "tiling/modules/grid.zig");
-    _ = hasPathOption(b, build_opts, "has_layout_leaf", source_root ++ "tiling/modules/leaf.zig");
-    _ = hasPathOption(b, build_opts, "has_layout_scroll", source_root ++ "tiling/modules/scroll.zig");
+    const has_seg_clock = discovery.modules.contains("clock");
+    const has_seg_carousel = discovery.modules.contains("carousel");
+    build_opts.addOption(bool, "has_seg_carousel", has_seg_carousel);
 
-    // Tier 4: individual bar segment modules
-    const has_seg_clock = hasPathOption(b, build_opts, "has_seg_clock", source_root ++ "bar/modules/clock.zig");
-    _ = hasPathOption(b, build_opts, "has_seg_tags", source_root ++ "bar/modules/tags.zig");
-    _ = hasPathOption(b, build_opts, "has_seg_layout", source_root ++ "bar/modules/layout.zig");
-    _ = hasPathOption(b, build_opts, "has_seg_title", source_root ++ "bar/modules/title/title.zig");
-    _ = hasPathOption(b, build_opts, "has_seg_prompt", source_root ++ "bar/modules/prompt/prompt.zig");
-    const has_seg_carousel = hasPathOption(b, build_opts, "has_seg_carousel", source_root ++ "bar/modules/title/carousel.zig");
-    _ = hasPathOption(b, build_opts, "has_seg_variants", source_root ++ "bar/modules/variants.zig");
-
-    // Module discovery
-    var discovery = try Module.DiscoveryContext.run(b, target, optimize, source_root, entry_point_path);
-    // schema_test drives the full load pipeline (config.loadConfig), which
-    // reaches fallback.zig's terminal detection -> std.c.getenv and the
-    // keybind parser's xkb_keysym_from_name; give that test module libc and
-    // the same system libraries as the root module.
-    if (discovery.modules.get("schema_test")) |m| {
-        m.link_libc = true;
-        SystemLibraries.link(m);
+    // Remaining has_* options: derived from the discovered module set.
+    const optional_features = [_]struct { option: []const u8, stem: []const u8 }{
+        .{ .option = "has_vim", .stem = "vim" },
+        .{ .option = "has_layout_scroll", .stem = "scroll" },
+        .{ .option = "has_seg_prompt", .stem = "prompt" },
+    };
+    for (optional_features) |feature| {
+        build_opts.addOption(bool, feature.option, discovery.modules.contains(feature.stem));
     }
 
     // Generated registration modules. Built after discovery (the plugin
     // modules must exist to be imported by name) but before injectShared
     // wires root + every discovered module with the generated imports: a
     // module can't hand its own import to itself.
+    // /usr probe memoization: host-invariant within a build, so run once
+    // instead of per finalizeModule call.
+    const has_usr: UsrDirs = .{
+        .lib = pathExists(b.build_root.handle, b.graph.io, "/usr/lib"),
+        .include = pathExists(b.build_root.handle, b.graph.io, "/usr/include"),
+    };
+
     const build_opts_mod = build_opts.createModule();
     // `plugins` is reduced to the chrome-surface (bar) contract; the window
     // behaviors moved to per-owner `modules` registries below.
-    const plugins_mod = buildPluginsModule(b, &discovery.modules, build_opts_mod, fallback_toml_mod, target, optimize);
-    stripIfRelease(plugins_mod, optimize);
-    addSystemDirs(plugins_mod, b);
+    const plugins_mod = buildPluginsModule(b, &discovery.modules, build_opts_mod, target, optimize);
+    finalizeModule(plugins_mod, optimize, has_usr);
 
-    // Directory-scan discovery of `modules/` dirs under src/: every `.zig`
-    // under a `modules/` dir registers into a generated `<owner>_modules`
-    // registry (`src/window/modules/` becomes `window_modules`,
-    // `src/bar/modules/` becomes `bar_modules`, `src/tiling/modules/`
-    // becomes `tiling_modules`; each owner gets its contract type via
-    // `ownerContractName`). The scan also validates the generated registry
-    // names don't collide with a discovered file's stem (a src-side
-    // `<owner>_modules.zig` would shadow the injected import and corrupt
-    // every module's import table).
-    var registry = try OwnerRegistry.run(b, source_root);
+    // Owner-registry discovery: `modules/` dirs found during the single src/
+    // walk above populate per-owner stem lists, which are sorted here for
+    // deterministic dispatch order. The registry must be fully populated
+    // BEFORE `buildOwnerRegistries` is called (DFS visit order satisfies this
+    // since discovery runs at build.zig:54 before buildOwnerRegistries at 134).
+    var registry = try OwnerRegistry.run(&discovery);
     try validateRegistryNames(b, &registry, &discovery.modules);
-    const owner_modules = try buildOwnerRegistries(b, &discovery.modules, build_opts_mod, fallback_toml_mod, target, optimize, &registry);
+    const owner_modules = try buildOwnerRegistries(b, &discovery.modules, target, optimize, &registry);
     var oms_it = owner_modules.valueIterator();
     while (oms_it.next()) |m| {
-        stripIfRelease(m.*, optimize);
-        addSystemDirs(m.*, b);
+        finalizeModule(m.*, optimize, has_usr);
     }
 
     // Root module
@@ -141,25 +135,30 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
         .link_libc = true,
     });
-    stripIfRelease(root_mod, optimize);
 
     // Some hosts (e.g. musl-based distros) report an empty default system
     // include/library search path, so headers and libraries under /usr aren't
     // found. Point at them explicitly when they exist; the extra paths are
     // harmless elsewhere and absent on non-FHS distros (NixOS, Guix) whose
     // toolchains already provide the real locations.
-    addSystemDirs(root_mod, b);
+    finalizeModule(root_mod, optimize, has_usr);
     // Wire & link
-    Module.wireAll(root_mod, &discovery.modules, shared_ctx);
+    Module.wireAll(b, root_mod, &discovery.modules, &discovery.source_paths, shared_ctx);
     SystemLibraries.link(root_mod);
     // Discovered modules don't inherit root_mod's include/library paths, so
     // give each one the same system paths for its @cImport / link work.
     var mod_it = discovery.modules.valueIterator();
     while (mod_it.next()) |mod| {
-        addSystemDirs(mod.*, b);
+        // All discovered modules are compiled into the libc-linked `hana`
+        // binary, and several of them call libc directly (fallback.zig's
+        // getenv, window/floating's free). Precise-edge wiring no longer drags
+        // in a link_libc test root, so declare libc explicitly per module.
+        mod.*.link_libc = true;
+        finalizeModule(mod.*, optimize, has_usr);
     }
 
-    // Unit tests for the reworked architecture layers (src/test/*.zig):
+    // Unit tests for the reworked architecture layers (src/test/**, grouped
+    // by category: engine/, window/, bar/, config/, latency/):
     // every discovered module named *_test.zig becomes a `zig build test`
     // run. Discovered modules are cross-wired with all others, so a test
     // file's named imports
@@ -167,36 +166,56 @@ pub fn build(b: *std.Build) !void {
     // standalone `zig test <file>` cannot resolve them (module-root escape),
     // which is why tests go through the build system.
     const unit_test_step = b.step("test", "Run unit tests");
+    // X-gated integration tests connect to the same $DISPLAY; chain their run
+    // steps so server-global input-focus assertions cannot race across the
+    // parallel test processes.
+    var x_gated_run: ?*std.Build.Step = null;
+    // Tests whose modules only exist when their feature's source file is
+    // present; the gate is the same has_* bool that guards the feature.
+    // x_gated marks the X-dependent integration tests that serialize on the
+    // shared display. Every test root links the full system-library set: with
+    // precise edge wiring a test root no longer reaches the gated feature
+    // roots that used to bleed their linkage into every test exe, so each
+    // root declares its (potentially needed) libc-adjacent libraries itself.
+    const test_gates = [_]struct { name: []const u8, gate: bool, x_gated: bool }{
+        .{ .name = "actions_test", .gate = has_tiling, .x_gated = true },
+        .{ .name = "focus_test", .gate = has_tiling, .x_gated = true },
+        .{ .name = "pipeline_test", .gate = has_tiling, .x_gated = true },
+        .{ .name = "clock_test", .gate = has_seg_clock, .x_gated = false },
+        .{ .name = "carousel_test", .gate = has_seg_carousel, .x_gated = false },
+        .{ .name = "model_test", .gate = has_minimize and has_fullscreen and has_floating and has_workspaces, .x_gated = false },
+        .{ .name = "perf_test", .gate = has_minimize and has_fullscreen and has_workspaces, .x_gated = false },
+        .{ .name = "schema_test", .gate = true, .x_gated = false },
+        .{ .name = "tiling_test", .gate = has_tiling, .x_gated = false },
+        .{ .name = "sync_test", .gate = has_tiling and has_minimize and has_fullscreen, .x_gated = false },
+        .{ .name = "workspaces_test", .gate = has_workspaces, .x_gated = false },
+    };
     {
         var test_it = discovery.modules.iterator();
-        while (test_it.next()) |entry| {
+        test_loop: while (test_it.next()) |entry| {
             if (!std.mem.endsWith(u8, entry.key_ptr.*, "_test")) continue;
-            // clock_test imports the `clock` module, which only exists when
-            // src/bar/modules/clock.zig is present (has_seg_clock).
-            if (!has_seg_clock and std.mem.eql(u8, entry.key_ptr.*, "clock_test")) continue;
-            // carousel_test imports the `carousel` module, which only exists
-            // when src/bar/modules/title/carousel.zig is present.
-            if (!has_seg_carousel and std.mem.eql(u8, entry.key_ptr.*, "carousel_test")) continue;
-            // model_test exercises all four window feature modules
-            // (minimize/fullscreen/floating/workspaces), so every one must be present.
-            if (!(has_minimize and has_fullscreen and has_floating and has_workspaces) and std.mem.eql(u8, entry.key_ptr.*, "model_test")) continue;
-            // perf_test replays minimize/fullscreen/workspaces scenarios; without
-            // those modules the referenced behaviors don't exist.
-            if (!(has_minimize and has_fullscreen and has_workspaces) and std.mem.eql(u8, entry.key_ptr.*, "perf_test")) continue;
-            // tiling_test exercises the tiling layout engine internals; without
-            // src/tiling there is no engine to test, and its `engine.HintsView`
-            // reference no longer resolves.
-            if (!has_tiling and std.mem.eql(u8, entry.key_ptr.*, "tiling_test")) continue;
-            // sync_test replays tiling-centric scenarios (retile, fullscreen
-            // enter/exit, minimize, workspace switch), which need minimize and
-            // fullscreen modules in addition to the tiling engine itself.
-            if ((!has_tiling or !has_minimize or !has_fullscreen) and std.mem.eql(u8, entry.key_ptr.*, "sync_test")) continue;
-            // workspaces_test exercises the workspaces behavior; without
-            // src/window/modules/workspaces.zig its `Workspace` type is
-            // replaced by an empty struct and the test no longer compiles.
-            if (!has_workspaces and std.mem.eql(u8, entry.key_ptr.*, "workspaces_test")) continue;
+            // Single table lookup: gate + x_gated together, so the
+            // X-gated branching needs no separate name cascade.
+            const spec = for (test_gates) |g| {
+                if (std.mem.eql(u8, entry.key_ptr.*, g.name)) break g;
+            } else null;
+            if (spec) |s| {
+                if (!s.gate) continue :test_loop;
+            }
+            // Every test root links the same system libraries as the main
+            // exe: the modules reached from a test graph may call X11/cairo
+            // directly (window, drawing, ...) and no longer inherit linkage
+            // second-hand from a blanket cross-wire.
+            SystemLibraries.link(entry.value_ptr.*);
             const t = b.addTest(.{ .root_module = entry.value_ptr.* });
-            unit_test_step.dependOn(&b.addRunArtifact(t).step);
+            const run = b.addRunArtifact(t);
+            unit_test_step.dependOn(&run.step);
+            if (spec) |s| {
+                if (s.x_gated) {
+                    if (x_gated_run) |prev| run.step.dependOn(prev);
+                    x_gated_run = &run.step;
+                }
+            }
         }
     }
 
@@ -208,27 +227,32 @@ pub fn build(b: *std.Build) !void {
     run_cmd.step.dependOn(b.getInstallStep());
     if (b.args) |args| run_cmd.addArgs(args);
     b.step("run", "Run hana").dependOn(&run_cmd.step);
-    // Layer guards (REARCHITECTURE_PLAN.md §13 / WP7): `zig build check`
-    // type-checks AND enforces the sync-owned wire rules.
+    // Plugin-template compile gate: dev/plugin-template/** is compiled against
+    // the real discovered modules (cross-wired like an in-tree module), so the
+    // drop-in templates can't drift from current contracts without
+    // `zig build check-plugin-template` (and by extension `zig build check`)
+    // failing. Each template is only compiled when its imports are present.
+    const plugin_template_specs = [_]PluginTemplateSpec{
+        .{ .path = "dev/plugin-template/layout.zig", .import = "layout", .present = has_tiling },
+        .{ .path = "dev/plugin-template/provider.zig", .import = "provider", .present = true },
+        .{ .path = "dev/plugin-template/segment.zig", .import = "segment", .present = has_bar },
+    };
+    const plugin_template_check = try buildPluginTemplateCheck(b, &discovery.modules, shared_ctx, has_usr, target, optimize, &plugin_template_specs);
+    // Layer guards: `zig build check` type-checks AND enforces the
+    // sync-owned wire rules.
     const check_step = b.step("check", "Type-check + layer guards");
     check_step.dependOn(&exe.step);
     const layers = b.addSystemCommand(&.{"./dev/scripts/check-layers.sh"});
     layers.step.dependOn(&exe.step);
     check_step.dependOn(&layers.step);
+    check_step.dependOn(plugin_template_check);
 }
 
 // Shared context
 
-/// Names already claimed by `injectShared`. A discovered module sharing one
-/// of these names would collide with the import `injectShared` adds to
-/// every module, so `Module.registerModule` rejects them at registration
-/// time with a clear error instead of failing deep inside `addImport`.
-/// `plugins` is reserved for the build-generated chrome-surface registration
-/// module; no `src/plugins.zig` may exist. The per-owner `modules` registry
-/// names (`<owner>_modules`) are build output that lives OUTSIDE `src/`, so
-/// they can't collide with a discovered file of the same stem in practice;
-/// `validateRegistryNames` still flags any discovered file that would collide
-/// with a generated one, since that would shadow the injected import.
+/// Names claimed by `injectShared` that would collide with the generated
+/// import every module receives. `plugins` is reserved for the chrome-surface
+/// registration module; no `src/plugins.zig` may exist.
 const reserved_module_names = [_][]const u8{ "build_options", "fallback_toml", "plugins" };
 
 /// Shared artefacts injected into every module, root and discovered alike.
@@ -302,15 +326,9 @@ fn buildFallbackTomlModule(
     });
 }
 
-/// Source of the generated `plugins` registration module (see
-/// `buildPluginsModule`). Written by the build, never committed. Reduced to
-/// the chrome-surface (bar) contract only: the window behaviors no longer
-/// merge here; they register into per-owner `modules` registries generated
-/// by `buildOwnerRegistries` (a directory scan, not a fixed has_* list), and
-/// core tiers iterate those with uniform loops. `plugins` is kept (rather
-/// than folded into the `modules` registries) so the bar's `Surfaces` seam
-/// stays byte-identical and its consumers (`@import("plugins").Surfaces`)
-/// never change.
+/// Generated source for the chrome-surface (bar) registration module. Kept
+/// separate from per-owner `modules` registries so the bar's `Surfaces` seam
+/// stays byte-identical.
 const plugins_generated_source =
     \\const build_options = @import("build_options");
     \\
@@ -319,77 +337,85 @@ const plugins_generated_source =
     \\pub const Surfaces = if (build_options.has_bar) @import("bar").surfaces else null;
 ;
 
+/// A named import to wire into a generated module.
+const Import = struct { name: []const u8, module: *std.Build.Module };
+
+/// Creates a generated module from inline source, wiring the given imports.
+///
+/// The `.zig` suffix on `filename` matters: a compile-time arg
+/// `-M<name>=<path>` with a root file lacking a recognized extension is
+/// treated as a non-compilation unit and is never registered, so an import
+/// of the generated module would fail to bind.
+fn makeGeneratedModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    filename: []const u8,
+    source: []const u8,
+    imports: []const Import,
+) *std.Build.Module {
+    const write = b.addWriteFiles();
+    const mod = b.createModule(.{
+        .root_source_file = write.add(filename, source),
+        .target = target,
+        .optimize = optimize,
+    });
+    for (imports) |imp| mod.addImport(imp.name, imp.module);
+    return mod;
+}
+
 /// Generates the build-owned `plugins` module alongside its source file, and
 /// returns the module to inject everywhere via `injectShared`.
 ///
 /// This is the single seam that concentrates core to chrome-surface coupling.
-/// Mirroring the `buildFallbackTomlModule` precedent, the source is written
-/// at build time via `addWriteFiles` and exposed as a normal module
-/// (`b.createModule`), so nothing about it is committed. The generated module
-/// is deliberately given only the imports its source references (unlike
-/// discovered modules, which are cross-wired with everything).
+/// The source is written at build time via `addWriteFiles` and exposed as a
+/// normal module (`b.createModule`), so nothing about it is committed. The
+/// generated module is deliberately given only the imports its source
+/// references (unlike discovered modules, which are cross-wired with
+/// everything).
 fn buildPluginsModule(
     b: *std.Build,
     discovered: *std.StringHashMap(*std.Build.Module),
     build_opts: *std.Build.Module,
-    fallback_toml: *std.Build.Module,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
-    const write = b.addWriteFiles();
-    const mod = b.createModule(.{
-        .root_source_file = write.add("plugins.zig", plugins_generated_source),
-        .target = target,
-        .optimize = optimize,
+    const mod = makeGeneratedModule(b, target, optimize, "plugins.zig", plugins_generated_source, &[_]Import{
+        .{ .name = "build_options", .module = build_opts },
     });
-
     // The chrome-surface module is referenceable (`@import("bar")`) only when
     // its source was discovered; the comptime has_bar guard keeps the
     // no-registration case from ever being analyzed.
-    const referenced = [_][]const u8{"bar"};
-    for (referenced) |name| {
-        if (discovered.get(name)) |m| mod.addImport(name, m);
-    }
-    mod.addImport("build_options", build_opts);
-    mod.addImport("fallback_toml", fallback_toml);
+    if (discovered.get("bar")) |m| mod.addImport("bar", m);
     return mod;
 }
 
 /// Directory-scan discovery of `modules/` directories.
 ///
-/// The `modules/` discovery convention: every directory named exactly
-/// `modules` found anywhere under `src/` is a set of pluggable sub-systems
-/// for the core system that owns it, where the owner is the immediate parent
-/// directory. Each `.zig` file under a `modules/` tree (recursively; nested
-/// subdirectories are included) is a sub-system module registered by stem.
-/// The build emits one synthesized `<owner>_modules` registry per found
-/// directory, typed by the owner's contract (`window` -> `WindowModule`,
-/// `bar` -> `Segment`, `tiling` -> `Layout`, see `ownerContractName`); core
-/// source iterates it with uniform dispatch loops. Dropping a `.zig` into an
-/// owner's `modules/` dir auto-registers it; deleting it auto-deregisters
-/// (a rebuild regenerates). Current owners: `window`, `bar`, `tiling`.
+/// Each `modules/` dir is a set of pluggable sub-systems; the owner is the
+/// parent directory. Stems are harvested during the single `src/` walk in
+/// `DiscoveryContext.discoverAll` and sorted here for deterministic dispatch.
 const OwnerRegistry = struct {
     /// owner name (parent dir basename) maps to sorted, deduped `.zig` stems under
     /// that owner's `modules/` tree. All strings are dup'd into b.allocator
     /// (build-lifetime arena); never freed.
     owners: std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)) = .{},
 
-    /// Build-time discovery of every `src/<owner>/modules/` tree. The entry
-    /// point path is the file-scope `entry_point_path` const (the source root
-    /// is threaded because it doubles as the recursion start); no param here
-    /// because a same-named param would shadow that const.
-    fn run(b: *std.Build, source_root_path: []const u8) !OwnerRegistry {
+    /// Populates the registry from a pre-discovered `DiscoveryContext`. The
+    /// context's `owner_stems` map was filled during the single `src/` walk
+    /// (`discoverAll`); this method just converts it to sorted per-owner
+    /// lists for deterministic dispatch order.
+    fn run(discovery: *const Module.DiscoveryContext) !OwnerRegistry {
         var reg = OwnerRegistry{};
-        var ctx = ScanCtx{
-            .b = b,
-            .entry_point_path = entry_point_path,
-            .owner_registry = &reg,
-        };
-        try ctx.walkForOwnerDirs(source_root_path);
-        // Deterministic dispatch order: sort each owner's stems. Filesystem
-        // iteration order is not guaranteed stable, so the build pins the
-        // order the generated registry lists (which is the dispatch order
-        // core loops iterate).
+        var it = discovery.owner_stems.iterator();
+        while (it.next()) |entry| {
+            const dup_owner = try discovery.b.allocator.dupe(u8, entry.key_ptr.*);
+            var list = std.ArrayListUnmanaged([]const u8).empty;
+            for (entry.value_ptr.items) |stem| {
+                try list.append(discovery.b.allocator, stem);
+            }
+            try reg.owners.put(discovery.b.allocator, dup_owner, list);
+        }
         for (reg.owners.values()) |*list| {
             std.mem.sort([]const u8, list.items, {}, struct {
                 fn lessThan(_: void, a: []const u8, b_: []const u8) bool {
@@ -398,110 +424,6 @@ const OwnerRegistry = struct {
             }.lessThan);
         }
         return reg;
-    }
-
-    const ScanCtx = struct {
-        b: *std.Build,
-        entry_point_path: []const u8,
-        owner_registry: *OwnerRegistry,
-
-        /// Recursively walks `src/` (skipping hidden dirs) for directories
-        /// named `modules`; on a hit, harvests every `.zig` stem under it and
-        /// records them against the parent directory's name (the owner).
-        fn walkForOwnerDirs(ctx: *ScanCtx, dir_path: []const u8) !void {
-            const b = ctx.b;
-            var dir = try b.build_root.handle.openDir(b.graph.io, dir_path, .{ .iterate = true });
-            defer dir.close(b.graph.io);
-
-            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-            var iter = dir.iterate();
-            while (try iter.next(b.graph.io)) |entry| {
-                if (entry.kind != .directory) continue;
-                if (Module.isHiddenDirectory(entry.name)) continue;
-                const sub_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir_path, entry.name });
-                if (std.mem.eql(u8, entry.name, "modules")) {
-                    // This dir is a sub-system set for its parent (the owner).
-                    const owner = pathBasename(dir_path);
-                    // A degenerate `src//modules`-style path (trailing slash)
-                    // yields an empty basename; skip rather than synthesising
-                    // a garbage registry name.
-                    if (owner.len == 0) continue;
-                    const dup_owner = try b.allocator.dupe(u8, owner);
-                    const gop = try ctx.owner_registry.owners.getOrPut(b.allocator, dup_owner);
-                    if (!gop.found_existing) gop.value_ptr.* = .empty;
-                    try ctx.collectStems(sub_path, true, &gop.value_ptr.*);
-                } else {
-                    const dup_path = try b.allocator.dupe(u8, sub_path);
-                    try ctx.walkForOwnerDirs(dup_path);
-                }
-            }
-        }
-
-        /// Recursively collects the `<owner>_modules` registry stems under a
-        /// `modules/` tree.
-        ///
-        /// Convention: at the owner root (`is_root`), every direct `.zig` file
-        /// is a segment module. Inside a nested segment directory, ONLY the
-        /// file whose stem equals the directory's name (the eponymous segment
-        /// file) is a registry member; sibling files there are that segment's
-        /// private helpers and stay out of the registry (they remain
-        /// importable by name via the separate greedy module discovery).
-        fn collectStems(
-            ctx: *ScanCtx,
-            dir_path: []const u8,
-            is_root: bool,
-            stems: *std.ArrayListUnmanaged([]const u8),
-        ) !void {
-            const b = ctx.b;
-            const dir_name = std.fs.path.basename(dir_path);
-            var dir = try b.build_root.handle.openDir(b.graph.io, dir_path, .{ .iterate = true });
-            defer dir.close(b.graph.io);
-
-            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-            var iter = dir.iterate();
-            while (try iter.next(b.graph.io)) |entry| {
-                switch (entry.kind) {
-                    .directory => {
-                        if (Module.isHiddenDirectory(entry.name)) continue;
-                        const sub_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir_path, entry.name });
-                        const dup_path = try b.allocator.dupe(u8, sub_path);
-                        try ctx.collectStems(dup_path, false, stems);
-                    },
-                    .file => {
-                        if (!Module.isZigSource(entry.name)) continue;
-                        const rel_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir_path, entry.name });
-                        if (Module.isEntryPointPath(rel_path, ctx.entry_point_path)) continue;
-
-                        const stem = try b.allocator.dupe(u8, std.fs.path.stem(entry.name));
-                        // In a nested segment directory, keep only the
-                        // eponymous file (stem == containing dir name) as a
-                        // segment; helpers simply are not registered.
-                        if (!is_root and !std.mem.eql(u8, stem, dir_name)) continue;
-
-                        // Dedup-guard against doubles scored from nested
-                        // `modules/` trees: names must be unique per owner, so
-                        // a hit here would be a developer error the generated
-                        // registry would otherwise surface as a duplicate
-                        // import.
-                        for (stems.items) |existing| {
-                            if (std.mem.eql(u8, existing, stem)) break;
-                        } else {
-                            try stems.append(b.allocator, stem);
-                        }
-                    },
-                    else => {},
-                }
-            }
-        }
-    };
-
-    /// Basename of a path, tolerating trailing slashes (source_root is
-    /// `"src/"`), so the owner name never comes out empty for `src/`.
-    fn pathBasename(path: []const u8) []const u8 {
-        var p = path;
-        while (p.len > 1 and p[p.len - 1] == '/') p = p[0 .. p.len - 1];
-        if (std.mem.lastIndexOfScalar(u8, p, '/')) |i| return p[i + 1 ..];
-        return p;
     }
 };
 
@@ -534,11 +456,14 @@ fn validateRegistryNames(
 /// addons to the matching contract in plugin.zig. Unknown owners are a
 /// developer error (a brand-new modules/ dir must pick its contract here or
 /// the generated registry would mis-type every module's `module` value).
+const owner_contracts = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "window", "WindowModule" },
+    .{ "bar", "Segment" },
+    .{ "tiling", "Layout" },
+});
+
 fn ownerContractName(owner: []const u8) []const u8 {
-    if (std.mem.eql(u8, owner, "window")) return "WindowModule";
-    if (std.mem.eql(u8, owner, "bar")) return "Segment";
-    if (std.mem.eql(u8, owner, "tiling")) return "Layout";
-    @panic("unknown module owner contract");
+    return owner_contracts.get(owner) orelse @panic("unknown module owner contract");
 }
 
 /// Generates one synthesized `<owner>_modules` registry module per discovered
@@ -551,8 +476,6 @@ fn ownerContractName(owner: []const u8) []const u8 {
 fn buildOwnerRegistries(
     b: *std.Build,
     discovered: *std.StringHashMap(*std.Build.Module),
-    build_opts: *std.Build.Module,
-    fallback_toml: *std.Build.Module,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     registry: *OwnerRegistry,
@@ -564,8 +487,6 @@ fn buildOwnerRegistries(
         const mod = try buildOwnerRegistryModule(
             b,
             discovered,
-            build_opts,
-            fallback_toml,
             target,
             optimize,
             name,
@@ -579,24 +500,18 @@ fn buildOwnerRegistries(
 
 /// Generates a single `<owner>_modules` registry module alongside its source
 /// file. Imports are added only for what the source references: `plugin` (the
-/// interface contract), every discovered sub-system stem it lists, plus
-/// `build_options`/`fallback_toml` for symmetry with the other generated
-/// modules. A stem that isn't discovered can't be listed (the scan walked the
-/// real filesystem), so every listed stem import exists; the defensive check
-/// mirrors buildPluginsModule.
+/// interface contract) and every discovered sub-system stem it lists.
+/// A stem that isn't discovered can't be listed (the scan walked the real
+/// filesystem), so every listed stem import exists.
 fn buildOwnerRegistryModule(
     b: *std.Build,
     discovered: *std.StringHashMap(*std.Build.Module),
-    build_opts: *std.Build.Module,
-    fallback_toml: *std.Build.Module,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     name: []const u8,
     contract: []const u8,
     stems: []const []const u8,
 ) !*std.Build.Module {
-    const write = b.addWriteFiles();
-
     var src = std.ArrayList(u8).empty;
     try src.print(b.allocator, "const plugin = @import(\"plugin\");\n\n", .{});
     try src.print(b.allocator, "/// The auto-discovered `{s}` sub-system modules, in deterministic\n", .{name});
@@ -608,23 +523,100 @@ fn buildOwnerRegistryModule(
     }
     try src.print(b.allocator, "}};\n", .{});
 
-    const mod = b.createModule(.{
-        // `.zig` suffix matters: a compile-time arg `-M<name>=<path>` with a
-        // root file lacking a recognized extension is treated as a non-
-        // compilation unit and is never registered, so an import of the
-        // registry would fail to bind.
-        .root_source_file = write.add(b.fmt("{s}.zig", .{name}), src.items),
-        .target = target,
-        .optimize = optimize,
-    });
+    const mod = makeGeneratedModule(b, target, optimize, b.fmt("{s}.zig", .{name}), src.items, &[_]Import{});
 
     if (discovered.get("plugin")) |m| mod.addImport("plugin", m);
     for (stems) |stem| {
         if (discovered.get(stem)) |m| mod.addImport(stem, m);
     }
-    mod.addImport("build_options", build_opts);
-    mod.addImport("fallback_toml", fallback_toml);
     return mod;
+}
+
+/// Input to `buildPluginTemplateCheck`: one dev/plugin-template file to
+/// compile against the real modules, the import name to expose it under in
+/// the generated wrapper, and whether the current tree provides its
+/// dependencies (a skipped entry is left out of the wrapper entirely).
+const PluginTemplateSpec = struct {
+    path: []const u8,
+    import: []const u8,
+    present: bool,
+};
+
+/// Compiles every `dev/plugin-template/` file against the REAL discovered
+/// modules (cross-wired exactly like an in-tree module, shared artefacts
+/// included) and registers a `check-plugin-template` step, so contract drift
+/// self-fails on `zig build check`. Compile-only: the wrapper test binary is
+/// built, never run. Importing each template and referencing its `module`
+/// decl forces container analysis and contract-binding type-checking — an
+/// import that no longer resolves, or a hook bound to a stale signature or
+/// a deleted/renamed field (e.g. the pre-Round-3 opaque-cast `computeHook`,
+/// `.has_variants`, `.coverageOn`), becomes a compile error here.
+///
+/// `specs` lists the template files with the import name the generated
+/// wrapper exposes them under and whether the current tree provides their
+/// dependencies (`present`); a skipped template is simply left out of the
+/// wrapper source. Residual gap (by design): a template function body whose
+/// called helper was renamed (rather than its signature/field changed) is
+/// analyzed lazily, so it is flagged only once the tree's own modules use
+/// the new name — the templates mirror those modules, which are themselves
+/// compiled in-tree.
+fn buildPluginTemplateCheck(
+    b: *std.Build,
+    discovered: *std.StringHashMap(*std.Build.Module),
+    ctx: SharedBuildContext,
+    has_usr: UsrDirs,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    specs: []const PluginTemplateSpec,
+) !*std.Build.Step {
+    var template_mods = std.StringHashMapUnmanaged(*std.Build.Module){};
+    defer template_mods.deinit(b.allocator);
+
+    for (specs) |spec| {
+        if (!spec.present) continue;
+        const mod = b.createModule(.{
+            .root_source_file = b.path(spec.path),
+            .target = target,
+            .optimize = optimize,
+        });
+        mod.link_libc = true; // satisfy @cImport in imported core modules
+        finalizeModule(mod, optimize, has_usr);
+        injectShared(mod, ctx);
+        var it = discovered.iterator();
+        while (it.next()) |entry| {
+            mod.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        }
+        try template_mods.put(b.allocator, spec.import, mod);
+    }
+
+    // Generated wrapper: force container + registry-binding analysis of every
+    // present template, then hand the module graph to an addTest built but not
+    // executed (compiling a test is the established "type-check" primitive
+    // here; `check` itself depends on the exe step the same way).
+    var src = std.ArrayList(u8).empty;
+    try src.appendSlice(b.allocator, "// Generated by build.zig; part of check-plugin-template.\n");
+    try src.appendSlice(b.allocator, "comptime {\n");
+    for (specs) |spec| {
+        if (!spec.present) continue;
+        try src.print(b.allocator, "    _ = @import(\"{s}\");\n", .{spec.import});
+    }
+    for (specs) |spec| {
+        if (!spec.present) continue;
+        try src.print(b.allocator, "    _ = @import(\"{s}\").module;\n", .{spec.import});
+    }
+    try src.appendSlice(b.allocator, "}\n");
+
+    const wrapper = makeGeneratedModule(b, target, optimize, "plugin_templates.zig", src.items, &.{});
+    wrapper.link_libc = true;
+    finalizeModule(wrapper, optimize, has_usr);
+    for (specs) |spec| {
+        if (template_mods.get(spec.import)) |m| wrapper.addImport(spec.import, m);
+    }
+
+    const t = b.addTest(.{ .root_module = wrapper });
+    const step = b.step("check-plugin-template", "Type-check dev/plugin-template/*.zig against current contracts");
+    step.dependOn(&t.step);
+    return step;
 }
 
 /// Enables symbol stripping for release builds to reduce binary size.
@@ -667,30 +659,13 @@ fn pathExists(root: std.Io.Dir, io: anytype, rel_path: []const u8) bool {
     return false;
 }
 
-/// Checks whether a source path exists, records the result under `name` as a
-/// build option, and returns it. Collapses the repetitive "probe a path, add
-/// a matching has_* option" pattern so each optional feature needs one line.
-fn hasPathOption(
-    b: *std.Build,
-    opts: *std.Build.Step.Options,
-    name: []const u8,
-    rel_path: []const u8,
-) bool {
-    const present = pathExists(b.build_root.handle, b.graph.io, rel_path);
-    opts.addOption(bool, name, present);
-    return present;
-}
+/// Memoized /usr directory existence (host-invariant within a build).
+const UsrDirs = struct { lib: bool, include: bool };
 
-/// Conditionally points a module's system include/library search path at
-/// /usr/include and /usr/lib. These are only helpful on FHS-style hosts that
-/// report an empty default search path (e.g. some musl distros); on non-FHS
-/// distros (NixOS, Guix) the directories don't exist and adding them would be
-/// noise, so gate on presence.
-fn addSystemDirs(mod: *std.Build.Module, b: *std.Build) void {
-    const io = b.graph.io;
-    const root = b.build_root.handle;
-    if (pathExists(root, io, "/usr/lib")) mod.addLibraryPath(.{ .cwd_relative = "/usr/lib" });
-    if (pathExists(root, io, "/usr/include")) mod.addIncludePath(.{ .cwd_relative = "/usr/include" });
+fn finalizeModule(mod: *std.Build.Module, optimize: std.builtin.OptimizeMode, has_usr: UsrDirs) void {
+    stripIfRelease(mod, optimize);
+    if (has_usr.lib) mod.addLibraryPath(.{ .cwd_relative = "/usr/lib" });
+    if (has_usr.include) mod.addIncludePath(.{ .cwd_relative = "/usr/include" });
 }
 
 // Module namespace discovery & wiring
@@ -713,6 +688,7 @@ const Module = struct {
         // whole build, so their lifetime already matches the process's.
         modules: std.StringHashMap(*std.Build.Module),
         source_paths: std.StringHashMap([]const u8),
+        owner_stems: std.StringHashMap(std.ArrayListUnmanaged([]const u8)),
 
         fn init(
             b: *std.Build,
@@ -727,6 +703,7 @@ const Module = struct {
                 .entry_point_path = entry_point,
                 .modules = std.StringHashMap(*std.Build.Module).init(b.allocator),
                 .source_paths = std.StringHashMap([]const u8).init(b.allocator),
+                .owner_stems = std.StringHashMap(std.ArrayListUnmanaged([]const u8)).init(b.allocator),
             };
         }
 
@@ -738,13 +715,22 @@ const Module = struct {
             entry_point: []const u8,
         ) !DiscoveryContext {
             var ctx = init(b, target, optimize, entry_point);
-            try ctx.discoverAll(dir_path);
+            try ctx.discoverAll(dir_path, null, false);
             return ctx;
         }
 
         /// Recursively walks `dir_path` and registers every `.zig` file as a
         /// named module, except the entry point itself (`ctx.entry_point_path`).
-        fn discoverAll(ctx: *DiscoveryContext, dir_path: []const u8) !void {
+        ///
+        /// `owner`/`in_modules_root` carry the owner-stem context so the
+        /// `modules/` dirs are captured during this SAME walk (no second
+        /// iteration): once the walk is inside a `<owner>/modules/` tree,
+        /// every `.zig` file is a registry-stem candidate — directly in the
+        /// modules dir all files count, in a deeper subdirectory only the one
+        /// sharing its directory's name (see addOwnerStem). `owner` is a
+        /// b.allocator-backed slice (a basename into an ancestor `dir_path`
+        /// dupe), valid for the whole build.
+        fn discoverAll(ctx: *DiscoveryContext, dir_path: []const u8, owner: ?[]const u8, in_modules_root: bool) !void {
             const b = ctx.b;
             var dir = try b.build_root.handle.openDir(b.graph.io, dir_path, .{ .iterate = true });
             defer dir.close(b.graph.io);
@@ -757,16 +743,36 @@ const Module = struct {
                         if (isHiddenDirectory(entry.name)) continue;
 
                         const subdir_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir_path, entry.name });
-                        try ctx.discoverAll(b.allocator.dupe(u8, subdir_path) catch unreachable);
+
+                        if (std.mem.eql(u8, entry.name, "modules")) {
+                            const modules_owner = std.fs.path.basename(dir_path);
+                            if (modules_owner.len != 0) {
+                                try ctx.ensureOwnerStems(modules_owner);
+                                try ctx.discoverAll(b.allocator.dupe(u8, subdir_path) catch unreachable, modules_owner, true);
+                                continue;
+                            }
+                        }
+
+                        try ctx.discoverAll(
+                            b.allocator.dupe(u8, subdir_path) catch unreachable,
+                            owner,
+                            false,
+                        );
                     },
 
                     .file => {
                         if (!isZigSource(entry.name)) continue;
 
                         const rel_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir_path, entry.name });
-                        if (isEntryPointPath(rel_path, ctx.entry_point_path)) continue;
+                        if (std.mem.eql(u8, rel_path, ctx.entry_point_path)) continue;
 
                         try ctx.registerModule(b.allocator.dupe(u8, rel_path) catch unreachable);
+
+                        if (owner) |o| {
+                            if (in_modules_root or std.mem.eql(u8, std.fs.path.stem(entry.name), std.fs.path.basename(dir_path))) {
+                                try ctx.addOwnerStem(o, std.fs.path.stem(entry.name));
+                            }
+                        }
                     },
 
                     else => {},
@@ -809,32 +815,114 @@ const Module = struct {
                 .optimize = ctx.optimize,
             }));
         }
+
+        /// Prepares `owner`'s stem list (deduped, unsorted; `OwnerRegistry.run`
+        /// sorts for deterministic dispatch order). Called the first time the
+        /// walk enters a `<owner>/modules/` tree.
+        fn ensureOwnerStems(ctx: *DiscoveryContext, owner: []const u8) !void {
+            const b = ctx.b;
+            const gop = try ctx.owner_stems.getOrPut(try b.allocator.dupe(u8, owner));
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+        }
+
+        /// Appends `stem` to `owner`'s list unless already present. Called
+        /// from `discoverAll`'s file case (the single walk), never from a
+        /// second directory iteration.
+        fn addOwnerStem(ctx: *DiscoveryContext, owner: []const u8, stem: []const u8) !void {
+            const gop = ctx.owner_stems.getPtr(owner) orelse return;
+            for (gop.items) |existing| {
+                if (std.mem.eql(u8, existing, stem)) return;
+            }
+            const dup_stem = try ctx.b.allocator.dupe(u8, stem);
+            try gop.append(ctx.b.allocator, dup_stem);
+        }
     };
+
+    /// Maximum bytes read from a source file while scanning import edges. A
+    /// source file this large would be a different problem; the limit just
+    /// keeps pathological inputs from pinning the build process.
+    const max_scan_source_bytes = 4 * 1024 * 1024;
+
+    /// Scans a module's source for `@import("name")` literals and appends
+    /// every name that corresponds to a discovered module to `out` (each name
+    /// is dupe'd for the caller, which must free it). Imports that are NOT
+    /// discovered modules — `std`, `builtin`, and the shared-injected names
+    /// from `injectShared` (build_options, fallback_toml, plugins,
+    /// `<owner>_modules`) — are skipped: they either need no wiring or are
+    /// already present in the module's import_table.
+    ///
+    /// Precise edges are what rescue the compile CACHE from the old blanket
+    /// cross-wire. With every module importing every module, any one file's
+    /// churn invalidated every module's cached compilation — O(n²) in module
+    /// count, paid on every incremental rebuild even though the compiler
+    /// elides unused imports at analysis time. Wiring only the edges a module
+    /// actually declares makes cache invalidation follow real dependencies.
+    fn importEdgesOf(
+        b: *std.Build,
+        rel_path: []const u8,
+        modules: *std.StringHashMap(*std.Build.Module),
+        out: *std.ArrayListUnmanaged([]const u8),
+    ) !void {
+        const src = try b.build_root.handle.readFileAlloc(
+            b.graph.io,
+            rel_path,
+            b.allocator,
+            .limited(max_scan_source_bytes),
+        );
+        defer b.allocator.free(src);
+
+        const needle = "@import(\"";
+        var i: usize = 0;
+        while (i + needle.len <= src.len) {
+            if (!std.mem.startsWith(u8, src[i..], needle)) {
+                i += 1;
+                continue;
+            }
+            i += needle.len;
+            const name_start = i;
+            while (i < src.len and src[i] != '"') : (i += 1) {}
+            if (i >= src.len) break;
+            const name = src[name_start..i];
+            if (!std.mem.eql(u8, name, "std") and
+                !std.mem.eql(u8, name, "builtin") and
+                modules.contains(name))
+            {
+                try out.append(b.allocator, try b.allocator.dupe(u8, name));
+            }
+            i += 1; // move past the closing quote
+        }
+    }
 
     /// Wires up all discovered modules together.
     ///
     /// Injects shared imports into `root` itself, then into every discovered
-    /// module, before cross-wiring all discovered modules with each other and
-    /// exposing them to `root`. This gives every module access to every other
-    /// module by name; because unused imports are elided by the compiler,
-    /// this blanket approach keeps the build script simple without affecting
-    /// compile time or binary size. Note that it also means there is
-    /// currently no encapsulation boundary between modules -- worth
-    /// revisiting with an opt-out mechanism if that coupling becomes a
-    /// problem as the module tree grows. It also means every module's cached
-    /// compilation is invalidated by a change to *any* module, not just the
-    /// ones it actually uses -- a cost worth keeping in mind alongside compile
-    /// time and binary size as the module count grows.
+    /// module, before cross-wiring each discovered module with every other
+    /// module it actually `@import`s, then exposing them all to `root`. This
+    /// gives every module access to every other module by name without
+    /// hand-maintained dependency lists.
+    ///
+    /// The wiring follows REAL dependency edges (see `importEdgesOf`) rather
+    /// than a blanket every-module-imports-every-module cross-wire. The two
+    /// approaches are functionally identical — a module can only use symbols
+    /// it imports with an `@import`, and unused blanket edges are elided at
+    /// analysis time — but they diverge on the compile CACHE: blanket wiring
+    /// keyed every module on every other module's hash, so a change to *any*
+    /// file invalidated every module's cached compilation (O(n²) in module
+    /// count, paid on every incremental rebuild). Edge-based wiring keeps
+    /// invalidation proportional to real dependencies.
     fn wireAll(
+        b: *std.Build,
         root: *std.Build.Module,
         all: *std.StringHashMap(*std.Build.Module),
+        source_paths: *std.StringHashMap([]const u8),
         ctx: SharedBuildContext,
     ) void {
-        // NOTE(I-1): Cross-wiring is blanket O(n²). Layer purity (model/tiling
-        // xcb-free, sync sole wire writer) is enforced by dev/scripts/check-layers.sh
-        // at zig build check time, NOT at the module level. If a module accidentally
-        // imports a forbidden dependency, the build succeeds but check-layers catches
-        // the xcb leak. Future improvement: add per-layer import assertions.
+        // NOTE: Wiring follows declared `@import` edges, NOT a per-layer
+        // allowlist at build time. Layer purity (model/tiling xcb-free, sync
+        // sole wire writer) is enforced by dev/scripts/check-layers.sh at
+        // `zig build check` time. If a module accidentally imports a forbidden
+        // dependency, the build succeeds but check-layers catches the xcb
+        // leak. Future improvement: add per-layer import assertions.
         injectShared(root, ctx);
 
         var outer = all.iterator();
@@ -842,16 +930,28 @@ const Module = struct {
             const mod = entry.value_ptr.*;
             const name = entry.key_ptr.*;
 
-            stripIfRelease(mod, ctx.optimize);
             injectShared(mod, ctx);
 
-            // Cross-wire modules: O(n²) in module count, but n is small and
-            // comptime-eligible. Skip wiring if the import already exists to
-            // avoid redundant table updates.
-            var inner = all.iterator();
-            while (inner.next()) |dep| {
-                if (!std.mem.eql(u8, dep.key_ptr.*, name) and !mod.import_table.contains(dep.key_ptr.*))
-                    mod.addImport(dep.key_ptr.*, dep.value_ptr.*);
+            // Precise cross-wiring: an import edge is added only for every
+            // discovered module the source actually `@import`s. Edges the scan
+            // can't see (generated registries, shared-injected names) are
+            // already in the import_table via injectShared. Read failures are
+            // logged and skipped — the module's own compile would fail anyway,
+            // and a missing edge surfaces a clear "no module named" error.
+            var edges = std.ArrayListUnmanaged([]const u8).empty;
+            defer edges.deinit(b.allocator);
+            if (source_paths.get(name)) |rel_path| {
+                importEdgesOf(b, rel_path, all, &edges) catch |err| {
+                    std.debug.print(
+                        "Error: could not scan {s} for import edges: {s}\n",
+                        .{ rel_path, @errorName(err) },
+                    );
+                };
+            }
+            for (edges.items) |dep_name| {
+                if (mod.import_table.contains(dep_name)) continue;
+                if (all.get(dep_name)) |dep_mod| mod.addImport(dep_name, dep_mod);
+                b.allocator.free(dep_name);
             }
 
             root.addImport(name, mod);
@@ -865,18 +965,6 @@ const Module = struct {
     fn isZigSource(filename: []const u8) bool {
         return std.mem.endsWith(u8, filename, ".zig");
     }
-
-    /// Compares a discovered path against the entry-point path component-wise
-    /// rather than byte-wise.
-    ///
-    /// `rel_path` is produced by `std.fs.path.join`, which joins using the
-    /// host's native separator; `entry_point_path` is a POSIX-style literal
-    /// defined above. On POSIX hosts the two happen to use the same
-    /// separator already, but comparing components keeps this correct on
-    /// any host regardless.
-    fn isEntryPointPath(rel_path: []const u8, entry_point: []const u8) bool {
-        return std.mem.eql(u8, rel_path, entry_point);
-    }
 };
 
 // System library linkage
@@ -885,23 +973,26 @@ const Module = struct {
 ///
 /// Helps keep `build()` clean.
 const SystemLibraries = struct {
+    /// System libraries hana links against, by name. This is the code-side
+    /// single source of truth for what gets linked on every module that asks
+    /// (`link`, below). It deliberately mirrors build.zig.zon's `.links`
+    /// table, which is the package-side declaration of the same set — a
+    /// consumer depending on hana as a package gets `.links` applied on its
+    /// own build, duplicating these calls (idempotent, but the two lists
+    /// must stay in sync manually).
+    const linked_libs = [_][]const u8{
+        // Core X11 libraries.
+        "xcb-keysyms", // keycode -> keysym map
+        "xkbcommon-x11", // XKB-to-X11 transport
+        "xcb-xkb", // Provides xcb_xkb_id (XKB extension opcode lookup) for detectable auto-repeat.
+        "xcb-cursor", // Makes hana's root window respect custom cursor settings.
+        "xcb-randr", // Monitor refresh-rate detection for the carousel.
+        // Bar libraries.
+        "pangocairo-1.0", // Cairo/Pango text rendering.
+    };
+
     /// Links system libraries depended on by hana.
     fn link(root: *std.Build.Module) void {
-        linkXcb(root);
-        linkCairoPango(root);
-    }
-
-    // Core libraries
-    fn linkXcb(root: *std.Build.Module) void {
-        root.linkSystemLibrary("xcb-keysyms", .{});
-        root.linkSystemLibrary("xkbcommon-x11", .{});
-        root.linkSystemLibrary("xcb-xkb", .{}); // Provides xcb_xkb_id (XKB extension opcode lookup) for detectable auto-repeat.
-        root.linkSystemLibrary("xcb-cursor", .{}); // Makes hana's root window respect custom cursor settings.
-        root.linkSystemLibrary("xcb-randr", .{}); // Monitor refresh-rate detection for the carousel.
-    }
-
-    // Bar libraries
-    fn linkCairoPango(root: *std.Build.Module) void {
-        root.linkSystemLibrary("pangocairo-1.0", .{});
+        for (linked_libs) |lib| root.linkSystemLibrary(lib, .{});
     }
 };

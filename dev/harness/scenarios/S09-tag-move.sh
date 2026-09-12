@@ -1,4 +1,4 @@
-# S09 - tag-move: moving the active window refocuses atomically, no hole (BC18).
+# S09 - tag-move: moving the active window refocuses atomically, no hole.
 spawn_client A
 spawn_client B
 spawn_client C
@@ -8,3 +8,4 @@ dump right-after
 settle 400
 dump settled
 state_dump
+check_borders 4 A B  # T10: border widths unchanged by the atomic move
