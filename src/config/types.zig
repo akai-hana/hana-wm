@@ -20,11 +20,12 @@ pub const RestoreOrder = enum { lifo, fifo };
 pub const Action = union(enum) {
     exec: []const u8,
     close_window,
-    /// Unified reload: re-exec the current binary if it changed since boot,
-    /// otherwise hot-reload the config (see restart.requestReload).
+    /// In-place config reload: re-reads config.toml and applies the diff to
+    /// the live model, without restarting the process (proc.reload flag).
     reload_config,
-    /// Unconditionally re-exec hana (replaces the running binary with the
-    /// one at the resolved executable path), regardless of whether it changed.
+    /// Unconditional in-place re-exec of the current binary at the resolved
+    /// executable path (restart.requestReexec): reloads the whole process,
+    /// no binary-change check.
     reload_hana,
     cycle_layout: Dir,
     toggle_bar_visibility,
