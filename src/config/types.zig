@@ -462,7 +462,14 @@ pub const BarConfig = struct {
     selected_bg: Color = default_bar_selected_bg,
     selected_fg: Color = default_bar_selected_fg,
 
-    accent_color: Color = default_accent,
+    // Palette canon (the former `accent_color` renamed primary). Declared in
+    // the theme's palette section; the other three exist so the palette is
+    // first-class config even though rendering consumes them through the
+    // title/drun chains below.
+    primary_color: Color = default_accent,
+    secondary_color: Color = default_accent,
+    alternative_color: Color = default_accent,
+    text_color: Color = default_accent,
     title_accent_color: Color = default_accent,
     title_unfocused_accent: Color = default_bar_bg,
     title_minimized_accent: Color = default_accent,
@@ -479,6 +486,19 @@ pub const BarConfig = struct {
 
     clock_format: ?[]const u8 = null,
 
+    /// Volume segment display templates (bar.modules... the volume segment
+    /// falls back to its built-in strings when null). `{pct}` is replaced by
+    /// the 0-100 level; `{state}` by the mute glyph ("mute"/"unmute" words by
+    /// default -- override just the format to restyle). When the sink is
+    /// muted the volume_muted_format wins.
+    volume_format: ?[]const u8 = null,
+    volume_muted_format: ?[]const u8 = null,
+    /// System-status segment item whitelist, in render order. Valid items:
+    /// "mem" (used/total + %), "batt" (charge % when a battery is present),
+    /// "cpu" (utilization %). Empty list = default set, which is every
+    /// present-capable item.
+    status_items: std.ArrayList([]const u8) = .empty,
+
     /// Scroll the focused window's title through its slot when it overflows
     /// (marquee) instead of truncating it with an ellipsis.
     carousel_enabled: bool = true,
@@ -488,7 +508,7 @@ pub const BarConfig = struct {
     // drun segment colors and prompt; all nullable, falling back to bar-wide defaults.
     drun_bg: ?Color = null, // Background; falls back to bg
     drun_fg: ?Color = null, // Typed text color; falls back to fg
-    drun_prompt_color: ?Color = null, // Prompt text color; falls back to accent_color
+    drun_prompt_color: ?Color = null, // Prompt text color; falls back to primary_color
     drun_prompt: ?[]const u8 = null, // Prefix rendered left of the text input cursor
 
     layout: std.ArrayList(BarLayout) = .empty,
@@ -501,8 +521,9 @@ pub const BarConfig = struct {
     pub fn deinit(self: *BarConfig, allocator: std.mem.Allocator) void {
         freeStrings(&self.workspace_icons, allocator, false);
         freeStrings(&self.fonts, allocator, false);
+        freeStrings(&self.status_items, allocator, false);
         freeBarLayouts(&self.layout, allocator, false);
-        inline for (.{ &self.clock_format, &self.drun_prompt, &self.indicator_focused, &self.indicator_unfocused }) |f| if (f.*) |s| allocator.free(s);
+        inline for (.{ &self.clock_format, &self.drun_prompt, &self.indicator_focused, &self.indicator_unfocused, &self.volume_format, &self.volume_muted_format }) |f| if (f.*) |s| allocator.free(s);
     }
 
     pub inline fn drunBg(self: *const BarConfig) Color {
@@ -512,7 +533,7 @@ pub const BarConfig = struct {
         return self.drun_fg orelse self.fg;
     }
     pub inline fn drunPromptColor(self: *const BarConfig) Color {
-        return self.drun_prompt_color orelse self.accent_color;
+        return self.drun_prompt_color orelse self.primary_color;
     }
 
     /// Derives horizontal segment padding from font_size.
@@ -558,7 +579,11 @@ pub const BarConfig = struct {
 
 pub const Rule = struct {
     class_name: []const u8,
+    /// Target workspace (0-based) for workspace rules; unused when `float`.
     workspace: u8,
+    /// "float" class rules: windows matching `class_name` are admitted
+    /// floating on the current workspace instead of being tiled on `workspace`.
+    float: bool = false,
 };
 
 pub const WorkspaceConfig = struct {
