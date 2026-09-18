@@ -34,6 +34,7 @@ fn m() ?*const model_mod.Model {
 pub const Entry = struct {
     win: u32,
     mask: u64,
+    presence: model_mod.Presence = .present,
 };
 
 // ---------------------------------------------------------------------------
@@ -77,7 +78,7 @@ pub fn allWindows() []const Entry {
     const n = @min(mm.store.count(), snapshot_buf.len);
     for (0..n) |i| {
         const it = mm.store.at(i);
-        snapshot_buf[i] = .{ .win = it.key, .mask = it.val.mask };
+        snapshot_buf[i] = .{ .win = it.key, .mask = it.val.mask, .presence = it.val.presence };
     }
     return snapshot_buf[0..n];
 }
@@ -130,7 +131,7 @@ pub fn setWorkspaceCount(count: usize) void {
 /// tracking query needs no separate storage. Null before pipeline.init
 /// (callers default to workspace 0).
 pub inline fn getCurrentWorkspace() ?u8 {
-    if (pipeline.initialized) return @intCast(pipeline.model().current);
+    if (pipeline.initialized) return @intCast(pipeline.model().current.index);
     return null;
 }
 
@@ -154,7 +155,7 @@ pub fn countWindowsOnWorkspace(ws_idx: core.WorkspaceId) usize {
 /// Returns a u64 bitmask with only the bit for `ws_idx` set.
 pub inline fn workspaceBit(ws_idx: anytype) u64 {
     if (ws_idx >= 64) return 0; // out-of-range → no windows in that mask
-    return model_mod.bit(@intCast(ws_idx));
+    return model_mod.bit(model_mod.WSId.fromIndex(@intCast(ws_idx)));
 }
 
 // Comptime workspace label table
