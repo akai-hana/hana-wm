@@ -35,7 +35,7 @@ const tiling = if (build_options.has_tiling) @import("tiling") else @import("std
 const helpers = @import("helpers");
 
 /// Bounded placement buffer width, mirroring the engine's own cap.
-pub const max_order = constants.Limits.max_tiled_windows;
+pub const max_order = constants.max_tiled_windows;
 
 /// Why the fixture refused to connect, so setUp can pick the right banner.
 const SkipReason = enum { no_x, live_wm };
@@ -208,7 +208,7 @@ pub const Fx = struct {
             std.heap.page_allocator.destroy(fx);
             return null;
         };
-        pipeline.init(alloc);
+        pipeline.init();
         // Seed the config layout cycle in canonical order with the modules
         // actually compiled in — `cycleLayoutKind` cycles this list (a real
         // boot's parser seeds it from config; `types.Config{}` leaves it
@@ -237,7 +237,7 @@ pub const Fx = struct {
             sync.forget(win);
         }
         self.flush();
-        pipeline.init(self.alloc);
+        pipeline.init();
     }
 
     pub fn deinit(self: *Fx) void {
@@ -381,7 +381,6 @@ pub const Fx = struct {
         if (!build_options.has_tiling) return null;
         const m = pipeline.model();
         const ws = m.current;
-        const cs = core.getState();
         const p = &m.ws[ws.index].params;
 
         var order_buf: [max_order]u32 = undefined;
@@ -390,7 +389,7 @@ pub const Fx = struct {
         for (m.ws[ws.index].tiled_order.constSlice()) |w| {
             if (n >= max_order) break;
             const e = m.store.get(w) orelse continue;
-            if (e.mask & model.bit(ws) == 0) continue;
+            if (!model.taggedOn(e, ws)) continue;
             order_buf[n] = w;
             hints_buf[n] = e.size_hints;
             n += 1;
@@ -400,21 +399,13 @@ pub const Fx = struct {
         var placements: tiling.List = .{};
         tiling.compute(
             p.kind,
-            .{
+            &.{
                 .order = order_buf[0..n],
                 .params = p,
                 .workarea = self.workArea(),
                 .hints = &hv,
                 .focused = m.focused,
-                .env = .{
-                    .margins = .{
-                        .gap = utils.scaling.scaleBorderWidth(cs.config.tiling.gap_width, cs.screen.height_in_pixels),
-                        .border = utils.scaling.scaleBorderWidth(cs.config.tiling.border_width, cs.screen.height_in_pixels),
-                    },
-                    .min_dim = cs.config.tiling.min_window_dim,
-                    .primary_on_right = cs.config.tiling.master_side == types.MasterSide.right,
-                    .variant_idx = p.variant_idx,
-                },
+                .env = pipeline.tilingEnv(p),
             },
             &placements,
         );

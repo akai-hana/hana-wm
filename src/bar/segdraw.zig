@@ -18,9 +18,6 @@ pub fn widthState(comptime tag: []const u8) type {
         var redraw_pending: bool = false;
         const _ = tag;
 
-        pub fn get() u16 {
-            return cached;
-        }
         pub fn invalidate() void {
             // Keep the last measured width as the row reservation instead of
             // zeroing it: zero would make the FIRST measure after a reload
@@ -73,6 +70,8 @@ pub const Opts = struct {
     onPollWakeup: ?*const fn () void = null,
     secondsElapsed: ?*const fn ([]const u8) bool = null,
     invalidate: ?*const fn () void = null,
+    /// Clears per-module caches on config reload (font/padding may change).
+    invalidateReloadCaches: ?*const fn () void = null,
     measureString: ?*const fn () []const u8 = null,
     /// Reserved row width probe; defaults to the measure-string passthrough
     /// (clock) when `measureString` is set, else the cached drawn width.
@@ -91,10 +90,9 @@ fn drawHook(comptime draw: anytype) *const fn (*anyopaque, u16) anyerror!u16 {
 }
 
 /// The icon modules' click action: step the integer direction, then force a
-/// redraw. Null action => no click binding (clock).
-fn clickHook(comptime action: anytype) ?OnClick {
-    // `null` is passed for modules with no click action (clock, workspaces).
-    if (comptime @TypeOf(action) == @TypeOf(null)) return null;
+/// redraw. The clock supplies its own `on_click`, so modules reaching this
+/// adapter always carry a real direction step.
+fn clickHook(comptime action: anytype) OnClick {
     return struct {
         fn f(_: u16, left: bool, _: bool, _: *anyopaque, _: *const fn (*anyopaque, u16) void, redraw: *const fn () void) bool {
             action(if (left) 1 else -1);
@@ -130,6 +128,7 @@ pub fn module(
         .onPollWakeup = opts.onPollWakeup,
         .secondsElapsed = opts.secondsElapsed,
         .invalidate = opts.invalidate orelse W.invalidate,
+        .invalidateReloadCaches = opts.invalidateReloadCaches,
         .consumeRedrawRequest = if (opts.with_collapse) W.consumeRedrawRequest else null,
         .measureString = opts.measureString,
         .naturalWidth = opts.natural_width orelse (if (opts.measureString != null) passthroughWidth else W.naturalWidth),

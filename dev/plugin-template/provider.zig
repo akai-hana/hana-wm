@@ -151,13 +151,12 @@ pub fn serializeWindow(m: *const model.Model, win: u32, alloc: std.mem.Allocator
 /// Replay your state against the LIVE model: the entry is already registered
 /// (present + tiled + home_ws set); flip presence/geometry as your feature
 /// requires. Idempotent: never crash on a double-claim (findRec check).
-/// The model handle arrives as `*anyopaque` (the seam casts it with
-/// `plugin.modelPtrOf`), keeping the contract free of model types.
-pub fn deserializeWindow(win: u32, bytes: []const u8, ptr: *anyopaque) bool {
+/// The model arrives typed as `*model.Model`; adoption may rewrite model
+/// state, so it is only dispatched from the window layer's restore path.
+pub fn deserializeWindow(win: u32, bytes: []const u8, m: *model.Model) bool {
     if (bytes.len != 6 or bytes[0] != 0x50) return false; // not ours
     if (findRec(win) != null) return true; // already adopted
     if (g_recs.len >= MAX_FLAGGED) return false; // capacity BEFORE mutation
-    const m: *model.Model = plugin.modelPtrOf(ptr);
     const e = m.store.getPtr(win) orelse return false;
     // TODO: apply whatever this blob means to e (anchor/presence/mask...).
     // Example — a feature that hides the window tunes presence to .parked:
@@ -173,9 +172,10 @@ pub fn deserializeWindow(win: u32, bytes: []const u8, ptr: *anyopaque) bool {
 // ---------------------------------------------------------------------------
 
 /// Screen-cover seam (plugin.WindowModule.coveringOccupantOnWs): "which
-/// window owns the screen on `ws`, if any". sync calls it once per
-/// reconcile, through the registry, INSTEAD of scanning the model for
-/// fullscreen state. Rules:
+/// window owns the screen on `ws`, if any". sync resolves coverage directly
+/// from the model's core `coveringOccupantOnWs` scan; this hook exists for
+/// the ACTIONS/workspaces layer, which asks the same question per workspace
+/// through the registry. Rules:
 ///   - first module in registry order that returns non-null claims the ws;
 ///   - a STOPPED (parked) window must never claim (returns null) — this is
 ///     how minimize-from-fullscreen ghosts correctly release the screen;
@@ -191,8 +191,8 @@ pub fn coveringOccupantOnWs(m: *const model.Model, ws: model.WSId) ?model.Window
         if (!rec.flag) continue; // TODO: your "claims the screen" predicate
         const e = m.store.get(rec.win) orelse continue;
         if (e.presence == .parked) continue; // never claim for hidden windows
-        // TODO: your visibility rule, e.g. `e.covering_ws == ws or
-        // model.visibleOn(m, rec.win, ws)`, mirroring fullscreen.
+        // TODO: your visibility rule, mirroring fullscreen's model read:
+        // `const cws = e.covering_ws orelse continue; if (cws.eql(ws)) return rec.win;`
         _ = ws;
         return rec.win;
     }

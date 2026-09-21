@@ -60,7 +60,7 @@ test "focus: property-less window is passive; apply lands input focus" {
     try std.testing.expect(focus.protocolParityHolds());
 
     // Already-applied window: a repeated prepare is a pure dedup no-op.
-    try std.testing.expect(focus.prepareFocus(win, .user_command, null) == .none);
+    try std.testing.expect(focus.prepareFocus(win, .user_command) == .none);
 }
 
 test "focus: WM_TAKE_FOCUS window (locally_active) still lands input focus" {
@@ -78,7 +78,7 @@ test "focus: WM_TAKE_FOCUS window (locally_active) still lands input focus" {
     try std.testing.expectEqual(win, fx.inputFocus());
     try std.testing.expectEqual(win, m.focused.?);
     try std.testing.expect(focus.protocolParityHolds());
-    try std.testing.expect(focus.prepareFocus(win, .user_command, null) == .none);
+    try std.testing.expect(focus.prepareFocus(win, .user_command) == .none);
 }
 
 test "focus: no_input window refuses focus (none transition)" {
@@ -90,7 +90,7 @@ test "focus: no_input window refuses focus (none transition)" {
     fx.setNoInput(win); // WM_HINTS input=False
     try admit(win);
 
-    const t = focus.prepareFocus(win, .user_command, null);
+    const t = focus.prepareFocus(win, .user_command);
     try std.testing.expect(t == .none);
     // A no_input window can never hold X input focus, so it must not take
     // model focus either (model focus is one store with the protocol).
@@ -133,7 +133,63 @@ test "focus: destroyed window under a mouse_click is never re-focused (liveness 
     // focus to a destroyed window.
     _ = core.xcb.xcb_destroy_window(fx.conn, win);
     fx.flush();
-    try std.testing.expect(focus.prepareFocus(win, .mouse_click, null) == .none);
+    try std.testing.expect(focus.prepareFocus(win, .mouse_click) == .none);
+    try std.testing.expect(focus.protocolParityHolds());
+}
+
+test "focus: switch to a workspace with a never-shown window lands input focus" {
+    var fx = fixture.setUp("focus_test") orelse return;
+    defer fx.deinit();
+    const m = pipeline.model();
+
+    // w1 lives on the current workspace and holds focus.
+    const w1 = fx.createWindow();
+    try admit(w1);
+    fx.flush();
+    try std.testing.expectEqual(w1, fx.inputFocus());
+
+    // w2 is admitted on ws 1 while ws 0 is current: it is parked off-current
+    // and never mapped (the spawn register path sends no map).
+    const w2 = fx.createWindow();
+    actions.mapRequest(w2, 1, false, null);
+    fx.flush();
+    try std.testing.expect(!fx.isViewable(w2));
+
+    actions.switchTo(1);
+    fx.flush();
+
+    // The arriving window must be mapped before xcb_set_input_focus targets
+    // it; otherwise the request is a BadMatch and focus stays on w1.
+    try std.testing.expect(fx.isViewable(w2));
+    try std.testing.expectEqual(w2, fx.inputFocus());
+    try std.testing.expectEqual(w2, m.focused.?);
+}
+
+test "focus: switch lands xcb_set_input_focus on globally_active window" {
+    var fx = fixture.setUp("focus_test") orelse return;
+    defer fx.deinit();
+    const m = pipeline.model();
+
+    // w1 on ws 0 holds focus.
+    const w1 = fx.createWindow();
+    try admit(w1);
+    fx.flush();
+    try std.testing.expectEqual(w1, fx.inputFocus());
+
+    // w2 is globally_active (WM_TAKE_FOCUS advertised + WM_HINTS input=False).
+    // The WM must force xcb_set_input_focus during workspace switch rather than
+    // relying on WM_TAKE_FOCUS self-focus, which parked windows may ignore.
+    const w2 = fx.createWindow();
+    fx.setWmTakeFocus(w2);
+    fx.setNoInput(w2);
+    actions.mapRequest(w2, 1, false, null);
+    fx.flush();
+
+    actions.switchTo(1);
+    fx.flush();
+
+    try std.testing.expectEqual(w2, fx.inputFocus());
+    try std.testing.expectEqual(w2, m.focused.?);
     try std.testing.expect(focus.protocolParityHolds());
 }
 

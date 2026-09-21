@@ -30,10 +30,12 @@ const callHook = window.callHook;
 const callHookBool = window.callHookBool;
 const dispatchAll = window.dispatchAll;
 const dispatchFirstTrue = window.dispatchFirstTrue;
-const callFirst = window.callFirst;
 const isCoveringMode = window.isCoveringMode;
 
 /// Convenience: returns the current workspace's covering occupant, or null.
+/// Routes through the optional fullscreen module's AND-scan hook (rec +
+/// present + recorded on ws) rather than the core OR scan; contrast
+/// model.coveringOccupantOnWs.
 fn currentCoveringOccupant(m: *const model_mod.Model) ?model_mod.WindowId {
     return if (providerOf(.coveringOccupantOnWs)) |prov|
         prov.coveringOccupantOnWs.?(m, m.current)
@@ -56,7 +58,10 @@ fn canTagChange(m: *const model_mod.Model, win: model_mod.WindowId) bool {
 
 /// Layout registry (build-generated); the active layout is a `u8` index into
 /// it, never a closed enum. Empty when the tiling subsystem is absent.
-const tiling_mods = @import("plugin").tiling_mods;
+const plugins = @import("plugins");
+const wincache = @import("wincache");
+const plugin = @import("plugin");
+const tiling_mods = plugin.tiling_mods;
 const tiling = @import("tiling_seam").tiling;
 
 /// Withdrawal facts for actions.unmanage. The sole caller (window.
@@ -93,10 +98,10 @@ const RetileOpts = struct {
 fn retile(opts: RetileOpts, ft: ?focus.FocusTransition) void {
     if (opts.full_redraw) core.layout.bump() else core.window.bump();
     if (opts.bump_fullscreen) core.fullscreen.bump();
-    if (opts.with_focus)
-        pipeline.reconcileUnderGrabNowWithFocus(if (opts.restack) .{ .force_restack = true } else .{}, ft.?)
-    else
-        pipeline.reconcileUnderGrabNow(if (opts.restack) .{ .force_restack = true } else .{});
+    if (opts.with_focus) {
+        // Focus lands before geometry (focus-before).
+        pipeline.reconcileGrabFocus(if (opts.restack) .{ .force_restack = true } else .{}, ft.?, .before);
+    } else pipeline.reconcileUnderGrabNow(if (opts.restack) .{ .force_restack = true } else .{});
 }
 
 // ----------------------------------------------------------- hide (window park)
@@ -123,7 +128,7 @@ pub fn minimize(focused: ?model_mod.WindowId) void {
 
     wm.hideWindow.?(m, win) catch return; // Pre-refusal (CapacityFull)
 
-    const ft: focus.FocusTransition = if (was_focused) focusFallback(m) else .none;
+    const ft: focus.FocusTransition = if (was_focused) focusFallback(m, .tiling_operation) else .none;
 
     // If the hidden window was the current workspace's screen-covering
     // occupant, its removal changed occupancy: bump the core fact and let
@@ -135,8 +140,10 @@ pub fn minimize(focused: ?model_mod.WindowId) void {
 /// reversed tiled_order -> any floating on ws. First visibleOn(current) wins.
 /// Returns a FocusTransition for the caller to commit inside its server grab.
 /// Model and protocol focus are updated together: the model update runs
-/// before the grab, the protocol commit runs inside it.
-fn focusFallback(m: *model_mod.Model) focus.FocusTransition {
+/// before the grab, the protocol commit runs inside it. `reason` is the
+/// prepareFocus reason handed to the winner (the fallback's own
+/// `.tiling_operation`, or `.workspace_switch` on a workspace switch).
+fn focusFallback(m: *model_mod.Model, reason: focus.Reason) focus.FocusTransition {
     // Tier policy lives in the model layer so tests can exercise it without
     // linking the protocol side (see model.fallbackFocusCandidate). A
     // no_input candidate can never hold X focus, so it is excluded and the
@@ -144,22 +151,28 @@ fn focusFallback(m: *model_mod.Model) focus.FocusTransition {
     // focusable remains is model focus cleared and X focus handed to root.
     var excluded: ?model_mod.WindowId = null;
     while (model_mod.fallbackFocusCandidate(m, m.current, excluded)) |winner| {
-        // Prepare BEFORE the model write: prepareFocus resolves the input
-        // model (round trip) and can re-raise an already-applied window.
-        // The model write is conditional on a real `.set` intent, so a
-        // no_input candidate never takes model focus.
-        const prep = focus.prepareFocus(winner, .tiling_operation, null);
+        const prep = prepareAndSetFocus(m, winner, reason);
         if (prep == .none and focus.lastRejectWasNoInput()) {
             excluded = winner;
             continue;
         }
-        if (prep != .none) model_mod.setFocus(m, winner);
         return prep;
     }
     // prepareClearFocus reads MODEL focus as its decision source, so it
     // runs BEFORE the model clear.
     const prep = focus.prepareClearFocus();
     model_mod.clearFocus(m);
+    return prep;
+}
+
+/// Prepare BEFORE the model write: prepareFocus resolves the input model
+/// (round trip) and can re-raise an already-applied window. The model write
+/// is conditional on a real `.set` intent, so a no_input candidate never
+/// takes model focus. Returns the transition so the caller can commit it
+/// inside its own server grab.
+fn prepareAndSetFocus(m: *model_mod.Model, win: model_mod.WindowId, reason: focus.Reason) focus.FocusTransition {
+    const prep = focus.prepareFocus(win, reason);
+    if (prep != .none) model_mod.setFocus(m, win);
     return prep;
 }
 
@@ -170,12 +183,10 @@ fn isMinimizedOnAnyWs(m: *const model_mod.Model, win: model_mod.WindowId) bool {
 }
 
 fn restoreAndFocus(m: *model_mod.Model, win: model_mod.WindowId) void {
-    // Prepare before the model write (same rule as focusFallback): a
-    // no_input restore never takes model focus, but the reconcile still runs
-    // so the restored window is mapped and placed.
-    const prep = focus.prepareFocus(win, .window_spawn, null);
-    if (prep != .none) model_mod.setFocus(m, win);
-    pipeline.reconcileUnderGrabNowWithFocus(.{ .force_restack = true }, prep);
+    // A no_input restore never takes model focus, but the reconcile still
+    // runs so the restored window is mapped and placed.
+    const prep = prepareAndSetFocus(m, win, .window_spawn);
+    pipeline.reconcileGrabFocus(.{ .force_restack = true }, prep, .before);
 }
 
 fn armFullscreenBarHideIfNeeded(
@@ -269,8 +280,8 @@ pub fn fullscreenToggleWindow(win: model_mod.WindowId) void {
 
     if (!wm.toggleCovering.?(m, win)) return;
 
-    // EWMH writes + bar arming land inside the same grab as geometry
-    // (Gap 2 atomicity fix). All fire-and-forget or pure state.
+    // EWMH writes + bar arming land inside the same grab as geometry -- all
+    // fire-and-forget or pure state.
     pipeline.reconcileUnderGrabNowFullscreen(
         .{ .force_restack = true },
         win,
@@ -315,7 +326,7 @@ pub fn moveWindowTo(win: model_mod.WindowId, ws_idx: u8) void {
 
     var ft: focus.FocusTransition = .none;
     if (ws_idx != m.current.index) {
-        if (was_focused) ft = focusFallback(m);
+        if (was_focused) ft = focusFallback(m, .tiling_operation);
         // Moving the current workspace's covering window away changes the
         // workspace's covering occupancy: bump the core fact; bar reacts.
         if (was_fs_current) core.fullscreen.bump();
@@ -333,7 +344,7 @@ pub fn tagToggle(win: model_mod.WindowId, ws_idx: u8, protect_current: bool) voi
     if (!canTagChange(m, win)) return;
     const e = m.store.get(win).?;
 
-    const had_bit = e.mask & model_mod.bit(model_mod.WSId.fromIndex(ws_idx)) != 0;
+    const had_bit = model_mod.taggedOn(e, model_mod.WSId.fromIndex(ws_idx));
     const removing_current = ws_idx == m.current.index;
 
     var ft: focus.FocusTransition = .none;
@@ -341,14 +352,14 @@ pub fn tagToggle(win: model_mod.WindowId, ws_idx: u8, protect_current: bool) voi
         if (providerOf(.removeFromWs)) |rp| {
             if (!rp.removeFromWs.?(m, win, model_mod.WSId.fromIndex(ws_idx))) return; // last tag protected
         }
-        if (removing_current and m.focused == win) ft = focusFallback(m);
+        if (removing_current and m.focused == win) ft = focusFallback(m, .tiling_operation);
     } else {
         callHook(.addToWs, .{ m, win, model_mod.WSId.fromIndex(ws_idx), protect_current });
     }
 
     if (removing_current or (!had_bit and ws_idx == m.current.index)) {
         // Visible-set changed on the shown workspace: atomic evict/map+retile.
-        pipeline.reconcileUnderGrabNowWithFocus(.{}, ft);
+        pipeline.reconcileGrabFocus(.{}, ft, .before);
     }
     if (!removing_current) {
         // Off-workspace change: the tag set changed; bump the fact so the
@@ -374,7 +385,7 @@ pub fn allViewToggle() void {
     const entering = wm.toggleAllView.?(m);
     var ft: focus.FocusTransition = .none;
     if (!entering and m.focused != null and !model_mod.visibleOn(m, m.focused.?, m.current)) {
-        ft = focusFallback(m);
+        ft = focusFallback(m, .tiling_operation);
     }
     retile(.{ .restack = true, .with_focus = true }, ft);
 }
@@ -427,7 +438,7 @@ fn repairStrandedHome(m: *model_mod.Model, e: *model_mod.Entry, win: model_mod.W
 /// Drag tick (no grab; E.6): targeted reconcile — sends ONLY the dragged
 /// window's geometry (1 XCB call) instead of replaying all windows. Called
 /// from the drag provider's updateDrag on every motion event.
-pub fn dragRect(win: model_mod.WindowId, r: @import("utils").Rect) void {
+pub fn dragRect(win: model_mod.WindowId, r: utils.Rect) void {
     const wm = providerOf(.setFloatingRect) orelse return;
     const m = pipeline.mut(&gate);
     wm.setFloatingRect.?(m, win, r);
@@ -481,8 +492,10 @@ pub fn isResizingWindow(win: model_mod.WindowId) bool {
 /// Last committed drag rect, for resize-path geometry replay. Zero rect
 /// fallback when no module provides the hook, matching the old no-floating
 /// default.
-pub fn getDragLastRect() @import("utils").Rect {
-    return callFirst(.getDragLastRect, .{}) orelse .{ .x = 0, .y = 0, .width = 0, .height = 0 };
+pub fn getDragLastRect() utils.Rect {
+    const zero = utils.Rect{ .x = 0, .y = 0, .width = 0, .height = 0 };
+    const wm = providerOf(.getDragLastRect) orelse return zero;
+    return wm.getDragLastRect.?();
 }
 
 /// Cancels any active drag targeting `win` (unmanage path).
@@ -531,31 +544,30 @@ pub fn adjustPrimaryCount(delta: i32) void {
 }
 
 pub fn adjustSecondaryBalance(delta: f32) void {
-    const max_balance: f32 = 6.0; // secondary-column swing cap (see StackBoost.fromBalance)
     const m = pipeline.mut(&gate);
     const p = &m.ws[m.current.index].params;
-    p.secondary_balance = std.math.clamp(p.secondary_balance + delta, -max_balance, max_balance);
+    p.secondary_balance = std.math.clamp(p.secondary_balance + delta, -constants.max_primary_swing, constants.max_primary_swing);
     pipeline.reconcileUnderGrabNow(.{});
 }
 
-/// swap_master: exchanges the focused window with the list head. focus_swap
-/// variant moves focus to the displaced window BEFORE the reconcile so
-/// head-focused layouts render the right window on the first pass.
+/// swap_master: exchanges the focused window's tiled slot with the previously
+/// focused window's (focus MRU), not the list head -- a slot in the middle of
+/// a 3+ window workspace still swaps the pair the user expects. focus_swap
+/// variant moves focus to the previously focused window BEFORE the reconcile
+/// so the swapped-in window is focused on the first pass.
 pub fn swapPrimaryAction(focus_swap: bool) void {
     const m = pipeline.mut(&gate);
-    const list = &m.ws[m.current.index].tiled_order;
-    if (list.items.len < 2) return;
-    const displaced = list.items[0];
-    model_mod.swapPrimary(m);
+    const focused = m.focused orelse return;
+    const mru = m.ws[m.current.index].focus_mru.constSlice();
+    if (mru.len < 2 or mru[1] == focused) return;
+    const displaced = mru[1];
+    model_mod.swapFocusedWithPrevious(m);
     var ft: focus.FocusTransition = .none;
-    if (focus_swap and (m.focused orelse displaced) != displaced) {
-        // Prepare before the model write (same rule as focusFallback): a
-        // no_input displaced head must not take model focus.
-        const prep = focus.prepareFocus(displaced, .tiling_operation, null);
-        if (prep != .none) model_mod.setFocus(m, displaced);
-        ft = prep;
+    if (focus_swap) {
+        // A no_input displaced window must not take model focus.
+        ft = prepareAndSetFocus(m, displaced, .tiling_operation);
     }
-    pipeline.reconcileUnderGrabNowWithFocus(.{}, ft);
+    pipeline.reconcileGrabFocus(.{}, ft, .before);
 }
 
 pub fn moveFocused(delta: i32) void {
@@ -598,7 +610,7 @@ fn snapViewportParamsToFocused() bool {
     var n: usize = 0;
     for (m.ws[m.current.index].tiled_order.constSlice()) |w| {
         const e = m.store.get(w) orelse continue;
-        if (e.mask & model_mod.bit(m.current) == 0) continue;
+        if (!model_mod.taggedOn(e, m.current)) continue;
         if (w == win) idx = n;
         n += 1;
     }
@@ -646,7 +658,7 @@ const viewport_inactive: ViewportContext =
 fn viewportContext(m: *const model_mod.Model) ViewportContext {
     if (!build_options.has_tiling) return viewport_inactive;
     const p = &m.ws[m.current.index].params;
-    const mod: ?@import("plugin").Layout =
+    const mod: ?plugin.Layout =
         if (p.kind < tiling_mods.len) tiling_mods[p.kind] else null;
     const md = mod orelse return viewport_inactive;
     if (md.slotWidth == null or md.maxOffset == null) return viewport_inactive;
@@ -687,14 +699,14 @@ pub fn applyRestoredLevel() void {
 /// last-wins lookup rules on TilingConfig). The one labeled bundle driving
 /// per-workspace param seeding here (the separate workspaces override store
 /// was dead and is gone, C12).
-pub const SeedOverrides = struct {
+const SeedOverrides = struct {
     /// Override index into `cfg.workspace_layout_overrides` per ws, or null.
     layout: [constants.max_workspaces]?usize,
     /// Master-count override per ws, or null (global default applies).
     master_count: [constants.max_workspaces]?u8,
 };
 
-pub fn seedLookups(cfg: *const types.TilingConfig) SeedOverrides {
+fn seedLookups(cfg: *const types.TilingConfig) SeedOverrides {
     return .{
         .layout = cfg.workspaceLayoutLookup(),
         .master_count = cfg.masterCountLookup(),
@@ -709,81 +721,83 @@ pub fn seedLookups(cfg: *const types.TilingConfig) SeedOverrides {
 /// primary_width/secondary_balance are runtime-only (no config
 /// representation) and reset to their defaults.
 /// No reconcile: callers decide when to push state to X.
+///
+/// The stamping loop lives in model.applyConfigReload (whose viewport-preserve
+/// invariant gets its production caller here); this fn supplies the template.
 pub fn seedParamsFromConfig() void {
     if (!build_options.has_tiling) return;
     const cs = core.getState();
     const cfg = &cs.config.tiling;
 
-    // Config layout names resolve to registry ids here, once per seed.
-    // A name that fails to resolve (an unregistered module) must not be
-    // silent: report it and the fallback used.
-    const default_kind: u8 = blk: {
-        if (tiling.layoutByName(cfg.layout)) |k| break :blk @intCast(k);
-        debug.warn(
-            "Config: layout name '{s}' did not resolve to a registered layout; " ++
-                "using default layout '{s}'",
-            .{ cfg.layout, tiling.moduleName(tiling.defaultKind()) },
-        );
-        break :blk tiling.defaultKind();
-    };
-    // Last-wins per-ws seed lookups (shared rule on TilingConfig).
+    // Config layout names resolve to registry ids here, once per seed;
+    // unresolvable names fall back loudly to the default.
+    const default_kind: u8 = tiling.layoutKindOf(cfg.layout);
     const lookups = seedLookups(cfg);
 
     const m = pipeline.mut(&gate);
+    // Global default template, stamped across every workspace by
+    // applyConfigReload (preserves viewport runtime state). Per-workspace
+    // overrides are re-stamped in the pass below.
+    model_mod.applyConfigReload(m, .{
+        .kind = default_kind,
+        .variant_idx = resolveVariant(cfg, default_kind, null),
+        .primary_count = cfg.master_count,
+        .primary_width = 0.5, // runtime-only; reset to the model default (LayoutParams.primary_width)
+        .secondary_balance = 0,
+    });
+
     for (&m.ws, 0..) |*s, i| {
         const id: u8 = @intCast(i);
-        var kind = default_kind;
-        var override_variant: ?[]const u8 = null;
         if (lookups.layout[id]) |oi| {
             const o = cfg.workspace_layout_overrides.items[oi];
-            if (o.layout_idx < cfg.layouts.items.len)
-                kind = @intCast(
-                    tiling.layoutByName(cfg.layouts.items[o.layout_idx]) orelse blk: {
-                        debug.warn(
-                            "Config: workspace {} layout name '{s}' did not resolve to a " ++
-                                "registered layout; using layout '{s}'",
-                            .{
-                                i,
-                                cfg.layouts.items[o.layout_idx],
-                                tiling.moduleName(default_kind),
-                            },
-                        );
-                        break :blk default_kind;
-                    },
-                );
-            override_variant = o.variant;
+            const kind = if (o.layout_idx < cfg.layouts.items.len)
+                tiling.layoutKindFallingBack(
+                    cfg.layouts.items[o.layout_idx],
+                    default_kind,
+                )
+            else
+                default_kind;
+            s.params.kind = kind;
+            // A layout override always carries the variant override through,
+            // even when its layout_idx resolved out of range (the override
+            // string still applies to the active kind).
+            s.params.variant_idx = resolveVariant(cfg, kind, o.variant);
         }
-        s.params.kind = kind;
-        // Resolve the active variant index from the registry-driven
-        // value-string: a per-workspace override when present, else the
-        // per-layout variants map entry for the active module's canonical
-        // name. The module's own variant_parse hook interprets the string;
-        // an unparseable/unknown string warns (Stage-1 style) and uses 0.
-        var value_string: ?[]const u8 = override_variant;
-        const active_mod: ?@import("plugin").Layout =
-            if (kind < tiling_mods.len) tiling_mods[kind] else null;
-        var v_idx: u8 = 0;
-        if (active_mod) |md| {
-            if (value_string == null) value_string = cfg.variants.get(md.name);
-            if (value_string) |vs| {
-                if (md.variant_parse) |vp| {
-                    v_idx = vp(vs) orelse blk: {
-                        if (override_variant != null)
-                            debug.warn("Config: workspace {d} layout variant '{s}' ignored — not a variant of the active layout", .{ i, vs })
-                        else
-                            debug.warn("Unknown {s} variants '{s}', using default", .{ md.name, vs });
-                        break :blk 0;
-                    };
-                } else if (override_variant != null) {
-                    debug.warn("Config: workspace {d} layout variant ignored — not a variant of the active layout", .{i});
-                }
+        if (lookups.master_count[id]) |mc| s.params.primary_count = mc;
+    }
+}
+
+/// Resolve the active variant index for `kind` from the registry-driven
+/// value-string: `override_variant` when present, else the per-layout
+/// variants map entry for the active module's canonical name. The module's
+/// own variant_parse hook interprets the string; an unparseable/unknown
+/// string warns (Stage-1 style) and uses 0.
+fn resolveVariant(
+    cfg: *const types.TilingConfig,
+    kind: u8,
+    override_variant: ?[]const u8,
+) u8 {
+    var value_string: ?[]const u8 = override_variant;
+    const active_mod: ?plugin.Layout =
+        if (kind < tiling_mods.len) tiling_mods[kind] else null;
+    var v_idx: u8 = 0;
+    if (active_mod) |md| {
+        if (value_string == null) value_string = cfg.variants.get(md.name);
+        if (value_string) |vs| {
+            if (md.variant_parse) |vp| {
+                v_idx = vp(vs) orelse blk: {
+                    if (override_variant != null)
+                        debug.warn("Config: workspace layout variant '{s}' ignored — not a variant of the active layout", .{vs})
+                    else
+                        debug.warn("Unknown {s} variants '{s}', using default", .{ md.name, vs });
+                    break :blk 0;
+                };
+            } else if (override_variant != null) {
+                debug.warn("Config: workspace layout variant ignored — not a variant of the active layout", .{});
             }
         }
-        s.params.variant_idx = v_idx;
-        s.params.primary_count = lookups.master_count[id] orelse cfg.master_count;
-        s.params.primary_width = 0.5; // runtime-only; reset to default
-        s.params.secondary_balance = 0;
     }
+    return v_idx;
 }
 
 pub fn applyConfigReload() void {
@@ -800,6 +814,11 @@ pub fn applyConfigReload() void {
 /// Kept protocol-side: pointer-hover query and focus suppression reset.
 /// model.current is the single store; tracking's getCurrentWorkspace is a
 /// read-through facade over it.
+///
+/// Geometry-before-focus: the reconcile maps the arriving window before
+/// applyPendingFocus targets it — the arriving window may have been spawned
+/// off-current and never mapped, so an earlier focus-before-reconcile ordering
+/// produced a BadMatch that left X focus on the old workspace's window.
 pub fn switchTo(ws_idx: u8) void {
     const m = pipeline.mut(&gate);
     if (ws_idx >= constants.max_workspaces) return;
@@ -829,7 +848,7 @@ pub fn switchTo(ws_idx: u8) void {
     // deferred visibility update would require a SECOND reconcile on this
     // workspace, retiling Discord's geometry twice and causing a flicker.
     if (build_options.has_bar)
-        @import("plugins").Surfaces.updateBarVisibilityForWorkspace(@intCast(ws_idx));
+        plugins.Surfaces.updateBarVisibilityForWorkspace(@intCast(ws_idx));
     // Bump the core fullscreen fact only when the target workspace actually
     // carries a covering occupant: the bar's reactive path derives its claim
     // from the fact, so spuriously bumping it on every switch would churn a
@@ -845,7 +864,6 @@ pub fn switchTo(ws_idx: u8) void {
     // the FocusTransition prep — runs here, model-local or cache-backed,
     // BEFORE grabServer so a fast-following keypress is never starved by this
     // switch (the drop-safety fix).
-    const cs = core.getState();
 
     // Keyboard-triggered switch focuses the model's tiered fallback
     // (newest-first MRU, then reversed tiled_order, then floating) — NO pointer
@@ -854,48 +872,27 @@ pub fn switchTo(ws_idx: u8) void {
     // (Super+2 immediately after Super+1) waits behind that stall, which is
     // exactly the "quick workspace switches sometimes don't register" symptom.
     // A keyboard switch has no pointer gesture to honor, so focus is decided
-    // purely from the model with zero X round trips. A no_input candidate can
-    // never hold X focus, so it is skipped and the scan continues; only when
-    // nothing focusable remains is X focus cleared to root.
-    const ft: focus.FocusTransition = blk: {
-        var excluded: ?model_mod.WindowId = null;
-        while (model_mod.fallbackFocusCandidate(m, model_mod.WSId.fromIndex(ws_idx), excluded)) |t| {
-            // Pre-fire the WM_PROTOCOLS query only on a take_focus cache
-            // miss; the common path is cache-backed (see window.zig's "ICCCM
-            // focus property cache" note), and the miss case overlaps the
-            // prepareFocus round trip below instead of blocking inline.
-            const cookie = if (window.isInputModelCached(t)) null else window.fireWMProtocolsQuery(cs.conn, t);
-            // Prepare BEFORE the model write: a no_input target must not
-            // take model focus, and a lone no_input target leaves X focus
-            // on the root rather than captive on the departed workspace.
-            const prep = focus.prepareFocus(t, .workspace_switch, cookie);
-            if (prep == .none and focus.lastRejectWasNoInput()) {
-                excluded = t;
-                continue;
-            }
-            if (prep != .none) model_mod.setFocus(m, t);
-            break :blk prep;
-        }
-        // prepareClearFocus reads MODEL focus as its decision source, so it
-        // runs BEFORE the model clear.
-        const prep = focus.prepareClearFocus();
-        model_mod.clearFocus(m);
-        break :blk prep;
-    };
+    // purely from the model with zero X round trips.
+    const ft: focus.FocusTransition = focusFallback(m, .workspace_switch);
 
     const t2 = utils.monotonicNs();
 
-    // Inline the server grab so protocol focus and geometry land atomically
-    // (Gap 4 atomicity fix). Only fire-and-forget XCB runs below, so the grab
+    // Inline the server grab so protocol focus and geometry land atomically.
+    // Only fire-and-forget XCB runs below, so the grab
     // is held for microseconds — no blocking wait can freeze a next keypress.
     const c = pipeline.grabCtx();
     c.sink.grabServer();
     defer c.sink.ungrabAndFlush();
 
-    focus.applyPendingFocus(ft);
-
-    // force_restack raises the bar window.
+    // Geometry (map/geom/park) before focus: the arriving window may have been
+    // spawned off-current and never mapped (the spawn path registers but
+    // defers the map to the first reconcile).  Firing xcb_set_input_focus on
+    // an unmapped window is a BadMatch that leaves X focus on the old
+    // workspace's window.  The reconcile's map precedes focus in the same
+    // grab, so the target is viewable when focusNow targets it.
     sync.reconcile(m, c, .{ .force_restack = true });
+
+    focus.applyPendingFocus(ft);
 
     const t3 = utils.monotonicNs();
     debug.info("[TIMING] switchTo ws={}: model={d}us rt_prep={d}us grab_body={d}us total={d}us", .{
@@ -922,8 +919,6 @@ pub fn switchTo(ws_idx: u8) void {
 /// anchor/home_ws state. The reconcile tail then sizes it floating in one
 /// pass, so a float-rule spawn never flashes a tiled slot.
 pub fn mapRequest(win: model_mod.WindowId, target_ws: u8, on_current: bool, float_rect: ?utils.Rect) void {
-    const wincache = @import("wincache");
-
     const m = pipeline.mut(&gate);
     if (m.store.has(win)) return; // double-manage guard
 
@@ -983,11 +978,9 @@ pub fn mapRequest(win: model_mod.WindowId, target_ws: u8, on_current: bool, floa
     // protocol can't land, so marking it focused would leave borders and
     // stacking claiming a focus X will never deliver. X input focus lands
     // AFTER the reconcile, inside the same grab: the window must be mapped
-    // before xcb_set_input_focus, and both map+focus land under one grab
-    // (Gap 3 fix).
-    const ft = focus.prepareFocus(win, .window_spawn, null);
-    if (ft != .none) model_mod.setFocus(m, win);
-    pipeline.reconcileUnderGrabNowWithFocusAfter(.{}, ft);
+    // before xcb_set_input_focus, so both map+focus land under one grab.
+    const ft = prepareAndSetFocus(m, win, .window_spawn);
+    pipeline.reconcileGrabFocus(.{}, ft, .after);
 }
 
 /// Unmanage tail: close/destroy/unmap of a managed window. Local
@@ -1012,8 +1005,8 @@ pub fn unmanage(ctx: *Ctx, win: model_mod.WindowId) void {
     // held focus, hand it to the previously focused window on this ws
     // (MRU newest-first -> reversed tiled_order -> floating); with no
     // candidate left, focus clears. Model update runs before the grab;
-    // protocol commit runs inside the grab (Gap 1 atomicity fix).
-    const ft: focus.FocusTransition = if (was_focused) focusFallback(m) else .none;
+    // protocol commit runs inside the grab.
+    const ft: focus.FocusTransition = if (was_focused) focusFallback(m, .tiling_operation) else .none;
 
     // Closing the current workspace's covering occupant releases the area:
     // bump the core fact (bar reacts, re-derives its claim before the reconcile

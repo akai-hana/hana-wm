@@ -41,44 +41,44 @@ fn knobGated(places: []const Placement, target: []const u8, kind: Kind, requires
 /// marker) and still apply border/gap styling. The place probe already
 /// no-ops when neither section exists.
 fn tilingAesthetics(key: []const u8, kind: Kind) Knob {
-    return .{ .places = &.{ place("tiling.aesthetics", key), place("tiling", key) }, .target = "tiling." ++ key, .kind = kind };
+    return .{ .places = &.{ place(types.section_tiling_aesthetics, key), place(types.section_tiling, key) }, .target = "tiling." ++ key, .kind = kind };
 }
 
 /// Master-stack trio: dedicated-section short spelling wins over the flat
 /// [tiling] spelling (section presence, not key presence, picks the spelling).
 fn masterStack(dedicated_key: []const u8, flat_key: []const u8, kind: Kind) Knob {
-    return .{ .places = &.{ place("tiling.layouts.master-stack", dedicated_key), place("tiling", flat_key) }, .target = "tiling." ++ flat_key, .kind = kind, .requires = "tiling" };
+    return .{ .places = &.{ place(types.section_tiling_layouts_master_stack, dedicated_key), place(types.section_tiling, flat_key) }, .target = "tiling." ++ flat_key, .kind = kind, .requires = types.section_tiling };
 }
 
 /// Plain [bar] boolean.
 fn barBool(key: []const u8) Knob {
-    return .{ .places = &.{place("bar", key)}, .target = "bar." ++ key, .kind = .b };
+    return .{ .places = &.{place(types.section_bar, key)}, .target = "bar." ++ key, .kind = .b };
 }
 
 /// Plain [bar] scalable (px or %), rejecting negative raw values.
 fn barScalable(key: []const u8, target: []const u8) Knob {
-    return .{ .places = &.{place("bar", key)}, .target = target, .kind = .{ .scalable = 0.0 } };
+    return .{ .places = &.{place(types.section_bar, key)}, .target = target, .kind = .{ .scalable = 0.0 } };
 }
 
 /// Plain [bar] color (base palette, no gate).
 fn barPlainColor(key: []const u8) Knob {
-    return .{ .places = &.{place("bar", key)}, .target = "bar." ++ key, .kind = .color };
+    return .{ .places = &.{place(types.section_bar, key)}, .target = "bar." ++ key, .kind = .color };
 }
 
-/// [bar.colors] color_from chain: reads a sibling bar field as fallback,
+/// [bar.properties] color_from chain: reads a sibling bar field as fallback,
 /// gated on "bar". `copy_when_absent` (title variant) also assigns the
-/// fallback when [bar.colors] is absent; the drun variant keeps null so the
-/// read-time fallbacks in BarConfig apply (R2).
+/// fallback when [bar.properties] is absent; the drun variant keeps null so
+/// the read-time fallbacks in BarConfig apply (R2).
 fn barColor(key: []const u8, target: []const u8, sibling: []const u8, copy_when_absent: bool) Knob {
-    return .{ .places = &.{place("bar.colors", key)}, .target = target, .kind = .{ .color_from = sibling }, .requires = "bar", .copy_when_absent = copy_when_absent };
+    return .{ .places = &.{place(types.section_bar_properties, key)}, .target = target, .kind = .{ .color_from = sibling }, .requires = types.section_bar, .copy_when_absent = copy_when_absent };
 }
 
-/// Title accent color: copies `sibling` when [bar.colors] is absent (R2).
+/// Title accent color: copies `sibling` when [bar.properties] is absent (R2).
 fn barTitleColor(key: []const u8, target: []const u8, sibling: []const u8) Knob {
     return barColor(key, target, sibling, true);
 }
 
-/// Drun accent color: stays null when [bar.colors] is absent (R2).
+/// Drun accent color: stays null when [bar.properties] is absent (R2).
 fn barDrunColor(key: []const u8, target: []const u8, sibling: []const u8) Knob {
     return barColor(key, target, sibling, false);
 }
@@ -102,9 +102,9 @@ pub const knobs = [_]Knob{
     // parseTiling always was -- a lone [tiling.aesthetics] without [tiling]
     // never fed these knobs. (The aesthetics quartet below is UNGATED: it's
     // visual, so themes may ship it without the functional marker.)
-    knobGated(&.{place("tiling", "enabled")}, "tiling.enabled", .b, "tiling"),
-    knobGated(&.{place("tiling", "global_layout")}, "tiling.global_layout", .b, "tiling"),
-    knobGated(&.{place("tiling", "min_window_dim")}, "tiling.min_window_dim", .{ .int = .{ .T = u16, .min = 1 } }, "tiling"),
+    knobGated(&.{place(types.section_tiling, "enabled")}, "tiling.enabled", .b, types.section_tiling),
+    knobGated(&.{place(types.section_tiling, "global_layout")}, "tiling.global_layout", .b, types.section_tiling),
+    knobGated(&.{place(types.section_tiling, "min_window_dim")}, "tiling.min_window_dim", .{ .int = .{ .T = u16, .min = 1 } }, types.section_tiling),
 
     // Aesthetics quartet: [tiling.aesthetics] preferred, flat [tiling]
     // fallback (same key spellings in both).
@@ -130,11 +130,11 @@ pub const knobs = [_]Knob{
     barScalable("indicator_size", "bar.indicator_size"),
     barScalable("workspace_tag_width", "bar.workspace_tag_width"),
     // height: null = auto-calculate from font metrics alone.
-    knob(&.{place("bar", "height")}, "bar.height", .auto_scalable),
+    knob(&.{place(types.section_bar, "height")}, "bar.height", .auto_scalable),
     // Case-insensitive enum (types.enumFromString over BarScreenPosition's
-    // string_map); unrecognized spellings warn and keep .top (C8).
-    knob(&.{place("bar", "position")}, "bar.bar_position", .{ .enum_read = .{ .T = types.BarScreenPosition, .ci = true, .warn = true, .default_label = "top" } }),
-    knob(&.{place("bar", "carousel_speed_px_s")}, "bar.carousel_speed_px_s", .{ .int = .{ .T = u16, .min = 1, .max = 1000 } }),
+    // string_map); unrecognized spellings warn and keep .top.
+    knob(&.{place(types.section_bar, "position")}, "bar.bar_position", .{ .enum_read = .{ .T = types.BarScreenPosition, .ci = true, .warn = true, .default_label = "top" } }),
+    knob(&.{place(types.section_bar, "carousel_speed_px_s")}, "bar.carousel_speed_px_s", .{ .int = .{ .T = u16, .min = 1, .max = 1000 } }),
 
     // Base palette: read before every color_from consumer below. The three
     // window-state colors (primary/secondary/alternative) plus text_color are
@@ -145,36 +145,70 @@ pub const knobs = [_]Knob{
     barPlainColor("fg"),
     barPlainColor("selected_bg"),
     barPlainColor("selected_fg"),
-    barPlainColor("primary_color"),
-    barPlainColor("secondary_color"),
-    barPlainColor("alternative_color"),
-    barPlainColor("text_color"),
+    barPlainColor(types.palette_primary_color),
+    barPlainColor(types.palette_secondary_color),
+    barPlainColor(types.palette_alternative_color),
+    barPlainColor(types.palette_text_color),
 
-    knob(&.{place("bar", "clock_format")}, "bar.clock_format", .str),
-    knob(&.{place("bar", "drun_prompt")}, "bar.drun_prompt", .str),
-    knob(&.{place("bar", "volume_format")}, "bar.volume_format", .str),
-    knob(&.{place("bar", "volume_muted_format")}, "bar.volume_muted_format", .str),
-    knob(&.{place("bar", "brightness_format")}, "bar.brightness_format", .str),
-    knob(&.{place("bar", "brightness_device")}, "bar.brightness_device", .str),
-    knob(&.{place("bar", "indicator_location")}, "bar.indicator_location", .{ .enum_read = .{ .T = types.IndicatorLocation, .ci = true, .warn = true, .default_label = "up-left" } }),
-    knob(&.{place("bar", "indicator_padding")}, "bar.indicator_padding", .ratio),
-    knob(&.{place("bar", "transparency")}, "bar.transparency", .ratio),
+    knob(&.{place(types.section_bar, "clock_format")}, "bar.clock_format", .str),
+    knob(&.{place(types.section_bar, "drun_prompt")}, "bar.drun_prompt", .str),
+    knob(&.{place(types.section_bar, "volume_format")}, "bar.volume_format", .str),
+    knob(&.{place(types.section_bar, "volume_muted_format")}, "bar.volume_muted_format", .str),
+    knob(&.{place(types.section_bar, "brightness_format")}, "bar.brightness_format", .str),
+    knob(&.{place(types.section_bar, "brightness_device")}, "bar.brightness_device", .str),
+    knob(&.{place(types.section_bar, "indicator_location")}, "bar.indicator_location", .{ .enum_read = .{ .T = types.IndicatorLocation, .ci = true, .warn = true, .default_label = "up-left" } }),
+    knob(&.{place(types.section_bar, "indicator_padding")}, "bar.indicator_padding", .ratio),
+    knob(&.{place(types.section_bar, "transparency")}, "bar.transparency", .ratio),
     // Falls back to the bar-wide fg (its historical default) -- but only
     // when the key is present; absent keeps the field null.
-    knob(&.{place("bar", "indicator_color")}, "bar.indicator_color", .{ .color_opt = "fg" }),
+    knob(&.{place(types.section_bar, "indicator_color")}, "bar.indicator_color", .{ .color_opt = "fg" }),
 
-    // [bar.colors] chain. Gated on [bar] because parseBar always returned
+    // [bar.properties] chain. Gated on [bar] because parseBar always returned
     // before reaching these when the section was missing entirely. The
-    // title accents additionally COPY their fallback when [bar.colors] is
+    // title accents additionally COPY their fallback when [bar.properties] is
     // absent (they were unconditionally assigned); the drun trio stay null
     // so the read-time fallbacks in BarConfig apply.
-    barTitleColor("title", "bar.title_accent_color", "primary_color"),
-    barTitleColor("title_unfocused", "bar.title_unfocused_accent", "secondary_color"),
-    barTitleColor("title_minimized", "bar.title_minimized_accent", "alternative_color"),
+    barTitleColor("title", "bar.title_accent_color", types.palette_primary_color),
+    barTitleColor("title_unfocused", "bar.title_unfocused_accent", types.palette_secondary_color),
+    barTitleColor("title_minimized", "bar.title_minimized_accent", types.palette_alternative_color),
     barDrunColor("drun_bg", "bar.drun_bg", "bg"),
     barDrunColor("drun_fg", "bar.drun_fg", "fg"),
-    barDrunColor("drun_prompt_color", "bar.drun_prompt_color", "primary_color"),
+    barDrunColor("drun_prompt_color", "bar.drun_prompt_color", types.palette_primary_color),
 };
+
+/// Keys the [bar.properties] scalar knobs own; every OTHER key in that table
+/// is a bar segment name (a per-segment color + style override, see
+/// `applyBarProperties`). Derived from `knobs` so a future [bar.properties]
+/// knob can never desync the map pass.
+const bar_properties_knob_keys_len = blk: {
+    var n: usize = 0;
+    for (knobs) |k| {
+        for (k.places) |pl| {
+            if (std.mem.eql(u8, pl.section, types.section_bar_properties)) n += 1;
+        }
+    }
+    break :blk n;
+};
+const bar_properties_knob_keys: [bar_properties_knob_keys_len][]const u8 = blk: {
+    var keys: [bar_properties_knob_keys_len][]const u8 = undefined;
+    var i: usize = 0;
+    for (knobs) |k| {
+        for (k.places) |pl| {
+            if (std.mem.eql(u8, pl.section, types.section_bar_properties)) {
+                keys[i] = pl.key;
+                i += 1;
+            }
+        }
+    }
+    break :blk keys;
+};
+
+fn isBarPropertiesKnobKey(key: []const u8) bool {
+    for (bar_properties_knob_keys) |k| {
+        if (std.mem.eql(u8, k, key)) return true;
+    }
+    return false;
+}
 
 /// How an enum-valued knob is parsed.
 pub const EnumRead = struct {
@@ -237,30 +271,38 @@ pub const Knob = struct {
 
 // Type-level access into Config by dotted path.
 
+/// Splits a dotted "group.leaf" target path at its first '.'. With no dot the
+/// whole path is the `leaf` and `group` is empty (a top-level Config field).
+/// Shared by every dotted-path accessor so their splitting cannot drift.
+const PathParts = struct { group: []const u8, leaf: []const u8 };
+inline fn splitPath(comptime path: []const u8) PathParts {
+    if (std.mem.indexOfScalar(u8, path, '.')) |dot| {
+        return .{ .group = path[0..dot], .leaf = path[dot + 1 ..] };
+    }
+    return .{ .group = "", .leaf = path };
+}
+
 /// Resolves a dotted "group.leaf" (or bare root-level) target path to its
 /// field type. Groups are exactly one level deep on types.Config.
-pub fn PathType(comptime path: []const u8) type {
-    if (comptime std.mem.indexOfScalar(u8, path, '.')) |dot| {
-        const Group = @TypeOf(@field(@as(types.Config, undefined), path[0..dot]));
-        return @TypeOf(@field(@as(Group, undefined), path[dot + 1 ..]));
-    }
-    return @TypeOf(@field(@as(types.Config, undefined), path));
+fn PathType(comptime path: []const u8) type {
+    const parts = comptime splitPath(path);
+    if (parts.group.len == 0) return @TypeOf(@field(@as(types.Config, undefined), path));
+    const Group = @TypeOf(@field(@as(types.Config, undefined), parts.group));
+    return @TypeOf(@field(@as(Group, undefined), parts.leaf));
 }
 
 /// Mutable pointer to a knob's target field.
-pub fn ptr(cfg: *types.Config, comptime path: []const u8) *PathType(path) {
-    if (comptime std.mem.indexOfScalar(u8, path, '.')) |dot| {
-        return &@field(@field(cfg, path[0..dot]), path[dot + 1 ..]);
-    }
-    return &@field(cfg, path);
+fn ptr(cfg: *types.Config, comptime path: []const u8) *PathType(path) {
+    const parts = comptime splitPath(path);
+    if (parts.group.len == 0) return &@field(cfg, path);
+    return &@field(@field(cfg, parts.group), parts.leaf);
 }
 
 /// Read-only view of a knob's target field.
 pub fn value(cfg: *const types.Config, comptime path: []const u8) PathType(path) {
-    if (comptime std.mem.indexOfScalar(u8, path, '.')) |dot| {
-        return @field(@field(cfg, path[0..dot]), path[dot + 1 ..]);
-    }
-    return @field(cfg, path);
+    const parts = comptime splitPath(path);
+    if (parts.group.len == 0) return @field(cfg, path);
+    return @field(@field(cfg, parts.group), parts.leaf);
 }
 
 // Generic readers.
@@ -295,15 +337,14 @@ pub fn getInRange(
     const val = switch (T) {
         bool => section.getAsOrWarn(bool, key) orelse return default,
         []const u8 => section.getAsOrWarn([]const u8, key) orelse return default,
-        u8, u16, u32, usize => blk: {
+        u8, u16 => blk: {
             const i = section.getAsOrWarn(i64, key) orelse return default;
             // A negative int would trap on the @intCast below; warn-and-default
             // it here so the out-of-range contract holds for negatives too.
             if (i < 0) return reject(i64, key, i, "below minimum", 0, default);
             // Guard the type's own range before the cast: an int larger than T
             // can hold would trap on @intCast even when no explicit max is set.
-            // (For u64/usize the comparison is comptime-folded away.)
-            if (std.math.maxInt(T) < std.math.maxInt(i64) and i > std.math.maxInt(T))
+            if (i > std.math.maxInt(T))
                 return reject(i64, key, i, "above maximum", std.math.maxInt(T), default);
             break :blk @as(T, @intCast(i));
         },
@@ -314,27 +355,48 @@ pub fn getInRange(
     return val;
 }
 
+/// True when an accumulated value is (or contains) a `+`/weight color-mix
+/// attempt. Such an array that failed resolveColorExpr is an INVALID mix, and
+/// the last-scalar fallback below must not swallow it (descending to its
+/// final operand silently resolves the bad mix instead of reverting).
+fn isMixAttempt(val: parser.Value) bool {
+    if (val != .array) return false;
+    for (val.asArray().?) |item| {
+        if (item.asScalar([]const u8)) |s| {
+            if (std.mem.indexOfScalar(u8, s, '+') != null) return true;
+        }
+        if (parser.isWeightToken(item.asScalar([]const u8) orelse "")) return true;
+    }
+    return false;
+}
+
 /// Resolves a color from a pre-fetched Value, accepting `#RRGGBB`,
-/// `0xRRGGBB`, an integer, or a full-name reference to a collected palette
-/// variable (e.g. `border_focused = primary_color`).
+/// `0xRRGGBB`, an integer, a full-name reference to a collected palette
+/// variable (e.g. `border_focused = primary_color`), or a `+` color-mix
+/// expression of any of those (e.g. `primary_color + (weight:75%)
+/// secondary_color`). The value-decoding forms share parser.colorFromValue
+/// (the single decoder); this layer adds the palette-reference lookup and the
+/// warn-and-default policy on top.
 fn getColorFromValue(
     key: []const u8,
     val: parser.Value,
     default: u32,
     palette: *const std.StringHashMap(u32),
 ) u32 {
-    if (val.asScalar(u32)) |c| return c;
-    if (val.asScalar([]const u8)) |s| {
-        if (parser.parseColor(s)) |c| return c else |_| {
-            if (palette.get(s)) |c| return c;
-            debug.warn("Invalid color for {s}: '{s}' (not a hex code or palette reference)", .{ key, s });
-            return default;
-        }
+    if (parser.colorFromValue(val)) |c| return c;
+    if (parser.resolveColorExpr(val, palette)) |c| return c;
+    if (isMixAttempt(val)) {
+        debug.warn("Invalid color mix for '{s}': coalesced + weights may not exceed 100 and the head operand cannot carry a weight (using default)", .{key});
+        return default;
     }
-    if (val.asScalar(i64)) |i| if (i >= 0 and i <= 0xFFFFFF) return @intCast(i);
-    // C4: unresolvable value (boolean, size, bare float, out-of-range int, ...)
+    if (val.asScalar([]const u8)) |s| {
+        if (palette.get(s)) |c| return c;
+        debug.warn("Invalid color for {s}: '{s}' (not a hex code, palette reference, or + mix)", .{ key, s });
+        return default;
+    }
+    // Unresolvable value (boolean, size, bare float, out-of-range int, ...)
     // would otherwise silently use the default without a trace.
-    debug.warn("Value for '{s}' is not a color (expected '#RRGGBB', '0xRRGGBB', an integer, or a palette reference), using default", .{key});
+    debug.warn("Value for '{s}' is not a color (expected '#RRGGBB', '0xRRGGBB', an integer, a palette reference, or a + mix), using default", .{key});
     return default;
 }
 
@@ -347,11 +409,11 @@ fn getColorFromValue(
 fn getScalableInRange(
     section: *parser.Section,
     key: []const u8,
-    default: ?parser.ScalableValue,
+    default: ?types.ScalableValue,
     min: f32,
     comptime fallback_label: []const u8,
-) ?parser.ScalableValue {
-    const val = section.getAsOrWarn(parser.ScalableValue, key) orelse return default;
+) ?types.ScalableValue {
+    const val = section.getAsOrWarn(types.ScalableValue, key) orelse return default;
     if (val.value < min) {
         debug.warn(
             "Value for '{s}' ({d}) below minimum ({d}), using {s}",
@@ -383,7 +445,7 @@ fn getRatio(section: *parser.Section, key: []const u8, default: f32) f32 {
         debug.warn("Invalid {s} value {} (must be 0-100), using default", .{ key, i });
         return default;
     }
-    if (val.asScalar(parser.ScalableValue)) |s| {
+    if (val.asScalar(types.ScalableValue)) |s| {
         const f = utils.scaling.asRatio(s);
         if (f < 0.0 or f > 1.0) {
             debug.warn(
@@ -399,9 +461,9 @@ fn getRatio(section: *parser.Section, key: []const u8, default: f32) f32 {
             "{s} value '{s}' is quoted; write it unquoted (e.g. {s} = 0.5), using default",
             .{ key, str, key },
         )
-    else if (val != .array) // C4: something else entirely (boolean, ...)
+    else if (val != .array) // a non-string, non-number scalar (boolean, ...)
         debug.warn(
-            "{s} expects a number or ratio, got a union/other value; using default",
+            "{s} expects a number or ratio, got an unreadable value; using default",
             .{key},
         );
     return default;
@@ -453,7 +515,7 @@ pub fn applyAll(doc: *parser.Document, allocator: std.mem.Allocator, cfg: *types
                 p.* = getScalableInRange(h.sec, h.key, p.*, min, "default") orelse p.*;
             },
             .scalable_free => if (hit) |h| {
-                if (h.sec.getAsOrWarn(parser.ScalableValue, h.key)) |v| p.* = v;
+                if (h.sec.getAsOrWarn(types.ScalableValue, h.key)) |v| p.* = v;
             },
             .auto_scalable => if (hit) |h| {
                 p.* = getScalableInRange(h.sec, h.key, null, 0, "auto");
@@ -500,5 +562,218 @@ pub fn applyAll(doc: *parser.Document, allocator: std.mem.Allocator, cfg: *types
                 }
             },
         }
+    }
+    try applyBarProperties(allocator, doc, cfg);
+}
+
+/// Reads `[bar.properties]` segment-name entries (any key not owned by the
+/// scalar knobs above) into `cfg.bar.segment_fg` / `segment_value_fg` /
+/// `segment_props`.
+///
+/// A key with the `_value` suffix (`cpu_value`) is that segment's NUMBER
+/// color: the numeric readout ("42%" in "Cpu 42%") is painted with it while
+/// the rest of the segment keeps the plain entry (`cpu`) -- see
+/// `segmentValueFg`. `_value` entries are color-only.
+///
+/// A plain `<segment>` entry is a composite: an optional color override plus
+/// optional style flags, either of which may stand alone. Accepted spellings
+/// for the flags are `underline=true|false`, space-separated `underline true`,
+/// integer `underline 1`, or a bare `underline` (meaning true). The color is
+/// the first color-carrying item (`#RRGGBB`, `0xRRGGBB`, integer, or a
+/// palette reference by full name); a whole-array `+` color-mix is resolved
+/// as a unit first; everything else must be a recognized style flag or it is
+/// warn-and-skipped. A style-only entry keeps the
+/// segment's default `fg` (no color map entry is added).
+///
+/// Runs after the knob loop so the known keys (title, drun_*, ...) are
+/// distinguishable. Gated on [bar] exactly like the [bar.properties] chain;
+/// an absent table or section leaves the maps empty, so segment text falls
+/// back to `fg`. Keys are duped for the Config's lifetime.
+fn applyBarProperties(
+    allocator: std.mem.Allocator,
+    doc: *parser.Document,
+    cfg: *types.Config,
+) !void {
+    types.freeSegmentColors(&cfg.bar.segment_fg, allocator);
+    types.freeSegmentColors(&cfg.bar.segment_value_fg, allocator);
+    types.freeSegmentProps(&cfg.bar.segment_props, allocator);
+    if (doc.getSection(types.section_bar) == null) return;
+    const sec = doc.getSection(types.section_bar_properties) orelse return;
+    var it = sec.orderedIterator();
+    while (it.next()) |pair| {
+        sec.markConsumed(pair.key);
+        if (isBarPropertiesKnobKey(pair.key)) continue;
+        const is_value = std.mem.endsWith(u8, pair.key, "_value");
+        const seg_key = if (is_value) pair.key[0 .. pair.key.len - "_value".len] else pair.key;
+        try applySegmentEntry(allocator, cfg, pair.key, seg_key, is_value, pair.value, &doc.palette);
+    }
+}
+
+/// Sets one style flag (`underline`/`bold`/`italic`) on `props`. Returns
+/// true when `name` was a recognized flag.
+fn setStyleFlag(props: *types.SegmentProps, name: []const u8, val: bool) bool {
+    if (std.mem.eql(u8, name, "underline")) {
+        props.underline = val;
+        return true;
+    }
+    if (std.mem.eql(u8, name, "bold")) {
+        props.bold = val;
+        return true;
+    }
+    if (std.mem.eql(u8, name, "italic")) {
+        props.italic = val;
+        return true;
+    }
+    return false;
+}
+
+/// Parses one `=value` bool spelling (`underline=true`, `underline=1`,
+/// `underline=false`), or null when `token` is not a `name=bool` form.
+fn boolFromEqualsToken(token: []const u8) ?struct { name: []const u8, value: bool } {
+    const eq = std.mem.indexOfScalar(u8, token, '=') orelse return null;
+    const name = token[0..eq];
+    const raw = token[eq + 1 ..];
+    if (std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "1"))
+        return .{ .name = name, .value = true };
+    if (std.mem.eql(u8, raw, "false") or std.mem.eql(u8, raw, "0"))
+        return .{ .name = name, .value = false };
+    return null;
+}
+
+/// The first color-carrying item of a composite `[bar.properties]` array
+/// value (`#RRGGBB`, `0xRRGGBB`, integer, or palette reference by full name).
+fn firstColorInItems(
+    items: []const parser.Value,
+    palette: *const std.StringHashMap(u32),
+) ?struct { color: u32, consumed: usize } {
+    for (items, 0..) |item, i| {
+        if (parser.colorFromValue(item)) |c| return .{ .color = c, .consumed = i };
+        if (item.asScalar([]const u8)) |s| {
+            if (palette.get(s)) |c| return .{ .color = c, .consumed = i };
+        }
+    }
+    return null;
+}
+
+/// Applies one [bar.properties] segment entry: `_value` keys are color-only
+/// (unchanged decoding); base keys take the composite color+style decoding.
+fn applySegmentEntry(
+    allocator: std.mem.Allocator,
+    cfg: *types.Config,
+    key: []const u8,
+    seg_key: []const u8,
+    is_value: bool,
+    raw: parser.Value,
+    palette: *const std.StringHashMap(u32),
+) !void {
+    if (raw != .array) {
+        // Style-only single-token spellings: `<flag>` (true) and
+        // `<flag>=<bool>`. A non-default result is stored; a cleared flag
+        // (all-false props) is a no-op, exactly as an absent entry.
+        if (raw == .string) {
+            const s = raw.asScalar([]const u8).?;
+            var props = types.SegmentProps{};
+            var recognized = false;
+            if (!is_value) {
+                if (boolFromEqualsToken(s)) |eq| {
+                    if (setStyleFlag(&props, eq.name, eq.value)) recognized = true;
+                } else if (setStyleFlag(&props, s, true)) {
+                    recognized = true;
+                }
+            }
+            if (recognized) {
+                if (!props.isDefault()) {
+                    const k = try allocator.dupe(u8, seg_key);
+                    errdefer allocator.free(k);
+                    try cfg.bar.segment_props.put(allocator, k, props);
+                }
+                return;
+            }
+        }
+        // Plain scalar: color only, exactly as the pre-properties behavior.
+        const color = getColorFromValue(key, raw, cfg.bar.fg, palette);
+        const map = if (is_value) &cfg.bar.segment_value_fg else &cfg.bar.segment_fg;
+        const k = try allocator.dupe(u8, seg_key);
+        errdefer allocator.free(k);
+        try map.put(allocator, k, color);
+        return;
+    }
+
+    const items = raw.asArray().?;
+    // A satisfying color-mix expression spans the whole array; resolve it as a
+    // unit first, so `a + (weight:40%) b` compounds aren't misread as stray
+    // tokens (the per-item scan below would grab just the head operand).
+    // Pure mixes are color-only, exactly as the pre-properties decoding.
+    if (parser.resolveColorExpr(raw, palette)) |mix| {
+        const map = if (is_value) &cfg.bar.segment_value_fg else &cfg.bar.segment_fg;
+        const k = try allocator.dupe(u8, seg_key);
+        errdefer allocator.free(k);
+        try map.put(allocator, k, mix);
+        return;
+    }
+
+    var props = types.SegmentProps{};
+    const found = firstColorInItems(items, palette);
+    if (!is_value) {
+        var i: usize = 0;
+        while (i < items.len) {
+            if (found) |f| if (i == f.consumed) {
+                i += 1;
+                continue;
+            };
+            const token = items[i].asScalar([]const u8) orelse {
+                debug.warn("Invalid token for '{s}': expected a color or underline/bold/italic flag, skipping", .{key});
+                i += 1;
+                continue;
+            };
+            if (boolFromEqualsToken(token)) |eq| {
+                if (!setStyleFlag(&props, eq.name, eq.value))
+                    debug.warn("Invalid style for '{s}': '{s}' is not underline/bold/italic, skipping", .{ key, token });
+                i += 1;
+                continue;
+            }
+            // Bare `name` spelling: true by default; a following boolean or
+            // 0/1 integer item sets the value instead.
+            var set: bool = true;
+            var consumed_next = false;
+            if (i + 1 < items.len) {
+                if (items[i + 1].asScalar(bool)) |b| {
+                    set = b;
+                    consumed_next = true;
+                } else if (items[i + 1].asScalar(i64)) |iv| {
+                    if (iv == 0 or iv == 1) {
+                        set = iv == 1;
+                        consumed_next = true;
+                    }
+                }
+            }
+            if (setStyleFlag(&props, token, set)) {
+                if (consumed_next) i += 1;
+            } else {
+                debug.warn("Invalid style for '{s}': '{s}' is not underline/bold/italic, skipping", .{ key, token });
+            }
+            i += 1;
+        }
+    }
+
+    if (found) |f| {
+        const map = if (is_value) &cfg.bar.segment_value_fg else &cfg.bar.segment_fg;
+        const k = try allocator.dupe(u8, seg_key);
+        errdefer allocator.free(k);
+        try map.put(allocator, k, f.color);
+    } else if (is_value) {
+        // A `_value` key is color-only: an array with no color is invalid.
+        const color = getColorFromValue(key, raw, cfg.bar.fg, palette);
+        const k = try allocator.dupe(u8, seg_key);
+        errdefer allocator.free(k);
+        try cfg.bar.segment_value_fg.put(allocator, k, color);
+    }
+    // Else: style-only base entry; the segment color stays default fg (no
+    // map entry), so segmentFg's orelse fallback yields exactly that.
+
+    if (!is_value and !props.isDefault()) {
+        const k = try allocator.dupe(u8, seg_key);
+        errdefer allocator.free(k);
+        try cfg.bar.segment_props.put(allocator, k, props);
     }
 }

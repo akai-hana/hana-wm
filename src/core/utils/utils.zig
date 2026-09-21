@@ -21,7 +21,6 @@ const x11wire = @import("wire");
 
 // --- process lifecycle (re-exports) --------------------------------------
 pub const running = &proc.running;
-pub const wake_byte = proc.wake_byte;
 pub const setSignalWriteFd = proc.setSignalWriteFd;
 pub const quit = proc.quit;
 pub const reload = proc.reload;
@@ -41,7 +40,7 @@ inline fn clockTs(clock_id: std.os.linux.clockid_t) std.os.linux.timespec {
     return ts;
 }
 
-pub fn clockNs(clock_id: std.os.linux.clockid_t) u64 {
+fn clockNs(clock_id: std.os.linux.clockid_t) u64 {
     const ts = clockTs(clock_id);
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
@@ -70,11 +69,9 @@ pub inline fn realtimeNs() u64 {
 /// entirely when `enabled` is false (callers still reference `.enabled`).
 pub fn WindowedProfiler(
     comptime enabled_flag: bool,
-    comptime tag: []const u8,
     comptime fmt: []const u8,
     comptime logFn: anytype,
 ) type {
-    _ = tag;
     return struct {
         pub const enabled = enabled_flag;
         var count: u64 = 0;
@@ -111,14 +108,11 @@ pub const initAtomCache = x11wire.initAtomCache;
 pub const getAtomCached = x11wire.getAtomCached;
 pub const getAtomOrZero = x11wire.getAtomOrZero;
 pub const advertiseEwmhSupport = x11wire.advertiseEwmhSupport;
-pub const fetchPropertyToBuffer = x11wire.fetchPropertyToBuffer;
 pub const collectPropertyReply = x11wire.collectPropertyReply;
-pub const collectGeometryReply = x11wire.collectGeometryReply;
 pub const configureWindow = x11wire.configureWindow;
 pub const raiseWindow = x11wire.raiseWindow;
 pub const setBorderPixel = x11wire.setBorderPixel;
 pub const grabServer = x11wire.grabServer;
-pub const ungrabServer = x11wire.ungrabServer;
 pub const ungrabAndFlush = x11wire.ungrabAndFlush;
 pub const rectFromXcb = x11wire.rectFromXcb;
 

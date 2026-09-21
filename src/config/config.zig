@@ -3,7 +3,9 @@
 
 const std = @import("std");
 const constants = @import("constants");
+const fallback = @import("fallback");
 const debug = @import("debug");
+const ids = @import("ids");
 const keysyms = @import("keysyms");
 const masks = @import("masks");
 const model = @import("model");
@@ -11,6 +13,13 @@ const parser = @import("parser");
 const schema = @import("schema");
 const types = @import("types");
 const utils = @import("utils");
+
+/// Longest section name a mis-case warning must lower (bounded helper buffer;
+/// real-world section names are far shorter, this just caps a pathological
+/// line's cost).
+const max_section_name_bytes = 64;
+/// Longest single modifier token in a bind string, after trimming.
+const max_modifier_key_bytes = 16;
 
 /// Validates a 1-based workspace number, warn-and-skip when outside 1..255 or
 /// exceeding `max` (the workspace count / constants.max_workspaces ceiling).
@@ -29,46 +38,62 @@ fn checkWorkspaceBound(ws_1based: usize, context: []const u8, max: usize) bool {
     return true;
 }
 
-fn tryParseWs1Based(tok: []const u8, max: usize, ctx: []const u8, comptime fmt: ?[]const u8, args: anytype) ?usize {
-    const ws_1based = std.fmt.parseInt(usize, tok, 10) catch {
-        if (fmt) |f| debug.warn(f, args);
+/// Parses a 1-based workspace number from a bare token, with no warning or
+/// bound checking (the caller owns `checkWorkspaceBound`). The pure-parse
+/// core behind `tryParseWsToken`.
+fn parseWsToken(tok: []const u8) ?usize {
+    return std.fmt.parseInt(usize, tok, 10) catch return null;
+}
+
+/// Parses a 1-based workspace number from a bare token, warning on a malformed
+/// token and skipping values outside 1..255 / `max`.
+fn tryParseWsToken(tok: []const u8, max: usize, ctx: []const u8, comptime fmt: []const u8, args: anytype) ?usize {
+    const ws_1based = parseWsToken(tok) orelse {
+        debug.warn(fmt, args);
         return null;
     };
     if (!checkWorkspaceBound(ws_1based, ctx, max)) return null;
     return ws_1based;
 }
 
+/// Appends one class rule. A workspace rule binds `class_name` to the
+/// 1-based workspace `ws_1based`; a null `ws_1based` makes it a "float" class
+/// rule instead (windows are admitted floating on the current workspace, with
+/// `workspace` left 0, unused).
 fn addRule(
     allocator: std.mem.Allocator,
     cfg: *types.Config,
     class_name: []const u8,
-    ws_num: usize,
+    ws_1based: ?usize,
 ) !void {
     try cfg.workspaces.rules.append(allocator, .{
         .class_name = try allocator.dupe(u8, class_name),
-        .workspace = @intCast(ws_num - 1),
+        .workspace = if (ws_1based) |w| @intCast(w - 1) else 0,
+        .float = (ws_1based == null),
     });
 }
 
-/// "float" class rule: windows whose WM_CLASS matches `class_name` are
-/// admitted floating on the current workspace. `workspace` is left 0 (unused).
-fn addFloatRule(allocator: std.mem.Allocator, cfg: *types.Config, class_name: []const u8) !void {
-    try cfg.workspaces.rules.append(allocator, .{
-        .class_name = try allocator.dupe(u8, class_name),
-        .workspace = 0,
-        .float = true,
-    });
-}
+/// One row of the bar-anchor table driving both the default bar layout
+/// (initDefaultBarLayout) and the per-anchor `[bar.layout.<name>]` sections
+/// (parseBarLayout), so the anchor set can never drift.
+const BarAnchorInfo = struct {
+    name: []const u8,
+    position: types.BarSegmentAnchor,
+    default_seg: []const u8,
+};
+
+const bar_anchors = [_]BarAnchorInfo{
+    .{ .name = "left", .position = .left, .default_seg = "workspaces" },
+    .{ .name = "center", .position = .center, .default_seg = "title" },
+    .{ .name = "right", .position = .right, .default_seg = "clock" },
+};
+
+const bar_layout_section_prefix = types.section_prefix_bar_layout;
 
 fn initDefaultBarLayout(allocator: std.mem.Allocator, cfg: *types.Config) !void {
-    const defaults = [_]struct { pos: types.BarSegmentAnchor, seg: []const u8 }{
-        .{ .pos = .left, .seg = "workspaces" },
-        .{ .pos = .center, .seg = "title" },
-        .{ .pos = .right, .seg = "clock" },
-    };
-    for (defaults) |d| {
-        var layout = types.BarLayout{ .position = d.pos, .segments = .empty };
-        try layout.segments.append(allocator, try allocator.dupe(u8, d.seg));
+    for (bar_anchors) |a| {
+        var layout = types.BarLayout{ .position = a.position, .segments = .empty };
+        try layout.segments.append(allocator, try allocator.dupe(u8, a.default_seg));
         try cfg.bar.layout.append(allocator, layout);
     }
 }
@@ -80,6 +105,13 @@ pub const max_file_bytes = 1024 * 1024;
 const read_growth_initial_bytes = 64 * 1024;
 
 const default_tiling_layout = (types.TilingConfig{}).layout;
+
+/// Upper bound for per-workspace master counts in `[tiling.layouts.master-stack.counts]`.
+const max_master_count: u8 = 10;
+
+/// Longest keysym name the bind parser will accept raw (at that length the
+/// name no longer fits a zero-terminated copy in the fixed buffer → error.KeyNameTooLong).
+const max_key_name_bytes = 64;
 
 /// Reads `path`, returning `error.FileTooLarge` when it exceeds
 /// `max_file_bytes`. The returned slice may alias a larger allocation
@@ -150,7 +182,7 @@ fn parseTomlFile(allocator: std.mem.Allocator, path: []const u8) !?parser.Docume
 /// warn-and-skip wrapper around parseTomlFile, the "never crash on bad
 /// config" path shared by the directory loader and `include` resolution.
 /// On read or parse failure, marks the destination merged document's
-/// `had_errors` so the caller can propagate error.ConfigParseFailed (C1).
+/// `had_errors` so the caller can propagate error.ConfigParseFailed.
 /// An empty file returns null without setting `had_errors`.
 fn tryParseTomlFile(
     allocator: std.mem.Allocator,
@@ -168,8 +200,7 @@ fn tryParseTomlFile(
 
 /// Parses and merges one config file (path = `dir_path` + `name`) into `dst`,
 /// then resolves its own `include`s via mergeIncludes. Shared by the directory
-/// loader and include resolution: the parse/merge/log tail is the same in both
-/// (C2).
+/// loader and include resolution: the parse/merge/log tail is the same in both.
 fn mergeOneFile(
     allocator: std.mem.Allocator,
     dst: *parser.Document,
@@ -197,7 +228,7 @@ fn mergeIncludes(
     // The `include` key is copied into `dst` by mergeDocumentsInto, so mark it
     // consumed there as well: otherwise warnUnconsumed would flag it as a typo.
     dst.root.markConsumed("include");
-    const inc_val = src_doc.get("include") orelse return;
+    const inc_val = src_doc.root.get("include") orelse return;
     const includes = inc_val.asArray() orelse return;
     for (includes) |item| {
         const rel = item.asScalar([]const u8) orelse continue;
@@ -207,7 +238,7 @@ fn mergeIncludes(
         }
         const abs = try std.fs.path.join(allocator, &.{ dir_path, rel });
         var inc_doc = tryParseTomlFile(allocator, abs, dst) orelse continue;
-        if (inc_doc.get("include")) |_| {
+        if (inc_doc.root.get("include")) |_| {
             debug.warn("{s}: nested 'include' inside an included file is not " ++ "supported; its include list is skipped", .{abs});
         }
         try parser.mergeDocumentsInto(allocator, dst, &inc_doc);
@@ -224,14 +255,6 @@ fn sliceLessThan(_: void, a: []u8, b: []u8) bool {
 /// arrays accumulate (enforced by the parser's Value getters: scalar reads resolve to
 /// the last declaration, array reads see every one).
 pub fn loadConfigFromDir(allocator: std.mem.Allocator, dir_path: []const u8) !types.Config {
-    // One load-scoped arena hosts every parsed Document (and its aliased file
-    // buffers); documents share strings through it, and the reset below
-    // reclaims them all once the Config has been built (Config dupes its own
-    // strings from the general `allocator`).
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
     var names: std.ArrayList([]u8) = .empty;
     defer {
         for (names.items) |n| allocator.free(n);
@@ -261,12 +284,21 @@ pub fn loadConfigFromDir(allocator: std.mem.Allocator, dir_path: []const u8) !ty
     }
 
     std.mem.sort([]u8, names.items, {}, sliceLessThan);
-    var merged = parser.Document.init(a);
-    for (names.items) |name| try mergeOneFile(a, &merged, dir_path, name);
-
-    const cfg = try buildConfigFromDoc(allocator, &merged);
+    const cfg = try parseAndBuild(allocator, parseDirDoc, DirInput{ .dir_path = dir_path, .names = names.items });
     debug.info("Loaded config from dir: {s} ({} file(s))", .{ dir_path, names.items.len });
     return cfg;
+}
+
+/// Merge inputs for `parseDirDoc`: a sorted file list plus the directory they
+/// live in, for `mergeOneFile`'s path join.
+const DirInput = struct { dir_path: []const u8, names: []const []u8 };
+
+/// Merges every file named in `in.names` (directory-loading order) into one
+/// arena document.
+fn parseDirDoc(a: std.mem.Allocator, in: DirInput) !parser.Document {
+    var merged = parser.Document.init(a);
+    for (in.names) |name| try mergeOneFile(a, &merged, in.dir_path, name);
+    return merged;
 }
 
 fn tryLoadOrWarn(
@@ -277,7 +309,7 @@ fn tryLoadOrWarn(
     comptime silent: []const anyerror,
 ) !?types.Config {
     return loader(allocator, path) catch |err| {
-        // C1: a parse error must reach the caller. On reload it makes the
+        // A parse error must reach the caller. On reload it makes the
         // swap fail so the live config is kept (see events.handleConfigReload);
         // at boot `load` catches it and falls back to the embedded config.
         // Swallowing it here is what silently installed the fallback over a
@@ -291,15 +323,16 @@ fn tryLoadOrWarn(
 
 /// The directory and single-file locations searched for a user config, in
 /// priority order. Single source of truth shared by the loader
-/// (loadConfigDefault) and the reload fallback probe (userConfigPresent) so
-/// the two search orders cannot drift apart.
-pub const SearchPaths = struct {
+/// (loadConfigDefault) so the search order cannot drift; loadConfigDefault also
+/// reports which source supplied the config, so the reload path needs no
+/// separate existence probe.
+const SearchPaths = struct {
     xdg_dir: []u8,
     local_dir: []u8,
     xdg_file: []u8,
     local_file: []u8,
 
-    pub fn deinit(self: SearchPaths, allocator: std.mem.Allocator) void {
+    fn deinit(self: SearchPaths, allocator: std.mem.Allocator) void {
         allocator.free(self.xdg_dir);
         allocator.free(self.local_dir);
         allocator.free(self.xdg_file);
@@ -307,7 +340,7 @@ pub const SearchPaths = struct {
     }
 };
 
-pub fn searchPaths(allocator: std.mem.Allocator) !SearchPaths {
+fn searchPaths(allocator: std.mem.Allocator) !SearchPaths {
     const home = if (std.c.getenv("HOME")) |h| std.mem.span(h) else "/";
     const xdg_config_home = std.c.getenv("XDG_CONFIG_HOME");
     // Always dupe and always free: the arena makes the extra dupe of the
@@ -337,63 +370,45 @@ pub fn searchPaths(allocator: std.mem.Allocator) !SearchPaths {
     };
 }
 
+/// Where a default-config load came from. Reported by loadConfigDefault so the
+/// reload path can distinguish "loaded the user config" from "fell back to the
+/// embedded fallback" without re-probing the filesystem (they resolve to the
+/// same Config value otherwise).
+pub const DefaultSource = enum {
+    /// One of the user locations at priority (1)-(4) supplied the config.
+    user,
+    /// None of the user locations produced a config; the embedded fallback
+    /// was returned (boot-only semantics; reload rejects it).
+    fallback,
+};
+
 /// Loads config in priority order: (1) ~/.config/hana/, (2) ./config/,
 /// (3) ~/.config/hana/config.toml, (4) ./config.toml, (5) embedded fallback.
-pub fn loadConfigDefault(allocator: std.mem.Allocator) !types.Config {
+/// `source` receives where the config actually came from (user vs fallback),
+/// so callers with different boot/reload semantics (see events.handleConfigReload)
+/// need no separate existence probe.
+pub fn loadConfigDefault(allocator: std.mem.Allocator, source: *DefaultSource) !types.Config {
     const paths = try searchPaths(allocator);
     defer paths.deinit(allocator);
 
     // Try directories first (contain multiple .toml files), then single files.
     const dir_attempts = [_][]const u8{ paths.xdg_dir, paths.local_dir };
     for (dir_attempts) |dir|
-        if (try tryLoadOrWarn(loadConfigFromDir, allocator, dir, "Config load error from {s}: {}", &.{ error.FileNotFound, error.NotDir })) |cfg| return cfg;
+        if (try tryLoadOrWarn(loadConfigFromDir, allocator, dir, "Config load error from {s}: {}", &.{ error.FileNotFound, error.NotDir })) |cfg| {
+            source.* = .user;
+            return cfg;
+        };
 
     const file_attempts = [_][]const u8{ paths.xdg_file, paths.local_file };
     for (file_attempts) |path|
-        if (try tryLoadOrWarn(loadConfig, allocator, path, "hana: config file '{s}' found but failed to load: {}; falling back\n", &.{error.FileNotFound})) |cfg| return cfg;
+        if (try tryLoadOrWarn(loadConfig, allocator, path, "hana: config file '{s}' found but failed to load: {}; falling back", &.{error.FileNotFound})) |cfg| {
+            source.* = .user;
+            return cfg;
+        };
 
     debug.info("No config found, using fallback with auto-detection", .{});
+    source.* = .fallback;
     return try loadFallbackConfig(allocator);
-}
-
-/// True when `dir_path` holds at least one loadable .toml (the loader classes
-/// a directory with zero .toml files as "no config"). Mirrors the filter in
-/// loadConfigFromDir.
-fn dirHasToml(io: std.Io, dir_path: []const u8) bool {
-    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return false;
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (it.next(io) catch return false) |entry| {
-        if (entry.kind == .directory) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".toml")) continue;
-        if (std.mem.eql(u8, entry.name, "fallback.toml")) continue;
-        return true;
-    }
-    return false;
-}
-
-/// True when `path` exists with content (an empty single config file is "no
-/// config" to the loader, which falls back on it; see loadConfig).
-fn fileHasContent(io: std.Io, path: []const u8) bool {
-    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return false;
-    defer file.close(io);
-    const st = file.stat(io) catch return true; // untrustworthy stat => assume content, as loadConfig does
-    return st.size > 0;
-}
-
-/// Whether a user config exists at all, using the exact same search locations
-/// as the loader. The reload path uses this to tell "loaded the user config"
-/// from "fell back to the embedded fallback", which loadConfigDefault returns
-/// identically. Every probe failure mode is safe-side: a wrong answer only
-/// ever keeps the old config, never swaps in the fallback.
-pub fn userConfigPresent(allocator: std.mem.Allocator) bool {
-    const paths = searchPaths(allocator) catch return false;
-    defer paths.deinit(allocator);
-    const io = std.Options.debug_io;
-    if (dirHasToml(io, paths.xdg_dir)) return true;
-    if (dirHasToml(io, paths.local_dir)) return true;
-    if (fileHasContent(io, paths.xdg_file)) return true;
-    return fileHasContent(io, paths.local_file);
 }
 
 /// Validates domain invariants on a freshly loaded config.
@@ -423,28 +438,56 @@ pub fn validate(cfg: *const types.Config) !void {
 
 /// Reads, parses, and returns the config at `path` (single-file entry point).
 pub fn loadConfig(allocator: std.mem.Allocator, path: []const u8) !types.Config {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    var doc = try parseTomlFile(a, path) orelse {
-        debug.info("Empty config file: {s}, using fallback", .{path});
-        return try loadFallbackConfig(allocator);
+    const cfg = parseAndBuild(allocator, parseFileDoc, FileInput{ .path = path, .base_dir = std.fs.path.dirname(path) orelse "." }) catch |err| switch (err) {
+        error.ConfigEmpty => {
+            debug.info("Empty config file: {s}, using fallback", .{path});
+            return try loadFallbackConfig(allocator);
+        },
+        else => return err,
     };
-    try mergeIncludes(a, &doc, &doc, std.fs.path.dirname(path) orelse ".");
-    const cfg = try buildConfigFromDoc(allocator, &doc);
     debug.info("Loaded: {s}", .{path});
     return cfg;
 }
 
-fn loadFallbackConfig(allocator: std.mem.Allocator) !types.Config {
-    const fallback = @import("fallback");
-    const fallback_toml = fallback.getFallbackToml() orelse return error.FallbackMissing;
+/// Parse inputs for `parseFileDoc`: the single config file and its include
+/// resolution base directory.
+const FileInput = struct { path: []const u8, base_dir: []const u8 };
+
+/// Parses one config file plus its `include`s into an arena document.
+fn parseFileDoc(a: std.mem.Allocator, in: FileInput) !parser.Document {
+    var doc = try parseTomlFile(a, in.path) orelse return error.ConfigEmpty;
+    try mergeIncludes(a, &doc, &doc, in.base_dir);
+    return doc;
+}
+
+/// Parse inputs for `parseFallbackDoc`: the embedded fallback TOML text.
+const FallbackInput = struct { toml: []const u8 };
+
+/// Parses the embedded fallback TOML into an arena document.
+fn parseFallbackDoc(a: std.mem.Allocator, in: FallbackInput) !parser.Document {
+    return try parser.parse(a, in.toml, "<embedded fallback>");
+}
+
+/// Shared tail of the config load pipelines: one load-scoped arena hosts the
+/// parsed Document(s) (and their aliased file buffers) while `parse` fills a
+/// document from the arena allocator; `buildConfigFromDoc` then dupes every
+/// owned Config string from the backing `allocator` before the arena reset
+/// reclaims the documents.
+fn parseAndBuild(
+    allocator: std.mem.Allocator,
+    comptime parse: anytype,
+    in: anytype,
+) !types.Config {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var doc = try parser.parse(a, fallback_toml, "<embedded fallback>");
-    var cfg = try buildConfigFromDoc(allocator, &doc);
+    var doc = try parse(a, in);
+    return buildConfigFromDoc(allocator, &doc);
+}
+
+fn loadFallbackConfig(allocator: std.mem.Allocator) !types.Config {
+    const fallback_toml = fallback.getFallbackToml() orelse return error.FallbackMissing;
+    var cfg = try parseAndBuild(allocator, parseFallbackDoc, FallbackInput{ .toml = fallback_toml });
     // If the terminal detection/dupe below errors, free the built config
     // rather than leaking it (the `try` above means buildConfigFromDoc's own
     // errdefer already handled its internal failures).
@@ -475,9 +518,9 @@ fn loadFallbackConfig(allocator: std.mem.Allocator) !types.Config {
 fn getDefaultConfig(allocator: std.mem.Allocator) !types.Config {
     var cfg: types.Config = .{};
     errdefer cfg.deinit(allocator);
-    // Canonical default name: it resolves to the "master" module at seed
-    // time; every stored name is canonical.
-    const default_layout = try allocator.dupe(u8, "master");
+    // Canonical default name: it resolves to the canonical master module at
+    // seed time; every stored name is canonical.
+    const default_layout = try allocator.dupe(u8, types.canon_master_layout);
     try cfg.tiling.layouts.append(allocator, default_layout);
     cfg.tiling.layout = cfg.tiling.layouts.items[0];
     try padWorkspaceIcons(allocator, &cfg);
@@ -488,11 +531,11 @@ fn getDefaultConfig(allocator: std.mem.Allocator) !types.Config {
 fn buildConfigFromDoc(allocator: std.mem.Allocator, doc: *parser.Document) !types.Config {
     // A broken TOML (warn-and-skipped line, or a whole file skipped during
     // the merge) must not silently produce a partially-applied config: fail
-    // the load so reload keeps the live config (C1). Boot falls through to
+    // the load so reload keeps the live config. Boot falls through to
     // the embedded fallback via loadConfigDefault's warn-and-skip.
     if (doc.had_errors) return error.ConfigParseFailed;
     // Mis-cased KNOWN section headers ([Bar], [TILING], ...) are otherwise
-    // silently dropped; call them out once each (C6).
+    // silently dropped; call them out once each.
     warnMisCasedSections(doc);
     var cfg = try getDefaultConfig(allocator);
     // If any parse step below errors (OOM), free the partial Config so the
@@ -502,12 +545,12 @@ fn buildConfigFromDoc(allocator: std.mem.Allocator, doc: *parser.Document) !type
     try parseKeybindings(allocator, doc, &cfg);
     try parseTilingStructures(allocator, doc, &cfg);
     // Every scalar knob ([drag], [fullscreen], [workspaces], [tiling]
-    // flags/aesthetics/master trio, all of [bar] incl. [bar.colors]) in one
-    // table-driven pass; must precede parseBar so icon padding sees the
-    // freshly parsed workspaces.count.
+    // flags/aesthetics/master trio, all of [bar] incl. [bar.properties])
+    // in one table-driven pass; must precede parseBar so icon padding sees
+    // the freshly parsed workspaces.count.
     try schema.applyAll(doc, allocator, &cfg);
-    // A `tiling.*`/`bar.colors` family without its parent section is inert
-    // (applyAll and the parse functions both gate on it); warn once (C9).
+    // A `tiling.*`/`bar.properties` family without its parent section is
+    // inert (applyAll and the parse functions both gate on it); warn once.
     warnInertSectionFamilies(doc);
     try parseBar(allocator, doc, &cfg);
     try parseRules(allocator, doc, &cfg);
@@ -520,29 +563,29 @@ fn buildConfigFromDoc(allocator: std.mem.Allocator, doc: *parser.Document) !type
 
 /// Known section names hana recognizes (case-sensitively) at their exact
 /// spelling. A section header that differs from one of these only by case is
-/// almost certainly a typo that silently drops the whole section (C6).
+/// almost certainly a typo that silently drops the whole section.
 const known_sections = std.StaticStringMap(void).initComptime(.{
-    .{ "binds", {} },                       .{ "Keybindings", {} },
-    .{ "workspace.rules", {} },             .{ "rules", {} },
-    .{ "drag", {} },                        .{ "fullscreen", {} },
-    .{ "tiling", {} },                      .{ "workspaces", {} },
-    .{ "bar", {} },                         .{ "bar.colors", {} },
-    .{ "bar.layout.left", {} },             .{ "bar.layout.center", {} },
-    .{ "bar.layout.right", {} },            .{ "bar.modules.workspaces", {} },
-    .{ "tiling.aesthetics", {} },           .{ "tiling.layouts.master-stack", {} },
+    .{ "binds", {} },                         .{ "Keybindings", {} },
+    .{ types.section_workspace_rules, {} },   .{ types.section_rules, {} },
+    .{ "drag", {} },                          .{ "fullscreen", {} },
+    .{ types.section_tiling, {} },            .{ "workspaces", {} },
+    .{ types.section_bar, {} },               .{ types.section_bar_properties, {} },
+    .{ "bar.layout.left", {} },               .{ "bar.layout.center", {} },
+    .{ "bar.layout.right", {} },              .{ "bar.modules.workspaces", {} },
+    .{ types.section_tiling_aesthetics, {} }, .{ types.section_tiling_layouts_master_stack, {} },
     .{ "tiling.layouts.master_stack", {} },
 });
 
 /// Section families whose parent section must exist for their knobs to do
-/// anything; a mis-cased or missing parent leaves them inert (C9).
-const known_section_prefixes = [_][]const u8{ "tiling.layouts.", "workspace.rules.", "rules." };
+/// anything; a mis-cased or missing parent leaves them inert.
+const known_section_prefixes = [_][]const u8{ types.section_prefix_tiling_layouts, types.section_prefix_workspace_rules, types.section_prefix_rules };
 
 fn warnMisCasedSections(doc: *parser.Document) void {
     var iter = doc.sections.iterator();
     while (iter.next()) |entry| {
         const name = entry.key_ptr.*;
         if (known_sections.has(name)) continue;
-        var buf: [64]u8 = undefined;
+        var buf: [max_section_name_bytes]u8 = undefined;
         const lowered = types.lowerSlice(buf.len, &buf, name) orelse continue;
         if (!std.mem.eql(u8, lowered, name) and known_sections.has(lowered)) {
             debug.warn("Section [{s}] is mis-cased; hana recognizes [{s}], ignoring the section", .{ name, lowered });
@@ -560,19 +603,19 @@ fn warnMisCasedSections(doc: *parser.Document) void {
 }
 
 /// Warns once when a section family that requires a parent section is present
-/// without it, which leaves its knobs silently inert (C9).
+/// without it, which leaves its knobs silently inert.
 fn warnInertSectionFamilies(doc: *parser.Document) void {
-    if (doc.getSection("tiling") == null) {
+    if (doc.getSection(types.section_tiling) == null) {
         var iter = doc.sections.iterator();
         while (iter.next()) |entry| {
-            if (std.mem.startsWith(u8, entry.key_ptr.*, "tiling.")) {
+            if (std.mem.startsWith(u8, entry.key_ptr.*, types.section_prefix_tiling)) {
                 debug.warn("[tiling.*] sections present but bare [tiling] is missing; their knobs are inert", .{});
                 break;
             }
         }
     }
-    if (doc.getSection("bar") == null and doc.getSection("bar.colors") != null)
-        debug.warn("[bar.colors] present but [bar] is missing; its knobs are inert", .{});
+    if (doc.getSection(types.section_bar) == null and doc.getSection(types.section_bar_properties) != null)
+        debug.warn("[bar.properties] present but [bar] is missing; its knobs are inert", .{});
 }
 
 const mod_map = std.StaticStringMap(u16).initComptime(.{
@@ -786,7 +829,7 @@ fn resolveAndParseAction(
     ws_idx: u16,
     kill_placeholder: ?[]const u8,
 ) !types.Action {
-    // S1: substitute {kill} FIRST, for ANY action string, before the
+    // Substitute {kill} FIRST, for ANY action string, before the
     // workspace-branch check and before parseAction. Previously the
     // substitution only ran for glob-expanded workspace actions, so every
     // ordinary `{kill} foo` bind exec'd a literal, broken shell command.
@@ -826,7 +869,7 @@ fn actionFromValue(
             for (arr.items) |elem|
                 if (elem.asScalar([]const u8)) |cmd|
                     try acts.append(allocator, try resolveAndParseAction(allocator, cmd, ws_idx, kill));
-            // S4: a non-empty array whose elements were all non-strings
+            // A non-empty array whose elements were all non-strings
             // filters down to zero actions; return null (no binding) instead
             // of a dead empty sequence.
             if (acts.items.len == 0) {
@@ -865,17 +908,15 @@ fn parseKeybindings(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *t
     var kill_placeholder: ?[]const u8 = null;
     var iter = section.orderedIterator();
     while (iter.next()) |entry| {
+        section.markConsumed(entry.key);
         if (std.ascii.eqlIgnoreCase(entry.key, "Mod")) {
             mod_placeholder = entry.value.asScalar([]const u8);
-            section.markConsumed(entry.key);
             continue;
         }
         if (std.ascii.eqlIgnoreCase(entry.key, "kill")) {
             kill_placeholder = entry.value.asScalar([]const u8);
-            section.markConsumed(entry.key);
             continue;
         }
-        section.markConsumed(entry.key);
         const glob_entries = try expandGlobKeys(allocator, entry.key);
         defer {
             for (glob_entries) |ge| if (ge.owned) allocator.free(ge.key);
@@ -887,7 +928,7 @@ fn parseKeybindings(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *t
             var action = try actionFromValue(allocator, entry.value, ge.ws_idx, kill_placeholder) orelse continue;
             const bind = parseBindString(keybind_str) catch |err| {
                 debug.warn("Failed to parse keybind '{s}': {}", .{ keybind_str, err });
-                // T3: the action just built owns heap strings; it isn't stored
+                // The action just built owns heap strings; it isn't stored
                 // anywhere on this path, so free it before skipping the bind.
                 action.deinit(allocator);
                 continue;
@@ -916,8 +957,8 @@ fn parseBindString(str: []const u8) !BindResult {
         const trimmed = std.mem.trim(u8, part, " \t");
         // Normalise to lowercase (modifiers are case-insensitive) via a bounded
         // helper; overlong tokens → null.
-        var lowered_buf: [16]u8 = undefined;
-        const lowered = types.lowerSlice(16, &lowered_buf, trimmed);
+        var lowered_buf: [max_modifier_key_bytes]u8 = undefined;
+        const lowered = types.lowerSlice(max_modifier_key_bytes, &lowered_buf, trimmed);
         const mod: ?u16 = if (lowered) |l| mod_map.get(l) else null;
         if (mod) |m| {
             modifiers |= m;
@@ -938,8 +979,8 @@ fn parseBindString(str: []const u8) !BindResult {
 }
 
 fn keyNameToKeysym(name: []const u8) !u32 {
-    if (name.len >= 64) return error.KeyNameTooLong;
-    var buf: [64]u8 = undefined;
+    if (name.len >= max_key_name_bytes) return error.KeyNameTooLong;
+    var buf: [max_key_name_bytes]u8 = undefined;
     @memcpy(buf[0..name.len], name);
     buf[name.len] = 0;
     const keysym = keysyms.keysymFromName(&buf);
@@ -980,9 +1021,9 @@ fn looksLikeActionWord(cmd: []const u8) bool {
 }
 
 /// True when `cmd` still carries a `{kill}` token or a `{...}` placeholder
-/// fragment. After S1's hoisted substitution this should never be true for a
+/// fragment. After the hoisted substitution this should never be true for a
 /// config action; it is a defensive guard so an unresolved placeholder can
-/// never be handed to the shell verbatim (C7).
+/// never be handed to the shell verbatim.
 fn hasPlaceholderFragment(cmd: []const u8) bool {
     if (std.mem.indexOf(u8, cmd, "{kill}") != null) return true;
     const lbrace = std.mem.indexOfScalar(u8, cmd, '{') orelse return false;
@@ -1013,8 +1054,9 @@ fn parseAction(allocator: std.mem.Allocator, cmd: []const u8) !types.Action {
 /// live; see `input/keybind.zig`. DPI-scaled bar metrics are derived by the
 /// bar itself (see bar/metrics.zig) rather than stored on the config.
 pub fn load(allocator: std.mem.Allocator) !types.Config {
-    var cfg = loadConfigDefault(allocator) catch |err| switch (err) {
-        // C1: a malformed user config at BOOT falls back to the embedded
+    var source: DefaultSource = .fallback;
+    var cfg = loadConfigDefault(allocator, &source) catch |err| switch (err) {
+        // A malformed user config at BOOT falls back to the embedded
         // config (the WM must still start). On reload the parse error
         // propagates instead, so the live config is kept.
         error.ConfigParseFailed => blk: {
@@ -1038,7 +1080,7 @@ pub fn load(allocator: std.mem.Allocator) !types.Config {
 pub fn canonicalLayoutName(name: []const u8) []const u8 {
     if (std.ascii.eqlIgnoreCase(name, "master-stack") or
         std.ascii.eqlIgnoreCase(name, "master_stack"))
-        return "master";
+        return types.canon_master_layout;
     return name;
 }
 
@@ -1052,10 +1094,10 @@ fn parseTilingStructures(
     doc: *parser.Document,
     cfg: *types.Config,
 ) !void {
-    const section = doc.getSection("tiling") orelse return;
-    types.freeStrings(&cfg.tiling.layouts, allocator, true);
+    const section = doc.getSection(types.section_tiling) orelse return;
+    types.freeStrings(&cfg.tiling.layouts, allocator, types.keep_capacity);
     cfg.tiling.workspace_layout_overrides.clearRetainingCapacity();
-    types.freeStringMap(&cfg.tiling.variants, allocator, true);
+    types.freeStringMap(&cfg.tiling.variants, allocator, types.keep_capacity);
     // Single-layout path clears the getDefaultConfig default; the "layout"
     // fallback is (types.TilingConfig{}).layout, NOT cfg.tiling.layout (which
     // aliases layouts.items[0], freed below, so using it would read freed
@@ -1071,7 +1113,7 @@ fn parseTilingStructures(
 /// The flat `[tiling] master_variant/monocle_variant/grid_variant` keys
 /// map onto their canonical layout names.
 const flat_variant_keys = [_]struct { key: []const u8, canon: []const u8 }{
-    .{ .key = "master_variant", .canon = "master" },
+    .{ .key = "master_variant", .canon = types.canon_master_layout },
     .{ .key = "monocle_variant", .canon = "monocle" },
     .{ .key = "grid_variant", .canon = "grid" },
 };
@@ -1109,10 +1151,10 @@ fn parseTilingLayoutSubtables(
     doc: *parser.Document,
     cfg: *types.Config,
 ) !void {
-    if (doc.getSection("tiling")) |sec| for (flat_variant_keys) |fk|
+    if (doc.getSection(types.section_tiling)) |sec| for (flat_variant_keys) |fk|
         if (sec.getAs([]const u8, fk.key)) |v| try setTilingVariant(allocator, cfg, fk.canon, v);
 
-    const prefix = "tiling.layouts.";
+    const prefix = types.section_prefix_tiling_layouts;
     const suffix = ".counts";
     var iter = doc.sections.iterator();
     while (iter.next()) |entry| {
@@ -1120,26 +1162,26 @@ fn parseTilingLayoutSubtables(
         if (!std.mem.startsWith(u8, sec_name, prefix)) continue;
         // Only direct "<prefix><name>[.counts]" tables qualify (no deeper
         // nesting); the counts table is master-family only, and its keys are
-        // 1-based workspace numbers -> in-[0,10] master counts.
+        // 1-based workspace numbers -> in-[0,max_master_count] master counts.
         const tail = sec_name[prefix.len..];
         if (std.mem.endsWith(u8, tail, suffix)) {
             const seg = tail[0 .. tail.len - suffix.len];
-            if (std.mem.eql(u8, canonicalLayoutName(seg), "master")) {
+            if (std.mem.eql(u8, canonicalLayoutName(seg), types.canon_master_layout)) {
                 const counts_sec = entry.value_ptr;
                 cfg.tiling.workspace_master_count_overrides.clearRetainingCapacity();
                 var inner = counts_sec.orderedIterator();
                 while (inner.next()) |p| {
                     counts_sec.markConsumed(p.key);
-                    if (tryParseWs1Based(p.key, constants.max_workspaces, "master-stack.counts", "master-stack.counts: invalid workspace key '{s}', skipping", .{p.key})) |ws_1based| {
+                    if (tryParseWsToken(p.key, constants.max_workspaces, "master-stack.counts", "master-stack.counts: invalid workspace key '{s}', skipping", .{p.key})) |ws_1based| {
                         const count_val = p.value.asScalar(i64) orelse {
                             debug.warn("master-stack.counts: non-integer count for workspace {}, skipping", .{ws_1based});
                             continue;
                         };
-                        if (count_val < 0 or count_val > 10)
-                            debug.warn("master-stack.counts: count {} for workspace {} out of range [0,10], skipping", .{ count_val, ws_1based })
+                        if (count_val < 0 or count_val > max_master_count)
+                            debug.warn("master-stack.counts: count {} for workspace {} out of range [0,{d}], skipping", .{ count_val, ws_1based, max_master_count })
                         else
                             try cfg.tiling.workspace_master_count_overrides.append(allocator, .{
-                                .workspace_idx = @intCast(ws_1based - 1),
+                                .workspace_idx = ids.WorkspaceId.fromIndex(@intCast(ws_1based - 1)),
                                 .count = @intCast(count_val),
                             });
                     }
@@ -1238,9 +1280,9 @@ fn parseWorkspaceListInto(
     var ws_iter = std.mem.splitScalar(u8, ws_str, ',');
     while (ws_iter.next()) |ws_tok| {
         const trimmed = std.mem.trim(u8, ws_tok, " \t");
-        const ws_1based = tryParseWs1Based(trimmed, constants.max_workspaces, "layouts array", "layouts array: invalid workspace number '{s}' for layout '{s}', skipping", .{ trimmed, layout_name }) orelse continue;
+        const ws_1based = tryParseWsToken(trimmed, constants.max_workspaces, "layouts array", "layouts array: invalid workspace number '{s}' for layout '{s}', skipping", .{ trimmed, layout_name }) orelse continue;
         const variant_copy: ?[]const u8 = if (variant) |v| try allocator.dupe(u8, v) else null;
-        try overrides.append(allocator, .{ .workspace_idx = @intCast(ws_1based - 1), .layout_idx = layout_idx, .variant = variant_copy });
+        try overrides.append(allocator, .{ .workspace_idx = ids.WorkspaceId.fromIndex(@intCast(ws_1based - 1)), .layout_idx = layout_idx, .variant = variant_copy });
     }
 }
 
@@ -1258,6 +1300,40 @@ const max_layouts = model.max_layouts;
 /// single-name format ("master-stack") is fully backward-compatible. Names
 /// are stored lowercased and de-duplicated case-insensitively; an overlong
 /// name is skipped with a warning (resolution, not spelling, is authoritative).
+/// The optional trailing group after an appended layout name: a workspace
+/// list and/or a variants word, consumed in either order. A variants word
+/// feeds both the per-layout map (`parseLayoutVariant`) and, when a
+/// workspace list follows, the per-workspace overrides. `i` advanced past
+/// every consumed token; null when the trailing token is another layout
+/// name or nothing (a malformed variants word also yields null, leaving the
+/// word for the caller's warn-and-skip).
+fn parseLayoutTrailing(
+    allocator: std.mem.Allocator,
+    cfg: *types.Config,
+    name_lower: []const u8,
+    arr: []const parser.Value,
+    i: *usize,
+) !?struct { variants: ?[]const u8, ws_list: ?[]const u8 } {
+    if (i.* + 1 >= arr.len) return null;
+    const peek = arr[i.* + 1].asScalar([]const u8) orelse return null;
+    if (isWorkspaceList(peek)) {
+        i.* += 1;
+        return .{ .variants = null, .ws_list = peek };
+    }
+    if (isLayoutName(peek)) return null;
+    const variants = (try parseLayoutVariant(allocator, cfg, name_lower, peek)) orelse return null;
+    i.* += 1;
+    if (i.* + 1 < arr.len) {
+        if (arr[i.* + 1].asScalar([]const u8)) |peek2| {
+            if (isWorkspaceList(peek2)) {
+                i.* += 1;
+                return .{ .variants = variants, .ws_list = peek2 };
+            }
+        }
+    }
+    return .{ .variants = variants, .ws_list = null };
+}
+
 fn parseLayoutsArray(
     allocator: std.mem.Allocator,
     arr: []const parser.Value,
@@ -1286,7 +1362,7 @@ fn parseLayoutsArray(
         // cycle ring -- sees the registry's canonical spelling. The cycle
         // ring is capped at max_layouts (the overrides index into it via a
         // u8), checked BEFORE the cast so an overlong config can't trap in
-        // ReleaseFast (S2).
+        // ReleaseFast.
         if (cfg.tiling.layouts.items.len >= max_layouts) {
             debug.warn("layouts array: maximum of {d} unique layouts reached, skipping '{s}'", .{ max_layouts, raw_name });
             continue;
@@ -1294,48 +1370,27 @@ fn parseLayoutsArray(
         const layout_idx: u8 = @intCast(cfg.tiling.layouts.items.len);
         try cfg.tiling.layouts.append(allocator, try allocator.dupe(u8, canonicalLayoutName(name_lower)));
 
-        if (i + 1 >= arr.len) continue;
-        const peek = arr[i + 1].asScalar([]const u8) orelse continue;
-        var variants: ?[]const u8 = null;
-        var ws_list_str: ?[]const u8 = null;
-        if (isWorkspaceList(peek)) {
-            ws_list_str = peek;
-            i += 1;
-        } else if (!isLayoutName(peek)) {
-            // A variants word feeds both the per-layout map and, when a
-            // workspace list follows, the per-workspace overrides.
-            variants = (try parseLayoutVariant(allocator, cfg, name_lower, peek)) orelse continue;
-            i += 1;
-            if (i + 1 < arr.len) {
-                if (arr[i + 1].asScalar([]const u8)) |peek2| {
-                    if (isWorkspaceList(peek2)) {
-                        ws_list_str = peek2;
-                        i += 1;
-                    }
-                }
+        // Optional trailing group: a workspace list and/or variants word.
+        if (try parseLayoutTrailing(allocator, cfg, name_lower, arr, &i)) |trail| {
+            if (trail.ws_list) |ws_str| {
+                try parseWorkspaceListInto(allocator, ws_str, name_lower, layout_idx, trail.variants, &cfg.tiling.workspace_layout_overrides);
             }
         }
-        if (ws_list_str) |ws_str| try parseWorkspaceListInto(allocator, ws_str, name_lower, layout_idx, variants, &cfg.tiling.workspace_layout_overrides);
     }
 }
 
-/// Dupe-appends every string element of `items` into `dst`; non-string
-/// entries are skipped silently (the fonts list, where a stray non-string
-/// is simply ignored).
+/// `appendDupedStrings`'s comptime `warn` argument meanings: the bar segment
+/// list warns on a stray non-string entry (a typo should be called out), the
+/// fonts list silently ignores it.
+const warn_bad_segment_entries = true;
+const ignore_bad_font_entries = false;
+
+/// Dupe-appends every string element of `items` into `dst`. Non-string
+/// entries are skipped; with `warn` set they also surface a warning (the bar
+/// segment list, where a typo should be called out, vs. the fonts list, where
+/// a stray non-string is simply ignored).
 fn appendDupedStrings(
-    allocator: std.mem.Allocator,
-    items: []const parser.Value,
-    dst: *std.ArrayList([]const u8),
-) !void {
-    for (items) |item| {
-        if (item.asScalar([]const u8)) |s|
-            try dst.append(allocator, try allocator.dupe(u8, s));
-    }
-}
-
-/// Dupe-appends every string element of `items` into `dst`, warning on
-/// non-string entries (the bar segment list, where a typo should surface).
-fn appendDupedStringsWarned(
+    comptime warn: bool,
     allocator: std.mem.Allocator,
     items: []const parser.Value,
     dst: *std.ArrayList([]const u8),
@@ -1343,7 +1398,7 @@ fn appendDupedStringsWarned(
     for (items) |item| {
         if (item.asScalar([]const u8)) |s| {
             try dst.append(allocator, try allocator.dupe(u8, s));
-        } else {
+        } else if (warn) {
             debug.warn("Non-string entry in bar segment list, skipping", .{});
         }
     }
@@ -1351,28 +1406,15 @@ fn appendDupedStringsWarned(
 
 /// Bar's NON-scalar structures: fonts, indicator glyph mirroring, workspace
 /// icons, and the bar columns. Every bar SCALAR (flags, scalables, height,
-/// colors incl. the [bar.colors] fallback chains, strings, enums, ratios)
+/// colors incl. the [bar.properties] fallback chains, strings, enums, ratios)
 /// is driven by schema.applyAll; like parseBar always did, everything here
 /// stays gated on the [bar] section existing.
 fn parseBar(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *types.Config) !void {
-    const section = doc.getSection("bar") orelse return;
+    const section = doc.getSection(types.section_bar) orelse return;
     if (section.getAs([]const parser.Value, "fonts")) |arr| {
-        types.freeStrings(&cfg.bar.fonts, allocator, true);
-        try appendDupedStrings(allocator, arr, &cfg.bar.fonts);
+        types.freeStrings(&cfg.bar.fonts, allocator, types.keep_capacity);
+        try appendDupedStrings(ignore_bad_font_entries, allocator, arr, &cfg.bar.fonts);
         debug.info("Loaded {} fonts for bar", .{cfg.bar.fonts.items.len});
-    }
-    // systatus_items: the systatus segment's readout whitelist (subset +
-    // render order). Absent = default set; an empty list = none; unknown
-    // items are left to the segment to skip silently.
-    if (section.getAs([]const parser.Value, "systatus_items")) |arr| {
-        if (cfg.bar.systatus_items) |*items| {
-            types.freeStrings(items, allocator, true);
-            try appendDupedStrings(allocator, arr, items);
-        } else {
-            var items: std.ArrayList([]const u8) = .empty;
-            try appendDupedStrings(allocator, arr, &items);
-            cfg.bar.systatus_items = items;
-        }
     }
     // indicator_focused/unfocused: if only one is set, the other mirrors it.
     // A pair interaction, so it stays bespoke rather than joining the table.
@@ -1403,7 +1445,7 @@ fn parseWorkspaceIcons(
     section: *parser.Section,
     cfg: *types.Config,
 ) !void {
-    types.freeStrings(&cfg.bar.workspace_icons, allocator, true);
+    types.freeStrings(&cfg.bar.workspace_icons, allocator, types.keep_capacity);
     if (section.getAs([]const parser.Value, "icons")) |arr| {
         for (arr) |item| {
             if (item.asScalar([]const u8)) |s|
@@ -1423,17 +1465,18 @@ fn parseWorkspaceIcons(
 }
 
 fn parseBarLayout(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *types.Config) !void {
-    types.freeBarLayouts(&cfg.bar.layout, allocator, true);
-    const positions = [_]struct { name: []const u8, pos: types.BarSegmentAnchor }{
-        .{ .name = "bar.layout.left", .pos = .left },
-        .{ .name = "bar.layout.center", .pos = .center },
-        .{ .name = "bar.layout.right", .pos = .right },
+    types.freeBarLayouts(&cfg.bar.layout, allocator, types.keep_capacity);
+    const max_anchor_name_len = comptime blk: {
+        var longest: usize = 0;
+        for (bar_anchors) |a| longest = @max(longest, a.name.len);
+        break :blk longest;
     };
-    for (positions) |p| {
-        const layout_section = doc.getSection(p.name) orelse continue;
-        var bar_layout = types.BarLayout{ .position = p.pos, .segments = .empty };
+    var section_buf: [bar_layout_section_prefix.len + max_anchor_name_len]u8 = undefined;
+    for (bar_anchors) |a| {
+        const layout_section = doc.getSection(std.fmt.bufPrint(&section_buf, "{s}{s}", .{ bar_layout_section_prefix, a.name }) catch unreachable) orelse continue;
+        var bar_layout = types.BarLayout{ .position = a.position, .segments = .empty };
         if (layout_section.getAs([]const parser.Value, "segments")) |seg_arr|
-            try appendDupedStringsWarned(allocator, seg_arr, &bar_layout.segments);
+            try appendDupedStrings(warn_bad_segment_entries, allocator, seg_arr, &bar_layout.segments);
         if (bar_layout.segments.items.len > 0) try cfg.bar.layout.append(allocator, bar_layout) else bar_layout.deinit(allocator);
     }
 
@@ -1443,9 +1486,9 @@ fn parseBarLayout(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *typ
 fn parseRules(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *types.Config) !void {
     // [workspace.rules]: key is either a class name (value = ws int) or a
     // workspace number (value = class array). Both directions call addRule.
-    if (doc.getSection("workspace.rules")) |s| try parseWorkspaceRuleSection(allocator, cfg, s);
+    if (doc.getSection(types.section_workspace_rules)) |s| try parseWorkspaceRuleSection(allocator, cfg, s);
     // [rules]: simple class -> workspace mapping (key = class, value = ws int).
-    if (doc.getSection("rules")) |s| {
+    if (doc.getSection(types.section_rules)) |s| {
         var iter = s.orderedIterator();
         while (iter.next()) |entry| {
             s.markConsumed(entry.key);
@@ -1466,8 +1509,12 @@ fn parseNumberedRuleSections(
     var section_iter = doc.sections.iterator();
     while (section_iter.next()) |entry| {
         const name = entry.key_ptr.*;
-        const suffix_len = if (std.mem.startsWith(u8, name, "workspace.rules.")) "workspace.rules.".len else if (std.mem.startsWith(u8, name, "rules.")) "rules.".len else continue;
-        const ws_num = tryParseWs1Based(name[suffix_len..], cfg.workspaces.count, name, null, .{}) orelse continue;
+        const suffix_len = if (std.mem.startsWith(u8, name, types.section_prefix_workspace_rules)) types.section_prefix_workspace_rules.len else if (std.mem.startsWith(u8, name, types.section_prefix_rules)) types.section_prefix_rules.len else continue;
+        const ws_num = parseWsToken(name[suffix_len..]) orelse {
+            debug.warn("Section [{s}]: workspace suffix is not a number, skipping", .{name});
+            continue;
+        };
+        if (!checkWorkspaceBound(ws_num, name, cfg.workspaces.count)) continue;
         var iter = entry.value_ptr.orderedIterator();
         while (iter.next()) |class_entry| {
             entry.value_ptr.markConsumed(class_entry.key);
@@ -1482,7 +1529,7 @@ fn parseNumberedRuleSections(
 fn tryAddClassRule(allocator: std.mem.Allocator, cfg: *types.Config, class_name: []const u8, value: parser.Value) !void {
     if (value.asScalar([]const u8)) |s| {
         if (std.mem.eql(u8, s, "float")) {
-            try addFloatRule(allocator, cfg, class_name);
+            try addRule(allocator, cfg, class_name, null);
             return;
         }
         debug.warn("Rule for '{s}' has string value '{s}', only integer or \"float\" supported, skipping", .{ class_name, s });
@@ -1495,7 +1542,7 @@ fn tryAddClassRule(allocator: std.mem.Allocator, cfg: *types.Config, class_name:
     if (ws_num < 1)
         debug.warn("Rule workspace {d} for '{s}' below minimum 1, skipping", .{ ws_num, class_name })
     else if (checkWorkspaceBound(@intCast(ws_num), class_name, cfg.workspaces.count))
-        try addRule(allocator, cfg, class_name, @intCast(ws_num));
+        try addRule(allocator, cfg, class_name, @as(usize, @intCast(ws_num)));
 }
 
 /// Length of the leading run of ASCII digits in `s` (0 when it starts with
@@ -1552,76 +1599,27 @@ fn parseWorkspaceRuleSection(
 // bookkeeping bytes, which would make a reload comparison depend on append
 // history, and never by pointer identity.
 
-fn eqlStrings(a: []const []const u8, b: []const []const u8) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
-    return true;
-}
-
-fn eqlOptionalString(a: ?[]const u8, b: ?[]const u8) bool {
-    if (a) |x| return if (b) |y| std.mem.eql(u8, x, y) else false;
-    return b == null;
-}
-
-fn eqlOptionalStrings(a: ?std.ArrayList([]const u8), b: ?std.ArrayList([]const u8)) bool {
-    if ((a == null) != (b == null)) return false;
-    if (a == null) return true;
-    return eqlStrings(a.?.items, b.?.items);
-}
-
-fn eqlScalableOpt(a: ?parser.ScalableValue, b: ?parser.ScalableValue) bool {
-    if (a) |x| return if (b) |y| eqlScalable(x, y) else false;
-    return b == null;
-}
-
-/// ScalableValue is a bare struct (no `==` operator), so compare its fields.
-fn eqlScalable(a: parser.ScalableValue, b: parser.ScalableValue) bool {
-    return a.value == b.value and a.is_percentage == b.is_percentage;
-}
-
+/// Bar layouts are compared logically; the segments ArrayList's capacity is
+/// bookkeeping that append history must never make read as different.
 fn eqlBarLayouts(a: []const types.BarLayout, b: []const types.BarLayout) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| {
         if (x.position != y.position) return false;
-        if (!eqlStrings(x.segments.items, y.segments.items)) return false;
+        if (!std.meta.eql(x.segments.items, y.segments.items)) return false;
     }
     return true;
 }
 
-fn eqlLayoutOverrides(a: []const types.WorkspaceLayoutOverride, b: []const types.WorkspaceLayoutOverride) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |x, y| {
-        if (x.workspace_idx != y.workspace_idx or x.layout_idx != y.layout_idx) return false;
-        if (!eqlOptionalString(x.variant, y.variant)) return false;
-    }
-    return true;
-}
-
-fn eqlMasterCountOverrides(a: []const types.WorkspaceMasterCountOverride, b: []const types.WorkspaceMasterCountOverride) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |x, y| {
-        if (x.workspace_idx != y.workspace_idx or x.count != y.count) return false;
-    }
-    return true;
-}
-
-/// Variant maps are compared by (key, value) content, unordered: append
-/// history must never make two identical maps read as different.
-fn eqlVariantMap(a: *const std.StringHashMapUnmanaged([]const u8), b: *const std.StringHashMapUnmanaged([]const u8)) bool {
+/// Unordered string-keyed map comparison, shared by the variant map and the
+/// segment-color maps: append history must never make two identical maps read
+/// as different, and `std.meta.eql` on StringHashMapUnmanaged would trip on
+/// internal bookkeeping. Values compare via `std.meta.eql` (slice or scalar).
+fn eqlStringMap(comptime V: type, a: *const std.StringHashMapUnmanaged(V), b: *const std.StringHashMapUnmanaged(V)) bool {
     if (a.count() != b.count()) return false;
     var it = a.iterator();
     while (it.next()) |entry| {
         const v = b.get(entry.key_ptr.*) orelse return false;
-        if (!std.mem.eql(u8, entry.value_ptr.*, v)) return false;
-    }
-    return true;
-}
-
-fn eqlRules(a: []const types.Rule, b: []const types.Rule) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |x, y| {
-        if (x.workspace != y.workspace) return false;
-        if (!std.mem.eql(u8, x.class_name, y.class_name)) return false;
+        if (!std.meta.eql(entry.value_ptr.*, v)) return false;
     }
     return true;
 }
@@ -1632,16 +1630,33 @@ pub const ConfigChanges = struct {
     keys: bool = false,
 };
 
+/// The three detectors below compare per-subsystem content summaries. They
+/// deliberately stay hand-maintained field lists rather than being derived
+/// from `types.schema.knobs` (which declares every scalar knob once):
+///
+///   * keysChanged is entirely bespoke: keybindings/mouse_bindings have no
+///     knob entries, and their equality is pair-based (modifiers + keysym /
+///     button, action deliberately excluded) -- not field equality.
+///   * bar/tiling carry non-knob content anyway (fonts, workspace icons,
+///     per-segment color overrides, layout/override tables, workspace rules)
+///     that a knob scan could not see, so a derivation would replace these
+///     plain scalar comparisons with reflection plus a second hand-built
+///     overlay -- more machinery for a residual list.
+///
+/// The per-shape comparators were already consolidated (std.meta.eql for
+/// unit/map/rule/string/override shapes, eqlStringMap and eqlBarLayouts for
+/// the two compound shapes), which keeps the lists drift-resistant without a
+/// reflection layer.
 /// Bar-subsystem content: every field of BarConfig compared logically
 /// (arrays by items, optionals by inner value, strings by contents).
 fn barChanged(old: *const types.BarConfig, new: *const types.BarConfig) bool {
     return old.enabled != new.enabled or
         old.vim_mode != new.vim_mode or
         old.bar_position != new.bar_position or
-        !eqlScalableOpt(old.height, new.height) or
-        !eqlStrings(old.fonts.items, new.fonts.items) or
-        !eqlScalable(old.font_size, new.font_size) or
-        !eqlScalable(old.spacing, new.spacing) or
+        !std.meta.eql(old.height, new.height) or
+        !std.meta.eql(old.fonts.items, new.fonts.items) or
+        !std.meta.eql(old.font_size, new.font_size) or
+        !std.meta.eql(old.spacing, new.spacing) or
         old.bg != new.bg or
         old.fg != new.fg or
         old.selected_bg != new.selected_bg or
@@ -1653,24 +1668,28 @@ fn barChanged(old: *const types.BarConfig, new: *const types.BarConfig) bool {
         old.title_accent_color != new.title_accent_color or
         old.title_unfocused_accent != new.title_unfocused_accent or
         old.title_minimized_accent != new.title_minimized_accent or
-        !eqlStrings(old.workspace_icons.items, new.workspace_icons.items) or
-        !eqlScalable(old.indicator_size, new.indicator_size) or
-        !eqlScalable(old.workspace_tag_width, new.workspace_tag_width) or
+        !std.meta.eql(old.workspace_icons.items, new.workspace_icons.items) or
+        !std.meta.eql(old.indicator_size, new.indicator_size) or
+        !std.meta.eql(old.workspace_tag_width, new.workspace_tag_width) or
         old.indicator_location != new.indicator_location or
         old.indicator_padding != new.indicator_padding or
-        !eqlOptionalString(old.indicator_focused, new.indicator_focused) or
-        !eqlOptionalString(old.indicator_unfocused, new.indicator_unfocused) or
+        !std.meta.eql(old.indicator_focused, new.indicator_focused) or
+        !std.meta.eql(old.indicator_unfocused, new.indicator_unfocused) or
         old.indicator_color != new.indicator_color or
-        !eqlOptionalString(old.clock_format, new.clock_format) or
-        !eqlOptionalString(old.volume_format, new.volume_format) or
-        !eqlOptionalString(old.volume_muted_format, new.volume_muted_format) or
-        !eqlOptionalStrings(old.systatus_items, new.systatus_items) or
+        !std.meta.eql(old.clock_format, new.clock_format) or
+        !std.meta.eql(old.volume_format, new.volume_format) or
+        !std.meta.eql(old.volume_muted_format, new.volume_muted_format) or
+        !std.meta.eql(old.brightness_format, new.brightness_format) or
+        !std.meta.eql(old.brightness_device, new.brightness_device) or
         old.carousel_enabled != new.carousel_enabled or
         old.carousel_speed_px_s != new.carousel_speed_px_s or
         old.drun_bg != new.drun_bg or
         old.drun_fg != new.drun_fg or
         old.drun_prompt_color != new.drun_prompt_color or
-        !eqlOptionalString(old.drun_prompt, new.drun_prompt) or
+        !std.meta.eql(old.drun_prompt, new.drun_prompt) or
+        !eqlStringMap(types.Color, &old.segment_fg, &new.segment_fg) or
+        !eqlStringMap(types.Color, &old.segment_value_fg, &new.segment_value_fg) or
+        !eqlStringMap(types.SegmentProps, &old.segment_props, &new.segment_props) or
         !eqlBarLayouts(old.layout.items, new.layout.items) or
         old.transparency != new.transparency;
 }
@@ -1679,26 +1698,26 @@ fn barChanged(old: *const types.BarConfig, new: *const types.BarConfig) bool {
 /// drag/snap gates the reload handler rebuilds together with tiling state.
 fn tilingChanged(old: *const types.Config, new: *const types.Config) bool {
     return old.tiling.enabled != new.tiling.enabled or
-        !std.mem.eql(u8, old.tiling.layout, new.tiling.layout) or
-        !eqlStrings(old.tiling.layouts.items, new.tiling.layouts.items) or
+        !std.meta.eql(old.tiling.layout, new.tiling.layout) or
+        !std.meta.eql(old.tiling.layouts.items, new.tiling.layouts.items) or
         old.tiling.master_side != new.tiling.master_side or
-        !eqlScalable(old.tiling.master_width, new.tiling.master_width) or
+        !std.meta.eql(old.tiling.master_width, new.tiling.master_width) or
         old.tiling.master_count != new.tiling.master_count or
-        !eqlScalable(old.tiling.gap_width, new.tiling.gap_width) or
-        !eqlScalable(old.tiling.border_width, new.tiling.border_width) or
+        !std.meta.eql(old.tiling.gap_width, new.tiling.gap_width) or
+        !std.meta.eql(old.tiling.border_width, new.tiling.border_width) or
         old.tiling.border_focused != new.tiling.border_focused or
         old.tiling.border_unfocused != new.tiling.border_unfocused or
         old.tiling.min_window_dim != new.tiling.min_window_dim or
-        !eqlVariantMap(&old.tiling.variants, &new.tiling.variants) or
-        !eqlLayoutOverrides(old.tiling.workspace_layout_overrides.items, new.tiling.workspace_layout_overrides.items) or
-        !eqlMasterCountOverrides(old.tiling.workspace_master_count_overrides.items, new.tiling.workspace_master_count_overrides.items) or
+        !eqlStringMap([]const u8, &old.tiling.variants, &new.tiling.variants) or
+        !std.meta.eql(old.tiling.workspace_layout_overrides.items, new.tiling.workspace_layout_overrides.items) or
+        !std.meta.eql(old.tiling.workspace_master_count_overrides.items, new.tiling.workspace_master_count_overrides.items) or
         old.tiling.global_layout != new.tiling.global_layout or
         old.workspaces.enabled != new.workspaces.enabled or
         old.workspaces.count != new.workspaces.count or
-        !eqlRules(old.workspaces.rules.items, new.workspaces.rules.items) or
+        !std.meta.eql(old.workspaces.rules.items, new.workspaces.rules.items) or
         old.fullscreen_enabled != new.fullscreen_enabled or
         old.drag_enabled != new.drag_enabled or
-        !eqlScalable(old.snap_distance, new.snap_distance);
+        !std.meta.eql(old.snap_distance, new.snap_distance);
 }
 
 /// Keys-subsystem content: the pair layout — (modifiers, keysym) per keyboard

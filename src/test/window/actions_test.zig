@@ -97,14 +97,14 @@ test "actions: tag/detag, pin, and all-workspaces view transitions" {
     // Multi-tag: add tag 2, protecting the current tag.
     actions.tagToggle(w1, 2, true);
     const e1 = m.store.get(w1) orelse return error.UnknownWindow;
-    try std.testing.expect(e1.mask & model.bit(model.WSId.fromIndex(2)) != 0);
-    try std.testing.expect(e1.mask & model.bit(m.current) != 0);
+    try std.testing.expect(model.taggedOn(e1, model.WSId.fromIndex(2)));
+    try std.testing.expect(model.taggedOn(e1, m.current));
 
     // Detag the current tag: evicted from the shown workspace, focus follows
     // (no other candidate -> cleared), window parked.
     actions.tagToggle(w1, ws0, false);
     const e2 = m.store.get(w1) orelse return error.UnknownWindow;
-    try std.testing.expect(e2.mask & model.bit(m.current) == 0);
+    try std.testing.expect(!model.taggedOn(e2, m.current));
     try std.testing.expect(@as(?model.WindowId, null) == m.focused);
     fx.flush();
     try fx.expectParked(w1);
@@ -112,7 +112,7 @@ test "actions: tag/detag, pin, and all-workspaces view transitions" {
     // Re-add the current tag: window returns and is shown again.
     actions.tagToggle(w1, ws0, false);
     const e3 = m.store.get(w1) orelse return error.UnknownWindow;
-    try std.testing.expect(e3.mask & model.bit(m.current) != 0);
+    try std.testing.expect(model.taggedOn(e3, m.current));
     fx.flush();
     try std.testing.expect(fx.isViewable(w1));
 
@@ -214,7 +214,7 @@ test "actions: unmanage drops the window and re-focuses" {
     try std.testing.expectEqual(fx.root, fx.inputFocus());
 }
 
-test "actions: swapPrimary and moveFocused rotate the tiled order" {
+test "actions: swapPrimaryAction and moveFocused rotate the tiled order" {
     var fx = fixture.setUp("actions_test") orelse return;
     defer fx.deinit();
     const m = pipeline.model();
@@ -230,15 +230,20 @@ test "actions: swapPrimary and moveFocused rotate the tiled order" {
     try std.testing.expect(order.len == 3);
     try std.testing.expectEqual(w3, m.focused.?);
 
-    // swap_master: head and follower exchange.
+    // swap_master: the focused window (w3) and the previously focused one (w2)
+    // exchange tiled slots, wherever they sit; focus stays on w3.
     actions.swapPrimaryAction(false);
-    try std.testing.expectEqual(w2, order.items[0]);
-    try std.testing.expectEqual(w1, order.items[1]);
+    try std.testing.expectEqual(w1, order.items[0]);
+    try std.testing.expectEqual(w3, order.items[1]);
+    try std.testing.expectEqual(w2, order.items[2]);
     try std.testing.expectEqual(w3, m.focused.?);
 
-    // swap_master focus variant: the displaced follower is focused.
+    // swap_master focus variant: the pair swaps once more (toggling back) and
+    // focus moves to the previously focused displaced window.
     actions.swapPrimaryAction(true);
     try std.testing.expectEqual(w1, order.items[0]);
+    try std.testing.expectEqual(w2, order.items[1]);
+    try std.testing.expectEqual(w3, order.items[2]);
     try std.testing.expectEqual(w2, m.focused.?);
 
     // moveFocused steps the focused window one slot (wraps off the far edge).

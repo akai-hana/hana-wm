@@ -4,7 +4,7 @@
 const std = @import("std");
 const utils = @import("utils");
 const model = @import("model");
-const build_options = @import("build_options");
+const debug = @import("debug");
 
 const plugin = @import("plugin");
 
@@ -78,15 +78,21 @@ pub const HintsView = plugin.HintsView;
 pub const Env = plugin.Env;
 pub const View = plugin.View;
 pub const List = plugin.List;
+/// Working context for a layout module pass: the input view and output list,
+/// plus the two environment scalars every module needs (outer margins and the
+/// minimum pane dimension).
 pub const LayoutCtx = struct {
     v: *const View,
     out: *List,
     m: utils.Margins,
     min_dim: u16,
+
+    pub inline fn init(v: *const View, out: *List) LayoutCtx {
+        return .{ .v = v, .out = out, .m = v.env.margins, .min_dim = v.env.min_dim };
+    }
 };
 
-/// Prefer `v.focused` when it appears in `windows`, else `fallback`
-/// (verbatim port of layouts.focusedElse).
+/// Prefer `v.focused` when it appears in `windows`, else `fallback`.
 pub fn focusedElse(
     v: *const View,
     windows: []const model.WindowId,
@@ -104,14 +110,14 @@ pub inline fn totalInset(gap_amount: u16, m: utils.Margins) u16 {
     return gap_amount *| 2 +| utils.doubledBorder(m);
 }
 
-/// Per-axis inset for a client window, read from a Margins value (scroll and
-/// any layout that needs the full shrink in one expression).
-pub inline fn fullInset(m: anytype) u16 {
-    return totalInset(m.gap, m);
+/// Interior-boundary half-gap: the seam between two adjacent panes carries
+/// half a gap per side so neighboring windows together share one full gap.
+pub inline fn seamGap(m: utils.Margins) u16 {
+    return m.gap / 2;
 }
 
 /// Shrinks `dim` by `margin` (gap/border), floored to `min_dim` so a layout
-/// never hands a client a zero or negative size (verbatim port).
+/// never hands a client a zero or negative size.
 pub inline fn shrinkClamped(dim: u16, margin: u16, min_dim: u16) u16 {
     return if (dim > margin) dim - margin else min_dim;
 }
@@ -159,13 +165,22 @@ pub inline fn outerArea(wa: utils.Rect, gap: u16) Region {
     };
 }
 
-/// Split `dim` into two halves separated by `gap` at the seam. Both halves are
-/// saturating so `first + gap + second <= dim`: the pair never overflows the
-/// parent region. Shared by leaf (BSP) and fibonacci (spiral).
+/// Split `dim` into two halves separated by `gap` at the seam. Division and
+/// subtraction are saturating (so a `gap` larger than `dim` yields two zero
+/// halves rather than underflowing); callers guard `gap <= dim` (leaf via its
+/// min-dim check) so the pair really does fit the parent region. Shared by
+/// leaf (BSP) and fibonacci (spiral).
 pub inline fn bisectRegion(dim: u16, gap: u16) struct { first: u16, second: u16 } {
     const first = (dim -| gap) / 2;
     const second = dim -| (first +| gap);
     return .{ .first = first, .second = second };
+}
+
+/// Even share of `total` across `count` cells, with a full `gap` between every
+/// pair plus one at each outer edge. The cell math behind grid's rigid and
+/// widened-last-row shapes.
+pub inline fn paneCell(total: u16, count: u16, gap: u16) u16 {
+    return (total -| (count + 1) *| gap) / count;
 }
 
 /// Work-area origin y clamped to >= 0, as u16.
@@ -180,19 +195,13 @@ inline fn appendPlacement(out: *List, win: model.WindowId, rect: utils.Rect, vis
     if (!out.append(.{ .win = win, .rect = rect, .visible = visible })) return;
 }
 
-/// Emit a placement with the window's size hints applied to `rect`.
-inline fn emit(
-    v: *const View,
-    out: *List,
-    win: model.WindowId,
-    rect: utils.Rect,
-    visible: bool,
-) void {
-    appendPlacement(out, win, if (visible) applyHints(rect, v.hints.forWin(win)) else parked_rect, visible);
+/// Emit a visible placement with the window's size hints applied to `rect`.
+pub inline fn emitView(v: *const View, out: *List, win: model.WindowId, rect: utils.Rect) void {
+    appendPlacement(out, win, applyHints(rect, v.hints.forWin(win)), true);
 }
 
-/// Emit a parked placement (the pushWindowOffscreenAndInvalidate transform).
-inline fn emitParked(out: *List, win: model.WindowId) void {
+/// Emit a parked placement (the parked position sync applies via Sink.park).
+pub inline fn emitHidden(out: *List, win: model.WindowId) void {
     appendPlacement(out, win, parked_rect, false);
 }
 
@@ -201,8 +210,17 @@ inline fn emitParked(out: *List, win: model.WindowId) void {
 pub inline fn showOneHideRest(out: *List, windows: []const model.WindowId, top: model.WindowId) void {
     for (windows) |w| {
         if (w == top) continue;
-        emitParked(out, w);
+        emitHidden(out, w);
     }
+}
+
+/// Region too small to subdivide (overflow share): place `top` on-screen
+/// inset by the doubled border, park every other window in `windows`. Shared
+/// by fibonacci and leaf, whose "region can't fit two children" fallbacks
+/// both reduce to this shape.
+pub inline fn emitOverflowShare(ctx: LayoutCtx, windows: []const model.WindowId, top: model.WindowId, r: Region) void {
+    emitView(ctx.v, ctx.out, top, insetRect(r.x, r.y, r.w, r.h, utils.doubledBorder(ctx.m), ctx.min_dim));
+    showOneHideRest(ctx.out, windows, top);
 }
 
 /// Dispatch registry (build-generated, alphabetical stems). The active layout
@@ -213,16 +231,36 @@ const tiling_mods = @import("tiling_modules").modules;
 /// Names are canonicalized at the config boundary, so this is an exact
 /// lowercased match on module names.
 pub fn layoutByName(name: []const u8) ?usize {
-    if (name.len > 64) return null;
     for (tiling_mods, 0..) |m, i| if (std.ascii.eqlIgnoreCase(name, m.name)) return i;
     return null;
+}
+
+/// Resolve a config layout name to a registry index, collapsing to `fallback`
+/// when the name does not resolve. Loud, never silent: an unresolvable/removed
+/// layout name is a config bug, and every seeding/reload site resolves config
+/// names through this one function (kept distinct from `layoutKindOf` only by
+/// the fallback choice: the neutral default vs a caller-chosen seed).
+pub fn layoutKindFallingBack(name: []const u8, fallback: u8) u8 {
+    if (layoutByName(name)) |k| return @intCast(k);
+    debug.warn(
+        "Config: layout name '{s}' did not resolve to a registered layout; " ++
+            "using layout '{s}'",
+        .{ name, moduleName(fallback) },
+    );
+    return fallback;
+}
+
+/// Resolve a config layout name to a registry index, collapsing to the
+/// neutral default (index 0) when the name does not resolve.
+pub fn layoutKindOf(name: []const u8) u8 {
+    return layoutKindFallingBack(name, defaultKind());
 }
 
 /// Neutral last-resort default layout: the first registered module (index 0).
 /// The effective default is config-driven (cfg.tiling.layout resolves at every
 /// seeding site); this only stands in when that name fails to resolve (a
 /// removed/unknown module), keeping dispatch ids always resolvable.
-pub fn defaultKind() u8 {
+fn defaultKind() u8 {
     return 0;
 }
 
@@ -254,7 +292,7 @@ pub fn cycleKind(cur: u8, dir: i32, names: []const []const u8) u8 {
     };
     if (n == 0) return cur;
     for (indices[0..n], 0..) |idx, i| if (idx == cur) {
-        return indices[@intCast(@mod(@as(i32, @intCast(i)) + dir, @as(i32, @intCast(n))))];
+        return indices[utils.wrapIndex(i, dir, n)];
     };
     return indices[if (dir >= 0) 0 else n - 1];
 }
@@ -263,16 +301,12 @@ pub fn cycleKind(cur: u8, dir: i32, names: []const []const u8) u8 {
 /// binds its `compute` hook to the module's placement function and must
 /// append exactly one placement per window in `v.order` (off-viewport/hidden
 /// windows are parked via emitHidden).
-pub fn compute(kind: u8, v: View, out: *List) void {
+pub fn compute(kind: u8, v: *const View, out: *List) void {
     out.clear();
     if (kind >= tiling_mods.len) return;
     if (v.order.len == 0) return;
-    if (tiling_mods[kind].compute) |f| f(&v, out);
+    if (tiling_mods[kind].compute) |f| f(v, out);
 }
-
-// Algo modules share this file's private emit helpers via pub re-exports.
-pub const emitView = emit;
-pub const emitHidden = emitParked;
 
 /// Parses a layout variant VALUE-STRING into its ordinal slot: the index of
 /// the first exact-case match in `names`, or null when unmatched. Shared by

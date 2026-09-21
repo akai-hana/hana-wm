@@ -44,6 +44,15 @@ Most sizing knobs accept a `ScalableValue`: a percentage, or exact pixels.
   float. Mind the bare-`1` ambiguity rule: for these knobs `1` means **1%**,
   not 1.0 — write `1.0` or `100%` for fully opaque.
 - Colors accept `"#RRGGBB"`, bare `RRGGBB`, or `0xRRGGBB`, quoted or not.
+- Colors can also be built by **mixing** other colors with `+`, where the
+  first operand carries the remaining weight:
+  `primary_color +(weight:25%) secondary_color` = 75%/25%; a bare `+` is an
+  50/50 split. Operands are hex values or palette variables
+  (`primary_color`, `secondary_color`, `alternative_color`, `text_color`),
+  and a palette variable may itself be declared as a mix or an alias of
+  another one. Weights sit in 0-100 and their sum must not exceed 100. Since a
+  bare `#` after the first token starts a comment, use quoted `"#RRGGBB"` or
+  `0xRRGGBB` for a hex operand past the head.
 - Strings (fonts, icons, formats) are normal TOML strings. `icons` accepts
   either a single string (split into characters) or an array of labels.
 - Binds support **glob expansion**: `Mod+{1-4,Q,W,E,R}` expands into the full
@@ -58,8 +67,11 @@ Run `config.toml` for the working example; this is the quick reference.
 ### `[tiling]`
 
 Master-stack behavior (`global_layout`, `min_window_dim`, `layouts` list) plus
-per-layout overrides in `[tiling.layouts.<name>]` (`count`, `side`, `width`,
-`variants`, optional `indicator`). Window chrome lives in
+per-layout overrides. A `[tiling.layouts.<name>]` table carries that layout's
+`variants` string; the master family additionally accepts `count`, `side`, and
+`width` under `[tiling.layouts.master-stack]`, and per-workspace count
+overrides under `[tiling.layouts.master-stack.counts]` (1-based workspace =
+count; only meaningful with `global_layout = false`). Window chrome lives in
 `[tiling.aesthetics]` (`gap_width`, `border_width`, `border_focused`,
 `border_unfocused`) — usually themed by the theme file.
 
@@ -67,9 +79,15 @@ per-layout overrides in `[tiling.layouts.<name>]` (`count`, `side`, `width`,
 
 `enabled` and `snap_distance` for the drag-and-drop placement behavior.
 
+### `[fullscreen]`
+
+`enabled` toggles the fullscreen-window feature.
+
 ### `[workspaces]`
 
-`count` — number of workspaces, 1–64.
+`count` — number of workspaces, 1–64 — and `enabled` for the workspaces
+segment. Both are also accepted under the alias section
+`[bar.modules.workspaces]`.
 
 ### `[bar]`
 
@@ -87,11 +105,18 @@ segments = ["clock"]
 ```
 
 Available segments: `workspaces`, `title`, `clock`, `layout`, `variants`,
-`slider`, `systatus`. A segment is compiled in only when its
-`src/bar/modules/*` file is present; the above list is the full stock set.
-`slider` aggregates every slider-style sub in `src/bar/modules/slider/`
-(volume + brightness) into one draggable belt; each sub is present only when
-its source file was dropped into that directory.
+`batt`, `cpu`, `mem`, `volume`, `brightness`. A segment is compiled in only
+when its `src/bar/modules/*` file (or, for a readout/control sub, its file in
+`src/bar/modules/systatus/` or `src/bar/modules/slider/`) is present; the
+above list is the full stock set.
+
+Every systatus readout and slider control is its OWN segment — there is no
+aggregate `systatus`/`slider` belt anymore. Each is selected, ordered, and
+spaced independently through `segments`:
+- readouts `batt`, `cpu`, `mem` (systatus; a readout absent on this machine —
+  e.g. `batt` with no battery — renders nothing and takes no space);
+- controls `volume`, `brightness` (slider; a control present only when its
+  source file was dropped into the package directory).
 
 Segment behavior knobs:
 
@@ -110,20 +135,20 @@ Segment behavior knobs:
   To make every commit a native, un-throttled write, install
   `contrib/udev/90-hana-backlight.rules` and add your user to the `video`
   group.
-- `systatus_items` — the systatus widget's readouts, in render order. Valid
-  items: `"mem"` (used/total + %), `"cpu"` (utilization %), `"batt"` (charge %
-  when a battery is present). Absent = every present-capable readout in
-  alphabetical registry order (`batt`, `cpu`, `mem`; `batt` only when a battery
-  is present), `[]` = none (renders nothing), otherwise exactly those readouts
-  in that order. Readout membership is generated from file presence: dropping a
-  readout's `.zig` file in `src/bar/modules/systatus/` both removes it from the
-  bar and from the accepted `systatus_items` names, with no other edits.
 - `clock_format` (strftime), `drun_prompt`, `carousel_enabled`,
   `carousel_speed_px_s`, `indicator_*` and the appearance/color knobs
   (usually themed).
 
-Per-segment accents live in `[bar.colors]` (`title`, `title_unfocused`,
-`title_minimized`, `drun_bg`, `drun_fg`, `drun_prompt_color`).
+Per-segment accents live in `[bar.properties]` (`title`, `title_unfocused`,
+`title_minimized`, `drun_bg`, `drun_fg`, `drun_prompt_color`). Any other key
+`<segment>` is that segment's text color and/or style: the first color-carrying
+item (`cpu = primary_color`) sets the text color and trailing
+`underline`/`bold`/`italic` flags set its style, e.g.
+`volume = #ff0000 underline bold` or a style-only `clock = underline`.
+A bare flag means `true`; `name=bool` and `name=0|1` spellings work too.
+A `<segment>_value` key is color-only and separately colors its numeric
+readout (the `42%` in `Cpu 42%`), falling back to the segment text color when
+absent.
 
 ### `[binds]`
 

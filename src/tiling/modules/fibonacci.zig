@@ -1,12 +1,12 @@
 //! Fibonacci (spiral) tiling layout.
-//! Arranges windows in a counter-clockwise spiral, each taking half the remaining screen area.
+//! Arranges windows in a clockwise spiral, each taking half the remaining screen area.
 
 const utils = @import("utils");
 const model = @import("model");
 const tiling = @import("tiling");
 const Region = tiling.Region;
 
-// Counter-clockwise spiral direction for the next window split.
+// Clockwise spiral direction for the next window split.
 const SpiralDirection = enum(u2) {
     right, // Split vertically: window on left, remainder on right.
     down, // Split horizontally: window on top, remainder below.
@@ -43,21 +43,24 @@ pub fn compute(v: *const tiling.View, out: *tiling.List) void {
     const border2 = utils.doubledBorder(m);
 
     const outer = tiling.outerArea(v.workarea, m.gap);
-    var cur = Region{
-        .x = outer.x,
-        .y = outer.y,
-        .w = outer.w,
-        .h = outer.h,
-    };
+    var cur = outer;
     var dir: SpiralDirection = .right;
 
     const windows = v.order;
     for (windows, 0..) |win, i| {
         const last = i == windows.len - 1;
+        // Too small for another split: the seam would leave no room for a
+        // border either side. Gate is geometry-only (gap+borders), unlike
+        // leaf.zig's 2*min_dim+gap floor for a flat two-child pane.
         if (last or cur.w < m.gap *| 2 + border2 or cur.h < m.gap *| 2 + border2) {
-            const top = if (last) win else tiling.focusedElse(v, windows[i..], windows[i]);
-            tiling.emitView(v, out, top, tiling.insetRect(cur.x, cur.y, cur.w, cur.h, border2, v.env.min_dim), true);
-            if (!last) tiling.showOneHideRest(out, windows[i..], top);
+            // focusedElse: fallback is the current split-remainder head.
+            const top = tiling.focusedElse(v, windows[i..], win);
+            tiling.emitOverflowShare(
+                tiling.LayoutCtx.init(v, out),
+                windows[i..],
+                top,
+                cur,
+            );
             return;
         }
 
@@ -93,7 +96,7 @@ inline fn splitAndAdvance(
         .width = (if (split_x) win_dim else cur.w) -| border2,
         .height = (if (split_x) cur.h else win_dim) -| border2,
     };
-    tiling.emitView(v, out, win, rect, true);
+    tiling.emitView(v, out, win, rect);
     if (forward and split_x) cur.x += advance;
     if (forward and !split_x) cur.y += advance;
     if (split_x) {

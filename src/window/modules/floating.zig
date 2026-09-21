@@ -18,21 +18,23 @@ const actions = @import("actions");
 const screen = @import("screen");
 
 const model = @import("model");
+const sync = @import("sync");
+const plugin = @import("plugin");
 // Peers reach each other's hooks through the generated window registry,
 // never by naming a sibling module: deleting a sibling only shortens the
 // registry, and capabilities stay provider-agnostic.
 const providerOf = window.providerOf;
 
-pub const DragMode = enum { move, resize };
+const DragMode = enum { move, resize };
 
 /// Corner closest to the cursor at drag-start; the opposite corner is the
 /// anchor that stays fixed during the resize. Crossing the anchor on an axis
 /// wraps the resize to grow the opposite way instead of collapsing.
-pub const ResizeCorner = enum { top_left, top_right, bottom_left, bottom_right };
+const ResizeCorner = enum { top_left, top_right, bottom_left, bottom_right };
 
 const WaEdges = struct { left: i32, right: i32, top: i32, bottom: i32 };
 
-pub const DragState = struct {
+const DragState = struct {
     active: bool = false,
     window: core.WindowId = 0,
     mode: DragMode = .move,
@@ -163,7 +165,7 @@ pub fn startDrag(win: u32, button: u8, x: i16, y: i16) void {
     // Model/sync truth (floating base or last-sent rect) over a live XCB
     // round-trip; fall back to a live query when never placed.
     const geom = blk: {
-        if (@import("sync").truthRect(pipeline.model(), win)) |g| break :blk g;
+        if (sync.truthRect(pipeline.model(), win)) |g| break :blk g;
         break :blk window.getGeometry(cs.conn, win) orelse return;
     };
 
@@ -408,7 +410,7 @@ pub fn honorConfigureRequest(
 
 /// This module's window sub-system contribution: the floating drag/resize
 /// commands floating owns.
-pub const module: @import("plugin").WindowModule = .{
+pub const module: plugin.WindowModule = .{
     .startDrag = startDrag,
     .stopDrag = stopDrag,
     .updateDrag = updateDrag,

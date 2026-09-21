@@ -10,6 +10,7 @@
 const std = @import("std");
 const debug = @import("debug");
 const types = @import("types");
+const keysyms = @import("keysyms");
 const xkbcommon = @import("xkbcommon");
 
 /// Owns the (modifiers, keysym) -> Action dispatch map resolved from a
@@ -26,24 +27,8 @@ pub const KeybindResolver = struct {
         return (@as(u64, modifiers) << 32) | keysym;
     }
 
-    /// Resolves each keybinding's keysym to a keycode via `xkb_state`, then
-    /// rebuilds the dispatch map (see rebuildDispatchMap). Called once at
-    /// startup (input.buildKeybinds) and again on every config reload
-    /// (events.handleConfigReload).
-    pub fn build(
-        self: *KeybindResolver,
-        keybindings: []types.Keybind,
-        xkb_state: *xkbcommon.XkbState,
-        allocator: std.mem.Allocator,
-    ) void {
-        resolveKeycodes(keybindings, xkb_state);
-        self.rebuildDispatchMap(keybindings, allocator);
-    }
-
     /// Warns about conflicting bindings (same effective mods+keysym the map
-    /// is keyed on) and rebuilds the dispatch map from scratch. Split out
-    /// from `build` so it can be exercised without a live XkbState/X
-    /// connection.
+    /// is keyed on) and rebuilds the dispatch map from scratch.
     pub fn rebuildDispatchMap(
         self: *KeybindResolver,
         keybindings: []types.Keybind,
@@ -90,7 +75,7 @@ pub fn resolveKeycodes(keybindings: []types.Keybind, state: *xkbcommon.XkbState)
         kb.keycode = state.keysymToKeycode(kb.keysym);
         if (kb.keycode == null) {
             var name_buf: [64]u8 = undefined;
-            const name = xkbcommon.keysymGetName(kb.keysym, &name_buf);
+            const name = keysyms.keysymGetName(kb.keysym, &name_buf);
             debug.warn(
                 "Keybinding mods=0x{x:0>4} keysym={s} (0x{x}) resolves to no base " ++
                     "keycode and will NOT be grabbed, shifted symbols such as \"@\" " ++

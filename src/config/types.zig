@@ -3,17 +3,80 @@
 
 const std = @import("std");
 const constants = @import("constants");
-const parser = @import("parser");
+const ids = @import("ids");
+const model = @import("model");
+
+/// A value that can be expressed as either an absolute pixel count or a
+/// percentage of some reference dimension. Defined here (not in the parser)
+/// so the config's field types and the scaling formulas need no parser
+/// import (the parser, in turn, imports types for the section names).
+pub const ScalableValue = struct {
+    value: f32,
+    is_percentage: bool,
+
+    pub inline fn absolute(val: f32) ScalableValue {
+        return .{ .value = val, .is_percentage = false };
+    }
+    pub inline fn percentage(val: f32) ScalableValue {
+        return .{ .value = val, .is_percentage = true };
+    }
+};
 
 /// X11 color value packed as 0x00RRGGBB into 32 bits.
 /// The high byte is unused; values match what XCB expects for pixel/color fields.
 pub const Color = u32;
 
+/// Ceiling of a valid 24-bit color (0x000000-0xFFFFFF). Shared by the
+/// in-range-integer color checks in the parser's single color decoder.
+pub const max_color: u32 = 0xFF_FF_FF;
+
+/// Per-segment text style flags, settable in `[bar.properties].<segment>`
+/// alongside (or without) a color override. Painted via Pango text attributes
+/// (underline / bold weight / italic style); all default to false.
+pub const SegmentProps = struct {
+    underline: bool = false,
+    bold: bool = false,
+    italic: bool = false,
+
+    pub fn isDefault(self: SegmentProps) bool {
+        return !self.underline and !self.bold and !self.italic;
+    }
+};
+
+/// Config-file section names shared by the parser, the schema's placement
+/// tables, and the config interpreter's sweeps. Single-sourced so a spelling
+/// change (and the case-typo sweep that keys on these) updates one place.
+pub const section_tiling = "tiling";
+pub const section_bar = "bar";
+pub const section_bar_properties = "bar.properties";
+pub const section_rules = "rules";
+pub const section_workspace_rules = "workspace.rules";
+pub const section_tiling_aesthetics = "tiling.aesthetics";
+pub const section_tiling_layouts_master_stack = "tiling.layouts.master-stack";
+
+/// Section-name prefixes for the family sweeps (inert-family warnings,
+/// numbered-rule sections, tiling layout subtables).
+pub const section_prefix_tiling = "tiling.";
+pub const section_prefix_tiling_layouts = "tiling.layouts.";
+pub const section_prefix_workspace_rules = "workspace.rules.";
+pub const section_prefix_rules = "rules.";
+pub const section_prefix_bar_layout = "bar.layout.";
+
+/// Document-global color-palette variable names declared once and referenced
+/// by any color knob (schema's color_from chain and the parser's collectPalette).
+pub const palette_primary_color = "primary_color";
+pub const palette_secondary_color = "secondary_color";
+pub const palette_alternative_color = "alternative_color";
+pub const palette_text_color = "text_color";
+
 // Keybinding and action types
 
 pub const Dir = enum { forward, reverse };
 pub const SwapMode = enum { normal, focus_swap };
-pub const RestoreOrder = enum { lifo, fifo };
+/// Single source: the model owns the restore-order vocabulary (its enum is
+/// what minimize/actions dispatch on); config aliases it so the Action knob
+/// and the runtime share one type and one definition.
+pub const RestoreOrder = model.RestoreOrder;
 
 pub const Action = union(enum) {
     exec: []const u8,
@@ -138,30 +201,34 @@ pub const MasterSide = enum {
 /// Per-workspace startup layout assignment, overriding the global default.
 /// variant is null -> use the per-layout map default ([tiling].variants).
 pub const WorkspaceLayoutOverride = struct {
-    workspace_idx: u8, // 0-indexed workspace number
+    workspace_idx: ids.WorkspaceId,
     layout_idx: u8, // index into TilingConfig.layouts
     variant: ?[]const u8, // null = use per-layout variants-map default
 };
 
 /// Per-workspace master count override, parsed from [tiling.layouts.master-stack.counts].
 pub const WorkspaceMasterCountOverride = struct {
-    workspace_idx: u8, // 0-indexed workspace number
+    workspace_idx: ids.WorkspaceId,
     count: u8,
 };
+
+/// Canonical name of the master layout module. Every "master-stack"/
+/// "master_stack" alias folds onto this at the config boundary.
+pub const canon_master_layout = "master";
 
 pub const TilingConfig = struct {
     enabled: bool = true,
     /// Canonical default layout name (resolved at seed time against the
     /// `tiling_modules` registry). The "master-stack"/"master_stack" alias
-    /// spellings in config are canonicalized onto "master" by the config
-    /// boundary, so the stored value is always canonical.
-    layout: []const u8 = "master",
+    /// spellings in config are canonicalized onto the canonical name by the
+    /// config boundary, so the stored value is always canonical.
+    layout: []const u8 = canon_master_layout,
     layouts: std.ArrayList([]const u8) = .empty, // Available layouts in cycle order
     master_side: MasterSide = .left,
-    master_width: parser.ScalableValue = parser.ScalableValue.percentage(50.0),
+    master_width: ScalableValue = ScalableValue.percentage(50.0),
     master_count: u8 = 1,
-    gap_width: parser.ScalableValue = parser.ScalableValue.absolute(10.0),
-    border_width: parser.ScalableValue = parser.ScalableValue.absolute(2.0),
+    gap_width: ScalableValue = ScalableValue.absolute(10.0),
+    border_width: ScalableValue = ScalableValue.absolute(2.0),
     border_focused: Color = default_focused_border,
     border_unfocused: Color = default_unfocused_border,
     /// Smallest on-screen width/height a tiled window (and floating drag
@@ -194,8 +261,8 @@ pub const TilingConfig = struct {
     pub fn masterCountLookup(self: *const TilingConfig) [constants.max_workspaces]?u8 {
         var lookup: [constants.max_workspaces]?u8 = .{null} ** constants.max_workspaces;
         for (self.workspace_master_count_overrides.items) |o| {
-            if (o.workspace_idx < constants.max_workspaces)
-                lookup[o.workspace_idx] = o.count;
+            if (o.workspace_idx.index < constants.max_workspaces)
+                lookup[o.workspace_idx.index] = o.count;
         }
         return lookup;
     }
@@ -209,8 +276,8 @@ pub const TilingConfig = struct {
     pub fn workspaceLayoutLookup(self: *const TilingConfig) [constants.max_workspaces]?usize {
         var lookup: [constants.max_workspaces]?usize = .{null} ** constants.max_workspaces;
         for (self.workspace_layout_overrides.items, 0..) |o, oi| {
-            if (o.workspace_idx < constants.max_workspaces)
-                lookup[o.workspace_idx] = oi;
+            if (o.workspace_idx.index < constants.max_workspaces)
+                lookup[o.workspace_idx.index] = oi;
         }
         return lookup;
     }
@@ -218,7 +285,7 @@ pub const TilingConfig = struct {
     pub fn deinit(self: *TilingConfig, allocator: std.mem.Allocator) void {
         for (self.layouts.items) |layout| allocator.free(layout);
         self.layouts.deinit(allocator);
-        freeStringMap(&self.variants, allocator, false);
+        freeStringMap(&self.variants, allocator, free_storage);
         for (self.workspace_layout_overrides.items) |o| {
             if (o.variant) |v| allocator.free(v);
         }
@@ -233,9 +300,7 @@ pub const TilingConfig = struct {
 const default_focused_border: Color = 0x5294E2;
 const default_unfocused_border: Color = 0x383C4A;
 
-/// Default accent color used by several BarConfig fields.
-/// Declared once here so every field referencing it has a single source of truth;
-/// changing the theme default is a one-line edit.
+/// Default accent color; declared once so every referencing field has a single source of truth.
 const default_accent: Color = 0x61AFEF;
 
 // Default bar background/foreground scheme. Kept in one place so the bar's
@@ -290,7 +355,7 @@ pub const BarScreenPosition = enum {
     bottom,
 
     // Case-insensitive alias map for types.enumFromString, so `bar.position`
-    // accepts any-case "top"/"bottom" (C8).
+    // accepts any-case "top"/"bottom".
     const string_map = std.StaticStringMap(BarScreenPosition).initComptime(.{
         .{ "top", .top },
         .{ "bottom", .bottom },
@@ -323,6 +388,13 @@ pub const default_clock_format: []const u8 = "%Y-%m-%d %H:%M:%S";
 pub const default_drun_prompt: []const u8 = "run: ";
 pub const default_indicator_focused: []const u8 = "■";
 pub const default_indicator_unfocused: []const u8 = "□";
+
+/// Meanings for the free helpers' `retain_capacity` argument: `keep_capacity`
+/// reuses backing storage (a config reload repopulates the same lists), while
+/// `free_storage` deinits it (full teardown). A named spelling beats a bare
+/// boolean at every call site.
+pub const keep_capacity = true;
+pub const free_storage = false;
 
 /// Frees every owned string in `list`, then either deinits or clears the
 /// list depending on `retain_capacity`. Shared by `BarConfig.deinit`
@@ -360,6 +432,36 @@ pub inline fn freeBarLayouts(
     if (retain_capacity) list.clearRetainingCapacity() else list.deinit(allocator);
 }
 
+/// Frees the owned segment-name keys of a [bar.properties] segment-color map,
+/// then deinits the map itself. Values are scalars (colors); only keys need
+/// freeing.
+pub fn freeSegmentColors(
+    map: *std.StringHashMapUnmanaged(Color),
+    allocator: std.mem.Allocator,
+) void {
+    var it = map.iterator();
+    while (it.next()) |e| allocator.free(e.key_ptr.*);
+    map.deinit(allocator);
+    // Zig 0.16's HashMapUnmanaged.deinit leaves the struct `undefined` rather
+    // than reusable; reset so a later freeSegmentColors/put on the same map
+    // (config reload reuses the field) stays safe.
+    map.* = .empty;
+}
+
+/// Frees the owned segment-name keys of the [bar.properties] segment-style
+/// map, then deinits the map itself. Values are scalars (SegmentProps); only
+/// keys need freeing. Mirrors freeSegmentColors, including the deinit reset
+/// so a config reload can reuse the field.
+pub fn freeSegmentProps(
+    map: *std.StringHashMapUnmanaged(SegmentProps),
+    allocator: std.mem.Allocator,
+) void {
+    var it = map.iterator();
+    while (it.next()) |e| allocator.free(e.key_ptr.*);
+    map.deinit(allocator);
+    map.* = .empty;
+}
+
 pub const BarConfig = struct {
     enabled: bool = true,
 
@@ -371,10 +473,10 @@ pub const BarConfig = struct {
     bar_position: BarScreenPosition = .top,
     // Configured bar height: absolute pixel value or percentage of screen height.
     // null = auto-calculate from font metrics alone.
-    height: ?parser.ScalableValue = null,
+    height: ?ScalableValue = null,
     fonts: std.ArrayList([]const u8) = .empty,
-    font_size: parser.ScalableValue = parser.ScalableValue.percentage(10.0),
-    spacing: parser.ScalableValue = parser.ScalableValue.absolute(12.0),
+    font_size: ScalableValue = ScalableValue.percentage(10.0),
+    spacing: ScalableValue = ScalableValue.absolute(12.0),
 
     // Bar color scheme; all values are 0xRRGGBB (see Color type alias).
     bg: Color = default_bar_bg,
@@ -395,8 +497,8 @@ pub const BarConfig = struct {
     title_minimized_accent: Color = default_accent,
 
     workspace_icons: std.ArrayList([]const u8) = .empty,
-    indicator_size: parser.ScalableValue = parser.ScalableValue.percentage(30.0),
-    workspace_tag_width: parser.ScalableValue = parser.ScalableValue.percentage(100.0),
+    indicator_size: ScalableValue = ScalableValue.percentage(30.0),
+    workspace_tag_width: ScalableValue = ScalableValue.percentage(100.0),
 
     indicator_location: IndicatorLocation = .up_left,
     indicator_padding: f32 = 0.1,
@@ -422,12 +524,6 @@ pub const BarConfig = struct {
     /// `/sys/class/leds/*`. Absent ("") = auto-discovery picks the first
     /// usable backlight.
     brightness_device: ?[]const u8 = null,
-    /// Systatus segment readout list, in render order. Valid items: "mem"
-    /// (used/total + %), "cpu" (utilization %), "batt" (charge % when a
-    /// battery is present). Absent (null) = the default set, which is every
-    /// present-capable readout; an EMPTY list = none (the segment renders
-    /// nothing); a non-empty list = exactly those readouts, in that order.
-    systatus_items: ?std.ArrayList([]const u8) = null,
 
     /// Scroll the focused window's title through its slot when it overflows
     /// (marquee) instead of truncating it with an ellipsis.
@@ -441,6 +537,29 @@ pub const BarConfig = struct {
     drun_prompt_color: ?Color = null, // Prompt text color; falls back to primary_color
     drun_prompt: ?[]const u8 = null, // Prefix rendered left of the text input cursor
 
+    /// Per-segment text-color overrides, keyed by bar segment registry name
+    /// ("cpu", "mem", "volume", "brightness", ...). Populated from
+    /// `[bar.properties].<segment>` entries; a segment with no entry paints its
+    /// text in `fg` (see `segmentFg`). Colors for absent segments are
+    /// tolerated and simply never match a live segment, so a theme may carry
+    /// a full readout palette up front. Keys are owned (duped) once; freed
+    /// in deinit.
+    segment_fg: std.StringHashMapUnmanaged(Color) = .empty,
+    /// Per-segment NUMBER-color overrides, keyed by bar segment registry
+    /// name. Populated from `[bar.properties].<segment>_value` entries; a
+    /// segment with no entry paints its number in the segment color
+    /// (`segmentValueFg` falls back to `segmentFg`), so the
+    /// readout/slider label-vs-number split is opt-in per theme. Keys are
+    /// owned (duped) once; freed in deinit.
+    segment_value_fg: std.StringHashMapUnmanaged(Color) = .empty,
+    /// Per-segment style flags (underline/bold/italic), keyed by bar segment
+    /// registry name. Populated from the `[bar.properties].<segment>` entry
+    /// (the same entry that may carry the color override); a segment with no
+    /// entry draws plain text (see `segmentProps`). The flags apply to the
+    /// whole segment, label and number alike. Keys are owned (duped) once;
+    /// freed in deinit.
+    segment_props: std.StringHashMapUnmanaged(SegmentProps) = .empty,
+
     layout: std.ArrayList(BarLayout) = .empty,
 
     transparency: f32 = 1.0,
@@ -449,10 +568,12 @@ pub const BarConfig = struct {
     // (each set via schema.assignStr which always dupes). If one mirrors
     // the other, both point to separate allocations. Do not bypass assignStr.
     pub fn deinit(self: *BarConfig, allocator: std.mem.Allocator) void {
-        freeStrings(&self.workspace_icons, allocator, false);
-        freeStrings(&self.fonts, allocator, false);
-        if (self.systatus_items) |*list| freeStrings(list, allocator, false);
-        freeBarLayouts(&self.layout, allocator, false);
+        freeStrings(&self.workspace_icons, allocator, free_storage);
+        freeStrings(&self.fonts, allocator, free_storage);
+        freeBarLayouts(&self.layout, allocator, free_storage);
+        freeSegmentColors(&self.segment_fg, allocator);
+        freeSegmentColors(&self.segment_value_fg, allocator);
+        freeSegmentProps(&self.segment_props, allocator);
         inline for (.{ &self.clock_format, &self.drun_prompt, &self.indicator_focused, &self.indicator_unfocused, &self.volume_format, &self.volume_muted_format, &self.brightness_format, &self.brightness_device }) |f| if (f.*) |s| allocator.free(s);
     }
 
@@ -464,6 +585,25 @@ pub const BarConfig = struct {
     }
     pub inline fn drunPromptColor(self: *const BarConfig) Color {
         return self.drun_prompt_color orelse self.primary_color;
+    }
+
+    /// Text color for bar segment `name`: its [bar.properties] override, or
+    /// the bar-wide `fg` when none is set.
+    pub inline fn segmentFg(self: *const BarConfig, name: []const u8) Color {
+        return self.segment_fg.get(name) orelse self.fg;
+    }
+
+    /// Number text color for bar segment `name`: its [bar.properties]
+    /// `<name>_value` override, else the segment color (`segmentFg`) so a
+    /// segment without a `_value` entry colors its number like its label.
+    pub inline fn segmentValueFg(self: *const BarConfig, name: []const u8) Color {
+        return self.segment_value_fg.get(name) orelse self.segmentFg(name);
+    }
+
+    /// Style flags for bar segment `name`: its [bar.properties] underline/
+    /// bold/italic overrides, or all-false plain text when none is set.
+    pub inline fn segmentProps(self: *const BarConfig, name: []const u8) SegmentProps {
+        return self.segment_props.get(name) orelse .{};
     }
 
     /// Derives horizontal segment padding from font_size.
@@ -480,7 +620,7 @@ pub const BarConfig = struct {
     }
 
     /// Scales a ScalableValue to pixels. `factor` multiplies the percentage path.
-    inline fn scaleValue(sv: parser.ScalableValue, bar_height: u16, factor: f32) f32 {
+    inline fn scaleValue(sv: ScalableValue, bar_height: u16, factor: f32) f32 {
         const h: f32 = @floatFromInt(bar_height);
         return if (sv.is_percentage) h * factor * (sv.value / 100.0) else sv.value;
     }
@@ -489,8 +629,11 @@ pub const BarConfig = struct {
         const clamped = std.math.clamp(val, 0.0, @as(f32, std.math.maxInt(u16)));
         return @as(u16, @intFromFloat(@round(clamped)));
     }
+    /// Scale factor applied to the spacing percentage path (`spacing` widens
+    /// with the bar); the absolute-px path is used verbatim.
+    const spacing_scale_factor: f32 = 5.0;
     pub inline fn scaledSpacing(self: *const BarConfig, bar_height: u16) u16 {
-        return scaleToU16(scaleValue(self.spacing, bar_height, 5.0));
+        return scaleToU16(scaleValue(self.spacing, bar_height, spacing_scale_factor));
     }
     pub inline fn scaledIndicatorSize(self: *const BarConfig, bar_height: u16) u16 {
         return @max(1, scaleToU16(scaleValue(self.indicator_size, bar_height, 1.0)));
@@ -499,9 +642,12 @@ pub const BarConfig = struct {
         return @max(1, scaleToU16(scaleValue(self.workspace_tag_width, bar_height, 1.0)));
     }
 
+    /// The 16-bit alpha ceiling: `transparency` (0.0-1.0) maps into 0x0000-0xFFFF.
+    const alpha16_ceiling: f32 = 0xFFFF;
+
     /// Returns the bar's alpha in 16-bit format (0x0000-0xFFFF).
     pub inline fn getAlpha16(self: *const BarConfig) u16 {
-        return @intFromFloat(@round(std.math.clamp(self.transparency, 0.0, 1.0) * 0xFFFF));
+        return @intFromFloat(@round(std.math.clamp(self.transparency, 0.0, 1.0) * alpha16_ceiling));
     }
 };
 
@@ -545,7 +691,7 @@ pub const Config = struct {
 
     /// How close (in px or %) a window edge must be to a monitor/bar boundary
     /// before it snaps. Set to 0 to disable. Percentage is relative to screen width.
-    snap_distance: parser.ScalableValue = parser.ScalableValue.absolute(8.0),
+    snap_distance: ScalableValue = ScalableValue.absolute(8.0),
 
     pub fn deinit(self: *Config, allocator: std.mem.Allocator) void {
         for (self.keybindings.items) |*kb| kb.action.deinit(allocator);

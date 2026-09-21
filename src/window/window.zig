@@ -20,6 +20,9 @@ const borders = @import("borders");
 const pipeline = @import("pipeline");
 const actions = @import("actions");
 const persist = @import("persist");
+const plugin = @import("plugin");
+const model_mod = @import("model");
+const sync = @import("sync");
 
 // Private transition-layer gate for mutable model access (tracking no longer
 // exports a shared one; each transition owner declares its own token).
@@ -28,13 +31,13 @@ const gate: pipeline.Gate = .{};
 /// Registry lookup for the hook `field` (see `plugin.providerOf`), null when
 /// no module binds it; shared by the window layer (actions/borders alias this).
 pub fn providerOf(
-    comptime field: std.meta.FieldEnum(@import("plugin").WindowModule),
-) ?@import("plugin").WindowModule {
-    return @import("plugin").providerOf(window_mods[0..], field);
+    comptime field: std.meta.FieldEnum(plugin.WindowModule),
+) ?plugin.WindowModule {
+    return plugin.providerOf(window_mods[0..], field);
 }
 
 pub fn callHook(
-    comptime field: std.meta.FieldEnum(@import("plugin").WindowModule),
+    comptime field: std.meta.FieldEnum(plugin.WindowModule),
     args: anytype,
 ) void {
     inline for (window_mods[0..]) |m| if (@field(m, @tagName(field))) |f| {
@@ -44,7 +47,7 @@ pub fn callHook(
 }
 
 pub fn callHookBool(
-    comptime field: std.meta.FieldEnum(@import("plugin").WindowModule),
+    comptime field: std.meta.FieldEnum(plugin.WindowModule),
     args: anytype,
 ) bool {
     inline for (window_mods[0..]) |m| if (@field(m, @tagName(field))) |f| {
@@ -56,7 +59,7 @@ pub fn callHookBool(
 /// Runs a hook on EVERY module that binds it, not just the first (callHook
 /// returns after the first provider). Dispatch loops shared by actions.
 pub fn dispatchAll(
-    comptime field: std.meta.FieldEnum(@import("plugin").WindowModule),
+    comptime field: std.meta.FieldEnum(plugin.WindowModule),
     args: anytype,
 ) void {
     inline for (window_mods[0..]) |m| if (@field(m, @tagName(field))) |f| @call(.auto, f, args);
@@ -65,7 +68,7 @@ pub fn dispatchAll(
 /// Like dispatchAll but returns true at the first provider whose hook does;
 /// false when no provider binds the hook or none returns true.
 pub fn dispatchFirstTrue(
-    comptime field: std.meta.FieldEnum(@import("plugin").WindowModule),
+    comptime field: std.meta.FieldEnum(plugin.WindowModule),
     args: anytype,
 ) bool {
     inline for (window_mods[0..]) |m| if (@field(m, @tagName(field))) |f| {
@@ -74,38 +77,19 @@ pub fn dispatchFirstTrue(
     return false;
 }
 
-/// The return type of a hook field's optional function pointer
-/// (`?*const fn(...) T`); lets callHook-value wrappers avoid hardcoding it.
-fn HookReturnOf(comptime Hook: type) type {
-    return @typeInfo(@typeInfo(@typeInfo(Hook).optional.child).pointer.child).@"fn".return_type.?;
-}
-
-/// Returns the first provider's hook result (callHook that yields a value),
-/// with the return type derived from the hook field instead of hardcoded.
-pub inline fn callFirst(
-    comptime field: std.meta.FieldEnum(@import("plugin").WindowModule),
-    args: anytype,
-) ?HookReturnOf(@TypeOf(@field(window_mods[0], @tagName(field)))) {
-    inline for (window_mods[0..]) |m| if (@field(m, @tagName(field))) |f| return @call(.auto, f, args);
-    return null;
-}
-
 /// True when `win` is currently screen-covering via a covering-mode module
 /// (fullscreen). Shared by the configure-resolution and client-message paths;
 /// actions aliases this as its dispatch seam.
-pub fn isCoveringMode(m: *const @import("model").Model, win: u32) bool {
+pub fn isCoveringMode(m: *const model_mod.Model, win: u32) bool {
     return callHookBool(.isCoveringMode, .{ m, win });
 }
 
 // ICCCM protocol surface (ICCCM 4.1.2/4.1.7) lives in icccm.zig; window.zig
 // re-exports the pub API so `window.*` stays the stable external facade.
 pub const fireWMProtocolsQuery = icccm.fireWMProtocolsQuery;
-pub const getInputModelResolved = icccm.getInputModelResolved;
-pub const getInputModelResolvedConsume = icccm.getInputModelResolvedConsume;
-pub const getInputModel = icccm.getInputModel;
+pub const peekInputModelResolved = icccm.peekInputModelResolved;
+pub const provisionalResolution = icccm.provisionalResolution;
 pub const supportsWMDeleteCached = icccm.supportsWMDeleteCached;
-pub const isInputModelCached = icccm.isInputModelCached;
-pub const sendWMTakeFocus = icccm.sendWMTakeFocus;
 pub const sendWMTakeFocusKnown = icccm.sendWMTakeFocusKnown;
 pub const discardProtocolCookie = icccm.discardProtocolCookie;
 
@@ -121,8 +105,8 @@ const wm_normal_hints_long_length: u32 = 18; // flags + 17 fields (up to base_si
 const max_window_tree_depth = constants.max_window_tree_depth;
 
 // Spawn queue: pending (workspace, pid) assignments for newly-mapped windows,
-// consumed by resolveTargetWorkspace. Capped at max_spawn_queue; overflow logs
-// and drops the entry rather than growing unbounded.
+// consumed by resolveTargetWorkspace. Capped at spawn_queue_capacity; overflow
+// logs and drops the entry rather than growing unbounded.
 
 const SpawnEntry = struct {
     workspace: u8,
@@ -131,7 +115,7 @@ const SpawnEntry = struct {
 };
 
 // Bounds pending spawns awaiting their first map, not the tiled-window pool.
-const max_spawn_queue: usize = 64;
+const spawn_queue_capacity: usize = 64;
 
 // All mutable window-module state is grouped into a single State struct
 // (mirroring the pattern focus.zig uses) so init()/deinit() each reset
@@ -156,7 +140,7 @@ const State = struct {
     float_rules: std.StringHashMapUnmanaged(void) = .{},
 
     // Child XID -> managed toplevel XID (see "Child window resolution").
-    child_cache: utils.BoundedList(ChildEntry, max_child_cache) = .{},
+    child_cache: utils.BoundedList(ChildEntry, child_cache_capacity) = .{},
 
     // True when a grab-flush path already swept floating borders this batch,
     // so the event loop can skip the redundant second sweep. Reset at the
@@ -173,14 +157,9 @@ const State = struct {
 
 var state: ?State = null;
 
-pub inline fn getState() *State {
-    if (state) |*s| return s;
-    @panic("window: getState() called before init()");
-}
-
-// Geometry cache: last-known window geometry for workspace-switch and
-// minimize/restore. Owned by wincache.zig, the single source of truth for both
-// tiled and floating windows.
+// Live geometry is read straight off the wire via getGeometry(). The
+// last-sent geometry for X-side state (workspace-switch replay, minimize/
+// restore) lives in the sync ledger and the model, not here.
 
 pub fn markBordersFlushed() void {
     state.?.borders_flushed_this_batch = true;
@@ -191,7 +170,7 @@ pub fn getGeometry(conn: core.Connection, win: u32) ?utils.Rect {
     const reply = xcb.xcb_get_geometry_reply(conn, xcb.xcb_get_geometry(conn, win), null) orelse
         return null;
     defer std.c.free(reply);
-    return utils.rectFromXcb(reply, true);
+    return utils.rectFromXcb(reply);
 }
 
 // Child window resolution
@@ -204,7 +183,9 @@ pub fn getGeometry(conn: core.Connection, win: u32) ?utils.Rect {
 // evicted when their toplevel is unmanaged (evictChildCache). A fixed flat
 // array is enough: Electron nests at most 3-5 children per app.
 
-const max_child_cache: usize = 64;
+// Child-window cache ceiling: bounds findManagedWindow's child->toplevel rows
+// (a flat array; Electron/Qt nest at most a handful of children per app).
+const child_cache_capacity: usize = 64;
 
 const ChildEntry = struct { id: u32, managed: u32 };
 
@@ -217,11 +198,7 @@ fn cacheChildWindow(child: u32, managed: u32) void {
 
 /// Called from unmanageWindow so stale child entries don't linger.
 fn evictChildCache(managed_win: u32) void {
-    _ = state.?.child_cache.removeAllWhere(managed_win, struct {
-        fn match(m: u32, item: ChildEntry) bool {
-            return item.managed == m;
-        }
-    }.match);
+    _ = state.?.child_cache.removeAllById(.managed, managed_win);
 }
 
 /// Walks up the X11 window tree from `win` to find the managed toplevel.
@@ -293,7 +270,7 @@ pub fn init(alloc: std.mem.Allocator) !void {
     // carrying over whatever the previous cycle left behind.
     state = .{};
     state.?.alloc = alloc;
-    tracking.init(alloc);
+    tracking.init();
     focus.init();
     wincache.init(alloc);
     // Uniform lifecycle dispatch: each compiled-in sub-system's init runs,
@@ -328,9 +305,8 @@ pub fn deinit() void {
     icccm.reset(false);
     focus.deinit();
     tracking.deinit();
-    // Set to null so any accidental post-deinit access hits a panic (via
-    // getState()) or null-deref instead of silently reading freed state.
-    // init() restores it to .{} unconditionally.
+    // Set to null so any accidental post-deinit access null-derefs instead of
+    // silently reading freed state. init() restores it to .{} unconditionally.
     state = null;
 }
 
@@ -496,10 +472,10 @@ fn resolveAdmissionDecision(
 
 pub fn registerSpawn(workspace: core.WorkspaceId, pid: u32) void {
     const alloc = state.?.alloc orelse return;
-    if (state.?.spawn_queue.items.len >= max_spawn_queue) {
+    if (state.?.spawn_queue.items.len >= spawn_queue_capacity) {
         debug.warn(
             "registerSpawn: spawn queue full ({d} entries); entry dropped",
-            .{max_spawn_queue},
+            .{spawn_queue_capacity},
         );
         return;
     }
@@ -731,7 +707,7 @@ fn resolveClassFloat(cookie: ?xcb.xcb_get_property_cookie_t) bool {
 /// describes brand-new spawns rather than pre-existing windows.
 fn restoredOrCurrent(record: ?*const persist.WindowRecord) u8 {
     if (record) |r| {
-        if (r.mask != 0) return @intCast((@import("model").lowestBit(r.mask) orelse unreachable).index);
+        if (r.mask != 0) return @intCast((model_mod.lowestBit(r.mask) orelse unreachable).index);
     }
     return tracking.getCurrentWorkspace() orelse 0;
 }
@@ -770,9 +746,8 @@ fn applyRestoredRecord(win: u32, record: *const persist.WindowRecord) void {
     // the record carried no ext), the entry stays present and reconciles
     // on-screen -- the graceful degrade.
     if (record.ext) |blob| {
-        const m_ptr: *anyopaque = @ptrCast(model);
         for (window_mods) |mod| if (mod.deserializeWindow) |f| {
-            if (f(win, blob, m_ptr)) break; // claimed
+            if (f(win, blob, model)) break; // claimed
         };
     }
 }
@@ -950,7 +925,7 @@ fn unmanageWindow(win: u32) void {
     // pointer event re-focused it. Both facts ride ctx into
     // actions.unmanage, which runs the same close fallback as the hide path.
     const model = if (pipeline.initialized) pipeline.model() else null;
-    const fs_ws: ?@import("model").WSId = if (model) |m|
+    const fs_ws: ?model_mod.WSId = if (model) |m|
         (if (providerOf(.coveringWsOf)) |wm| wm.coveringWsOf.?(m, win) else null)
     else
         null;
@@ -1020,15 +995,15 @@ fn sendConfigureNotify(win: u32, geom: utils.Rect) void {
 /// Returns null when even the fallback fails (window gone).
 fn resolveConfigureGeometry(win: u32) ?utils.Rect {
     // Model/sync truth: floating base or last-sent ledger rect.
-    if (@import("sync").truthRect(pipeline.model(), win)) |rect| {
-        // W3: report the border width we actually last sent for this window
+    if (sync.truthRect(pipeline.model(), win)) |rect| {
+        // Report the border width we actually last sent for this window
         // (the ledger), not the global config default. The two differ before
         // the first reconcile and for per-window overrides; a wrong value here
         // makes clients mis-size themselves.
         const border: u16 = if (!build_options.has_tiling)
             0
         else
-            @import("sync").lastBorderWidthFor(win) orelse @import("core").borderWidth();
+            sync.lastBorderWidthFor(win) orelse core.borderWidth();
         return .{
             .x = rect.x,
             .y = rect.y,
@@ -1045,7 +1020,7 @@ fn resolveConfigureGeometry(win: u32) ?utils.Rect {
         null,
     ) orelse return null;
     defer std.c.free(reply);
-    return utils.rectFromXcb(reply, true);
+    return utils.rectFromXcb(reply);
 }
 
 fn sendSyntheticConfigureNotify(win: u32) void {
@@ -1058,7 +1033,7 @@ fn handleManagedConfigureRequest(
     event: *const xcb.xcb_configure_request_event_t,
     mask: u16,
 ) void {
-    const req: @import("model").ConfigureReq = .{
+    const req: model_mod.ConfigureReq = .{
         .x = if (mask & xcb.XCB_CONFIG_WINDOW_X != 0) event.x else null,
         .y = if (mask & xcb.XCB_CONFIG_WINDOW_Y != 0) event.y else null,
         .width = if (mask & xcb.XCB_CONFIG_WINDOW_WIDTH != 0) event.width else null,
@@ -1077,18 +1052,18 @@ fn handleManagedConfigureRequest(
             // observable) AND the reconcile ledger updated so the next pass
             // doesn't re-assert the WM width (reverting the honored value).
             if (mask == xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH) {
-                if (build_options.has_tiling) @import("sync").markSentBorderWidth(win, event.border_width);
+                if (build_options.has_tiling) sync.markSentBorderWidth(win, event.border_width);
                 if (has_bw) _ = wincache.cacheBorderWidth(win, event.border_width);
                 sendSyntheticConfigureNotify(win);
                 return;
             }
-            // W1: don't teleport an off-screen window onto the visible screen.
+            // Don't teleport an off-screen window onto the visible screen.
             // A parked (off-workspace) or non-current-workspace floating
             // window's ConfigureRequest must update its model rect (done in the
             // module above) but not move the X window, which would flash it
             // onto the current workspace; it is configured when next shown.
             const m = pipeline.model();
-            if (@import("model").visibleOn(m, win, m.current))
+            if (model_mod.visibleOn(m, win, m.current))
                 sendRequestedConfigure(win, event, mask);
             return;
         },
@@ -1100,7 +1075,7 @@ fn handleManagedConfigureRequest(
                     xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH,
                     &[_]u32{event.border_width},
                 );
-            if (build_options.has_tiling) @import("sync").markSentBorderWidth(win, event.border_width);
+            if (build_options.has_tiling) sync.markSentBorderWidth(win, event.border_width);
         },
         .ignored => {},
     }
@@ -1184,13 +1159,23 @@ inline fn suppressSpawnCrossing(root_x: i16, root_y: i16) bool {
     return root_x == state.?.spawn_cursor.x and root_y == state.?.spawn_cursor.y;
 }
 
+/// Shared guard tail for the EnterNotify/LeaveNotify handlers, run after each
+/// handler's event-shape filter (mode/detail/root): a floating drag owns the
+/// pointer, and a spawn's synthetic crossing (the window mapping under the
+/// parked cursor) must be suppressed. Returns true when the crossing should
+/// be dropped.
+inline fn crossingShouldDrop(root_x: i16, root_y: i16) bool {
+    if (build_options.has_floating and actions.isDragging()) return true;
+    return suppressSpawnCrossing(root_x, root_y);
+}
+
 /// Attempt to focus `win` via the hover (EnterNotify) path.
 ///
 /// Guards against workspace membership and hidden state before calling
 /// focus.grabFocus(.mouse_enter). The .mouse_enter reason is the direct
 /// EnterNotify path: lightweight, no raise, no confirm.
 inline fn maybeFocusWindow(win: u32) void {
-    // W4: in all-view mode every window is visible on the current workspace
+    // In all-view mode every window is visible on the current workspace
     // regardless of its tag mask, so hover must be able to focus it too; a
     // bare membership check made all-view windows un-focusable by ENTER.
     if (!isOnCurrentWorkspace(win) and !pipeline.model().all_view_active) return;
@@ -1203,8 +1188,7 @@ pub fn handleEnterNotify(event: *const xcb.xcb_enter_notify_event_t) void {
     if (event.mode != xcb.XCB_NOTIFY_MODE_NORMAL or
         event.detail == xcb.XCB_NOTIFY_DETAIL_INFERIOR)
         return;
-    if (build_options.has_floating and actions.isDragging()) return;
-    if (suppressSpawnCrossing(event.root_x, event.root_y)) return;
+    if (crossingShouldDrop(event.root_x, event.root_y)) return;
     if (focus.shouldSuppressEnterNotify()) return;
     maybeFocusWindow(findManagedWindow(core.getState().conn, event.event, tracking.isManaged));
 }
@@ -1213,8 +1197,7 @@ pub fn handleLeaveNotify(event: *const xcb.xcb_leave_notify_event_t) void {
     focus.setLastEventTime(event.time);
     if (event.event != core.getState().root) return;
     if (event.mode != xcb.XCB_NOTIFY_MODE_NORMAL) return;
-    if (build_options.has_floating and actions.isDragging()) return;
-    if (suppressSpawnCrossing(event.root_x, event.root_y)) return;
+    if (crossingShouldDrop(event.root_x, event.root_y)) return;
     // When child is zero the pointer left to an area not covered by any window.
     if (event.child == 0) return;
     // Guard against unmanaged subwindows (e.g. embedded GTK widgets): a root
@@ -1340,7 +1323,7 @@ fn parseSizeHintsIntoCache(
     // pre-registration staging area (actions.mapRequest bridges it into the
     // freshly created model entry); once registered, the model write below is
     // the only truth and the wincache copy is never read again.
-    const hints: @import("model").SizeHints = .{
+    const hints: model_mod.SizeHints = .{
         .min_width = @max(min_pair.width, base_pair.width),
         .min_height = @max(min_pair.height, base_pair.height),
         .max_width = max_pair.width,
@@ -1367,20 +1350,20 @@ fn parseSizeHintsIntoCache(
 ///   sweep generates zero XCB traffic.
 fn sweepWorkspaceBorders(comptime skip_tiled: bool) void {
     const cur = tracking.getCurrentWorkspace() orelse return;
-    const cur_bit = tracking.workspaceBit(cur);
+    const cur_bit = model_mod.bit(model_mod.WSId.fromIndex(cur));
     const cs = core.getState();
     const conn = cs.conn;
     for (tracking.allWindows()) |entry| {
         const win = entry.win;
         if (entry.mask & cur_bit == 0) continue;
-        // W7: parked (offscreen/minimized) windows are invisible; recoloring
+        // Parked (offscreen/minimized) windows are invisible; recoloring
         // them is pointless XCB traffic and can race the park position. The
         // unpark reconcile re-establishes their border color.
         if (entry.presence == .parked) continue;
         if (comptime skip_tiled) {
             if (build_options.has_tiling and tilingActive() and tracking.isTiledMode(win)) continue;
         }
-        const color = borders.color(win);
+        const color = borders.resolveBorderColor(win);
         // Same CacheMap dedup in both sweep variants: windows with a cache
         // entry skip the XCB call when their color is unchanged; uncached
         // ones get an entry created and colored in one step.
@@ -1452,10 +1435,14 @@ pub fn handleClientMessage(event: *const xcb.xcb_client_message_event_t) void {
 
     const action = event.data.data32[0];
     const is_fs = isCoveringMode(pipeline.model(), win);
+    // EWMH _NET_WM_STATE action codes, carried in data32[0].
+    const ewmh_state_add: u32 = 1;
+    const ewmh_state_remove: u32 = 0;
+    const ewmh_state_toggle: u32 = 2;
     const should_enter = switch (action) {
-        1 => true, // _NET_WM_STATE_ADD
-        0 => false, // _NET_WM_STATE_REMOVE
-        2 => !is_fs, // _NET_WM_STATE_TOGGLE
+        ewmh_state_add => true,
+        ewmh_state_remove => false,
+        ewmh_state_toggle => !is_fs,
         else => return,
     };
     if (should_enter == is_fs) return;

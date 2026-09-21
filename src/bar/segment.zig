@@ -22,6 +22,7 @@ const build_options = @import("build_options");
 const drawing = @import("drawing");
 const types = @import("types");
 const pipeline = @import("pipeline");
+const plugin = @import("plugin");
 
 /// Service handles the bar passes into mechanism segments (the prompt) at
 /// init. Passed once so segments never import the bar orchestrator;
@@ -52,8 +53,6 @@ pub const Frame = struct {
 /// window addon. `m` is the live model passed as `*const anyopaque`
 /// (type-free seam); the title segment casts back.
 pub const MinimizedApi = struct {
-    /// Live per-window minimized query (bar's fetch-key diff + click routing).
-    is_minimized: ?*const fn (m: *const anyopaque, win: u32) bool = null,
     /// Synthesize the full minimized-window set into `set` (bar's title shot).
     collect: ?*const fn (
         m: *const anyopaque,
@@ -135,8 +134,9 @@ pub const DrawCtx = struct {
 /// Minimum reserved row width for the title segment.
 pub const title_min_width: u16 = 100;
 
-/// Maximum number of windows rendered in split-view.
-const max_visible_windows = constants.Limits.max_tiled_windows;
+/// Maximum number of windows rendered in split-view; the single bar-wide cap
+/// (whole batch, per-window scratch, and title gather all bound to it).
+pub const max_visible_windows = constants.max_tiled_windows;
 
 /// Off-screen sentinel: sorts last in position, drawing is skipped.
 pub const offscreen_rect: utils.Rect = .{
@@ -289,7 +289,7 @@ pub fn hitTest(
 pub const DirtySourcesSource = enum { focus, frame };
 
 /// True when `sources` has the `source` bit set.
-pub fn hasSource(sources: @import("plugin").DirtySources, source: DirtySourcesSource) bool {
+pub fn hasSource(sources: plugin.DirtySources, source: DirtySourcesSource) bool {
     return switch (source) {
         .focus => sources.focus,
         .frame => sources.frame,
@@ -329,6 +329,6 @@ pub fn currentLayoutKind() ?u8 {
     if (!core.getState().config.tiling.enabled) return null;
     if (!build_options.has_tiling) return null;
     const kind = pipeline.getCurrentLayout();
-    if (kind >= @import("plugin").tiling_mods.len) return null;
+    if (kind >= plugin.tiling_mods.len) return null;
     return kind;
 }
