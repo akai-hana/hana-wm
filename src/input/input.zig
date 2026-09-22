@@ -52,12 +52,6 @@ var xkb_state: ?xkbcommon.XkbState = null;
 // entries borrow `*const Action` pointers from the live config's keybindings.
 var keybind_resolver: keybind.KeybindResolver = .{};
 
-// Held binding-key ledger. A passive grab returns a bound key's KeyRelease
-// to the grabbing window only if the mask selects it; keycodes are stable
-// across a gesture regardless of modifier release order, so keying on the
-// raw KEYCODE both suppresses autorepeat and always clears on release.
-var held_keys = std.StaticBitSet(constants.x11_max_keycode).initEmpty();
-
 /// Initialises the XKB context, keymap, and key state
 /// from the server's current keyboard configuration.
 pub fn initXkb(conn: core.Connection) !void {
@@ -97,7 +91,7 @@ pub fn deinitKeybinds() void {
     keybind_resolver.deinit(core.getState().alloc);
 }
 
-// Rebuilds the keymap/keysym table after the server changes the keyboard
+/// Rebuilds the keymap/keysym table after the server changes the keyboard
 /// mapping (setxkbmap/xmodmap). Keybinding resolution is keysym-indexed, so
 /// rebuilding the flat keycode->keysym table keeps existing bindings working
 /// under the new layout. However, the per-binding keycodes the key grabs were
@@ -108,7 +102,6 @@ pub fn handleMappingNotify() void {
     const cs = core.getState();
     const state = getXkbState() orelse return;
     state.rebuild(cs.conn);
-    held_keys = std.StaticBitSet(constants.x11_max_keycode).initEmpty();
 
     // The dispatch map is keyed on keysym (unaffected by the rebuild), but
     // `grabKeybindings` grabs the keycodes stored on each binding. Refresh
@@ -121,8 +114,8 @@ pub fn handleMappingNotify() void {
 // Grab setup
 
 /// Grabs mouse buttons on the root window and applies the user's cursor theme.
-pub fn setup(conn: core.Connection, screen: core.Screen, root: u32) void {
-    setupGrabs(conn, root);
+pub fn setup(conn: core.Connection, screen: core.Screen) void {
+    setupGrabs(conn, screen.root);
     XcbCursor.setupRoot(conn, screen);
 }
 
@@ -186,16 +179,6 @@ pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) void {
     // inside it (input flows in, true = consumed, before keybinding dispatch).
     if (build_options.has_bar) if (surfaces.chromeHandleKeypress(event, matched)) return;
 
-    // A held binding key emits repeated KeyPress events: either the server
-    // replays KeyPress (detectable auto-repeat, enabled in xkbcommon.zig) or it
-    // interleaves a deactivating KeyRelease with each repeat. The real
-    // KeyRelease clears the ledger, but an autorepeat KeyPress must not re-fire
-    // the action, so suppress re-dispatch while the keycode is already held.
-    // Only keycodes this WM's grabs intercepted ever reach here, so the set
-    // stays small.
-    if (held_keys.isSet(event.detail)) return;
-    held_keys.set(event.detail);
-
     if (matched) |action| {
         // Per-key dispatch logs are `.debug` so release WMs (default log
         // level `.info`) compile them out of the hot path; folding them into
@@ -212,12 +195,11 @@ pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) void {
     }
 }
 
-/// Clears the held-key ledger on KeyRelease; the server reports a grabbed
-/// key's release to the grabbing window, so this is what lets a repeat of the
-/// same binding later be recognized as a genuine new press.
+/// Tracks the event timestamp for focus machinery on release.
+/// (Held-key auto-repeat semantics live in xkbcommon's detectable
+/// auto-repeat; see there.)
 pub fn handleKeyRelease(event: *const xcb.xcb_key_release_event_t) void {
     focus.setLastEventTime(event.time);
-    held_keys.unset(event.detail);
 }
 
 /// Dispatches a priority-ordered button-press event, splitting the two named
@@ -359,10 +341,6 @@ inline fn dirSign(dir: types.Dir) i32 {
     return if (dir == .forward) 1 else -1;
 }
 
-inline fn dirSignF(dir: types.Dir) f32 {
-    return if (dir == .forward) 1 else -1;
-}
-
 /// Top-level action dispatcher. Routes each action tag to its handler inline
 /// (single switch, no per-class delegates). Errors are handled internally.
 fn executeAction(action: *const types.Action) void {
@@ -385,9 +363,9 @@ fn executeAction(action: *const types.Action) void {
         .toggle_floating_window => if (focus.getFocused()) |win| tilingOp(actions.toggleFloating, win),
         .cycle_layout => |dir| tilingOp(actions.cycleLayoutKind, dirSign(dir)),
         .cycle_variants => |dir| tilingOp(actions.stepVariantDir, dirSign(dir)),
-        .set_master_width => |dir| actions.adjustPrimaryWidthAction(dirSignF(dir) * constants.master_width_step),
+        .set_master_width => |dir| actions.adjustPrimaryWidthAction(@as(f32, @floatFromInt(dirSign(dir))) * constants.master_width_step),
         .set_master_count => |dir| actions.adjustPrimaryCount(dirSign(dir)),
-        .grow_stack => |dir| actions.adjustSecondaryBalance(dirSignF(dir) * constants.stack_balance_step),
+        .grow_stack => |dir| actions.adjustSecondaryBalance(@as(f32, @floatFromInt(dirSign(dir))) * constants.stack_balance_step),
         .swap_master => |mode| actions.swapPrimaryAction(mode == .focus_swap),
         .move_window_next => actions.moveFocused(1),
         .move_window_prev => actions.moveFocused(-1),

@@ -45,14 +45,22 @@ fn parseWsToken(tok: []const u8) ?usize {
     return std.fmt.parseInt(usize, tok, 10) catch return null;
 }
 
-/// Parses a 1-based workspace number from a bare token, warning on a malformed
-/// token and skipping values outside 1..255 / `max`.
-fn tryParseWsToken(tok: []const u8, max: usize, ctx: []const u8, comptime fmt: []const u8, args: anytype) ?usize {
+/// Parses a 1-based workspace number from a bare token, warning with `fmt` on
+/// a malformed token or a value outside 1..255 / `max` (the callers embed the
+/// section name in `fmt`, so no separate context is needed), and returns null
+/// to skip it.
+fn tryParseWsToken(tok: []const u8, max: usize, comptime fmt: []const u8, args: anytype) ?usize {
     const ws_1based = parseWsToken(tok) orelse {
         debug.warn(fmt, args);
         return null;
     };
-    if (!checkWorkspaceBound(ws_1based, ctx, max)) return null;
+    if (ws_1based < 1 or
+        ws_1based > constants.max_workspace_number_1based or
+        ws_1based > max)
+    {
+        debug.warn(fmt, args);
+        return null;
+    }
     return ws_1based;
 }
 
@@ -88,8 +96,6 @@ const bar_anchors = [_]BarAnchorInfo{
     .{ .name = "right", .position = .right, .default_seg = "clock" },
 };
 
-const bar_layout_section_prefix = types.section_prefix_bar_layout;
-
 fn initDefaultBarLayout(allocator: std.mem.Allocator, cfg: *types.Config) !void {
     for (bar_anchors) |a| {
         var layout = types.BarLayout{ .position = a.position, .segments = .empty };
@@ -103,8 +109,6 @@ pub const max_file_bytes = 1024 * 1024;
 /// Initial allocation for the read-with-growth path (stat failed or reported
 /// zero, e.g. procfs/sysfs/pipes). Doubles until the whole file is read.
 const read_growth_initial_bytes = 64 * 1024;
-
-const default_tiling_layout = (types.TilingConfig{}).layout;
 
 /// Upper bound for per-workspace master counts in `[tiling.layouts.master-stack.counts]`.
 const max_master_count: u8 = 10;
@@ -565,13 +569,13 @@ fn buildConfigFromDoc(allocator: std.mem.Allocator, doc: *parser.Document) !type
 /// spelling. A section header that differs from one of these only by case is
 /// almost certainly a typo that silently drops the whole section.
 const known_sections = std.StaticStringMap(void).initComptime(.{
-    .{ "binds", {} },                         .{ "Keybindings", {} },
+    .{ types.section_binds, {} },             .{ types.section_binds_alt, {} },
     .{ types.section_workspace_rules, {} },   .{ types.section_rules, {} },
-    .{ "drag", {} },                          .{ "fullscreen", {} },
-    .{ types.section_tiling, {} },            .{ "workspaces", {} },
+    .{ types.section_drag, {} },              .{ types.section_fullscreen, {} },
+    .{ types.section_tiling, {} },            .{ types.section_workspaces, {} },
     .{ types.section_bar, {} },               .{ types.section_bar_properties, {} },
     .{ "bar.layout.left", {} },               .{ "bar.layout.center", {} },
-    .{ "bar.layout.right", {} },              .{ "bar.modules.workspaces", {} },
+    .{ "bar.layout.right", {} },              .{ types.section_bar_modules_workspaces, {} },
     .{ types.section_tiling_aesthetics, {} }, .{ types.section_tiling_layouts_master_stack, {} },
     .{ "tiling.layouts.master_stack", {} },
 });
@@ -636,46 +640,46 @@ const mouse_button_map = std.StaticStringMap(u8).initComptime(.{
     .{ "button5", 5 }, .{ "scroll_down", 5 },  .{ "scrolldown", 5 },
 });
 
-/// Mechanically derived from `types.Action`'s tag names, so every action
-/// is addressable by its own tag name without a hand-maintained entry. Only
-/// genuine ALIASES are listed by hand. Adding an Action union member now
-/// requires exactly one edit (the union); forgetting an intended alias fails
-/// the parser's unknown-action typo detection instead of silently unparsable.
-const action_aliases = [_]struct { key: []const u8, tag: std.meta.Tag(types.Action) }{
-    .{ .key = "close", .tag = .close_window },
-    .{ .key = "kill", .tag = .close_window },
-    .{ .key = "reload", .tag = .reload_config },
-    .{ .key = "fullscreen", .tag = .toggle_fullscreen },
-    .{ .key = "minimize", .tag = .minimize_window },
-    .{ .key = "prompt", .tag = .toggle_prompt },
+/// Every action key, as one hand-maintained table: the `Action` union's
+/// void tag names are usable verbatim (auto-derived below), and these
+/// entries add the aliases / payload-carrying spellings. Adding an Action
+/// union member requires only the union edit for its tag name; forgetting an
+/// intended alias fails the parser's unknown-action typo detection instead
+/// of silently unparsable.
+const action_entries = [_]struct { key: []const u8, action: types.Action }{
+    // Void-variant aliases (old tag names → renamed void variants).
+    .{ .key = "close", .action = .{ .close_window = {} } },
+    .{ .key = "kill", .action = .{ .close_window = {} } },
+    .{ .key = "reload", .action = .{ .reload_config = {} } },
+    .{ .key = "fullscreen", .action = .{ .toggle_fullscreen = {} } },
+    .{ .key = "minimize", .action = .{ .minimize_window = {} } },
+    .{ .key = "prompt", .action = .{ .toggle_prompt = {} } },
+    // Payload variant spellings (one enum payload each).
+    .{ .key = "toggle_layout", .action = .{ .cycle_layout = .forward } },
+    .{ .key = "toggle_layout_reverse", .action = .{ .cycle_layout = .reverse } },
+    .{ .key = "increase_master", .action = .{ .set_master_width = .forward } },
+    .{ .key = "decrease_master", .action = .{ .set_master_width = .reverse } },
+    .{ .key = "increase_master_count", .action = .{ .set_master_count = .forward } },
+    .{ .key = "decrease_master_count", .action = .{ .set_master_count = .reverse } },
+    .{ .key = "stack_top", .action = .{ .grow_stack = .forward } },
+    .{ .key = "stack_bottom", .action = .{ .grow_stack = .reverse } },
+    .{ .key = "swap_master", .action = .{ .swap_master = .normal } },
+    .{ .key = "swap_master_focus_swap", .action = .{ .swap_master = .focus_swap } },
+    .{ .key = "cycle_layout_variants", .action = .{ .cycle_variants = .forward } },
+    .{ .key = "cycle_layout_variants_reverse", .action = .{ .cycle_variants = .reverse } },
+    .{ .key = "cycle_variants", .action = .{ .cycle_variants = .forward } },
+    .{ .key = "focus_next_window", .action = .{ .cycle_focus = .forward } },
+    .{ .key = "focus_prev_window", .action = .{ .cycle_focus = .reverse } },
+    .{ .key = "scroll_view_left", .action = .{ .scroll_view = .reverse } },
+    .{ .key = "scroll_view_right", .action = .{ .scroll_view = .forward } },
+    .{ .key = "unminimize_lifo", .action = .{ .unminimize = .lifo } },
+    .{ .key = "unminimize_fifo", .action = .{ .unminimize = .fifo } },
 };
 
 const action_map: std.StaticStringMap(types.Action) = blk: {
     @setEvalBranchQuota(10000);
     const fields = @typeInfo(types.Action).@"union".fields;
-    const direction_entries = [_]struct { key: []const u8, action: types.Action }{
-        .{ .key = "toggle_layout", .action = .{ .cycle_layout = .forward } },
-        .{ .key = "toggle_layout_reverse", .action = .{ .cycle_layout = .reverse } },
-        .{ .key = "increase_master", .action = .{ .set_master_width = .forward } },
-        .{ .key = "decrease_master", .action = .{ .set_master_width = .reverse } },
-        .{ .key = "increase_master_count", .action = .{ .set_master_count = .forward } },
-        .{ .key = "decrease_master_count", .action = .{ .set_master_count = .reverse } },
-        .{ .key = "stack_top", .action = .{ .grow_stack = .forward } },
-        .{ .key = "stack_bottom", .action = .{ .grow_stack = .reverse } },
-        .{ .key = "swap_master", .action = .{ .swap_master = .normal } },
-        .{ .key = "swap_master_focus_swap", .action = .{ .swap_master = .focus_swap } },
-        .{ .key = "cycle_layout_variants", .action = .{ .cycle_variants = .forward } },
-        .{ .key = "cycle_layout_variants_reverse", .action = .{ .cycle_variants = .reverse } },
-        .{ .key = "cycle_variants", .action = .{ .cycle_variants = .forward } },
-        .{ .key = "focus_next_window", .action = .{ .cycle_focus = .forward } },
-        .{ .key = "focus_prev_window", .action = .{ .cycle_focus = .reverse } },
-        .{ .key = "scroll_view_left", .action = .{ .scroll_view = .reverse } },
-        .{ .key = "scroll_view_right", .action = .{ .scroll_view = .forward } },
-        .{ .key = "unminimize_lifo", .action = .{ .unminimize = .lifo } },
-        .{ .key = "unminimize_fifo", .action = .{ .unminimize = .fifo } },
-    };
-    const total = fields.len + action_aliases.len + direction_entries.len;
-    var kvs: [total]struct { []const u8, types.Action } = undefined;
+    var kvs: [fields.len + action_entries.len]struct { []const u8, types.Action } = undefined;
     var n: usize = 0;
     // Void tag names auto-generated from union fields.
     for (fields) |f| {
@@ -684,22 +688,13 @@ const action_map: std.StaticStringMap(types.Action) = blk: {
             n += 1;
         }
     }
-    // Hand-written void aliases.
-    for (action_aliases) |a| {
+    // Hand entries, checked against everything already in the table.
+    for (action_entries) |a| {
         for (kvs[0..n]) |kv| {
             if (std.mem.eql(u8, kv[0], a.key))
-                @compileError("alias shadows an Action tag name: " ++ a.key);
+                @compileError("action key shadows a union tag name: " ++ a.key);
         }
-        kvs[n] = .{ a.key, @field(types.Action, @tagName(a.tag)) };
-        n += 1;
-    }
-    // Payload-bearing aliases (old tag names → merged variant with payload).
-    for (direction_entries) |de| {
-        for (kvs[0..n]) |kv| {
-            if (std.mem.eql(u8, kv[0], de.key))
-                @compileError("direction entry shadows existing action key: " ++ de.key);
-        }
-        kvs[n] = .{ de.key, de.action };
+        kvs[n] = .{ a.key, a.action };
         n += 1;
     }
     break :blk .initComptime(kvs[0..n]);
@@ -903,7 +898,7 @@ fn resolveModPlaceholder(
 }
 
 fn parseKeybindings(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *types.Config) !void {
-    const section = doc.getSection("binds") orelse doc.getSection("Keybindings") orelse return;
+    const section = doc.getSection(types.section_binds) orelse doc.getSection(types.section_binds_alt) orelse return;
     var mod_placeholder: ?[]const u8 = null;
     var kill_placeholder: ?[]const u8 = null;
     var iter = section.orderedIterator();
@@ -1103,7 +1098,7 @@ fn parseTilingStructures(
     // aliases layouts.items[0], freed below, so using it would read freed
     // memory when the key is absent).
     if (section.getAs([]const parser.Value, "layouts")) |arr| try parseLayoutsArray(allocator, arr, cfg) else {
-        const layout_str = schema.getInRange([]const u8, section, "layout", default_tiling_layout, null, null);
+        const layout_str = schema.getInRange([]const u8, section, "layout", types.canon_master_layout, null, null);
         try cfg.tiling.layouts.append(allocator, try allocator.dupe(u8, canonicalLayoutName(layout_str)));
     }
     if (cfg.tiling.layouts.items.len > 0) cfg.tiling.layout = cfg.tiling.layouts.items[0];
@@ -1172,7 +1167,7 @@ fn parseTilingLayoutSubtables(
                 var inner = counts_sec.orderedIterator();
                 while (inner.next()) |p| {
                     counts_sec.markConsumed(p.key);
-                    if (tryParseWsToken(p.key, constants.max_workspaces, "master-stack.counts", "master-stack.counts: invalid workspace key '{s}', skipping", .{p.key})) |ws_1based| {
+                    if (tryParseWsToken(p.key, constants.max_workspaces, "master-stack.counts: invalid workspace key '{s}', skipping", .{p.key})) |ws_1based| {
                         const count_val = p.value.asScalar(i64) orelse {
                             debug.warn("master-stack.counts: non-integer count for workspace {}, skipping", .{ws_1based});
                             continue;
@@ -1280,7 +1275,7 @@ fn parseWorkspaceListInto(
     var ws_iter = std.mem.splitScalar(u8, ws_str, ',');
     while (ws_iter.next()) |ws_tok| {
         const trimmed = std.mem.trim(u8, ws_tok, " \t");
-        const ws_1based = tryParseWsToken(trimmed, constants.max_workspaces, "layouts array", "layouts array: invalid workspace number '{s}' for layout '{s}', skipping", .{ trimmed, layout_name }) orelse continue;
+        const ws_1based = tryParseWsToken(trimmed, constants.max_workspaces, "layouts array: invalid workspace number '{s}' for layout '{s}', skipping", .{ trimmed, layout_name }) orelse continue;
         const variant_copy: ?[]const u8 = if (variant) |v| try allocator.dupe(u8, v) else null;
         try overrides.append(allocator, .{ .workspace_idx = ids.WorkspaceId.fromIndex(@intCast(ws_1based - 1)), .layout_idx = layout_idx, .variant = variant_copy });
     }
@@ -1471,9 +1466,9 @@ fn parseBarLayout(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *typ
         for (bar_anchors) |a| longest = @max(longest, a.name.len);
         break :blk longest;
     };
-    var section_buf: [bar_layout_section_prefix.len + max_anchor_name_len]u8 = undefined;
+    var section_buf: [types.section_prefix_bar_layout.len + max_anchor_name_len]u8 = undefined;
     for (bar_anchors) |a| {
-        const layout_section = doc.getSection(std.fmt.bufPrint(&section_buf, "{s}{s}", .{ bar_layout_section_prefix, a.name }) catch unreachable) orelse continue;
+        const layout_section = doc.getSection(std.fmt.bufPrint(&section_buf, "{s}{s}", .{ types.section_prefix_bar_layout, a.name }) catch unreachable) orelse continue;
         var bar_layout = types.BarLayout{ .position = a.position, .segments = .empty };
         if (layout_section.getAs([]const parser.Value, "segments")) |seg_arr|
             try appendDupedStrings(warn_bad_segment_entries, allocator, seg_arr, &bar_layout.segments);
@@ -1632,7 +1627,7 @@ pub const ConfigChanges = struct {
 
 /// The three detectors below compare per-subsystem content summaries. They
 /// deliberately stay hand-maintained field lists rather than being derived
-/// from `types.schema.knobs` (which declares every scalar knob once):
+/// from `schema.knobs` (which declares every scalar knob once):
 ///
 ///   * keysChanged is entirely bespoke: keybindings/mouse_bindings have no
 ///     knob entries, and their equality is pair-based (modifiers + keysym /
