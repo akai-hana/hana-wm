@@ -6,7 +6,7 @@ const utils = @import("utils");
 const model = @import("model");
 const debug = @import("debug");
 
-const plugin = @import("plugin");
+const contract = @import("contract");
 
 /// ICCCM section 4.1.2.3 size-hint application: increment snap, max-size
 /// clamp, then aspect clamp (with a re-snap, since a client may declare both).
@@ -30,9 +30,9 @@ pub fn applyHints(rect: utils.Rect, h: model.SizeHints) utils.Rect {
         const fh: f32 = @floatFromInt(height);
         // Clamp to u16 range before narrowing so a huge aspect ratio caps.
         if (fw > fh * h.max_aspect) {
-            width = @min(clampAspectDim(fh, h.max_aspect, h.inc_width, h.max_width), width);
+            width = @min(clampAspectDim(fh, h.max_aspect, h.inc_width), width);
         } else if (fh > fw * h.min_aspect) {
-            height = @min(clampAspectDim(fw, h.min_aspect, h.inc_height, h.max_height), height);
+            height = @min(clampAspectDim(fw, h.min_aspect, h.inc_height), height);
         }
     }
 
@@ -52,12 +52,11 @@ pub fn applyHints(rect: utils.Rect, h: model.SizeHints) utils.Rect {
 }
 
 /// Clamp `other * ratio` (a cross-multiplied aspect product) into u16 range,
-/// snap down to the increment, then cap at `max_dim`.
-inline fn clampAspectDim(other: f32, ratio: f32, inc: u16, max_dim: u16) u16 {
+/// then snap down to the increment. No max cap here: callers already clamp
+/// against the max dimension via `@min` (and pre-clamped width in `applyHints`).
+inline fn clampAspectDim(other: f32, ratio: f32, inc: u16) u16 {
     const aspect = utils.scaling.roundToU16(other * ratio, 0.0);
-    var dim = snapDimToIncrement(aspect, inc);
-    if (max_dim > 0) dim = @min(dim, max_dim);
-    return dim;
+    return snapDimToIncrement(aspect, inc);
 }
 
 /// Snap `dim` down to the nearest multiple of `inc`.
@@ -69,15 +68,15 @@ inline fn snapDimToIncrement(dim: u16, inc: u16) u16 {
     return if (snapped == 0 and dim > 0) 1 else snapped;
 }
 
-// The layout interchange vocabulary lives on the tiling CONTRACT (plugin.zig)
+// The layout interchange vocabulary lives on the tiling CONTRACT (contract.zig)
 // so the always-compiled reconciler can name it even without this tiling engine;
 // here we only re-export it so modules keep referring to `tiling.List` etc.
-pub const Placement = plugin.Placement;
-pub const parked_rect = plugin.parked_rect;
-pub const HintsView = plugin.HintsView;
-pub const Env = plugin.Env;
-pub const View = plugin.View;
-pub const List = plugin.List;
+pub const Placement = contract.Placement;
+pub const parked_rect = contract.parked_rect;
+pub const HintsView = contract.HintsView;
+pub const Env = contract.Env;
+pub const View = contract.View;
+pub const List = contract.List;
 /// Working context for a layout module pass: the input view and output list,
 /// with the env's outer margins and min-pane dimension copied in so modules
 /// that need them don't re-read `v.env`.
@@ -122,19 +121,11 @@ pub inline fn shrinkClamped(dim: u16, margin: u16, min_dim: u16) u16 {
     return if (dim > margin) dim - margin else min_dim;
 }
 
-/// Saturating i16 coordinate clamp: narrows an i32 tiling coordinate into the
-/// i16 `Rect` range, clamping instead of wrapping so a single pathological
-/// layout can't cross the whole screen in ReleaseFast. Shared by every module
-/// that builds `utils.Rect` from computed geometry.
-pub inline fn satI16(v: i32) i16 {
-    return @intCast(std.math.clamp(v, std.math.minInt(i16), std.math.maxInt(i16)));
-}
-
 /// Full-rect inset by `margin` (shrinkClamped width/height at fixed origin).
 pub inline fn insetRect(x: i32, y: i32, w: u16, h: u16, margin: u16, min_dim: u16) utils.Rect {
     return .{
-        .x = satI16(x),
-        .y = satI16(y),
+        .x = utils.satI16(x),
+        .y = utils.satI16(y),
         .width = shrinkClamped(w, margin, min_dim),
         .height = shrinkClamped(h, margin, min_dim),
     };
@@ -176,16 +167,15 @@ pub inline fn bisectRegion(dim: u16, gap: u16) struct { first: u16, second: u16 
     return .{ .first = first, .second = second };
 }
 
-/// Even share of `total` across `count` cells, with a full `gap` between every
-/// pair plus one at each outer edge. The cell math behind grid's rigid and
-/// widened-last-row shapes.
-pub inline fn paneCell(total: u16, count: u16, gap: u16) u16 {
-    return (total -| (count + 1) *| gap) / count;
-}
-
 /// Work-area origin y clamped to >= 0, as u16.
 pub inline fn waY(v: *const View) u16 {
     return clampYToU16(v.workarea.y);
+}
+
+/// Position of cell `i` along an axis of `cell`-sized cells separated by
+/// `gap`. Shared by grid and master (the `i *| (cell +| gap)` stride).
+pub inline fn cellStride(cell: u16, gap: u16, i: u16) u16 {
+    return i *| (cell +| gap);
 }
 
 /// Append one placement. If the list is already at capacity this is a silent
@@ -201,12 +191,12 @@ pub inline fn emitView(v: *const View, out: *List, win: model.WindowId, rect: ut
 }
 
 /// Emit a visible placement built from integer tiling coordinates, narrowing
-/// x/y through satI16. The shared row-emission shape every module used to
-/// hand-build as `utils.Rect{ .x = satI16(...), ... }` + emitView.
+/// x/y through utils.satI16. The shared row-emission shape every module used
+/// to hand-build as `utils.Rect{ .x = satI16(...), ... }` + emitView.
 pub inline fn emitRect(v: *const View, out: *List, win: model.WindowId, x: i32, y: i32, w: u16, h: u16) void {
     emitView(v, out, win, .{
-        .x = satI16(x),
-        .y = satI16(y),
+        .x = utils.satI16(x),
+        .y = utils.satI16(y),
         .width = w,
         .height = h,
     });
@@ -226,18 +216,21 @@ pub inline fn showOneHideRest(out: *List, windows: []const model.WindowId, top: 
     }
 }
 
-/// Region too small to subdivide (overflow share): place `top` on-screen
-/// inset by the doubled border, park every other window in `windows`. Shared
-/// by fibonacci and leaf, whose "region can't fit two children" fallbacks
-/// both reduce to this shape.
-pub inline fn emitOverflowShare(ctx: LayoutCtx, windows: []const model.WindowId, top: model.WindowId, r: Region) void {
+/// Region too small to subdivide (overflow share): place the focused window —
+/// falling back to the list head — on-screen inset by the doubled border, park
+/// every other window in `windows`. Shared by fibonacci and leaf, whose
+/// "region can't fit two children" fallbacks both reduce to this shape.
+pub inline fn emitOverflowShare(ctx: LayoutCtx, windows: []const model.WindowId, r: Region) void {
+    const top = focusedElse(ctx.v, windows, windows[0]);
     emitView(ctx.v, ctx.out, top, insetRect(r.x, r.y, r.w, r.h, utils.doubledBorder(ctx.m), ctx.min_dim));
     showOneHideRest(ctx.out, windows, top);
 }
 
 /// Dispatch registry (build-generated, alphabetical stems). The active layout
 /// is a `u8` index into this table; the engine never owns a closed enum.
-const tiling_mods = @import("tiling_modules").modules;
+/// Imported via contract's guarded re-export (the single `has_tiling`
+/// conditional-import definition).
+const tiling_mods = contract.tiling_mods;
 
 /// Resolve a config layout name to its registry index (case-insensitive match
 /// on module names), or null when unregistered.
@@ -249,8 +242,8 @@ pub fn layoutByName(name: []const u8) ?usize {
 /// Resolve a config layout name to a registry index, collapsing to `fallback`
 /// when the name does not resolve. Loud, never silent: an unresolvable/removed
 /// layout name is a config bug, and every seeding/reload site resolves config
-/// names through this one function (kept distinct from `layoutKindOf` only by
-/// the fallback choice: the neutral default vs a caller-chosen seed).
+/// names through this one function. The fallback is the caller's choice: the
+/// neutral default (index 0) or a caller-chosen seed kind.
 pub fn layoutKindFallingBack(name: []const u8, fallback: u8) u8 {
     if (layoutByName(name)) |k| return @intCast(k);
     debug.warn(
@@ -261,26 +254,16 @@ pub fn layoutKindFallingBack(name: []const u8, fallback: u8) u8 {
     return fallback;
 }
 
-/// Resolve a config layout name to a registry index, collapsing to the
-/// neutral last-resort default (index 0, the first registered module) when
-/// the name does not resolve. The effective default is config-driven
-/// (cfg.tiling.layout resolves at every seeding site); 0 only stands in when
-/// that name fails to resolve (a removed/unknown module), keeping dispatch ids
-/// always resolvable.
-pub fn layoutKindOf(name: []const u8) u8 {
-    return layoutKindFallingBack(name, 0);
-}
-
 /// The registry module name for `kind` ("" when out of range).
 pub fn moduleName(kind: u8) []const u8 {
-    if (kind >= tiling_mods.len) return "";
-    return tiling_mods[kind].name;
+    if (contract.moduleOf(kind)) |m| return m.name;
+    return "";
 }
 
 /// Variant count for `kind` (cycle_variant actions/mod bar). Registry-driven.
 pub fn variantCount(kind: u8) u8 {
-    if (kind >= tiling_mods.len) return 1;
-    return tiling_mods[kind].variant_count;
+    if (contract.moduleOf(kind)) |m| return m.variant_count;
+    return 1;
 }
 
 /// Step a layout within the config layout-name list (config order is the
@@ -289,7 +272,11 @@ pub fn variantCount(kind: u8) u8 {
 /// When `cur` is not in the list (safety net — defaults/overrides always come
 /// from config names) it lands on the first/last edge by direction.
 pub fn cycleKind(cur: u8, dir: i32, names: []const []const u8) u8 {
-    var indices: [256]u8 = undefined;
+    // Names list is the config layout-name list (fits model.max_layouts);
+    // a larger registry-resolved set would spill here. The `n < indices.len`
+    // clamp below is unreachable under that config cap — kept as a hard bound
+    // so a larger future source can't overflow the stack array.
+    var indices: [model.max_layouts]u8 = undefined;
     var n: usize = 0;
     for (names) |nm| if (layoutByName(nm)) |idx| {
         if (n < indices.len) {
@@ -314,12 +301,14 @@ pub fn cycleKind(cur: u8, dir: i32, names: []const []const u8) u8 {
 /// in reconcile); a layout module may rely on seeing the whole set at once
 /// and must not assume a sliced subset — module counters/boosts that mirror
 /// per-window state (e.g. pending-count) depend on this. The empty-check in
-/// the engine below is defensive only (reconcile guards first).
+/// the engine below is a div-by-zero guard first (grid's paneCell divides by
+/// `count`), reconciles the contract for direct/test callers, and is not a
+/// slicing seam.
 pub fn compute(kind: u8, v: *const View, out: *List) void {
     out.clear();
-    if (kind >= tiling_mods.len) return;
+    const m = contract.moduleOf(kind) orelse return;
     if (v.order.len == 0) return;
-    if (tiling_mods[kind].compute) |f| f(v, out);
+    if (m.compute) |f| f(v, out);
 }
 
 /// Parses a layout variant VALUE-STRING into its ordinal slot: the index of
@@ -336,7 +325,10 @@ pub fn variantParse(comptime names: []const []const u8) fn ([]const u8) ?u8 {
     }.parse;
 }
 
-pub fn layoutModule(comptime name: []const u8, comptime icon: []const u8, comptime f: anytype, comptime extra: plugin.Layout) plugin.Layout {
+/// Assemble a layout module's registry entry: `name`/`icon` are the display
+/// stems, `f` the compute hook, and `extra` the baseline `contract.Layout`
+/// fields (variants, indicators, property hints). Build-generated registry.
+pub fn layoutModule(comptime name: []const u8, comptime icon: []const u8, comptime f: anytype, comptime extra: contract.Layout) contract.Layout {
     var m = extra;
     m.name = name;
     m.icon = icon;

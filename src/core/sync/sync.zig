@@ -1,19 +1,20 @@
 //! Sends are planned in sync.zig and dispatched by sync/sink.zig's shims
-//! (the sanctioned seam); the raw XCB primitives those shims call are defined
+//! (the sanctioned seam); sync.Sink's inline methods are thin dispatchers
+//! over that seam; the raw XCB primitives those shims call are defined
 //! in core/x11/wire.zig (allowlisted primitive home); a small documented
 //! allowlist covers bar lifecycle, client-protocol, and non-mutation flushes
 //! (see dev/scripts/check-layers.sh Rules 1-2).
 //!
 //! Scroll viewport caller duties (snap-right-on-new, clamp, prev_count update)
-//! happen in ACTIONS before they call reconcile; this module never mutates
-//! model params (m is const).
+//! run in pipeline.preReconcileDuties -- the single choke point -- before any
+//! reconcile; this module never mutates model params (m is const).
 //!
-//! RECONCILE ALGORITHM - UNCONDITIONAL COMPUTE, DELTA SEND. Every pass
+//! RECONCILE ALGORITHM - UNCONDITIONAL COMPUTE, DELTA SEND. Each reconcile
 //! computes the desired state for every stored window that needs it (an
 //! OFF-WORKSPACE fast path elides windows provably already parked -- not the
 //! covering winner, not on the current ws, or presence parked -- and already
 //! parked in the ledger: no recompute, no resend), so a client that mutated
-//! its own geometry/border behind our back is repaired on the very next pass
+//! its own geometry/border behind our back is repaired on the very next reconcile
 //! -- drift-proof by construction, no diff cache, no sweep counter, no
 //! staging buffer). The SEND is then diffed against the sent ledger: a
 //! request whose desired value matches the last one sent is elided, because
@@ -54,9 +55,9 @@ const debug = @import("debug");
 /// reconcile path still runs (park/map/stack) with the layout-computation
 /// block skipped and the placement lookup table left empty. The interchange
 /// TYPES (View/List/Placement/Env/HintsView/parked_rect) come from the tiling
-/// contract (plugin.zig), which both the tiling engine and this reconciler
+/// contract (contract.zig), which both the tiling engine and this reconciler
 /// reference — no mirrored duplicate to keep in lockstep, and no local stub.
-const plugin = @import("plugin");
+const contract = @import("contract");
 const tiling = @import("tiling_seam").tiling;
 
 pub const Stack = enum { above };
@@ -126,9 +127,7 @@ pub const Ctx = struct {
     /// Screen minus bar; computed by the caller with the existing
     /// bar-offset helper (workArea(ctx)). Used for tiled geometry.
     workarea: utils.Rect,
-    /// config.tiling.border_width, already scaled at load.
-    cfg_bw: u16,
-    env: plugin.Env = .{},
+    env: contract.Env = .{},
     /// Focus/mode border color; ported from borders.resolveBorderColor minus
     /// its fullscreen check (fullscreen zeroes via bw/pixel policy instead).
     color_of: *const fn (model.WindowId, *const model.Model) u32,
@@ -138,24 +137,24 @@ pub const Ctx = struct {
 
 pub const ReconcileOpts = struct { force_restack: bool = false };
 
-/// What we last sent per window; WRITE-ONLY bookkeeping whose three contract
+/// What we last sent per window; WRITE-ONLY bookkeeping whose four contract
 /// reads are documented in the header:
 ///   - has_rect: whether a visible geometry was EVER sent (an explicit flag,
 ///     not a sentinel rect: a legitimately placed zero-size window at the
 ///     origin would collide with a "never sent" marker value);
 ///   - rect: the last VISIBLE geometry sent (survives parks);
-///   - parked: whether the latest pass parked it;
+///   - parked: whether the latest reconcile parked it;
 ///   - bw: the last border width sent for a visible window (0 while parked/never);
 ///   - pixel: the last border pixel sent for a visible window (0 while parked/never).
 const SentEntry = struct {
-    rect: utils.Rect = plugin.parked_rect,
+    rect: utils.Rect = contract.parked_rect,
     has_rect: bool = false,
     parked: bool = false,
     bw: u16 = 0,
     pixel: u32 = 0,
 };
 
-pub const State = struct {
+const State = struct {
     /// Ledger of sent state (see SentEntry), keyed by window id in the
     /// model.Store's sorted-key array: get-or-put / forget resolve records
     /// by binary search with no parallel id index to keep in lockstep.
@@ -171,16 +170,14 @@ pub fn init() void {
 }
 
 /// Ledger read of a window's last-sent record. pub because it is also the
-/// test verification seam (sync_test/tracking_test assert what a pass sent);
+/// test verification seam (sync_test/tracking_test assert what a reconcile sent);
 /// production reads at lastRectFor/truthRect.
 pub fn sentGet(win: model.WindowId) ?SentEntry {
     return st.sent.get(win);
 }
 
 /// Ledger get-or-create for `win`: pointer to its record, or null when the
-/// ledger is full and `win` has no slot yet. Null replaces the former
-/// `.found_existing` struct: callers treat both cases the same (reads see a
-/// fresh blank record; writes are logged+lost).
+/// ledger is full and `win` has no slot yet. Callers treat both cases the same.
 /// pub: production reconcile, plus the test verification seam (perf_test).
 pub fn sentGetOrPut(win: model.WindowId) ?*SentEntry {
     if (st.sent.getPtr(win)) |r| return r;
@@ -214,7 +211,7 @@ fn markSentVisible(e: *SentEntry, rect: utils.Rect, bw: u16, pixel: u32) void {
 /// Opt-in retile latency instrumentation (RETILE_PROF). Measures the wall
 /// clock held by each server-grab retile -- the exact latency a user feels
 /// across a tiling op -- plus how many store entries were walked (the full
-/// path walks every entry each pass, modulo the off-workspace fast path).
+/// path walks every entry each reconcile, modulo the off-workspace fast path).
 /// Gated by `build_options.profile_key` (the same flag as the key-dispatch
 /// path) so release WMs compile it out.
 const retile_prof = utils.WindowedProfiler(
@@ -279,12 +276,12 @@ pub fn reconcile(m: *const model.Model, ctx: *Ctx, opts: ReconcileOpts) void {
     // owns the screen, or when the tiling subsystem is absent).
     var order_buf: [model.store_capacity]model.WindowId = undefined;
     var hints_buf: [model.store_capacity]model.SizeHints = undefined;
-    var placements: plugin.List = .{};
+    var placements: contract.List = .{};
     // Per-window placement lookup: `pl_of_slot[i]` is the index into
     // `placements` of the placement for store slot `i`, or null when that
-    // window has no placement this pass. Built alongside the layout compute
-    // below (one write per ordered window), then the fused store pass below
-    // -- which already knows each window's slot via m.store.at(i) -- resolves
+    // window has no placement this reconcile. Built alongside the layout compute
+    // below (one write per ordered window), then the fused store loop below
+    // which already knows each window's slot via m.store.at(i) resolves
     // its placement in O(1) instead of an O(N) scan per window. Stack scratch,
     // no allocation, matching the file's fixed-capacity style.
     var pl_of_slot: [model.store_capacity]?usize = [_]?usize{null} ** model.store_capacity;
@@ -305,9 +302,9 @@ pub fn reconcile(m: *const model.Model, ctx: *Ctx, opts: ReconcileOpts) void {
             hints_buf[n] = e.size_hints;
             n += 1;
         }
-        const hv = plugin.HintsView{ .order = order_buf[0..n], .hints = hints_buf[0..n] };
+        const hv = contract.HintsView{ .order = order_buf[0..n], .hints = hints_buf[0..n] };
         const params = &m.ws[m.current.index].params;
-        const view: plugin.View = .{ .order = order_buf[0..n], .params = params, .workarea = wa, .hints = &hv, .focused = m.focused, .env = ctx.env };
+        const view: contract.View = .{ .order = order_buf[0..n], .params = params, .workarea = wa, .hints = &hv, .focused = m.focused, .env = ctx.env };
         if (n > 0) {
             tiling.compute(params.kind, &view, &placements);
         }
@@ -315,26 +312,20 @@ pub fn reconcile(m: *const model.Model, ctx: *Ctx, opts: ReconcileOpts) void {
 
     // Winner seed: fullscreen winner outright; else the focused window when
     // its desire will be non-parked (checked here so no earlier store entry
-    // can shadow it); else the pass elects the first non-parked desire.
+    // can shadow it); else the reconcile elects the first non-parked desire.
     var winner: ?model.WindowId = fs_win;
-    if (winner == null) {
-        if (m.focused) |f| {
-            if (m.store.indexOf(f)) |slot| {
-                const fe = m.store.at(slot).val.*;
-                // Mirrors computeDesire's ownership of parked-ness (desireIsNonParked,
-                // with has_kept_rect = false: the ledger is unknowable pre-pass, so a
-                // placement-less visible orphan is left to the first-desire fallback).
-                // The fast-path visibility is derived here exactly once (shared with
-                // the fused pass below; the seed spans only this focused-window test).
-                const on_current = model.visibleEntry(m, fe, m.current);
-                if (fe.presence == .present and desireIsNonParked(fe, fs_win, placementOfSlot(&placements, &pl_of_slot, slot), false, on_current)) {
-                    winner = f;
-                }
-            }
-        }
-    }
+    // Mirrors computeDesire's ownership of parked-ness (desireIsNonParked,
+    // with has_kept_rect = false: the ledger is unknowable pre-reconcile, so a
+    // placement-less visible orphan is left to the first-desire fallback).
+    // The fast-path visibility is derived here exactly once (shared with
+    // the fused loop below; the seed spans only this focused-window test).
+    if (winner == null) if (m.focused) |f| blk: {
+        const slot = m.store.indexOf(f) orelse break :blk;
+        const fe = m.store.at(slot).val.*;
+        if (fe.presence == .present and desireIsNonParked(fe, fs_win, placementOfSlot(&placements, &pl_of_slot, slot), false, model.visibleEntry(m, &fe, m.current))) winner = f;
+    };
 
-    // One fused pass over the store: compute a window's desire, then SEND it
+    // One fused loop over the store: compute a window's desire, then SEND it
     // immediately. Ordering is via the Sink adapter below (a widening PR
     // proved the contract survives reordering), honoring two invariants here:
     // map precedes geometry so a first-show/unparking client exposes at its
@@ -348,9 +339,9 @@ pub fn reconcile(m: *const model.Model, ctx: *Ctx, opts: ReconcileOpts) void {
     // here feeds lastRectFor/truthRect (read 3). Sends never consult the
     // ledger to SKIP anything.
     const count = m.store.count();
-    // One warn per pass when any window's record couldn't be written, not one
+    // One warn per reconcile when any window's record couldn't be written, not one
     // per window: the condition is structural (ledger at store_capacity), so
-    // a full pass would otherwise log per window.
+    // a full reconcile would otherwise log per window.
     var ledger_overflow = false;
     for (0..count) |i| {
         const it = m.store.at(i);
@@ -361,9 +352,9 @@ pub fn reconcile(m: *const model.Model, ctx: *Ctx, opts: ReconcileOpts) void {
         // contract reads AND the post-send write, so a visible window costs a
         // single scan. The record is read before any send and only written
         // after, so raises still derive from what we last sent, never from
-        // this pass's sends. When the ledger is full and `win` has no record
+        // this reconcile's sends. When the ledger is full and `win` has no record
         // yet, `gop` is null: reads see a fresh blank entry and the write is
-        // lost (one per-pass warning at the loop's end; sends never depend on
+        // lost (one per-reconcile warning at the loop's end; sends never depend on
         // the ledger).
         const gop = sentGetOrPut(win);
         const ledger = (if (gop) |g| g.* else SentEntry{});
@@ -375,7 +366,7 @@ pub fn reconcile(m: *const model.Model, ctx: *Ctx, opts: ReconcileOpts) void {
         // already true), never be a fallback winner, and rewrite the same
         // parked=true.
         const is_fs = win == fs_win;
-        const on_current = model.visibleEntry(m, e.*, m.current);
+        const on_current = model.visibleEntry(m, e, m.current);
         const definitely_parked_desire = e.presence == .parked or !on_current;
         if (!is_fs and definitely_parked_desire and ledger.parked) continue;
 
@@ -390,22 +381,21 @@ pub fn reconcile(m: *const model.Model, ctx: *Ctx, opts: ReconcileOpts) void {
         const bw = desire.bw;
         const pixel = desire.pixel;
         const parked = desire.parked;
-        const is_winner = desire.is_winner;
+        const is_winner = winner == win;
 
         if (parked) {
             if (!ledger.parked) ctx.sink.park(win);
         } else {
             // Raise triggers per the ledger contract (header read 2): winner
             // .above on geometry motion, unpark, or restack pressure only.
-            const last = ledger;
-            const first_send = !last.has_rect;
-            const moved = first_send or !last.rect.eql(rect);
-            const unpark_transition = last.parked;
+            const first_send = !ledger.has_rect;
+            const moved = first_send or !ledger.rect.eql(rect);
+            const unpark_transition = ledger.parked;
             const raise_winner = is_winner and (moved or unpark_transition or opts.force_restack);
 
             const need_map = first_send or unpark_transition;
-            const need_bw = !last.has_rect or last.bw != bw;
-            const need_pixel = !last.has_rect or last.pixel != pixel;
+            const need_bw = !ledger.has_rect or ledger.bw != bw;
+            const need_pixel = !ledger.has_rect or ledger.pixel != pixel;
             const need_geom = moved or unpark_transition or raise_winner;
 
             if (need_map) ctx.sink.map(win);
@@ -474,11 +464,10 @@ const Desire = struct {
     bw: u16,
     pixel: u32,
     parked: bool,
-    is_winner: bool,
 };
 
 /// Park a desire: zero the border width/pixel and set the parked flag.
-/// Shared trailer of the four parked arms of computeDesire.
+/// Shared trailer of computeDesire's parking arms.
 fn markParked(bw: *u16, pixel: *u32, parked: *bool) void {
     bw.* = 0;
     pixel.* = 0;
@@ -493,12 +482,12 @@ fn markParked(bw: *u16, pixel: *u32, parked: *bool) void {
 /// last-sent rect (`has_kept_rect`). Shared by the winner seed and
 /// computeDesire so the focused window's priority cannot drift from its
 /// desire: the seed passes `has_kept_rect = false` (the ledger is unknowable
-/// there, so placement-less orphans stay on the pass's first-desire
+/// there, so placement-less orphans stay on the reconcile's first-desire
 /// fallback).
 fn desireIsNonParked(
     e: model.Entry,
     fs_win: ?model.WindowId,
-    placement: ?plugin.Placement,
+    placement: ?contract.Placement,
     has_kept_rect: bool,
     on_current: bool,
 ) bool {
@@ -518,13 +507,13 @@ fn computeDesire(
     e: *const model.Entry,
     win: model.WindowId,
     fs_win: ?model.WindowId,
-    placement: ?plugin.Placement,
+    placement: ?contract.Placement,
     winner: *?model.WindowId,
     ledger: SentEntry,
     on_current: bool,
 ) Desire {
-    var rect: utils.Rect = plugin.parked_rect;
-    var bw: u16 = ctx.cfg_bw;
+    var rect: utils.Rect = contract.parked_rect;
+    var bw: u16 = ctx.env.margins.border;
     var pixel: u32 = ctx.color_of(win, m);
     var parked = false;
 
@@ -541,7 +530,7 @@ fn computeDesire(
                 pixel = 0;
             } else parked = true;
         },
-        // A covering window owns the screen this pass: every other present
+        // A covering window owns the screen this reconcile: every other present
         // window is a covered sibling and parks (geometry preserved for the
         // exit replay), regardless of anchor.
         .present => {
@@ -566,21 +555,20 @@ fn computeDesire(
 
     // Fallback winner: first non-parked desire in store order.
     if (winner.* == null and !parked) winner.* = win;
-    const is_winner = winner.* == win;
-    return .{ .rect = rect, .bw = bw, .pixel = pixel, .parked = parked, .is_winner = is_winner };
+    return .{ .rect = rect, .bw = bw, .pixel = pixel, .parked = parked };
 }
 
 /// O(1) placement lookup: placement for store slot `slot`, or null when the window
-/// has no placement this pass (multi-tag orphan, off-workspace, no-tiling
+/// has no placement this reconcile (multi-tag orphan, off-workspace, no-tiling
 /// build). `slot` must be < m.store.count(); the table was built alongside
 /// placements in reconcile. Indexes into a copy-cached slice so a module that
 /// emits fewer placements than ordered windows degrades to null (same as the
 /// removed linear scan) instead of indexing out of bounds.
 fn placementOfSlot(
-    placements: *const plugin.List,
+    placements: *const contract.List,
     pl_of_slot: *const [model.store_capacity]?usize,
     slot: usize,
-) ?plugin.Placement {
+) ?contract.Placement {
     const idx = pl_of_slot[slot] orelse return null;
     const slice = placements.constSlice();
     if (idx >= slice.len) return null;

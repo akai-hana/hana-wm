@@ -1,6 +1,12 @@
-//! Window tracking facade over the model, the single source of truth.
-//! Queries read pipeline.model() (counts via the store, scans via the
-//! per-call snapshot in allWindows), so window predicates match actions/sync.
+//! Window tracking queries over the model (the single source of truth for
+//! windows/workspaces): counts, per-window predicates, sweep snapshots and
+//! the workspace labels. A few boot/config-driven lifecycle bits (workspace
+//! count, the init flag) are kept locally here.
+//!
+//! PENDING (no simplification action): border sweeps call
+//! model.coveringOccupantOnWs per window (an O(N) store scan each); measured
+//! (~480 ns/call) and deliberately uncached (IMPROVEMENTS §II) -- an
+//! optimization question, not a simplification.
 
 const std = @import("std");
 
@@ -8,7 +14,6 @@ const core = @import("core");
 const constants = @import("constants");
 const pipeline = @import("pipeline");
 const model_mod = @import("model");
-const debug = @import("debug");
 
 // Transition-layer gate for THIS facade's own model writes only. The single
 // entry-drop transition (removeWindow) and the focus-MRU clear in
@@ -35,9 +40,7 @@ pub const Entry = struct {
     presence: model_mod.Presence = .present,
 };
 
-// ---------------------------------------------------------------------------
 // Registry queries (facade)
-// ---------------------------------------------------------------------------
 
 pub fn isManaged(win: u32) bool {
     const mm = m() orelse return false;
@@ -50,12 +53,6 @@ pub fn isManaged(win: u32) bool {
 pub fn removeWindow(win: u32) void {
     if (!modelReady()) return;
     model_mod.unregister(pipeline.mut(&gate), win);
-}
-
-pub inline fn getWindowWorkspaceMask(win: u32) ?u64 {
-    const mm = m() orelse return null;
-    const e = mm.store.get(win) orelse return null;
-    return e.mask;
 }
 
 pub inline fn windowCount() usize {
@@ -82,13 +79,11 @@ pub fn allWindows() []const Entry {
     return snapshot_buf[0..n];
 }
 
-// ---------------------------------------------------------------------------
 // Per-workspace focus MRU (facade over model.ws[ws].focus_mru)
 //
 // Order convention: index 0 = most recent (matches model.setFocus's
 // front-insert). Fallback selection reads the MRU through
 // model.fallbackFocusCandidate.
-// ---------------------------------------------------------------------------
 
 fn clearFocusMru() void {
     if (!modelReady()) return;
@@ -96,32 +91,26 @@ fn clearFocusMru() void {
     for (&mm.ws) |*s| s.focus_mru.clear();
 }
 
-// ---------------------------------------------------------------------------
-// Lifecycle / workspace count (kept local; config-driven)
-// ---------------------------------------------------------------------------
+// Lifecycle / workspace count (latched from config at init)
 
-var state = struct {
-    initialized: bool = false,
-    workspace_count: usize = 1,
-}{};
+var workspace_count: usize = 1;
 
+/// Latch the workspace count directly from the live config, collapsing to a
+/// single implicit workspace when the workspaces feature is disabled. The
+/// u64 workspace bitmask caps the count; clamp (never crash) so a corrupt
+/// config count can't overflow the mask in ReleaseFast. Callers before
+/// core.init (headless test harnesses) keep the default.
 pub fn init() void {
-    state.initialized = true;
+    if (core.isReady()) {
+        const cs = core.getState().config.workspaces;
+        workspace_count = if (cs.enabled) @min(@as(usize, cs.count), constants.max_workspaces) else 1;
+    }
     clearFocusMru();
 }
 
 pub fn deinit() void {
-    state = .{};
+    workspace_count = 1;
     clearFocusMru();
-}
-
-/// Called by workspaces.init: tells tracking how many workspaces exist.
-/// The workspace bitmask is a u64, so more than 64 workspaces cannot be
-/// represented; clamp (never crash) so a corrupt boot count can't overflow the
-/// mask in ReleaseFast.
-pub fn setWorkspaceCount(count: usize) void {
-    if (count > constants.max_workspaces) debug.warn("setWorkspaceCount: {d} workspaces requested; clamping to {d}", .{ count, constants.max_workspaces });
-    state.workspace_count = @min(count, constants.max_workspaces);
 }
 
 /// Read-through facade over `model.current`, the single source of truth:
@@ -129,28 +118,23 @@ pub fn setWorkspaceCount(count: usize) void {
 /// tracking query needs no separate storage. Null before pipeline.init
 /// (callers default to workspace 0).
 pub inline fn getCurrentWorkspace() ?u8 {
-    if (pipeline.initialized) return @intCast(pipeline.model().current.index);
+    if (pipeline.initialized) return pipeline.model().current.index;
     return null;
 }
 
 pub inline fn getWorkspaceCount() usize {
-    return state.workspace_count;
+    return workspace_count;
 }
 
-/// Count of visible windows on a workspace (`mask` tag membership over every
-/// managed window; the same tag test `model.tiledCountOnWs` applies to tiled
-/// slots, which also counts any non-tiled window visible there).
-pub fn countWindowsOnWorkspace(ws_idx: core.WorkspaceId) usize {
-    var n: usize = 0;
-    for (allWindows()) |e| {
-        if (model_mod.maskedOn(e.mask, ws_idx)) n += 1;
-    }
-    return n;
+/// True while the all_workspaces (Mod+5) all-view flag is active: every
+/// workspace's windows are shown at once, and the bar collapses the tags into
+/// a single cell. Reads the model, the single source of truth.
+pub inline fn isAllViewActive() bool {
+    const mm = m() orelse return false;
+    return mm.all_view_active;
 }
 
-// ---------------------------------------------------------------------------
 // Workspace bitmask helpers
-// ---------------------------------------------------------------------------
 
 // Comptime workspace label table
 
@@ -162,11 +146,6 @@ pub const workspace_labels: [constants.max_workspaces][]const u8 = blk: {
     break :blk labels;
 };
 
-inline fn isWindowOnWorkspace(win: u32, ws_idx: core.WorkspaceId) bool {
-    const mask = getWindowWorkspaceMask(win) orelse return false;
-    return model_mod.maskedOn(mask, ws_idx);
-}
-
 /// True when `win` has a tiled anchor (not floating, covering or
 /// minimized); reads the model entry directly.
 pub fn isTiledMode(win: u32) bool {
@@ -176,15 +155,10 @@ pub fn isTiledMode(win: u32) bool {
 }
 
 pub inline fn isOnCurrentWorkspace(win: u32) bool {
-    const cur = getCurrentWorkspace() orelse return false;
-    return isWindowOnWorkspace(win, core.WorkspaceId.fromIndex(cur));
-}
-
-/// Combined predicate for focus recovery: on current workspace and not
-/// parked (presence check; extensions hide windows via `.parked`).
-pub fn isOnCurrentWorkspaceAndVisible(win: u32) bool {
-    if (!isOnCurrentWorkspace(win)) return false;
-    const mm = m() orelse return false;
-    const e = mm.store.get(win) orelse return false;
-    return e.presence != .parked;
+    if (getCurrentWorkspace()) |cur| {
+        const mm = m() orelse return false;
+        const e = mm.store.get(win) orelse return false;
+        return model_mod.maskedOn(e.mask, core.WorkspaceId.fromIndex(cur));
+    }
+    return false;
 }

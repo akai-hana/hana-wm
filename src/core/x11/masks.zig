@@ -27,6 +27,13 @@ pub const mod_mask_binding: u16 = mod_shift | mod_control | mod_alt | mod_super;
 pub const modifier_keysym_lo: u32 = 0xFFE0;
 pub const modifier_keysym_hi: u32 = 0xFFEF;
 
+/// True when `keysym` falls in the modifier keysym band (see above). A bare
+/// modifier press can never match a binding; callers use this to stay silent
+/// instead of logging keystroke noise.
+pub inline fn isModifierKeysym(keysym: u32) bool {
+    return keysym >= modifier_keysym_lo and keysym <= modifier_keysym_hi;
+}
+
 /// Lock key combinations grabbed alongside every keybinding so binds work
 /// regardless of NumLock / CapsLock / ScrollLock state. All 2^3 subsets of
 /// the three lock modifiers in the historical grab order (size 0, the three
@@ -73,8 +80,9 @@ pub const EventMasks = struct {
     //    detectable auto-repeat held binding keys re-fire their action on
     //    every repeat (a passive grab reports the release to the grab window,
     //    but the root mask, not the grab, decides which events the WM actually
-    //    receives — without the release bit, the ledger-less repeat path in
-    //    input.zig would still work for presses but releases would be lost).
+    //    receives — without the release bit, the detectable-auto-repeat
+    //    press/release stream in input.zig would still work for presses but
+    //    releases would be lost).
     pub const root_window = xcb.XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT |
         xcb.XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY |
         xcb.XCB_EVENT_MASK_KEY_PRESS |

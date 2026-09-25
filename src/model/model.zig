@@ -5,20 +5,18 @@
 //! intrinsics.
 const std = @import("std");
 const utils = @import("utils");
-const bounded = @import("bounded");
 const constants = @import("constants");
 
-/// Alias of the canonical WindowId (`@import("ids").WindowId`; xcb_window_t).
+/// Alias of the canonical WindowId (`@import("ids").WindowId`; see ids.zig).
 pub const WindowId = @import("ids").WindowId;
 /// Alias of the canonical WorkspaceId (`@import("ids").WorkspaceId`). Model
-/// never imports core (xcb-free layer rule); inside the model, ws values are
-/// used directly as array indices via `.index`, with the integer form only at
-/// boundaries (wire formats, counters).
+/// never imports core (xcb-free layer rule); within the model, ws values are
+/// read as array indices via `.index`. See the ids.zig header for the
+/// single-definition rationale.
 pub const WSId = @import("ids").WorkspaceId;
 pub const Mask = u64;
 
-/// Mask bit for workspace `ws`. Precondition: `ws.index < 64` (u64 mask);
-/// workspace ids are far below that, so this is structural, not a clamp.
+/// Mask bit for workspace `ws`. Precondition: `ws.index < 64` (u64 mask).
 pub inline fn bit(ws: WSId) Mask {
     return @as(Mask, 1) << @intCast(ws.index);
 }
@@ -97,7 +95,7 @@ pub const Entry = struct {
     anchor: BaseMode,
     size_hints: SizeHints = .{},
     /// Cached workspace whose tiled_order holds this window (single-membership
-    /// invariant); null when the window has no tiled slot.
+    /// invariant); null when the window has no tiled slot. See findHome.
     home_ws: ?WSId = null,
     presence: Presence = .present,
     /// Core covering intent: the workspace this window's coverage anchors to.
@@ -113,30 +111,25 @@ const WsState = struct {
     params: LayoutParams = .{},
 };
 
-/// Bounded sorted-key collection: the factory lives in core/utils/bounded.zig
-/// (Store, next to BoundedList) and is re-exported here so the model's window
-/// store and the sync ledger share one xcb-free container without either
-/// naming core (see bounded.zig for the sorted-order and pointer contracts).
-pub const Store = bounded.Store;
+/// Bounded sorted-key collection re-exported via the utils facade; the model's
+/// window store and the sync ledger share it without either naming core.
+pub const Store = utils.Store;
 
-/// Store and MRU capacities. 128 managed windows bounds the sorted-key store
-/// (stack-allocated; X ids are 32-bit, so the ceiling is arbitrary but far
-/// beyond real window counts). 16 keeps the per-workspace focus MRU small
-/// enough to iterate on every focus/fallback path.
+/// Store and MRU capacities: 128 bounds the sorted-key store (stack-allocated);
+/// 16 keeps the per-workspace focus MRU small. Per-workspace tiled membership
+/// is bounds from constants. Transitions never allocate (defined capacities).
 pub const store_capacity = 128;
 pub const mru_capacity = 16;
-/// Bounded per-workspace tiled membership list (defined capacity; total
-/// operations, so transitions never allocate and have no OOM rollback paths).
 pub const max_tiled_per_ws = constants.max_tiled_windows;
 const OrderList = utils.BoundedList(WindowId, max_tiled_per_ws);
 const MruList = utils.BoundedList(WindowId, mru_capacity);
 const StoreT = Store(WindowId, Entry, store_capacity);
 
-/// Index (workspace id) of the lowest set bit in `m`. Returns null when `m`
-/// is zero (`@ctz(0)` = 64 is out of the [0, constants.max_workspaces) range).
+/// Index (workspace id) of the lowest set bit in `m`, or null for the zero
+/// mask (`@ctz(0)` = 64, out of the u64 bit range — see `bit`).
 pub fn lowestBit(m: Mask) ?WSId {
     if (m == 0) return null;
-    return WSId.fromIndex(@intCast(@ctz(m)));
+    return WSId.fromIndex(@ctz(m));
 }
 
 pub const Model = struct {
@@ -160,7 +153,7 @@ pub fn removeValue(list: anytype, win: WindowId) void {
 pub fn findHome(m: *const Model, win: WindowId) ?WSId {
     if (m.store.get(win)) |e| if (e.home_ws) |h| return h;
     for (0..m.ws.len) |i| {
-        if (m.ws[i].tiled_order.indexOfScalar(win) != null) return WSId.fromIndex(@intCast(i));
+        if (m.ws[i].tiled_order.indexOfScalar(win) != null) return WSId.fromIndex(i);
     }
     return null;
 }
@@ -174,32 +167,30 @@ pub fn register(m: *Model, win: WindowId, hint_ws: ?WSId) error{CapacityFull}!vo
         _ = m.store.remove(win);
         return error.CapacityFull;
     }
-    // home_ws cache: set AFTER tiled_order append succeeds so the cache
-    // is only valid when the window actually has a tiled slot.
+    // home_ws cache set only after a tiled slot exists (see findHome).
     ptr.home_ws = target;
-    // Fifo spawn placement lives in actions.mapRequest; this primitive is a
-    // dumb membership insert.
 }
 
 pub fn unregister(m: *Model, win: WindowId) void {
+    const home = findHome(m, win);
     if (!m.store.remove(win)) return;
-    if (findHome(m, win)) |h| removeValue(&m.ws[h.index].tiled_order, win);
+    if (home) |h| removeValue(&m.ws[h.index].tiled_order, win);
     for (&m.ws) |*s| removeValue(&s.focus_mru, win);
     if (m.focused == win) m.focused = null;
 }
 
 pub fn visibleOn(m: *const Model, win: WindowId, ws: WSId) bool {
     const e = m.store.get(win) orelse return false;
-    return visibleEntry(m, e, ws);
+    return visibleEntry(m, &e, ws);
 }
 
 /// Whether entry `e` is visible on `ws`: the exact predicate behind
 /// `visibleOn`, minus the store lookup, so callers that already hold the
 /// entry avoid a second binary search. `pub inline` so the sync layer's
 /// fast-path derives visibility with no spelling drift.
-pub inline fn visibleEntry(m: *const Model, e: Entry, ws: WSId) bool {
+pub inline fn visibleEntry(m: *const Model, e: *const Entry, ws: WSId) bool {
     if (e.presence == .parked) return false;
-    return m.all_view_active or taggedOn(e, ws);
+    return m.all_view_active or taggedOn(e.*, ws);
 }
 
 /// Whether `e` is pinned: its mask carries the soft all-workspaces sentinel
@@ -211,8 +202,8 @@ pub inline fn isPinned(e: Entry) bool {
 }
 
 /// Whether `e` is tagged on `ws`: the tag-membership test behind the
-/// visible/tiled-count predicates. `pub inline` so window/sync layers share
-/// one spelling instead of re-deriving `e.mask & bit(ws)`.
+/// visible/tiled-count predicates, re-exported via `maskedOn` for facades that
+/// hold only a raw mask (tracking/window re-derive `maskedOn(e.mask, ws)`).
 pub inline fn taggedOn(e: Entry, ws: WSId) bool {
     return maskedOn(e.mask, ws);
 }
@@ -232,33 +223,25 @@ pub fn tiledCountOnWs(m: *const Model, ws: WSId) usize {
     return n;
 }
 
-/// The covering occupant owning the screen on `ws`: a covering entry whose
-/// capture anchors to `ws`, or a covering entry visible on `ws` (multi-tag) —
-/// OR semantics. Pure core computation, so sync/bar resolve the screen owner
-/// without enumerating optional subsystems. At most one occupant per ws by the
-/// reconciler.
-///
-/// Contrast with the fullscreen module's occupant hook
-/// (`fullscreen.fullscreenOccupantOnWs`): that is a pure store-order AND scan
-/// requiring covering + anchored to `ws` + visible on it, whereas this scan
-/// unions anchor-or-visibility. Neither consults a module record registry
-/// anymore (the model entry is the fullscreen record).
+/// The covering occupant owning the screen on `ws`: anchor-or-visibility OR
+/// union. Pure core computation, so sync/bar resolve the screen owner without
+/// enumerating optional subsystems. At most one occupant per ws by the
+/// reconciler. (fullscreen's occupant hook is a stricter AND scan: covering +
+/// anchored + visible — see fullscreen.fullscreenOccupantOnWs.)
 pub fn coveringOccupantOnWs(m: *const Model, ws: WSId) ?WindowId {
     var it = m.store.iterator();
     while (it.next()) |row| {
         if (row.val.presence != .covering) continue;
         const anchored = if (row.val.covering_ws) |cws| cws.eql(ws) else false;
-        if (anchored or visibleEntry(m, row.val.*, ws)) return row.key;
+        if (anchored or visibleEntry(m, row.val, ws)) return row.key;
     }
     return null;
 }
 
-// ---------------------------------------------------------------------------
 // Shared vocabulary types (folded in from the former feature module files).
 // Pure vocabulary consumed by both the wire-side feature plugins and wire
 // callers; they live in core so nothing needs to import a feature file just
 // to reference them.
-// ---------------------------------------------------------------------------
 
 /// Restore-order target selection over minimized windows on a workspace:
 /// `.fifo` = oldest minimize seq, `.lifo` = newest.
@@ -277,12 +260,9 @@ pub const ConfigureReq = struct {
 /// Outcome of honoring a configure request against a floating window record.
 pub const HonorDecision = enum { geometry_applied, border_only, ignored };
 
-// ---------------------------------------------------------------------------
-// Core intrinsics: focus (MRU + fallback) and tiling-param transitions. These
-// are pure model operations and are the ONLY transition logic that lives in
-// the core; every other feature transition lives in the window layer's
-// optional modules.
-// ---------------------------------------------------------------------------
+// Core intrinsics: focus (setFocus/clearFocus, MRU upkeep, fallback candidate)
+// and tiling-order transitions (reorder/step/swap, primary width). Pure model
+// operations; feature transitions live in the window layer's optional modules.
 
 pub fn setFocus(m: *Model, win: WindowId) void {
     if (!m.store.has(win)) return;
@@ -311,24 +291,22 @@ fn qualifies(m: *const Model, cand: WindowId, ws: WSId, excluded: ?WindowId) boo
 
 /// Minimize-fallback target policy. The window layer's focusFallback
 /// delegates here, and tests exercise the same logic without linking the
-/// protocol layers. Tier order on workspace `ws`:
-///   1. focus MRU, newest first,
-///   2. reversed tiled_order,
-///   3. any visible floating-base window not in tiled_order.
-/// First visibleOn(ws) candidate wins; null when nothing qualifies.
-/// `excluded` is a candidate the caller already rejected (e.g. a no_input
-/// window that can never hold X focus) — it is skipped across all tiers so
-/// the caller can re-scan for the next focusable window.
+/// protocol layers. Tier order on workspace `ws`: focus MRU (newest first),
+/// reversed tiled_order, then any visible floating-base window not in
+/// tiled_order. First visibleOn(ws) candidate wins; null when nothing
+/// qualifies. `excluded` is a candidate the caller already rejected (e.g. a
+/// no_input window that can never hold X focus) — it is skipped across all
+/// tiers so the caller can re-scan for the next focusable window.
 pub fn fallbackFocusCandidate(m: *const Model, ws: WSId, excluded: ?WindowId) ?WindowId {
-    // 1. focus MRU, NEWEST first: mru[0] is the MOST RECENT focus,
-    //    so minimizing the focused window falls back to the previously
-    //    focused one. visibleOn rejects parked entries, including the
-    //    just-parked window itself.
+    // 1. focus MRU, newest first (mru[0] is the MOST RECENT focus, so
+    //    minimizing the focused window falls back to the previously focused
+    //    one). visibleOn rejects parked entries, including the just-parked
+    //    window itself.
     const mru = &m.ws[ws.index].focus_mru;
     for (mru.constSlice()) |cand| {
         if (qualifies(m, cand, ws, excluded)) return cand;
     }
-    // 2. reversed tiled_order of the workspace.
+    // 2. reversed tiled_order.
     var j = m.ws[ws.index].tiled_order.len;
     while (j > 0) {
         j -= 1;
@@ -342,19 +320,25 @@ pub fn fallbackFocusCandidate(m: *const Model, ws: WSId, excluded: ?WindowId) ?W
     var it = m.store.iterator();
     while (it.next()) |row| {
         if (row.val.anchor != .floating or row.val.presence == .covering) continue;
-        if (!qualifies(m, row.key, ws, excluded)) continue;
+        if (row.key == excluded or !visibleEntry(m, row.val, ws)) continue;
         if (m.ws[ws.index].tiled_order.indexOfScalar(row.key) == null) return row.key;
     }
     return null;
+}
+
+/// Moves `win` within `list` from `from` to `to`. Shared by reorderTiled and
+/// stepTiled (who already resolved both indices) to keep the single mutation
+/// in one place.
+fn moveTiled(list: *OrderList, win: WindowId, from: usize, to: usize) void {
+    list.orderedRemove(from);
+    _ = list.insert(to, win); // cannot fail: removal freed a slot
 }
 
 pub fn reorderTiled(m: *Model, win: WindowId, idx_in: usize) void {
     const h = findHome(m, win) orelse return;
     const list = &m.ws[h.index].tiled_order;
     const from = list.indexOfScalar(win) orelse return;
-    const idx = @min(idx_in, list.len - 1);
-    list.orderedRemove(from);
-    _ = list.insert(idx, win); // cannot fail: removal freed a slot
+    moveTiled(list, win, from, @min(idx_in, list.len - 1));
 }
 
 /// Moves `win` one slot in `dir` within its home workspace's tiled order,
@@ -365,9 +349,8 @@ pub fn stepTiled(m: *Model, win: WindowId, dir: i32) void {
     const list = &m.ws[h.index].tiled_order;
     const len = list.len;
     if (len < 2) return;
-    const idx = list.indexOfScalar(win) orelse return;
-    const next = utils.wrapIndex(idx, dir, len);
-    reorderTiled(m, win, next);
+    const from = list.indexOfScalar(win) orelse return;
+    moveTiled(list, win, from, utils.wrapIndex(from, dir, len));
 }
 
 /// Slot swap: exchanges the first two tiled slots of the current workspace
@@ -406,7 +389,11 @@ pub fn swapFocusedWithPrevious(m: *Model) void {
 /// clamped to the shared master-width bounds in constants.
 pub fn adjustPrimaryWidth(m: *Model, delta: f32) void {
     const p = &m.ws[m.current.index].params;
-    p.primary_width = std.math.clamp(p.primary_width + delta, constants.min_master_width, constants.max_master_width);
+    p.primary_width = std.math.clamp(
+        p.primary_width + delta,
+        constants.min_master_width,
+        constants.max_master_width,
+    );
 }
 
 /// Stamp one `LayoutParams` template across every workspace (the config

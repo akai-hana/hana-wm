@@ -21,35 +21,21 @@ const pipeline = @import("pipeline");
 const actions = @import("actions");
 const spawn = @import("spawn");
 const model = @import("model");
-// Layout-name resolution for diagnostics. Reached through the build-generated
-// `tiling_seam` (empty struct when tiling is absent); every member use is
-// gated on has_tiling, so the tiling-less build still compiles.
+// Layout-name resolution for diagnostics; via the build-generated tiling_seam.
 const tiling = @import("tiling_seam").tiling;
-// The bar's hook set is reached through the core-owned `surfaces` composition
-// root, never by importing the bar module here. When the bar is absent it is
-// the comptime `null` type, so every `if (build_options.has_bar)` call below
-// compiles away.
-const surfaces = @import("plugins").Surfaces;
-// `grabKeybindings` lives in the event layer (it owns the X connection and
-// reads the live config). events.zig also imports this module, so the two
-// share a mutual runtime-only dependency; no comptime cycle is formed because
-// both references are plain runtime function calls.
+// Bar hook set; the core-owned `surfaces` composition root, absent-safe.
+const surfaces = @import("surfaces").Surfaces;
+// `grabKeybindings` lives in events.zig (mutual runtime-only dependency).
 const events = @import("events");
-// Floating drag commands are reached through actions (single command layer),
-// not by naming the floating module here, keeping the loop layer free of
-// the optional module import. The drag state (model-backed) is queried via
-// the same action wrappers.
 
 // Constants
 
-const mouse_buttons = [_]u8{ constants.mouse_button_left, constants.mouse_button_middle, constants.mouse_button_right, constants.mouse_button_scroll_up, constants.mouse_button_scroll_down };
-
 var xkb_state: ?xkbcommon.XkbState = null;
 
-// The (modifiers, keysym) -> Action dispatch map. Owned here, not by Config:
-// building it needs the live XKB state, which the pure config layer must not
-// depend on. Rebuilt on startup and every config reload (buildKeybinds); the
-// entries borrow `*const Action` pointers from the live config's keybindings.
+// The (modifiers, keysym) -> Action dispatch map. Owned here, not by Config,
+// to keep the pure config layer X-free (see the rationale in keybind.zig).
+// Rebuilt on startup and every config reload (buildKeybinds); the entries
+// borrow `*const Action` pointers from the live config's keybindings.
 var keybind_resolver: keybind.KeybindResolver = .{};
 
 /// Initialises the XKB context, keymap, and key state
@@ -64,21 +50,17 @@ pub fn deinitXkb() void {
     xkb_state = null;
 }
 
-/// Returns a pointer to the module-owned XkbState, used by events.zig during
-/// config reloads, or null before initXkb has run or after deinitXkb (e.g.
-/// during a config reload's deinit/init window).
-///
-/// The returned pointer is invalidated by deinitXkb/initXkb (e.g. during a
-/// config reload); callers must not cache it across those calls.
+/// Returns a pointer to the module-owned XkbState, or null only at boot before
+/// initXkb has run and at shutdown after deinitXkb (there is no reload window;
+/// see events.zig's reload path). The pointer is invalidated by deinitXkb and
+/// must not be cached across it.
 pub fn getXkbState() ?*xkbcommon.XkbState {
     return if (xkb_state) |*s| s else null;
 }
 
 /// Resolves `keybindings` against the live XKB state and rebuilds the dispatch
 /// map. Call once at startup (after `initXkb` and config load) and again on
-/// every config reload with the new config's keybindings. No-op without XKB;
-/// callers that must not run on stale XKB (the reload path) should check
-/// `getXkbState` themselves and abort first.
+/// every config reload with the new config's keybindings. No-op without XKB.
 pub fn buildKeybinds(keybindings: []types.Keybind) void {
     const state = getXkbState() orelse return;
     keybind.resolveKeycodes(keybindings, state);
@@ -103,10 +85,8 @@ pub fn handleMappingNotify() void {
     const state = getXkbState() orelse return;
     state.rebuild(cs.conn);
 
-    // The dispatch map is keyed on keysym (unaffected by the rebuild), but
-    // `grabKeybindings` grabs the keycodes stored on each binding. Refresh
-    // those keycodes from the new table, then let grabKeybindings() atomically
-    // ungrab all and re-grab the updated set, avoiding duplicate/leaked grabs.
+    // Re-resolve per-binding keycodes from the new table, then atomically
+    // re-grab (ungrab all, grab the updated set).
     keybind.resolveKeycodes(cs.config.keybindings.items, state);
     events.grabKeybindings();
 }
@@ -123,6 +103,7 @@ pub fn setup(conn: core.Connection, screen: core.Screen) void {
 /// window for all lock_modifiers combinations (NumLock, CapsLock,
 /// ScrollLock, and their combinations).
 fn setupGrabs(conn: core.Connection, root: u32) void {
+    const mouse_buttons = [_]u8{ constants.mouse_button_left, constants.mouse_button_middle, constants.mouse_button_right, constants.mouse_button_scroll_up, constants.mouse_button_scroll_down };
     for (mouse_buttons) |button| {
         for (masks.lock_modifiers) |lock| {
             _ = xcb.xcb_grab_button(
@@ -163,7 +144,7 @@ pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) void {
 
     focus.setLastEventTime(event.time);
 
-    const state = xkb_state orelse {
+    const state = getXkbState() orelse {
         debug.warn("[KEY] keypress before XKB init; ignoring", .{});
         return;
     };
@@ -188,7 +169,7 @@ pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) void {
         });
         if (key_profile.enabled) key_profile.note(utils.monotonicNs() - key_t0);
         executeAction(action);
-    } else if (mods != 0 or keysym < masks.modifier_keysym_lo or keysym > masks.modifier_keysym_hi) {
+    } else if (mods != 0 or !masks.isModifierKeysym(keysym)) {
         // Bare modifier press (Shift/Ctrl/Alt/Super/Hyper L/R) can never
         // match a binding; staying silent keeps logs free of keystroke noise.
         debug.debug("[KEY] mods=0x{x} keysym=0x{x} no binding", .{ mods, keysym });
@@ -312,29 +293,22 @@ pub fn handleMotionNotify(event: *const xcb.xcb_motion_notify_event_t) void {
 /// The timestamp in data32[1] is the time passed to the client per §4.1.2.7.
 fn closeWindow(win: u32) void {
     const conn = core.getState().conn;
-    if (!window.supportsWMDeleteCached(conn, win)) {
-        _ = xcb.xcb_destroy_window(conn, win);
+    if (window.supportsWMDeleteCached(conn, win)) blk: {
+        const protocols_atom = utils.getAtomCached("WM_PROTOCOLS") orelse break :blk;
+        const delete_atom = utils.getAtomCached("WM_DELETE_WINDOW") orelse break :blk;
+
+        var event = std.mem.zeroes(xcb.xcb_client_message_event_t);
+        event.response_type = xcb.XCB_CLIENT_MESSAGE;
+        event.format = 32;
+        event.window = win;
+        event.type = protocols_atom;
+        event.data.data32[0] = delete_atom;
+        event.data.data32[1] = focus.getLastEventTime();
+
+        _ = xcb.xcb_send_event(conn, 0, win, xcb.XCB_EVENT_MASK_NO_EVENT, @ptrCast(&event));
         return;
     }
-
-    const protocols_atom = utils.getAtomCached("WM_PROTOCOLS") catch {
-        _ = xcb.xcb_destroy_window(conn, win);
-        return;
-    };
-    const delete_atom = utils.getAtomCached("WM_DELETE_WINDOW") catch {
-        _ = xcb.xcb_destroy_window(conn, win);
-        return;
-    };
-
-    var event = std.mem.zeroes(xcb.xcb_client_message_event_t);
-    event.response_type = xcb.XCB_CLIENT_MESSAGE;
-    event.format = 32;
-    event.window = win;
-    event.type = protocols_atom;
-    event.data.data32[0] = delete_atom;
-    event.data.data32[1] = focus.getLastEventTime();
-
-    _ = xcb.xcb_send_event(conn, 0, win, xcb.XCB_EVENT_MASK_NO_EVENT, @ptrCast(&event));
+    _ = xcb.xcb_destroy_window(conn, win);
 }
 
 // Action dispatch
@@ -345,18 +319,9 @@ inline fn dirSign(dir: types.Dir) i32 {
     return if (dir == .forward) 1 else -1;
 }
 
-/// A `,`-sequence advances strictly one step at a time. A raw exec step is the
-/// one that needs real waiting: the next step must not begin until the command
-/// has actually finished, so it goes through spawn.execSynchronous, which keeps
-/// the child a direct child and blocks on waitpid until it exits (freezing the
-/// WM for the duration -- see its doc). Every other step kind completes
-/// instantly and is dispatched with the normal non-blocking path.
-fn executeSequenceStep(action: *const types.Action) void {
-    if (action.* == .exec) {
-        spawn.execSynchronous(action.exec);
-        return;
-    }
-    executeAction(action);
+/// Float form of dirSign, for scaled-step actions that multiply a f32 rate.
+inline fn dirSignFloat(dir: types.Dir) f32 {
+    return if (dir == .forward) 1.0 else -1.0;
 }
 
 /// Top-level action dispatcher. Routes each action tag to its handler inline
@@ -366,7 +331,8 @@ fn executeAction(action: *const types.Action) void {
         // A `,`-sequence runs steps in strict order: each step fully finishes
         // (for a raw exec step, that means waiting until the command exits,
         // see spawn.execSynchronous) before the next one begins.
-        .sequence => |acts| for (acts) |*a| executeSequenceStep(a),
+        .sequence => |acts| for (acts) |*a|
+            if (a.* == .exec) spawn.execSynchronous(a.exec) else executeAction(a),
         // Core
         .close_window => if (focus.getFocused()) |win| closeWindow(win),
         .reload_config => utils.reload(),
@@ -388,9 +354,9 @@ fn executeAction(action: *const types.Action) void {
         .toggle_floating_window => if (focus.getFocused()) |win| tilingOp(actions.toggleFloating, win),
         .cycle_layout => |dir| tilingOp(actions.cycleLayoutKind, dirSign(dir)),
         .cycle_variants => |dir| tilingOp(actions.stepVariantDir, dirSign(dir)),
-        .set_master_width => |dir| actions.adjustPrimaryWidthAction(@as(f32, @floatFromInt(dirSign(dir))) * constants.master_width_step),
+        .set_master_width => |dir| actions.adjustPrimaryWidthAction(dirSignFloat(dir) * constants.master_width_step),
         .set_master_count => |dir| actions.adjustPrimaryCount(dirSign(dir)),
-        .grow_stack => |dir| actions.adjustSecondaryBalance(@as(f32, @floatFromInt(dirSign(dir))) * constants.stack_balance_step),
+        .grow_stack => |dir| actions.adjustSecondaryBalance(dirSignFloat(dir) * constants.stack_balance_step),
         .swap_master => |mode| actions.swapPrimaryAction(mode == .focus_swap),
         .move_window_next => actions.moveFocused(1),
         .move_window_prev => actions.moveFocused(-1),
@@ -440,21 +406,25 @@ inline fn tilingOp(comptime op: anytype, arg: anytype) void {
 
 /// Logs a full WM state snapshot at info level. Used for diagnostics only.
 fn dumpState() void {
+    const all = tracking.allWindows();
+
     debug.info("========== STATE DUMP ==========", .{});
     debug.info("Focused:        {?x}", .{focus.getFocused()});
-    debug.info("Total windows:  {}", .{tracking.windowCount()});
+    debug.info("Total windows:  {}", .{all.len});
     debug.info("Suppress focus: {s}", .{@tagName(focus.getSuppressReason())});
 
     if (build_options.has_workspaces) {
         const ws_count = tracking.getWorkspaceCount();
-        for (0..ws_count) |i|
+        for (0..ws_count) |i| {
+            var n: usize = 0;
+            for (all) |e| {
+                if (model.maskedOn(e.mask, core.WorkspaceId.fromIndex(i))) n += 1;
+            }
             debug.info(
                 "  WS{}: {} windows",
-                .{
-                    i + 1,
-                    tracking.countWindowsOnWorkspace(core.WorkspaceId.fromIndex(@intCast(i))),
-                },
+                .{ i + 1, n },
             );
+        }
     }
 
     if (build_options.has_tiling and core.tilingEnabled()) {

@@ -8,11 +8,13 @@
 //! focused). home_ws is derived (with presence) and NOT serialized.
 //!
 //! Seam: each WindowRecord carries `presence` (model.Presence) and
-//! an opaque `ext` blob. Only `presence` and the identity/mode survive in the
-//! model; `ext` is feature-owned bytes carried verbatim and handed back to
-//! the owning module (via the window_modules registry) during adoption/wire
-//! deserialize. The raw bytes are serialized with std.json as a []const u8
-//! (an array of numbers; ~8 bytes/window, deterministic round-trip).
+//! an opaque `ext` blob (stamped as `[version][registry ordinal][payload]`,
+//! see `ext_format_version`). Only `presence` and the identity/mode survive in
+//! the model; `ext` is feature-owned bytes (plus the ownership stamp) carried
+//! verbatim and handed back to the owning module (via the window_modules
+//! registry) during adoption/wire deserialize. The raw bytes are serialized
+//! with std.json as a []const u8 (an array of numbers; ~10 bytes/window,
+//! deterministic round-trip).
 //!
 //! Wire format: std.json over the shadow records below, which mirror the
 //! model types field-for-field. Floats round-trip exactly: std.json prints an
@@ -23,17 +25,17 @@
 //! workspace that was never saved.
 
 const std = @import("std");
-const build_options = @import("build_options");
 const config_mod = @import("config");
 const constants = @import("constants");
 const core = @import("core");
 const debug = @import("debug");
 const model = @import("model");
+const paths = @import("paths");
 /// Layout registry (build-generated); the active layout is a `u8` index into
 /// it (see model.LayoutParams.kind). Empty when the tiling subsystem is
 /// absent. Gated on has_tiling so tree variants without tiling compile (the
 /// scenario matrix removes the tiling subsystem entirely).
-const tiling_mods = @import("plugin").tiling_mods;
+const tiling_mods = @import("contract").tiling_mods;
 /// Shared config-layout-name resolver (registry index or neutral default);
 /// see pipeline.defaultIndexForLayoutName.
 const pipeline_mod = @import("pipeline");
@@ -44,8 +46,24 @@ const window_mods = @import("window_modules").modules;
 const MAX_WS = constants.max_workspaces;
 
 /// Wire-format revision of the restore file. Failed or older revisions are
-/// rejected in loadToGlobal rather than migrated.
-const persist_version: u32 = 4;
+/// rejected in loadToGlobal rather than migrated. Bumped whenever the durable
+/// record shape changes; v5 adds the per-blob header (registry-ordinal
+/// stamping, see `ext_format_version`), so only v5+ restore files are
+/// accepted.
+const persist_version: u32 = 5;
+
+/// The per-window feature blob header format. Every blob persist stores is
+/// wrapped as `[ext_format_version][claiming registry ordinal][payload]` where
+/// the ordinal is the claiming module's index into the build-generated
+/// `window_modules` registry AT SAVE TIME. Adoption (window.applyRestoredRecord)
+/// fast-paths on that ordinal and falls back to the magic-byte scan when the
+/// ordinal no longer resolves (module removed, registry shifted) — the
+/// self-identifying format tags each module embeds in its payload keep the
+/// fallback unambiguous.
+pub const ext_format_version: u8 = 1;
+
+/// Header byte length of a stamped blob (version + ordinal).
+pub const ext_header_len: usize = 2;
 
 /// Cap on the restore file's size. The file is a bounded JSON dump of the
 /// model (bounded stores/workspaces), so a file beyond this is junk (or a
@@ -152,16 +170,24 @@ fn saveSnapshot(allocator: std.mem.Allocator, m: *const model.Model) !Snapshot {
     var it = m.store.iterator();
     while (it.next()) |item| : (widx += 1) {
         // Opaque feature blob: ask each module in registry order whether it
-        // owns this window; the first module that returns bytes claims it.
-        // The model is handed across the seam AS-IS (a `*const` handle --
-        // serialization never mutates, and the contract type is const so this
-        // save path can't even @constCast: writing through it is a compile
-        // error).
+        // owns this window; the first module that returns bytes claims it, and
+        // the blob is stamped with its registry ordinal so adoption can
+        // fast-path on it (delete-modularity still falls back to the magic-byte
+        // scan when the ordinal no longer resolves). The model is handed across
+        // the seam AS-IS (a `*const` handle -- serialization never mutates, and
+        // the contract type is const so this save path can't even @constCast:
+        // writing through it is a compile error).
         var blob: ?[]const u8 = null;
-        for (window_mods) |mod| {
+        for (window_mods, 0..) |mod, idx| {
             if (mod.serializeWindow) |f| {
-                if (f(m, item.key, allocator)) |b| {
-                    blob = b;
+                if (f(m, item.key, allocator)) |body| {
+                    defer allocator.free(body);
+                    const wrapped = try allocator.alloc(u8, ext_header_len + body.len);
+                    errdefer allocator.free(wrapped);
+                    wrapped[0] = ext_format_version;
+                    wrapped[1] = @intCast(idx);
+                    @memcpy(wrapped[ext_header_len..], body);
+                    blob = wrapped;
                     break;
                 }
             }
@@ -224,10 +250,10 @@ fn atomicWrite(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8
     // name, so we never write through a planted entry. A stale temp left by a
     // crashed run is the one legitimate occupant; remove it and retry once.
     const file = blk: {
-        const attempt = std.Io.Dir.createFileAbsolute(io, tmp, .{ .exclusive = true, .permissions = @enumFromInt(0o600) }) catch |err| switch (err) {
+        const attempt = createExclusive(io, tmp) catch |err| switch (err) {
             error.PathAlreadyExists => {
                 std.Io.Dir.deleteFileAbsolute(io, tmp) catch {};
-                break :blk try std.Io.Dir.createFileAbsolute(io, tmp, .{ .exclusive = true, .permissions = @enumFromInt(0o600) });
+                break :blk try createExclusive(io, tmp);
             },
             else => return err,
         };
@@ -238,6 +264,11 @@ fn atomicWrite(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8
     // POSIX rename replaces the name while the fd stays open; the defer's
     // close lands after the rename moved the temp into place.
     try std.Io.Dir.renameAbsolute(tmp, path, io);
+}
+
+/// Exclusive, owner-only create (no-follow): see atomicWrite's comment.
+fn createExclusive(io: std.Io, path: []const u8) !std.Io.File {
+    return std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = @enumFromInt(paths.restricted_file_mode) });
 }
 
 /// Serializes the live model to `path`. Any error returns to the caller,
@@ -298,7 +329,6 @@ pub fn loaded() ?*const StateFile {
 /// last resort as tiling.defaultKind. Runs only on the removed-layout path
 /// (applyModelLevel) where core is already initialized and config is live.
 fn resumableDefaultKind() u8 {
-    if (!build_options.has_tiling) return 0;
     const layout_name = core.getState().config.tiling.layout;
     return pipeline_mod.defaultIndexForLayoutName(config_mod.canonicalLayoutName(layout_name));
 }
@@ -317,17 +347,17 @@ fn restoreMembers(list: anytype, src: []const u32, m: *const model.Model, cap: u
 /// Restores model-level fields into the model: current/focused/all_view,
 /// per-ws params, tiled_order and focus_mru (pruned to windows that are
 /// actually registered (closed or never adopted ones are dropped). Call AFTER
-/// the adoption pass registered the surviving windows.
+/// the adoption phase registered the surviving windows.
 ///
 /// No feature counters live here anymore: extensions own all of their state
-/// (minimize maintains its sequence internally), so this pass only re-lists
+/// (minimize maintains its sequence internally), so this phase only re-lists
 /// tiled membership and copies scalars.
 pub fn applyModelLevel(m: *model.Model) void {
     const f = loaded() orelse return;
 
     // Restore the model-authoritative covering intent (presence + covering_ws)
     // from the window records. Fullscreen needs no module blob (its state IS
-    // the model intent), so this pass is the fullscreen restore path. A
+    // the model intent), so this phase is the fullscreen restore path. A
     // `.parked` record that still carries covering_ws (minimized-from-fullscreen)
     // keeps presence intact while restoring the capture target.
     for (f.windows) |r| {
@@ -351,7 +381,7 @@ pub fn applyModelLevel(m: *model.Model) void {
         // config default kind (index 0 as the neutral last resort) instead of
         // leaving an unresolvable dispatch id. Loud, so the degradation is never
         // silent.
-        if (s.params.kind >= tiling_mods.len and tiling_mods.len > 0) {
+        if (@import("contract").moduleOf(s.params.kind) == null and tiling_mods.len > 0) {
             const fallback = resumableDefaultKind();
             debug.warn(
                 "persist: restoring persisted layout kind {} which no " ++
@@ -365,7 +395,7 @@ pub fn applyModelLevel(m: *model.Model) void {
         restoreMembers(&s.focus_mru, r.mru, m, model.mru_capacity);
     }
 
-    // Membership repair: the adoption pass registered every surviving window
+    // Membership repair: the adoption phase registered every surviving window
     // as a base-tiled member of its home workspace (which also appended it to
     // tiled_order), but the loop above clears and rebuilds tiled_order from a
     // file that may not record everything (a record-less first restore, or a

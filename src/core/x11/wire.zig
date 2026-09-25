@@ -18,7 +18,6 @@ const Connection = *xcb.xcb_connection_t;
 const Screen = *xcb.xcb_screen_t;
 const utils = @import("utils");
 
-// ---------------------------------------------------------------------------
 // Geometry <-> wire conversions
 
 /// Builds a Rect from a get_geometry reply (moved out of Rect so the pure
@@ -34,7 +33,6 @@ pub inline fn rectFromXcb(geom: *const xcb.xcb_get_geometry_reply_t) utils.Rect 
     };
 }
 
-// ---------------------------------------------------------------------------
 // Configure/raise/park primitives
 
 /// Moves and resizes `win`, optionally merging a stack mode and/or a border
@@ -100,7 +98,6 @@ pub inline fn ungrabAndFlush(conn: Connection) void {
     _ = xcb.xcb_flush(conn);
 }
 
-// ---------------------------------------------------------------------------
 // Atom cache
 //
 // Field names match X11 atom strings exactly, so getAtomCached resolves
@@ -160,19 +157,19 @@ pub fn initAtomCache(conn: Connection) !void {
     atom_cache = cache;
 }
 
-/// Looks up a cached atom by name.
+/// Looks up a cached atom by name, or null when the atom cache isn't ready.
 /// Unknown names produce a compile error rather than a silent runtime failure.
-pub inline fn getAtomCached(comptime name: []const u8) error{AtomCacheNotInitialized}!u32 {
+pub inline fn getAtomCached(comptime name: []const u8) ?u32 {
     comptime if (!@hasField(AtomCache, name)) @compileError("atom not in cache: " ++ name);
-    const cache = atom_cache orelse return error.AtomCacheNotInitialized;
+    const cache = atom_cache orelse return null;
     return @field(cache, name);
 }
 
 /// Like getAtomCached but returns 0 (the X11 "no atom" sentinel) instead of
-/// erroring when the cache isn't ready. Callers guard `if (atom != 0)` before
+/// null when the cache isn't ready. Callers guard `if (atom != 0)` before
 /// issuing an X request.
 pub inline fn getAtomOrZero(comptime name: []const u8) u32 {
-    return getAtomCached(name) catch 0;
+    return getAtomCached(name) orelse 0;
 }
 
 /// Fires a replace-mode xcb_change_property for `value` typed `[]const T`.
@@ -199,7 +196,6 @@ inline fn changeProperty(
     );
 }
 
-// ---------------------------------------------------------------------------
 // EWMH root window advertisement
 
 /// EWMH atoms hana declares via `_NET_SUPPORTED`. Every entry must correspond
@@ -275,10 +271,10 @@ comptime {
 /// - `_NET_WORKAREA` is absent; clients wanting dock-safe geometry must use
 ///   `_NET_STRUT_PARTIAL` feedback instead.
 pub fn advertiseEwmhSupport(conn: Connection, screen: Screen, root: u32) void {
-    const supporting_wm_check = getAtomCached("_NET_SUPPORTING_WM_CHECK") catch return;
-    const net_wm_name = getAtomCached("_NET_WM_NAME") catch return;
-    const utf8_string = getAtomCached("UTF8_STRING") catch return;
-    const net_supported = getAtomCached("_NET_SUPPORTED") catch return;
+    const supporting_wm_check = getAtomCached("_NET_SUPPORTING_WM_CHECK") orelse return;
+    const net_wm_name = getAtomCached("_NET_WM_NAME") orelse return;
+    const utf8_string = getAtomCached("UTF8_STRING") orelse return;
+    const net_supported = getAtomCached("_NET_SUPPORTED") orelse return;
 
     // A small, invisible identity window. Override-redirect so hana's own
     // SubstructureRedirect handling never tries to manage it as a client.
@@ -297,11 +293,10 @@ pub fn advertiseEwmhSupport(conn: Connection, screen: Screen, root: u32) void {
 
     var supported: [supported_atoms.len]xcb.xcb_atom_t = undefined;
     inline for (supported_atoms, 0..) |name, i|
-        supported[i] = getAtomCached(name) catch xcb.XCB_ATOM_NONE;
+        supported[i] = getAtomCached(name) orelse xcb.XCB_ATOM_NONE;
     changeProperty(conn, root, net_supported, xcb.xcb_atom_t, xcb.XCB_ATOM_ATOM, &supported);
 }
 
-// ---------------------------------------------------------------------------
 // Reply collection (poll-first)
 
 /// Collects the reply for an already-fired get_property request, trying a

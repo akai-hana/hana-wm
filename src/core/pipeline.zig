@@ -14,7 +14,7 @@ const focus = @import("focus");
 const xcb_sink = @import("sink");
 const screen = @import("screen");
 const build_options = @import("build_options");
-const surfaces = @import("plugins").Surfaces;
+const surfaces = @import("surfaces").Surfaces;
 // Fullscreen EWMH/bar-arming hooks via the build-generated `window_modules`
 // registry (the loop below no-ops without fullscreen).
 const window_mods = @import("window_modules").modules;
@@ -22,8 +22,7 @@ const window_mods = @import("window_modules").modules;
 /// Layout registry (build-generated); the active layout is a `u8` index into
 /// it (see model.LayoutParams.kind). Empty when the tiling subsystem is
 /// absent. Gated on has_tiling so tree variants without tiling compile.
-const plugin = @import("plugin");
-const tiling_mods = plugin.tiling_mods;
+const contract = @import("contract");
 const tiling = @import("tiling_seam").tiling;
 
 /// True after init(); tracking's facade gates every model access on this so
@@ -79,13 +78,13 @@ pub inline fn getCurrentLayout() u8 {
 /// config names identically.
 pub fn defaultIndexForLayoutName(name: []const u8) u8 {
     if (!build_options.has_tiling) return 0;
-    return tiling.layoutKindOf(name);
+    return tiling.layoutKindFallingBack(name, 0);
 }
 
 var g_sink: xcb_sink.XcbSink = undefined;
 
 /// The shared XCB sink: inited once in init(), then free across every use.
-inline fn sink() sync.Sink {
+inline fn syncSink() sync.Sink {
     return (&g_sink).sink();
 }
 
@@ -95,7 +94,7 @@ var g_ctx: sync.Ctx = undefined;
 /// from live config (scaled margins, min_dim, master side, variant index).
 /// Shared by `ctx()` and the test fixture's placement expectations, so the
 /// fixture mirrors production env resolution instead of hand-building it.
-pub fn tilingEnv(p: *const model_mod.LayoutParams) plugin.Env {
+pub fn tilingEnv(p: *const model_mod.LayoutParams) contract.Env {
     const cs = core.getState();
     const screen_h = cs.screen.height_in_pixels;
     return .{
@@ -124,7 +123,7 @@ fn ctx() *sync.Ctx {
     const p = &model().ws[model().current.index].params;
     const env = tilingEnv(p);
     g_ctx = .{
-        .sink = sink(),
+        .sink = syncSink(),
         .screen = .{
             .x = 0,
             .y = 0,
@@ -132,7 +131,6 @@ fn ctx() *sync.Ctx {
             .height = screen_h,
         },
         .workarea = screen.workArea(cs.screen),
-        .cfg_bw = env.margins.border,
         .env = env,
         .color_of = colorOf,
         .bar_win = screen.mappedSurfaceWindow(),
@@ -150,7 +148,7 @@ fn colorOf(win: model_mod.WindowId, m: *const model_mod.Model) u32 {
 }
 
 pub inline fn dragTick(win: model_mod.WindowId) void {
-    sync.reconcileDragTick(&instance, sink(), win);
+    sync.reconcileDragTick(&instance, syncSink(), win);
 }
 
 /// Scroll viewport caller duties applied at the single reconcile choke
@@ -164,8 +162,7 @@ fn preReconcileDuties() void {
     // layout's pure pre-reconcile delta (value-in, value-out -- no layout
     // module receives a mutable pointer into the model anymore).
     const p = &instance.ws[instance.current.index].params;
-    if (p.kind >= tiling_mods.len) return;
-    const md = tiling_mods[p.kind];
+    const md = contract.moduleOf(p.kind) orelse return;
     if (md.preReconcile == null) return;
     const n = model_mod.tiledCountOnWs(&instance, instance.current);
     const wa = screen.workArea(core.getState().screen);
@@ -195,6 +192,11 @@ pub inline fn reconcileUnderGrabNow(o: sync.ReconcileOpts) void {
 /// Order of `reconcileGrabFocus`' two phases inside the grab: focus lands
 /// before geometry (most actions), or after (mapRequest, where the window
 /// must be mapped before xcb_set_input_focus targets it).
+///
+/// `duty` (usually null) runs inside the grab after the focus protocol and
+/// before the reconcile when focus lands first. Lets a caller fold a
+/// model-derived adjustment that depends on the new focus (the viewport snap)
+/// into the same reconcile instead of opening a second grab.
 pub const FocusOrder = enum {
     before,
     after,
@@ -204,41 +206,23 @@ pub inline fn reconcileGrabFocus(
     o: sync.ReconcileOpts,
     t: focus.FocusTransition,
     order: FocusOrder,
-) void {
-    preReconcileDuties();
-    withServerGrab(struct {
-        o: sync.ReconcileOpts,
-        t: focus.FocusTransition,
-        order: FocusOrder,
-        fn call(self: @This(), c: *sync.Ctx) void {
-            if (self.order == .before) focus.applyPendingFocus(self.t);
-            sync.reconcile(&instance, c, self.o);
-            if (self.order == .after) focus.applyPendingFocus(self.t);
-        }
-    }{ .o = o, .t = t, .order = order });
-}
-
-/// Focus lands before geometry so border colors and stacking are correct on
-/// the first frame, but runs `duty` inside the grab after the focus protocol
-/// and before the reconcile. Lets a caller fold a model-derived adjustment
-/// that depends on the new focus (the viewport snap) into the same reconcile
-/// instead of opening a second grab.
-pub inline fn reconcileUnderGrabNowWithFocusDuty(
-    o: sync.ReconcileOpts,
-    t: focus.FocusTransition,
     duty: ?*const fn () void,
 ) void {
     preReconcileDuties();
     withServerGrab(struct {
         o: sync.ReconcileOpts,
         t: focus.FocusTransition,
+        order: FocusOrder,
         duty: ?*const fn () void,
         fn call(self: @This(), c: *sync.Ctx) void {
-            focus.applyPendingFocus(self.t);
-            if (self.duty) |d| d();
+            if (self.order == .before) {
+                focus.applyPendingFocus(self.t);
+                if (self.duty) |d| d();
+            }
             sync.reconcile(&instance, c, self.o);
+            if (self.order == .after) focus.applyPendingFocus(self.t);
         }
-    }{ .o = o, .t = t, .duty = duty });
+    }{ .o = o, .t = t, .order = order, .duty = duty });
 }
 
 /// Commit a focus transition inside one server grab with no reconcile: for
@@ -259,12 +243,21 @@ pub inline fn focusOnlyCommit(t: focus.FocusTransition) void {
 /// hide/show arming inside the grab.
 pub const FullscreenKind = enum { enter, exit, switch_ };
 
-/// Grab server, reconcile, do EWMH + bar hide, then ungrabAndFlush, atomically.
-/// Specialised for the fullscreen toggle path so EWMH writes and the bar
-/// unmap/hide land inside the same grab as geometry (grouped atomicity); the
-/// enter path unmaps the bar immediately rather than deferring to ConfigureNotify.
+/// Grab server, reconcile, do focus + EWMH + bar hide, then ungrabAndFlush,
+/// atomically. Specialised for the fullscreen toggle path so the focus
+/// handoff, EWMH writes and the bar unmap/hide land inside the same grab as
+/// geometry (grouped atomicity); the enter path unmaps the bar immediately
+/// rather than deferring to ConfigureNotify.
+///
+/// `t` is the optional focus transition to the covering entrant (`.none` for
+/// an exit or an already-focused entrant): a covering switch/enter hands
+/// input focus to the window that owns the screen. Applied AFTER the
+/// reconcile so the entrant is mapped+raised before xcb_set_input_focus
+/// targets it (the mapRequest ordering rule); a parked/unparked entrant is
+/// re-mapped inside this grab.
 pub inline fn reconcileUnderGrabNowFullscreen(
     o: sync.ReconcileOpts,
+    t: focus.FocusTransition,
     win: model_mod.WindowId,
     prev_fs_win: ?model_mod.WindowId,
     kind: FullscreenKind,
@@ -272,11 +265,13 @@ pub inline fn reconcileUnderGrabNowFullscreen(
     preReconcileDuties();
     withServerGrab(struct {
         o: sync.ReconcileOpts,
+        t: focus.FocusTransition,
         win: model_mod.WindowId,
         prev_fs_win: ?model_mod.WindowId,
         kind: FullscreenKind,
         fn call(self: @This(), c: *sync.Ctx) void {
             sync.reconcile(&instance, c, self.o);
+            focus.applyPendingFocus(self.t);
             // EWMH advertisement inside the grab: clear for whoever left
             // fullscreen, set for entrant. All fire-and-forget
             // (xcb_change_property). Uniform loop over the sub-system set:
@@ -309,13 +304,11 @@ pub inline fn reconcileUnderGrabNowFullscreen(
             } else {
                 // Exit: deferred bar show (unchanged path).
                 if (instance.focused) |w| {
-                    for (window_mods) |m| {
-                        if (m.armPendingBarShow) |show| show(w);
-                    }
+                    contract.callAll(contract.WindowModule, window_mods[0..], .armPendingBarShow, .{w});
                 }
             }
         }
-    }{ .o = o, .win = win, .prev_fs_win = prev_fs_win, .kind = kind });
+    }{ .o = o, .t = t, .win = win, .prev_fs_win = prev_fs_win, .kind = kind });
 }
 
 /// Flushless reconcile against the current ctx (drag tick path).

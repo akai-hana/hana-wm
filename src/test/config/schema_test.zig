@@ -251,6 +251,94 @@ test "fallback chains: title/drun colors follow their siblings" {
     try testing.expectEqual(@as(?u32, null), with_title.bar.indicator_color);
 }
 
+test "selected workspace tag: per-state composite styling + indicator color" {
+    // The selected tag's icon TEXT is styled like any segment: the
+    // [bar.properties] "workspaces_selected" entry overlays "workspaces" on the
+    // current tag only. Its composite color wins over selected_fg, its flags
+    // layer on top of the base entry's; selected_indicator_color stays an
+    // independent indicator-glyph knob.
+    var cfg = try loadToml(testing.allocator, "selected-tag",
+        \\[bar]
+        \\primary_color     = "#aa0000"
+        \\fg = "#070809"
+        \\selected_bg       = primary_color
+        \\selected_fg       = "#eeeeee"
+        \\selected_indicator_color = "#00ff00"
+        \\
+        \\[bar.properties]
+        \\workspaces_selected = #00ff00 bold
+        \\
+    );
+    defer cfg.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 0xEEEEEE), cfg.bar.selected_fg);
+    try testing.expectEqual(@as(?u32, 0x00FF00), cfg.bar.selected_indicator_color);
+    // Composite entry landed in the segment maps, not a scalar knob field.
+    try testing.expectEqual(@as(u32, 0x00FF00), cfg.bar.segment_fg.get("workspaces_selected").?);
+    try testing.expectEqual(types.SegmentProps{ .bold = true }, cfg.bar.segment_props.get("workspaces_selected").?);
+    // The selected tag uses the composite color and bold weight...
+    try testing.expectEqual(@as(u32, 0x00FF00), cfg.bar.workspaceTextFg(true));
+    try testing.expectEqual(types.SegmentProps{ .bold = true }, cfg.bar.workspaceIconProps(true));
+    // ...while unselected tags keep the bar-wide fg and no style.
+    try testing.expectEqual(@as(u32, 0x070809), cfg.bar.workspaceTextFg(false));
+    try testing.expectEqual(types.SegmentProps{}, cfg.bar.workspaceIconProps(false));
+    // The selected tag's glyph uses its own color; unselected tags keep the
+    // shared indicator/bar-fg fallback.
+    try testing.expectEqual(@as(u32, 0x00FF00), cfg.bar.workspaceIndicatorColor(true));
+    try testing.expectEqual(@as(u32, 0x070809), cfg.bar.workspaceIndicatorColor(false));
+
+    // The base "workspaces" entry styles every tag; "workspaces_selected" is a
+    // pure style-only overlay on top of it for the current tag.
+    var layered = try loadToml(testing.allocator, "selected-tag-layered",
+        \\[bar]
+        \\fg = "#070809"
+        \\selected_fg = "#eeeeee"
+        \\
+        \\[bar.properties]
+        \\workspaces          = #ff0000 italic
+        \\workspaces_selected = bold
+        \\
+    );
+    defer layered.deinit(testing.allocator);
+    // No color in the selected overlay: selected text follows the base entry.
+    try testing.expectEqual(@as(u32, 0xFF0000), layered.bar.workspaceTextFg(true));
+    try testing.expectEqual(@as(u32, 0xFF0000), layered.bar.workspaceTextFg(false));
+    // Flags layer: base italic OR'd with the selected tag's bold.
+    try testing.expectEqual(
+        types.SegmentProps{ .italic = true, .bold = true },
+        layered.bar.workspaceIconProps(true),
+    );
+    try testing.expectEqual(types.SegmentProps{ .italic = true }, layered.bar.workspaceIconProps(false));
+
+    // Absent knobs keep the defaults; with no composite entries the selected
+    // tag falls back to selected_fg, the rest to fg, and the selected indicator
+    // falls back to indicator_color, then the tag's text color.
+    var fallback = try loadToml(testing.allocator, "selected-tag-fallback",
+        \\[bar]
+        \\fg = "#070809"
+        \\selected_fg = "#eeeeee"
+        \\indicator_color = "#123456"
+        \\
+    );
+    defer fallback.deinit(testing.allocator);
+    try testing.expectEqual(@as(?u32, null), fallback.bar.selected_indicator_color);
+    try testing.expectEqual(@as(u32, 0x123456), fallback.bar.workspaceIndicatorColor(true));
+    try testing.expectEqual(@as(u32, 0x123456), fallback.bar.workspaceIndicatorColor(false));
+    try testing.expectEqual(@as(u32, 0xEEEEEE), fallback.bar.workspaceTextFg(true));
+    try testing.expectEqual(@as(u32, 0x070809), fallback.bar.workspaceTextFg(false));
+
+    // With no indicator color at all, the current tag follows the same text
+    // color chain and the rest follow fg.
+    var fg_fallback = try loadToml(testing.allocator, "selected-tag-fg",
+        \\[bar]
+        \\fg = "#070809"
+        \\selected_fg = "#eeeeee"
+        \\
+    );
+    defer fg_fallback.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 0xEEEEEE), fg_fallback.bar.workspaceIndicatorColor(true));
+    try testing.expectEqual(@as(u32, 0x070809), fg_fallback.bar.workspaceIndicatorColor(false));
+}
+
 test "palette references resolve by full name cross-section" {
     // The four palette vars are the source of truth; color knobs reference
     // them by full name from ANY section, and changing one variable updates
@@ -304,7 +392,7 @@ test "per-segment text colors: bar.properties keys override segment fg" {
         \\[bar.properties]
         \\title               = primary_color
         \\cpu                 = primary_color italic=true
-        \\mem                 = primary_color
+        \\ram                 = primary_color
         \\volume              = alternative_color underline
         \\brightness          = alternative_color bold
         \\brightness_value    = primary_color
@@ -316,14 +404,14 @@ test "per-segment text colors: bar.properties keys override segment fg" {
 
     // Systatus readouts read primary; slider controls read alternative.
     try testing.expectEqual(@as(u32, 0xAA0000), cfg.bar.segmentFg("cpu"));
-    try testing.expectEqual(@as(u32, 0xAA0000), cfg.bar.segmentFg("mem"));
+    try testing.expectEqual(@as(u32, 0xAA0000), cfg.bar.segmentFg("ram"));
     try testing.expectEqual(@as(u32, 0x0000CC), cfg.bar.segmentFg("volume"));
     try testing.expectEqual(@as(u32, 0x0000CC), cfg.bar.segmentFg("brightness"));
     // A segment without an entry falls back to the bar-wide fg.
     try testing.expectEqual(@as(u32, 0x070809), cfg.bar.segmentFg("batt"));
     // clock has a style-only entry (no color): its color stays the bar fg.
     try testing.expectEqual(@as(u32, 0x070809), cfg.bar.segmentFg("clock"));
-    // The scalar title knob still lands, untouched by the map pass.
+    // The scalar title knob still lands, untouched by the map.
     try testing.expectEqual(@as(u32, 0xAA0000), cfg.bar.title_accent_color);
     try testing.expectEqual(@as(usize, 4), cfg.bar.segment_fg.count());
     // `<name>_value` keys are per-segment NUMBER colors; a segment without one
@@ -331,7 +419,7 @@ test "per-segment text colors: bar.properties keys override segment fg" {
     try testing.expectEqual(@as(u32, 0x00AA00), cfg.bar.segmentValueFg("cpu"));
     try testing.expectEqual(@as(u32, 0xAA0000), cfg.bar.segmentValueFg("brightness"));
     try testing.expectEqual(@as(u32, 0x0000CC), cfg.bar.segmentValueFg("volume"));
-    try testing.expectEqual(@as(u32, 0xAA0000), cfg.bar.segmentValueFg("mem"));
+    try testing.expectEqual(@as(u32, 0xAA0000), cfg.bar.segmentValueFg("ram"));
     try testing.expectEqual(@as(u32, 0x070809), cfg.bar.segmentValueFg("batt"));
     try testing.expectEqual(@as(usize, 2), cfg.bar.segment_value_fg.count());
     // Style flags ride the same composite entry: `underline`/`bold`/`italic`
@@ -342,7 +430,7 @@ test "per-segment text colors: bar.properties keys override segment fg" {
     try testing.expectEqual(types.SegmentProps{ .bold = true }, cfg.bar.segmentProps("brightness"));
     try testing.expectEqual(types.SegmentProps{ .bold = true, .underline = true }, cfg.bar.segmentProps("clock"));
     // Everything else stays plain; the map holds only non-default entries.
-    try testing.expectEqual(types.SegmentProps{}, cfg.bar.segmentProps("mem"));
+    try testing.expectEqual(types.SegmentProps{}, cfg.bar.segmentProps("ram"));
     try testing.expectEqual(types.SegmentProps{}, cfg.bar.segmentProps("batt"));
     try testing.expectEqual(@as(usize, 4), cfg.bar.segment_props.count());
 }
@@ -580,7 +668,7 @@ test "color-mix: + mixes resolve end-to-end through knobs, segments, and palette
         \\[bar.properties]
         \\title = alternative_color
         \\cpu   = primary_color +(weight:40%) secondary_color
-        \\mem   = primary_color
+        \\ram   = primary_color
         \\
     );
     defer cfg.deinit(testing.allocator);
@@ -598,7 +686,7 @@ test "color-mix: + mixes resolve end-to-end through knobs, segments, and palette
     //   r = (10200 + 50)/100 = 102 (0x66), g = (5440 + 50)/100 = 54 (0x36).
     try testing.expectEqual(@as(u32, 0x663600), cfg.bar.segmentFg("cpu"));
     // A plain palette reference through the same path stays literal.
-    try testing.expectEqual(@as(u32, 0xAA0000), cfg.bar.segmentFg("mem"));
+    try testing.expectEqual(@as(u32, 0xAA0000), cfg.bar.segmentFg("ram"));
 }
 
 test "color-mix: over-budget and head weights revert to the default" {
@@ -619,4 +707,34 @@ test "color-mix: over-budget and head weights revert to the default" {
     defer cfg.deinit(testing.allocator);
     try testing.expectEqual(@as(u32, 0x5294E2), cfg.tiling.border_focused);
     try testing.expectEqual(@as(u32, 0x383C4A), cfg.tiling.border_unfocused);
+}
+
+test "color-mix: literal array spelling mixes equally, duplicate palette-name declarations later-win" {
+    // C-16 regression: a LITERAL array (bracket spelling) read at a color
+    // knob is a bare-operand mix, never corrupted into solid-last via the
+    // scalar descent; duplicate palette-*name* declarations keep later-wins
+    // (they are NOT a mix to be averaged).
+    var cfg = try loadToml(testing.allocator, "c16-literal-vs-dup",
+        \\[tiling]
+        \\[tiling.aesthetics]
+        \\border_focused   = [0xaa0000, 0x008800]
+        \\
+        \\[bar]
+        \\primary_color     = "#aa0000"
+        \\secondary_color   = "#008800"
+        \\alternative_color = primary_color
+        \\alternative_color = secondary_color
+        \\
+        \\[bar.properties]
+        \\title = alternative_color
+        \\
+    );
+    defer cfg.deinit(testing.allocator);
+
+    // border_focused: a literal 2-element array = 50/50 bare-list mix.
+    //   r = (170 + 1)/2 = 85 (0x55), g = (136 + 1)/2 = 68 (0x44).
+    try testing.expectEqual(@as(u32, 0x554400), cfg.tiling.border_focused);
+    // alternative_color declared twice: later-wins (secondary), not a 50/50
+    // average of the two palette references.
+    try testing.expectEqual(@as(u32, 0x008800), cfg.bar.title_accent_color);
 }

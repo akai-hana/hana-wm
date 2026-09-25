@@ -9,7 +9,7 @@
 //!   - `subs` comes from the generated `slider_subs` registry (file presence +
 //!     self-declared role: a sibling without `pub const sub` is a private
 //!     implementation file, never a bound addon).
-//!   - `segmentFor(i)` builds the `plugin.Segment` the bar places for control
+//!   - `segmentFor(i)` builds the `contract.Segment` the bar places for control
 //!     `i`, config identity `subs[i].name`. build.zig emits one entry per
 //!     discovered control with a `pub const sub`.
 //!
@@ -53,7 +53,7 @@ const std = @import("std");
 const types = @import("types");
 const drawing = @import("drawing");
 const segmod = @import("segment");
-const plugin = @import("plugin");
+const contract = @import("contract");
 const utils = @import("utils");
 
 const c = @cImport({
@@ -88,14 +88,21 @@ pub const Throttle = struct {
     last_ms: i64 = 0,
     pending: bool = false,
 
+    /// Commits `pct` through `write`, restarts the commit clock, and clears
+    /// any owed value. Shared by the immediate path, the owed flush, and the
+    /// drag-end release.
+    fn land(self: *Throttle, pct: u8, write: anytype) void {
+        write(pct);
+        self.last_ms = nowMs();
+        self.pending = false;
+    }
+
     /// Decides one event. `write` is the control's commit callback, comptime
     /// so the scheduler inlines into the caller (factoring it here costs
     /// nothing at runtime).
     pub fn apply(self: *Throttle, native: bool, pct: u8, write: anytype) void {
         if (native or nowMs() -| self.last_ms >= self.interval_ms) {
-            write(pct);
-            self.last_ms = nowMs();
-            self.pending = false;
+            self.land(pct, write);
         } else {
             self.pending = true;
         }
@@ -113,53 +120,38 @@ pub const Throttle = struct {
     /// (the newest value lands exactly once per window).
     pub fn flushOwed(self: *Throttle, pct: u8, write: anytype) void {
         if (self.pending and nowMs() -| self.last_ms >= self.interval_ms) {
-            write(pct);
-            self.last_ms = nowMs();
-            self.pending = false;
+            self.land(pct, write);
         }
     }
 
     /// Drag end: force-lands the final value when one is still owed (the
     /// authoritative release of a scrub), regardless of the window.
     pub fn finish(self: *Throttle, pct: u8, write: anytype) void {
-        if (self.pending) {
-            write(pct);
-            self.last_ms = nowMs();
-            self.pending = false;
-        }
+        if (self.pending) self.land(pct, write);
     }
 };
 
-/// Shared scalar-level plumbing for the Sub contract's `apply`/`preview`/
-/// `pct` hooks: one-shot commit-then-reread, optimistic preview, current
-/// read. A control backs its three hooks off its own level storage and
-/// commit/reread pair (only the reread source differs across controls).
-pub const Level = struct {
-    /// The control's displayed 0-100 level (its `g_pct`).
-    pct: *u8,
-    /// The control's backend write.
-    commit: *const fn (u8) void,
-    /// The control's post-commit re-read (sink/device truth).
-    reread: *const fn () bool,
+/// The single pct↔range linear map shared by every control backend: maps a
+/// raw level on the control's [min..max] scale onto 0-100 percent (and back),
+/// nearest-rounding in both directions so a round trip is stable and 50 % of
+/// 0..87 lands on 44 (what `amixer set Master 50%` writes). A degenerate
+/// (zero-length or inverted) range maps the range floor on write and 0 on
+/// read.
+pub fn rawFromPct(comptime T: type, pct: u8, min: T, max: T) T {
+    if (max <= min) return min;
+    const span: i128 = @as(i128, max) - @as(i128, min);
+    const lead: i128 = @min(@divTrunc(@as(i128, @min(pct, 100)) * span + 50, 100), span);
+    return @intCast(@as(i128, min) + lead);
+}
 
-    /// One-shot apply: commit then re-read so the display follows the sink
-    /// immediately rather than on the next poll tick (press, drag end).
-    pub fn apply(self: *const Level, v: u8) void {
-        self.commit(v);
-        _ = self.reread();
-    }
-
-    /// Optimistic display update from a scroll/drag motion: the label follows
-    /// immediately while the backend write is committed by the throttle.
-    pub fn preview(self: *const Level, v: u8) void {
-        self.pct.* = v;
-    }
-
-    /// The currently displayed 0-100 level.
-    pub fn current(self: *const Level) u8 {
-        return self.pct.*;
-    }
-};
+/// Inverse of `rawFromPct` (the shared map): raw value onto the 0-100 scale.
+pub fn pctFromRaw(comptime T: type, raw: T, min: T, max: T) u8 {
+    if (max <= min) return 0;
+    const span: i128 = @as(i128, max) - @as(i128, min);
+    const off: i128 = std.math.clamp(@as(i128, raw) - @as(i128, min), 0, span);
+    const pct: i128 = @divTrunc(off * 100 + @divTrunc(span, 2), span);
+    return @intCast(@min(pct, 100));
+}
 
 /// Runs `cmd` via /bin/sh, drains its stdout into `sink` (so `pclose` never
 /// blocks on a full pipe), and reports the bytes captured plus whether the
@@ -248,7 +240,6 @@ pub fn renderLineValue(format: []const u8, pct: u8, state: ?[]const u8, buf: []u
     return .{ .text = buf[0..n], .value = value };
 }
 
-// ---------------------------------------------------------------------------
 // The slider surface is a closed-core / open-module system, like every
 // surface in this tree:
 //
@@ -265,7 +256,6 @@ pub fn renderLineValue(format: []const u8, pct: u8, state: ?[]const u8, buf: []u
 //     a control is drop a file; deleting one is delete the file.
 //
 // To add a control: drop `foo.zig` here exporting `pub const sub: Sub`.
-// ---------------------------------------------------------------------------
 
 pub const Sub = struct {
     /// Config identity ("volume", "brightness", ...): the name its bar
@@ -497,7 +487,7 @@ fn onScrollFor(idx: usize, dir: i8, redraw: *const fn () void) bool {
     const pct: u8 = @intCast(new_u);
     // Boundary: the clamped target equals the current level, so this wheel
     // step changes nothing. Claim it and return without writing or repainting
-    // -- scrolling at 0/100 % is a true no-op, never backend traffic.
+    // scrolling at 0/100 % is a true no-op, never backend traffic.
     if (pct == sub.pct()) return true;
     // Optimistic display + throttled commit: the label follows immediately
     // while the backend write is coalesced (commitPreview) and the value is
@@ -540,7 +530,7 @@ fn onDragEndFor(idx: usize, redraw: *const fn () void) void {
 /// a distinct segment with its own hooks into `subs[i]`'s state). Emitted by
 /// build.zig per discovered control with a `pub const sub`, in the same
 /// alphabetical order as `subs`.
-pub fn segmentFor(comptime i: usize) plugin.Segment {
+pub fn segmentFor(comptime i: usize) contract.Segment {
     const Hooks = struct {
         fn poll() i32 {
             return pollDeadlineMsFor(i);

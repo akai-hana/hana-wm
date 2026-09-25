@@ -7,7 +7,7 @@
 //! (onWindowGone). The core never names minimize.
 //!
 //! The deserialize hook receives the wire layer's `*model.Model` directly
-//! (see plugin.WindowModule); the core interface file carries the model type,
+//! (see contract.WindowModule); the core interface file carries the model type,
 //! and adoption rewrites model state only through the window layer's
 //! gate-holding restore path.
 
@@ -15,12 +15,10 @@ const std = @import("std");
 const constants = @import("constants");
 const utils = @import("utils");
 const model = @import("model");
-const plugin = @import("plugin");
 const window = @import("window");
 // Peers reach each other's hooks through the generated window registry,
 // never by naming a sibling module: deleting a sibling only shortens the
 // registry, and capabilities stay provider-agnostic.
-const providerOf = window.providerOf;
 
 fn resetState() void {
     g_recs.clear();
@@ -133,10 +131,7 @@ pub fn restore(m: *model.Model, win: model.WindowId) void {
     // through the minimize — minimize only remapped presence to `.parked`), so
     // core's model-based coverage read (`coveringOccupantOnWs`) recognizes it
     // again as the screen owner. Plain windows restore to `.present`.
-    const covering = if (providerOf(.isCoveringMode)) |wm|
-        wm.isCoveringMode.?(m, win)
-    else
-        false;
+    const covering = window.isCoveringMode(m, win);
     e.presence = if (covering) .covering else .present;
     _ = g_recs.orderedRemove(idx);
 }
@@ -173,9 +168,7 @@ fn bestSeq(
     for (g_recs.constSlice()) |rec| {
         if (!parkedOnWs(m, rec, ws)) continue;
         if (skip_covering) {
-            if (providerOf(.isCoveringMode)) |wm| {
-                if (wm.isCoveringMode.?(m, rec.win)) continue;
-            }
+            if (window.isCoveringMode(m, rec.win)) continue;
         }
         const better = switch (order) {
             .fifo => best == null or rec.seq < best_seq,
@@ -246,7 +239,7 @@ pub fn collectHiddenSet(
         set.put(allocator, rec.win, {}) catch {};
 }
 
-/// Persistence seam (plugin.WindowModule.serializeWindow): marshals this
+/// Persistence seam (contract.WindowModule.serializeWindow): marshals this
 /// window's parked record as an opaque 9-byte blob ([0]=0x5A 'Z' magic,
 /// {slot-or-maxInt:u32, seq:u32}). The magic lets the registry deserialize
 /// loop self-identify (minimize claims only parked windows). Returns null
@@ -272,7 +265,7 @@ pub fn serializeWindow(m: *const model.Model, win: u32, alloc: std.mem.Allocator
     return held;
 }
 
-/// Persistence seam (plugin.WindowModule.deserializeWindow): adopts the blob
+/// Persistence seam (contract.WindowModule.deserializeWindow): adopts the blob
 /// written by `serializeWindow` and replays the park on the live model.
 pub fn deserializeWindow(win: u32, bytes: []const u8, m: *model.Model) bool {
     if (bytes.len != 9 or bytes[0] != min_magic) return false; // not our blob; let the loop continue
@@ -299,22 +292,15 @@ pub fn onWindowGone(win: u32) void {
     _ = g_recs.removeById(.win, win);
 }
 
-/// Adapter for the hide seam: widens the module's `MinimizeError!void`
-/// return set to the contract's uniform `anyerror!void` (the error set
-/// coerces; this wrapper keeps the binding explicit).
-pub fn hideWindow(m: *model.Model, win: model.WindowId) anyerror!void {
-    return minimize(m, win);
-}
-
 /// This module's window sub-system contribution: lifecycle + persistence
 /// seam + record cleanup for torn-down windows.
-pub const module: @import("plugin").WindowModule = .{
+pub const module: @import("contract").WindowModule = .{
     .init = init,
     .deinit = deinit,
     .onWindowGone = onWindowGone,
     .serializeWindow = serializeWindow,
     .deserializeWindow = deserializeWindow,
-    .hideWindow = hideWindow,
+    .hideWindow = minimize,
     .restoreWindow = restore,
     .restoreCandidateOn = restoreCandidate,
     .restoreOnWs = restoreAllOnWs,

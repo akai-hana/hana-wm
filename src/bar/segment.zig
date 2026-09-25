@@ -17,12 +17,10 @@ const std = @import("std");
 const core = @import("core");
 const constants = @import("constants");
 const utils = @import("utils");
-const build_options = @import("build_options");
 
 const drawing = @import("drawing");
 const types = @import("types");
-const pipeline = @import("pipeline");
-const plugin = @import("plugin");
+const contract = @import("contract");
 
 /// Service handles the bar passes into mechanism segments (the prompt) at
 /// init. Passed once so segments never import the bar orchestrator;
@@ -90,7 +88,7 @@ pub const DrawCtx = struct {
 
     frame: Frame,
 
-    // -- Title snapshot (filled by bar each frame) --
+    // Title snapshot (filled by bar each frame)
     focused_window: ?u32 = null,
     focused_title: []const u8 = "",
     minimized_title: []const u8 = "",
@@ -126,10 +124,8 @@ pub const DrawCtx = struct {
     }
 };
 
-// ============================================================================
 // Title render/snapshot machinery (moved here from the title module so the bar
 // can reach it without naming the title segment).
-// ============================================================================
 
 /// Minimum reserved row width for the title segment.
 pub const title_min_width: u16 = 100;
@@ -184,10 +180,10 @@ pub const TitleSnapshot = struct {
 fn gatherAndSortWindowInfos(
     snapshot: TitleSnapshot,
     windows: []const u32,
-    win_count: usize,
     out_window_info_buf: *[max_visible_windows]WindowInfo,
 ) ?[]WindowInfo {
     var info_count: usize = 0;
+    const win_count = @min(windows.len, max_visible_windows);
     for (windows[0..win_count], 0..) |win, i| {
         const geom = snapshot.geoms[i] orelse continue;
         out_window_info_buf[info_count] = .{
@@ -238,9 +234,8 @@ pub const GatherScratch = struct {
         self: *GatherScratch,
         snapshot: TitleSnapshot,
         windows: []const u32,
-        win_count: usize,
     ) ?[]WindowInfo {
-        return gatherAndSortWindowInfos(snapshot, windows, win_count, &self.window_infos);
+        return gatherAndSortWindowInfos(snapshot, windows, &self.window_infos);
     }
 };
 
@@ -249,6 +244,25 @@ pub const ClickTarget = struct {
     window: u32,
     minimized: bool,
 };
+
+/// Pixel-perfect equal tiling shared by the title render and hit-testing:
+/// segment `i` of `count` spans [i*W/count, (i+1)*W/count). The tile width
+/// x-bounds sum exactly to `total_width` with no fractional residue.
+pub fn segmentBounds(total_width: u16, i: usize, count: u32) struct { x: u16, w: u16 } {
+    const x0: u16 = @intCast(@divFloor(@as(u32, @intCast(i)) * total_width, count));
+    const x1: u16 = @intCast(@divFloor(@as(u32, @intCast(i + 1)) * total_width, count));
+    return .{ .x = x0, .w = x1 - x0 };
+}
+
+/// Inverse of segmentBounds: the segment index under `offset_x` pixels, i.e.
+/// `partitionPoint(total_width, offset_x, count)` is the smallest `i` with
+/// `segmentBounds(total_width, i, count).x > offset_x`, clamped to `count-1`.
+pub fn segmentIndexOfX(total_width: u16, offset_x: u16, count: u32) usize {
+    return @intCast(@min(
+        count - 1,
+        @divFloor(@as(u32, offset_x) * count, @as(u32, total_width)),
+    ));
+}
 
 /// Resolves which window (if any) is displayed at `offset_x` pixels into the
 /// title segment, relative to the segment's start_x.
@@ -268,17 +282,13 @@ pub fn hitTest(
     }
 
     if (ctx.width == 0) return null;
-    const win_count = @min(windows.len, max_visible_windows);
 
     var scratch: GatherScratch = .{};
-    const sorted = scratch.gather(snapshot, windows, win_count) orelse
+    const sorted = scratch.gather(snapshot, windows) orelse
         return null;
 
     const n: u32 = @intCast(sorted.len);
-    const idx: usize = @intCast(@min(
-        n - 1,
-        @divFloor(@as(u32, offset_x) * n, @as(u32, ctx.width)),
-    ));
+    const idx = segmentIndexOfX(ctx.width, offset_x, n);
     const info = sorted[idx];
     return .{ .window = info.window, .minimized = info.minimized };
 }
@@ -289,7 +299,7 @@ pub fn hitTest(
 pub const DirtySourcesSource = enum { focus, frame };
 
 /// True when `sources` has the `source` bit set.
-pub fn hasSource(sources: plugin.DirtySources, source: DirtySourcesSource) bool {
+pub fn hasSource(sources: contract.DirtySources, source: DirtySourcesSource) bool {
     return switch (source) {
         .focus => sources.focus,
         .frame => sources.frame,
@@ -298,37 +308,29 @@ pub fn hasSource(sources: plugin.DirtySources, source: DirtySourcesSource) bool 
 
 /// Resolves a configured segment name to its registry index, or null when no
 /// module with that name is compiled in (segment removed or unknown).
-pub fn idByName(modules: []const @import("plugin").Segment, name: []const u8) ?usize {
+pub fn idByName(modules: []const contract.Segment, name: []const u8) ?usize {
     for (modules, 0..) |m, i| {
         if (std.mem.eql(u8, m.name, name)) return i;
     }
     return null;
 }
 
-/// Resolves the registry index of the first module whose capability field
-/// `name` is set (e.g. "self_ticking"), or null when no module claims it
-/// (first-match wins, like `idByName`). Used by the bar to locate role-bearing
-/// segments without naming them. Comptime-friendly: the returned index can
-/// feed `const` role ids so role-null guards dead-code-eliminate.
-pub fn findByCapability(
-    modules: []const @import("plugin").Segment,
+/// Resolves the registry index of every module whose capability field `name`
+/// is set (e.g. "self_ticking"), in registry order. Used by the bar as its
+/// ROLE SET: capabilities with multiple binders (self_ticking, center_slot)
+/// fan out / split evenly over the whole set rather than first-match wins.
+/// Comptime-friendly: when `modules` is comptime-known (a generated registry)
+/// the returned slice is a comptime value, so empty-set guards
+/// (`.len == 0`) dead-code-eliminate.
+pub fn findAllByCapability(
+    modules: []const contract.Segment,
     comptime name: []const u8,
-) ?usize {
-    for (modules, 0..) |m, i| {
-        if (@field(m, name)) return i;
+) []const usize {
+    var result: []const usize = &.{};
+    for (modules, 0..) |m, idx| {
+        if (@field(m, name)) {
+            result = result ++ [_]usize{idx};
+        }
     }
-    return null;
-}
-
-/// Index of the currently active tiling layout in the build-generated layout
-/// registry, or null when tiling is disabled or the tiling subsystem is absent
-/// (all windows float by definition). Bounded to the registry length so the
-/// caller can index `tiling_mods` directly. Shared by the layout/variants bar
-/// segments, which disagree only on what metadata they render from it.
-pub fn currentLayoutKind() ?u8 {
-    if (!core.getState().config.tiling.enabled) return null;
-    if (!build_options.has_tiling) return null;
-    const kind = pipeline.getCurrentLayout();
-    if (kind >= plugin.tiling_mods.len) return null;
-    return kind;
+    return result;
 }

@@ -118,7 +118,7 @@ segments = ["clock"]
 ```
 
 Available segments: `workspaces`, `title`, `clock`, `layout`, `variants`,
-`batt`, `cpu`, `mem`, `volume`, `brightness`. A segment is compiled in only
+`batt`, `cpu`, `ram`, `volume`, `brightness`. A segment is compiled in only
 when its `src/bar/modules/*` file (or, for a readout/control sub, its file in
 `src/bar/modules/systatus/` or `src/bar/modules/slider/`) is present; the
 above list is the full stock set.
@@ -126,7 +126,7 @@ above list is the full stock set.
 Every systatus readout and slider control is its OWN segment — there is no
 aggregate `systatus`/`slider` belt anymore. Each is selected, ordered, and
 spaced independently through `segments`:
-- readouts `batt`, `cpu`, `mem` (systatus; a readout absent on this machine —
+- readouts `batt`, `cpu`, `ram` (systatus; a readout absent on this machine —
   e.g. `batt` with no battery — renders nothing and takes no space);
 - controls `volume`, `brightness` (slider; a control present only when its
   source file was dropped into the package directory).
@@ -151,6 +151,11 @@ Segment behavior knobs:
 - `clock_format` (strftime), `drun_prompt`, `carousel_enabled`,
   `carousel_speed_px_s`, `indicator_*` and the appearance/color knobs
   (usually themed).
+- Selected workspace tag: `selected_fg` colors the current tag's **icon text**
+  and `selected_indicator_color` colors its **indicator glyph** independently
+  (unset follows `indicator_color`, then the tag's text color). The selected
+  tag's text styling uses the same composite format as any segment -- see the
+  `workspaces`/`workspaces_selected` entries below.
 
 Per-segment accents live in `[bar.properties]` (`title`, `title_unfocused`,
 `title_minimized`, `drun_bg`, `drun_fg`, `drun_prompt_color`). Any other key
@@ -160,8 +165,16 @@ item (`cpu = primary_color`) sets the text color and trailing
 `volume = #ff0000 underline bold` or a style-only `clock = underline`.
 A bare flag means `true`; `name=bool` and `name=0|1` spellings work too.
 A `<segment>_value` key is color-only and separately colors its numeric
-readout (the `42%` in `Cpu 42%`), falling back to the segment text color when
+readout (the `42%` in `CPU 42%`), falling back to the segment text color when
 absent.
+
+Workspace tags take two of these composite keys: `workspaces` styles **every**
+tag (the first color-carrying item colors all the unselected icons), and
+`workspaces_selected` is a per-state overlay applied on top for the **current**
+tag in the same format -- e.g. `workspaces_selected = bold` bolds only the
+selected icon, or `workspaces_selected = #ff0000 bold` recolors and bolds it.
+The selected tag's text falls back to `selected_fg`; the rest to the bar-wide
+`fg`.
 
 ### `[binds]`
 

@@ -36,6 +36,10 @@ pub const xk_end = @intFromEnum(XK.End);
 /// 256 input chars fits a full `.desktop` file path plus arguments, the
 /// longest payload a drun entry can produce.
 const default_max_input: usize = 256;
+
+/// drun history path relative to $HOME; shared by the append and the
+/// load-order list so both spell the same file.
+const drun_history_suffix = ".local/share/drun/history";
 pub const Action = enum { none, deactivate, spawn };
 
 pub const Mode = enum(u2) {
@@ -354,13 +358,6 @@ fn vimModeEnabled() bool {
     return core.getState().config.bar.vim_mode;
 }
 
-fn copyToZ(dest: []u8, src: []const u8) ?[*:0]u8 {
-    if (src.len >= dest.len) return null;
-    @memcpy(dest[0..src.len], src);
-    dest[src.len] = 0;
-    return @ptrCast(dest.ptr);
-}
-
 /// Returns true when the prompt is currently active and accepting key input.
 fn isActive() bool {
     return g.is_active;
@@ -391,7 +388,7 @@ fn blinkTick() void {
     g.blink_repaint = true;
 }
 
-/// Overlay repaint query (plugin.BarOverlay.needsRepaint): true while a caret
+/// Overlay repaint query (contract.BarOverlay.needsRepaint): true while a caret
 /// toggle is waiting to be drawn. Cleared inside `draw`.
 fn overlayNeedsRepaint() bool {
     return g.blink_repaint;
@@ -502,7 +499,7 @@ fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) bool {
     //
     // Returning true (not false) keeps the release from falling through to WM
     // keybind dispatch.
-    if (event.response_type & 0x7F != xcb.XCB_KEY_PRESS) return true;
+    if (event.response_type & masks.synthetic_event_mask != xcb.XCB_KEY_PRESS) return true;
 
     const syms = g.key_syms orelse return false;
 
@@ -521,7 +518,7 @@ fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) bool {
     //
     // Modifier keysyms occupy 0xFFE1-0xFFEE; the check widens that band by
     // one key on each side, none of which are valid editing keys.
-    if (sym >= masks.modifier_keysym_lo and sym <= masks.modifier_keysym_hi) return true;
+    if (masks.isModifierKeysym(sym)) return true;
 
     // Ctrl-modified keys. Route EVERY Ctrl key through the mode handler,
     // not just in vim mode: otherwise Ctrl-C (and Ctrl-W with vim on) is
@@ -600,18 +597,11 @@ fn handleAction(action: Action) void {
     }
 }
 
-fn resetPromptEditing() void {
+fn activate() void {
     g.vim_state.reset();
     g.ghost_len = 0;
     g.has_space = false;
     g.layout_dirty = true;
-}
-
-/// Acquires the keyboard grab and marks the prompt active.  Completion and
-/// history buffers are embedded in the global, so no per-activation setup
-/// beyond loading (once) from disk.
-fn activate() void {
-    resetPromptEditing();
     // Load completions and history on first activation.
     if (!g.is_completions_loaded) loadCompletions();
     if (!g.is_hist_loaded) loadHistory();
@@ -678,7 +668,9 @@ fn loadCompletions() void {
 
     var dir_it = paths.dirIterator(path_env);
     outer: while (dir_it.next()) |dir_path| {
-        _ = copyToZ(&dir_buf, dir_path) orelse continue;
+        if (dir_path.len >= dir_buf.len) continue;
+        @memcpy(dir_buf[0..dir_path.len], dir_path);
+        dir_buf[dir_path.len] = 0;
 
         const dirp = c.opendir(&dir_buf) orelse continue;
         defer _ = c.closedir(dirp);
@@ -712,8 +704,7 @@ fn isRunnableFile(dir_path: []const u8, name: []const u8) bool {
     if (name[0] == '.') return false;
 
     var full_path_buf: [std.fs.max_path_bytes:0]u8 = undefined;
-    _ = std.fmt.bufPrintZ(&full_path_buf, "{s}/{s}", .{ dir_path, name }) catch return false;
-    return c.access(&full_path_buf, c.X_OK) == 0;
+    return paths.exeInDir(&full_path_buf, dir_path, name);
 }
 
 /// Stores `name` into the next completion slot.  Returns true when the table is
@@ -817,8 +808,8 @@ fn histAppendToFile(cmd: []const u8) void {
     var path_buf: [history_path_buf_len:0]u8 = undefined;
     const file_path = std.fmt.bufPrintZ(
         &path_buf,
-        "{s}/.local/share/drun/history",
-        .{home},
+        "{s}/{s}",
+        .{ home, drun_history_suffix },
     ) catch return;
 
     const last_sep = std.mem.lastIndexOfScalar(u8, file_path, '/') orelse return;
@@ -826,7 +817,7 @@ fn histAppendToFile(cmd: []const u8) void {
     _ = c.mkdir(@ptrCast(&path_buf), 0o700);
     path_buf[last_sep] = '/';
 
-    const fd = c.open(@ptrCast(&path_buf), c.O_WRONLY | c.O_CREAT | c.O_APPEND, @as(c_int, 0o600));
+    const fd = c.open(@ptrCast(&path_buf), c.O_WRONLY | c.O_CREAT | c.O_APPEND, @as(c_int, @intCast(paths.restricted_file_mode)));
     if (fd < 0) return;
     defer _ = c.close(fd);
     _ = c.write(fd, cmd.ptr, cmd.len);
@@ -942,7 +933,7 @@ fn loadHistory() void {
     const home = std.mem.span(c.getenv("HOME") orelse return);
 
     const history_suffixes = [_][]const u8{
-        ".local/share/drun/history",
+        drun_history_suffix,
         ".bash_history",
         ".zsh_history",
         ".local/share/fish/fish_history",
@@ -1001,6 +992,15 @@ fn measureBound(dc: *drawing.DrawContext, text: []const u8, t: u16, comptime rel
     return lo;
 }
 
+/// On-screen origin of a `w`-wide span at pen `px` clipped to the visible
+/// window `[tl, se)`, or null when the span lies fully off-screen. Shared by
+/// the pre-cursor span draw and the block cursor: both must skip the
+/// invisible prefix and start painting at `max(px, tl)`.
+inline fn clipOrigin(px: i32, w: u32, tl: i32, se: i32) ?i32 {
+    if (px + @as(i32, @intCast(w)) <= tl or px >= se) return null;
+    return @max(px, tl);
+}
+
 /// Draw `text` from the virtual pen `px` clipped to `[text_left_x, scroll_end_x)`.
 /// Non-post (`post=false`) is the pre-cursor span: hard-clips both edges without
 /// ellipsis and always advances `px.*` by the full text width, using the caller's
@@ -1031,15 +1031,13 @@ inline fn drawScrollSpan(
 
     const tl: i32 = text_left_x;
     const se: i32 = scroll_end_x;
-
-    // Fully off-screen to the left or right: nothing to draw.
-    if (px.* + @as(i32, w) <= tl or px.* >= se) return;
+    const origin = clipOrigin(px.*, w, tl, se) orelse return;
 
     // Skip the prefix that lies off-screen to the left.
     const start: usize = if (px.* < tl) measureBound(dc, text, @intCast(tl - px.*), .ge) else 0;
 
-    const draw_x: u16 = @intCast(@max(px.*, tl));
-    const available: u16 = @intCast(se - @as(i32, draw_x));
+    const draw_x: u16 = @intCast(origin);
+    const available: u16 = @intCast(se - origin);
 
     // Clip the visible suffix to the available width on the right.  When no
     // left clip occurred and the full text fits, `w` (already measured) skips
@@ -1081,8 +1079,8 @@ inline fn drawBlockCursor(
     const block_text = if (hi > lo) buf[lo..hi] else " ";
     const block_w = @max(text_w orelse dc.measureTextWidth(block_text), min_cursor_px);
 
-    if (px.* + @as(i32, block_w) > @as(i32, style.text_left_x) and px.* < @as(i32, style.scroll_end_x)) {
-        const draw_x: u16 = @intCast(@max(px.*, @as(i32, style.text_left_x)));
+    if (clipOrigin(px.*, block_w, style.text_left_x, style.scroll_end_x)) |origin| {
+        const draw_x: u16 = @intCast(origin);
         const vis_w: u16 = @intCast(@min(@as(i32, block_w), @as(i32, style.scroll_end_x) - px.*));
         if (vis_w > 0) {
             dc.fillRect(
@@ -1369,7 +1367,7 @@ fn drawHook(ctx: *anyopaque, x: u16) !u16 {
     return draw(dc, x);
 }
 
-pub const module: @import("plugin").Segment = .{
+pub const module: @import("contract").Segment = .{
     .name = "prompt",
     .init = init,
     .deinit = deinit,
