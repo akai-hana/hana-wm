@@ -5,10 +5,10 @@
 
 const std = @import("std");
 const constants = @import("constants");
-const debug = @import("debug");
+const log = @import("log");
 const parser = @import("parser");
 const types = @import("types");
-const utils = @import("utils");
+const scaling = @import("scaling");
 
 /// One accepted location for a knob: a section name and the key spelling
 /// used inside it.
@@ -72,7 +72,24 @@ fn barPlainColor(key: []const u8) Knob {
 /// fallback when [bar.properties] is absent; the drun variant keeps null so
 /// the read-time fallbacks in BarConfig apply.
 fn barColor(key: []const u8, target: []const u8, sibling: []const u8, copy_when_absent: bool) Knob {
-    return .{ .places = &.{place(types.section_bar_properties, key)}, .target = target, .kind = .{ .color_from = sibling }, .requires = types.section_bar, .copy_when_absent = copy_when_absent };
+    return .{
+        .places = &.{place(types.section_bar_properties, key)},
+        .target = target,
+        .kind = .{ .color_from = sibling },
+        .requires = types.section_bar,
+        .copy_when_absent = copy_when_absent,
+        .needs = &.{"bar." ++ sibling},
+    };
+}
+
+/// Same dependency, declared the same way, for the `color_opt` kind.
+fn barColorOpt(places: []const Placement, target: []const u8, sibling: []const u8) Knob {
+    return .{
+        .places = places,
+        .target = target,
+        .kind = .{ .color_opt = sibling },
+        .needs = &.{"bar." ++ sibling},
+    };
 }
 
 /// Title accent color: copies `sibling` when [bar.properties] is absent.
@@ -85,9 +102,11 @@ fn barDrunColor(key: []const u8, target: []const u8, sibling: []const u8) Knob {
     return barColor(key, target, sibling, false);
 }
 
-/// Every scalar knob, exactly once. ORDER MATTERS twice: workspaces.count
-/// precedes icon-padding (config.zig pads icons to the count), and base bar
-/// colors precede the color_from chain that borrows them as fallbacks.
+/// Every scalar knob, exactly once. ORDER MATTERS in two places, and only one
+/// of them is checked: workspaces.count precedes icon-padding (config.zig pads
+/// icons to the count) is a comment-only convention, while the base-bar-colors
+/// precede the color_from chain ordering is ENFORCED below by each knob's
+/// `needs` list.
 pub const knobs = [_]Knob{
     // [drag]
     knob(&.{place(types.section_drag, "enabled")}, "drag_enabled", .b),
@@ -163,14 +182,14 @@ pub const knobs = [_]Knob{
     knob(&.{place(types.section_bar, "transparency")}, "bar.transparency", .ratio),
     // Falls back to the bar-wide fg (its historical default) -- but only
     // when the key is present; absent keeps the field null.
-    knob(&.{place(types.section_bar, "indicator_color")}, "bar.indicator_color", .{ .color_opt = "fg" }),
+    barColorOpt(&.{place(types.section_bar, "indicator_color")}, "bar.indicator_color", "fg"),
     // Selected workspace tag: an individually-set indicator glyph color for the
     // current tag. It falls back at read time to indicator_color, then the
     // tag's text color. The selected tag's icon TEXT color/styles are NOT a
     // scalar knob -- they use the same color+underline/bold/italic composite
     // path as any segment, via the [bar.properties] entry "workspaces_selected"
     // (see BarConfig.workspaceTextFg/workspaceIconProps).
-    knob(&.{place(types.section_bar, "selected_indicator_color")}, "bar.selected_indicator_color", .{ .color_opt = "fg" }),
+    barColorOpt(&.{place(types.section_bar, "selected_indicator_color")}, "bar.selected_indicator_color", "fg"),
 
     // [bar.properties] chain. Gated on [bar] because parseBar always returned
     // before reaching these when the section was missing entirely. The
@@ -184,6 +203,29 @@ pub const knobs = [_]Knob{
     barDrunColor("drun_fg", "bar.drun_fg", "fg"),
     barDrunColor("drun_prompt_color", "bar.drun_prompt_color", types.palette_primary_color),
 };
+
+comptime {
+    // `needs` is a topological order: every target a knob reads must be
+    // supplied by a knob EARLIER in the table. This is what the table comment
+    // used to assert by hand ("base bar colors precede the color_from chain"),
+    // minus the checking. A future knob inserted above a `barPlainColor` it
+    // depends on, or a renamed sibling, fails here instead of silently
+    // resolving the DEFAULT color.
+    @setEvalBranchQuota(40_000);
+    for (knobs, 0..) |k, i| {
+        for (k.needs) |needed| {
+            var found: bool = false;
+            for (knobs, 0..) |producer, j| {
+                if (j < i and std.mem.eql(u8, producer.target, needed)) found = true;
+            }
+            if (!found) @compileError(
+                "schema.knobs: knob '" ++ k.target ++ "' reads '" ++ needed ++
+                    "', which no EARLIER knob supplies; move that knob above it " ++
+                    "(or fix the sibling name)",
+            );
+        }
+    }
+}
 
 /// True when `key` is one of the [bar.properties] scalar knobs; every OTHER
 /// key in that table is a bar segment name (a per-segment color + style
@@ -256,6 +298,16 @@ pub const Knob = struct {
     requires: []const u8 = "",
     /// Assign the fallback default even when no placement matched.
     copy_when_absent: bool = false,
+    /// Targets this knob READS to resolve its value (the sibling a
+    /// `color_from`/`color_opt` kind falls back to), by dotted path. This is
+    /// the ORDERING constraint stated as data: the dependency used to be a
+    /// string embedded in `kind` plus a comment in the table saying "base
+    /// colors precede the color_from chain", which nothing checked. A knob
+    /// moved up or a sibling renamed would silently read the DEFAULT value
+    /// instead of the configured one -- the knob still parsed, the color was
+    /// just wrong, and only a visual diff of the bar would show it. The
+    /// comptime assert below turns the ordering into a build failure.
+    needs: []const []const u8 = &.{},
 };
 
 // Type-level access into Config by dotted path.
@@ -310,7 +362,7 @@ fn reject(
     bound: T,
     default: anytype,
 ) @TypeOf(default) {
-    debug.warn(
+    log.warn(
         "Value for '{s}' ({any}) " ++ verb ++ " ({any}), using default",
         .{ key, value_, bound },
     );
@@ -378,17 +430,17 @@ fn getColorFromValue(
     if (parser.colorFromValue(val)) |c| return c;
     if (parser.resolveColorExpr(val, palette)) |c| return c;
     if (isMixAttempt(val)) {
-        debug.warn("Invalid color mix for '{s}': coalesced + weights may not exceed 100 and the head operand cannot carry a weight (using default)", .{key});
+        log.warn("Invalid color mix for '{s}': coalesced + weights may not exceed 100 and the head operand cannot carry a weight (using default)", .{key});
         return default;
     }
     if (val.asScalar([]const u8)) |s| {
         if (palette.get(s)) |c| return c;
-        debug.warn("Invalid color for {s}: '{s}' (not a hex code, palette reference, or + mix)", .{ key, s });
+        log.warn("Invalid color for {s}: '{s}' (not a hex code, palette reference, or + mix)", .{ key, s });
         return default;
     }
     // Unresolvable value (boolean, size, bare float, out-of-range int, ...)
     // would otherwise silently use the default without a trace.
-    debug.warn("Value for '{s}' is not a color (expected '#RRGGBB', '0xRRGGBB', a bare 6/8-digit hex number, a palette reference, or a + mix), using default", .{key});
+    log.warn("Value for '{s}' is not a color (expected '#RRGGBB', '0xRRGGBB', a bare 6/8-digit hex number, a palette reference, or a + mix), using default", .{key});
     return default;
 }
 
@@ -407,7 +459,7 @@ fn getScalableInRange(
 ) ?types.ScalableValue {
     const val = section.getAsOrWarn(types.ScalableValue, key) orelse return default;
     if (val.value < min) {
-        debug.warn(
+        log.warn(
             "Value for '{s}' ({d}) below minimum ({d}), using {s}",
             .{ key, val.value, min, fallback_label },
         );
@@ -430,17 +482,17 @@ fn getRatio(section: *parser.Section, key: []const u8, default: f32) f32 {
             // `= 1` is ambiguous (1% or 1.0); per the "bare integers are
             // percentages" rule it resolves to 1%, but we warn so a user who
             // meant the full value writes `1.0` or `100%`.
-            debug.warn("{s} value 1 is ambiguous (1% or 1.0 ratio?); " ++
+            log.warn("{s} value 1 is ambiguous (1% or 1.0 ratio?); " ++
                 "treating as 1%. Use '1.0' or '100%' for 100%.", .{key});
             return 0.01;
         }
-        debug.warn("Invalid {s} value {} (must be 0-100), using default", .{ key, i });
+        log.warn("Invalid {s} value {} (must be 0-100), using default", .{ key, i });
         return default;
     }
     if (val.asScalar(types.ScalableValue)) |s| {
-        const f = utils.scaling.asRatio(s);
+        const f = scaling.asRatio(s);
         if (f < 0.0 or f > 1.0) {
-            debug.warn(
+            log.warn(
                 "Invalid {s} value {d} (must be 0.0-1.0 or 0-100%), using default",
                 .{ key, f },
             );
@@ -449,12 +501,12 @@ fn getRatio(section: *parser.Section, key: []const u8, default: f32) f32 {
         return f;
     }
     if (val.asScalar([]const u8)) |str|
-        debug.warn(
+        log.warn(
             "{s} value '{s}' is quoted; write it unquoted (e.g. {s} = 0.5), using default",
             .{ key, str, key },
         )
     else if (val != .array) // a non-string, non-number scalar (boolean, ...)
-        debug.warn(
+        log.warn(
             "{s} expects a number or ratio, got an unreadable value; using default",
             .{key},
         );
@@ -547,7 +599,7 @@ pub fn applyAll(doc: *parser.Document, allocator: std.mem.Allocator, cfg: *types
                     if (parsed) |v| {
                         p.* = v;
                     } else if (er.warn) {
-                        debug.warn(
+                        log.warn(
                             "Unknown {s} '{s}', using default '{s}'",
                             .{ h.key, s, er.default_label },
                         );
@@ -730,7 +782,7 @@ fn applySegmentEntry(
                 continue;
             };
             const token = items[i].asScalar([]const u8) orelse {
-                debug.warn("Invalid token for '{s}': expected a color or underline/bold/italic flag, skipping", .{key});
+                log.warn("Invalid token for '{s}': expected a color or underline/bold/italic flag, skipping", .{key});
                 i += 1;
                 continue;
             };
@@ -754,7 +806,7 @@ fn applySegmentEntry(
             if (setStyleFlag(&props, flag, set)) {
                 if (consumed_next) i += 1;
             } else {
-                debug.warn("Invalid style for '{s}': '{s}' is not underline/bold/italic, skipping", .{ key, token });
+                log.warn("Invalid style for '{s}': '{s}' is not underline/bold/italic, skipping", .{ key, token });
             }
             i += 1;
         }

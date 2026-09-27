@@ -5,21 +5,13 @@ const std = @import("std");
 
 const core = @import("core");
 const xcb = core.xcb;
-const utils = @import("utils");
 const masks = @import("masks");
 
-// libc setenv for the re-exec hand-off's config-snapshot pin (HANA_CONFIG_DIR).
-// Mirroring restart.zig's pattern: the stdlib has no setenv wrapper, and the
-// re-exec path already relies on libc for exec/setenv. The value is freed by
-// no one by design -- it must outlive execv (which inherits environ).
-const c = @cImport({
-    @cInclude("stdlib.h");
-});
-
-const debug = @import("debug");
+const log = @import("log");
 const config = @import("config");
 const input = @import("input");
 const window = @import("window");
+const ledger = @import("ledger");
 const focus = @import("focus");
 
 const signals = @import("signals");
@@ -30,6 +22,7 @@ const persist = @import("persist");
 const spawn = @import("spawn");
 const build_options = @import("build_options");
 // The bar's hook set lives in the `surfaces` composition root (comptime `null`
+const lifecycle = @import("lifecycle");
 // when absent), so every `if (build_options.has_bar)` call below compiles away.
 const surfaces = @import("surfaces").Surfaces;
 
@@ -79,18 +72,30 @@ inline fn asHandler(comptime f: anytype) EventHandler {
 }
 
 fn handleExpose(event: *anyopaque) void {
-    const e = utils.eventCast(*xcb.xcb_expose_event_t, event);
-    if (build_options.has_bar) surfaces.handleExpose(e);
+    const e = core.eventCast(*xcb.xcb_expose_event_t, event);
+    surfaces.handleExpose(e);
 }
 
 fn handlePropertyNotify(event: *anyopaque) void {
-    const e = utils.eventCast(*xcb.xcb_property_notify_event_t, event);
+    const e = core.eventCast(*xcb.xcb_property_notify_event_t, event);
     window.handlePropertyNotify(e);
 }
 
 // Routes ConfigureNotify to the fullscreen deferred-bar-hide/show logic.
 fn handleConfigureNotify(event: *anyopaque) void {
-    const e = utils.eventCast(*xcb.xcb_configure_notify_event_t, event);
+    const e = core.eventCast(*xcb.xcb_configure_notify_event_t, event);
+    // A client that resizes itself while we had it parked offscreen has undone
+    // our park, and the off-workspace elision would not notice. Flag it so the
+    // next reconcile re-parks it (ledger.markParkedDirty).
+    //
+    // The managed-window filter is load-bearing, not an optimization: this
+    // event fires for every client on the display, including the ones we do
+    // not manage, and markParkedDirty already ignores anything not currently
+    // parked -- so an unfiltered call would be a wasted ledger lookup per
+    // configure event on the whole session. It also means a managed window's
+    // OWN configure (the echo of a park we just sent) sets a flag we then
+    // clear, costing one extra park resend per workspace switch and no more.
+    if (window.isValidManagedWindow(e.window)) ledger.markParkedDirty(e.window);
     window.dispatchAll(.notifyConfigureIfPending, .{ e.window, e.width, e.height });
 }
 
@@ -98,7 +103,7 @@ fn handleConfigureNotify(event: *anyopaque) void {
 // This clears any pending deferred bar-show for a window that exits fullscreen
 // and is then destroyed before it can send a ConfigureNotify.
 fn handleDestroyNotify(event: *anyopaque) void {
-    const e = utils.eventCast(*xcb.xcb_destroy_notify_event_t, event);
+    const e = core.eventCast(*xcb.xcb_destroy_notify_event_t, event);
     window.dispatchAll(.onWindowGone, .{e.window});
     window.handleDestroyNotify(e);
 }
@@ -152,9 +157,10 @@ const dispatch_table = blk: {
 /// disabling refresh re-detection, misrouting the event in dispatch, and
 /// reclassifying a RandR event as a coalesceable motion in isMotion.
 fn isRandrEvent(t: u8) bool {
-    // RandR is a bar feature (render pacing); without a compiled bar the
-    // extension is never queried and no event can be one.
-    if (!build_options.has_bar) return false;
+    // RandR is a bar feature (render pacing). With no bar compiled in,
+    // `randrFirstEvent` is the no-op, which reports 0, and the `r != 0` test
+    // below is what makes this false -- so there is no build flag to consult
+    // here, and adding a hook to the contract cannot leave this unguarded.
     const r = surfaces.randrFirstEvent();
     return (r != 0 and t >= r and t <= r + 1);
 }
@@ -165,8 +171,8 @@ fn dispatch(event_type: u8, event: *anyopaque) void {
     // this branch such errors would be silently dropped, making real-world
     // X11 failures (bad grabs, stale window ids, wrong atoms) undiagnosable.
     if (event_type == 0) {
-        const e = utils.eventCast(*xcb.xcb_generic_error_t, event);
-        debug.warn("Unchecked XCB request failed: code={} major={} minor={} resource={x}", .{ e.error_code, e.major_code, e.minor_code, e.resource_id });
+        const e = core.eventCast(*xcb.xcb_generic_error_t, event);
+        log.warn("Unchecked XCB request failed: code={} major={} minor={} resource={x}", .{ e.error_code, e.major_code, e.minor_code, e.resource_id });
         return;
     }
 
@@ -177,17 +183,24 @@ fn dispatch(event_type: u8, event: *anyopaque) void {
     if (isRandrEvent(event_type)) {
         // Pass the raw event: a CRTC-change payload carries the active mode id,
         // letting the bar resolve the rate from its cached mode table with zero
-        // XCB round-trips (see refresh.handleRandrNotifyEvent).
+        // XCB round-trips (see hz.handleRandrNotifyEvent).
         surfaces.handleRandrEvent(event);
         return;
     }
 
-    const idx = event_type & masks.synthetic_event_mask; // strip XCB synthetic-event bit
+    // `event_type` is the RAW byte. Bit 7 is XCB's SendEvent flag, so masking
+    // it off is how a synthetic event recovers its real core code -- but the
+    // same mask turns an EXTENSION event (bases at/above 0x80) into its low
+    // seven bits, aliasing it onto some unrelated core event. RandR is handled
+    // above; anything else in the extension range must be dropped here rather
+    // than aliased, which is why this test precedes the mask instead of relying
+    // on the bounds check after it.
+    if (event_type >= 0x80) return;
 
-    // Guard the fixed-size table: extension events live above XCB_GE_GENERIC
-    // and would index out of bounds. hana only selects core events today, but
-    // the moment anyone subscribes to an extension this would become a
-    // memory-safety bug; cheap insurance.
+    const idx = event_type & masks.core_event_code_mask; // strip XCB synthetic-event bit
+
+    // Bounds guard, belt to the 0x80 suspenders: hana only selects core events
+    // today, so nothing valid can reach here out of range.
     if (idx >= dispatch_table.len) return;
     if (dispatch_table[idx]) |handler| handler(event);
 }
@@ -212,13 +225,15 @@ const CookieEntry = struct { cookie: xcb.xcb_void_cookie_t, keycode: u8 };
 fn fillGrabCookies(cookies: []CookieEntry) usize {
     var n: usize = 0;
     const cs = core.getState();
-    for (cs.config.keybindings.items) |kb| {
+    // The compiled list, not cs.config.keybindings: keycodes are derived from
+    // the live keyboard and deliberately not stored in config.
+    for (input.resolvedKeybinds()) |kb| {
         const keycode = kb.keycode orelse continue;
 
         // Check once per keybinding that the full lock-modifier set fits.
         // Avoids a per-lock branch and prevents partial grabs if the buffer is nearly full.
         if (n + masks.lock_modifiers.len > cookies.len) {
-            debug.warn(
+            log.warn(
                 "Too many keybindings. Increase max_keybind_cookies (currently {})",
                 .{max_keybind_cookies},
             );
@@ -250,7 +265,7 @@ fn checkGrabCookies(cookies: []const CookieEntry) usize {
     for (cookies) |entry| {
         if (xcb.xcb_request_check(conn, entry.cookie)) |err| {
             std.c.free(err);
-            debug.warn("Failed to grab keycode: {}", .{entry.keycode});
+            log.warn("Failed to grab keycode: {}", .{entry.keycode});
             failed += 1;
         }
     }
@@ -268,7 +283,7 @@ pub fn grabKeybindings() void {
     const n = fillGrabCookies(&cookies);
 
     const failed = checkGrabCookies(cookies[0..n]);
-    if (failed > 0) debug.warn("{} keybinding(s) failed to grab", .{failed});
+    if (failed > 0) log.warn("{} keybinding(s) failed to grab", .{failed});
 
     _ = xcb.xcb_flush(cs.conn);
 }
@@ -287,11 +302,11 @@ pub fn grabKeybindings() void {
 //   4. errdefer frees the heap-allocated new config if anything fails pre-swap.
 //      Post-swap all calls are infallible, so no errdefer is needed.
 fn handleConfigReload() !void {
-    debug.info("Reload requested", .{});
+    log.info("Reload requested", .{});
     const cs = core.getState();
 
     var source: config.DefaultSource = .fallback;
-    // Load the LIVE config tree, never the re-exec snapshot HANA_CONFIG_DIR
+    // Load the LIVE config tree, never the re-exec snapshot restart.config_dir_env
     // points at: the pin stays set for the whole process lifetime after the
     // first reload_hana, and honoring it here would re-read the frozen last-
     // good snapshot instead of the user's freshly edited files, so bind/theme
@@ -327,7 +342,7 @@ fn handleConfigReload() !void {
     // needed. This plain return is NOT an error, but the defer still fires
     // (not committed) and frees the short-lived fallback allocation.
     if (source != .user) {
-        debug.err(
+        log.err(
             "Config reload rejected: no user config file found. " ++
                 "Keeping current config (the embedded fallback is boot-only)",
             .{},
@@ -340,9 +355,19 @@ fn handleConfigReload() !void {
     // shutdown), so this reload never sees a null state.
     input.buildKeybinds(new_ptr.keybindings.items);
 
-    // Swap pointers: new config becomes live, old config is isolated.
-    const old_ptr = cs.config;
-    cs.config = new_ptr;
+    // Per-subsystem change detection, BEFORE the swap: it reads both boxes, and
+    // the swap below releases the old one. Detecting first is what lets the
+    // hand-off be a single core call instead of a pointer swap that leaves two
+    // sites reasoning about who frees what. Only tear down and rebuild the
+    // subsystems whose config actually changed -- e.g. a bar color tweak should
+    // not regrab keybindings, and a keybinding change should not rebuild the
+    // bar.
+    const changes = config.detectChanges(cs.config, new_ptr);
+
+    // Ownership moves to the new box and the displaced one is released in the
+    // same call, so shutdown's `core.deinitOwnedConfig()` and this reload can
+    // never both free the same box.
+    core.replaceOwnedConfig(new_ptr);
     committed = true;
 
     // Freeze the now-live config as the re-exec source: a later reload_hana
@@ -350,21 +375,11 @@ fn handleConfigReload() !void {
     // (possibly mid-edit or broken) config files.
     config.refreshSnapshot(cs.alloc);
 
-    // Per-subsystem change detection: only tear down and rebuild the
-    // subsystems whose config actually changed.  E.g. a bar color tweak
-    // should not regrab keybindings, and a keybinding change should not
-    // rebuild the bar.
-    const changes = config.detectChanges(old_ptr, new_ptr);
-
     if (build_options.has_bar) {
-        if (changes.bar) {
-            surfaces.onReload();
-        } else {
-            // The bar survives this reload, so re-point its config copy at the
-            // live config before the old one is freed below (same reason the
-            // applyReload failure path re-points).
-            surfaces.refreshConfig();
-        }
+        // The bar survives a reload that does not touch it: it reads the live
+        // config at draw time, so nothing has to be re-pointed and no copy can
+        // be left borrowing the config the caller is about to free.
+        if (changes.bar) surfaces.onReload();
     }
     if (changes.tiling) {
         actions.applyConfigReload();
@@ -377,14 +392,9 @@ fn handleConfigReload() !void {
         window.buildRulesMap();
     }
 
-    // Free the displaced old config after subsystem reloads have moved on
-    // (the pointer box too; core.init() allocated it with alloc.create).
-    old_ptr.deinit(cs.alloc);
-    cs.alloc.destroy(old_ptr);
-
     if (changes.keys) grabKeybindings();
 
-    debug.info("Reload complete (bar={} tiling={} keys={})", .{ changes.bar, changes.tiling, changes.keys });
+    log.info("Reload complete (bar={} tiling={} keys={})", .{ changes.bar, changes.tiling, changes.keys });
 }
 
 // Re-exec hand-off, driven by restart.consumeReexec() in run(). The sequence
@@ -395,11 +405,7 @@ fn handleConfigReload() !void {
 // (which never returns: parent exits immediately, child execs).
 fn handleReexec() !void {
     const cs = core.getState();
-    const self_path = restart.selfPath() orelse {
-        debug.err("Re-exec aborted: executable path unknown", .{});
-        return error.ExecutablePathUnknown;
-    };
-    debug.info("Re-executing new binary", .{});
+    log.info("Re-executing new binary", .{});
 
     const path = try persist.defaultStatePath(cs.alloc);
     // The path is allocator-owned; execNext never returns so this only
@@ -408,15 +414,17 @@ fn handleReexec() !void {
     defer cs.alloc.free(path);
     try persist.save(cs.alloc, pipeline.model(), path);
 
-    // Hand the successor the frozen last-good config via HANA_CONFIG_DIR, so
-    // this re-exec swaps ONLY the binary. A re-exec boot that finds no
-    // snapshot (no user config was ever loaded) falls back to the normal
+    // One record for the whole hand-off. The snapshot is the frozen last-good
+    // config, so this re-exec swaps ONLY the binary; a re-exec boot that finds
+    // no snapshot (no user config was ever loaded) falls back to the normal
     // search, which reproduces today's fallback-only behavior.
-    if (config.reexecSnapshotPathZ()) |snap_z|
-        _ = c.setenv("HANA_CONFIG_DIR", snap_z, 1);
+    const handoff = restart.currentHandoff(path, config.reexecSnapshotPathZ()) orelse {
+        log.err("Re-exec aborted: executable path unknown", .{});
+        return error.ExecutablePathUnknown;
+    };
 
     xcb.xcb_disconnect(cs.conn);
-    restart.execNext(self_path, path);
+    restart.execNext(handoff);
 }
 
 /// One comptime-parameterized drain shared by the batch poll loop and the
@@ -466,7 +474,7 @@ fn isMotion(e: *xcb.xcb_generic_event_t) bool {
     // Exclude the RandR window before stripping the send_event bit; see
     // isRandrEvent for the raw-compare-before-mask rationale.
     if (isRandrEvent(t)) return false;
-    return (t & masks.synthetic_event_mask) == xcb.XCB_MOTION_NOTIFY;
+    return (t & masks.core_event_code_mask) == xcb.XCB_MOTION_NOTIFY;
 }
 
 /// Shared motion-run collapse used by both the batch loop and the queued
@@ -575,36 +583,108 @@ fn handleXcbEvents() void {
     // spawn queue entry.
     spawn.drainPendingSpawns();
 
-    if (build_options.has_bar)
-        surfaces.updateIfDirty() catch |err| debug.err("Bar post-batch update failed: {}", .{err});
-    // Must run after the event-draining loop above: any EnterNotify a tiling
-    // reflow generated has to have already been dispatched (and filtered,
-    // since suppression is still active) before this lifts suppression.
-    // See beginTilingOpSettle's doc comment in focus.zig.
-    focus.drainTilingOpSettle();
-    // Run the per-batch border sweep only when a border-relevant fact
-    // actually changed this batch; a motion/expose-only batch skips the
-    // unconditional O(N) walk. Wire sends are unchanged either way (the sweep
-    // is CacheMap-dedup'd), so steady-state output is identical.
-    const facts = core.getState().facts;
-    if (!std.meta.eql(facts_before, facts)) {
-        window.updateWorkspaceBordersIfNeeded();
-    }
+    // The post-batch stages are ORDER-SENSITIVE, and the order used to be
+    // expressed only by the order these statements happened to be written in.
+    // As a table the sequence is one list: inserting a stage means inserting a
+    // line, and the reason each one sits where it does stays attached to it.
+    const post_batch_stages = .{
+        // Repaint the bar. Before the focus settle below, because that lift can
+        // generate the EnterNotify this repaint needs to reflect.
+        .{ .name = "bar update", .body = StageFn(postBatchBarUpdate){} },
+        // Must run after the event-draining loop above: any EnterNotify a
+        // tiling reflow generated has to have already been dispatched (and
+        // filtered, since suppression is still active) before this lifts
+        // suppression. See beginTilingOpSettle's doc comment in focus.zig.
+        .{ .name = "focus settle", .body = StageFn(focus.drainTilingOpSettle){} },
+        // The border sweep, only when a border-relevant fact actually changed
+        // this batch; a motion/expose-only batch skips the unconditional O(N)
+        // walk. Wire sends are unchanged either way (the sweep is
+        // CacheMap-dedup'd), so steady-state output is identical. Last, because
+        // it reads the model the two stages above may have moved.
+        .{ .name = "border sweep", .body = PostBatchBorderSweep{ .facts_before = facts_before } },
+    };
+    // inline for: a tuple has no runtime iterator, and each element is a
+    // distinct closure type, so the dispatch must be unrolled.
+    inline for (post_batch_stages) |stage| stage.body.run();
 
     _ = xcb.xcb_flush(conn);
 }
 
-pub fn run() !void {
+/// Post-batch stages live in named functions so the table in handleXcbEvents
+/// reads as a list of stages rather than as bodies inline in a struct literal.
+/// Each entry is a value-capturing struct with a `run(self)` method -- the
+/// codebase's closure idiom, same shape as the reconcile bodies in
+/// pipeline.zig -- so a stage can hold THIS batch's state. The table is a
+/// TUPLE, not an array: the stages have different captured types, and an array
+/// would have to erase them behind one uniform `body: anytype` field (which is
+/// not a legal field type anyway).
+///
+/// This used to be a bare `*const fn () void` plus a file-scope
+/// `facts_before` global, which made a batch's snapshot reachable from anywhere
+/// in the file and impossible to hand to a second batch.
+/// The border-sweep stage: skips the unconditional O(N) window walk unless a
+/// border-relevant fact actually changed during the batch. `facts_before` is
+/// the snapshot taken at the top of THIS batch, carried in the stage value
+/// rather than read from a file global. Declared as a type (not a
+/// `-> type` factory) because the snapshot is a runtime value: a function
+/// returning a type is comptime-evaluated, so it cannot take one.
+const PostBatchBorderSweep = struct {
+    facts_before: core.Facts,
+
+    fn run(self: @This()) void {
+        if (std.meta.eql(self.facts_before, core.getState().facts)) return;
+        window.updateWorkspaceBordersIfNeeded();
+    }
+};
+
+/// Post-batch stages live in named functions so the table above reads as a
+/// list of stages rather than as bodies inline in a struct literal.
+fn postBatchBarUpdate() void {
+    surfaces.updateIfDirty();
+}
+
+/// Wraps a stateless `fn () void` in the closure shape the stage table holds.
+/// A no-op adapter rather than a second dispatch mechanism.
+fn StageFn(comptime f: *const fn () void) type {
+    return struct {
+        fn run(_: @This()) void {
+            f();
+        }
+    };
+}
+
+pub fn run() void {
     const cs = core.getState();
     const x_fd: std.posix.fd_t = xcb.xcb_get_file_descriptor(cs.conn);
+    // A dead connection reports -1. Polling -1 sets no revents and never
+    // returns POLLNVAL, and the loop's default deadline is -1 (block forever),
+    // so the process would sit here with a broken X connection and no way to
+    // learn it: no hang, no exit, no log line. Treat it as the end of the
+    // session instead.
+    if (x_fd < 0) {
+        log.err("X connection is no longer usable (fd={d}); ending the event loop", .{x_fd});
+        lifecycle.quit();
+        return;
+    }
     const signal_fd: std.posix.fd_t = signals.readFd();
 
-    var fds = [_]std.posix.pollfd{
-        .{ .fd = x_fd, .events = std.posix.POLL.IN, .revents = 0 },
-        .{ .fd = signal_fd, .events = std.posix.POLL.IN, .revents = 0 },
+    // Fixed slots first (x_fd, signal_fd) so the fd_xcb/fd_signal indices stay
+    // valid, then one slot per in-flight spawn pipe. The spawn count changes as
+    // commands come and go, so the set is a slice rebuilt each round rather
+    // than a fixed array: this is the "dynamic fd count" the item warns about,
+    // and it is bounded by spawn.max_read_fds.
+    var poll_buf: [2 + spawn.max_read_fds]std.posix.pollfd = undefined;
+    var spawn_fds: [spawn.max_read_fds]std.posix.fd_t = undefined;
+    poll_buf[fd_xcb] = .{ .fd = x_fd, .events = std.posix.POLL.IN, .revents = 0 };
+    poll_buf[fd_signal] = .{ .fd = signal_fd, .events = std.posix.POLL.IN, .revents = 0 };
+    const n_spawn: usize = blk: {
+        const rds = spawn.readFds(&spawn_fds);
+        for (rds, 2..) |fd, i| poll_buf[i] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
+        break :blk rds.len;
     };
+    const fds: []std.posix.pollfd = poll_buf[0 .. 2 + n_spawn];
 
-    while (utils.running.load(.acquire)) {
+    while (lifecycle.running.load(.acquire)) {
         // No built-in deadline: with no timer sources the loop blocks until
         // an X event or signal arrives. Timer sources are exclusively a bar
         // concern (clock segment, prompt cursor blink, carousel marquee) and
@@ -617,12 +697,12 @@ pub fn run() !void {
             if (ms >= 0) poll_timeout_ms = ms;
         }
 
-        const poll_rc = std.os.linux.poll(&fds, fds.len, poll_timeout_ms);
+        const poll_rc = std.os.linux.poll(fds.ptr, fds.len, poll_timeout_ms);
         const ready: usize = switch (std.posix.errno(poll_rc)) {
             .SUCCESS => @intCast(poll_rc),
             .INTR => continue,
             else => |err| {
-                debug.err("poll error: {s}", .{@errorName(std.posix.unexpectedErrno(err))});
+                log.err("poll error: {s}", .{@errorName(std.posix.unexpectedErrno(err))});
                 continue;
             },
         };
@@ -637,6 +717,17 @@ pub fn run() !void {
         if ((fds[fd_signal].revents & std.posix.POLL.IN) != 0)
             signals.drainAndDispatch(signal_fd);
 
+        // A spawn pipe with output ready: drain it now instead of waiting for
+        // the next X event or SIGCHLD. POLL.ERR/POLL.HUP count too, because a
+        // child that exits without writing still has to be read to EOF for
+        // finishSpawn to classify the result. Non-blocking by construction.
+        var spawn_ready = false;
+        for (fds[2..]) |pf| {
+            if ((pf.revents & (std.posix.POLL.IN | std.posix.POLL.ERR | std.posix.POLL.HUP)) != 0)
+                spawn_ready = true;
+        }
+        if (spawn_ready) spawn.drainPendingSpawns();
+
         // The reload flag is set by SIGHUP and the reload_config keybinding
         // (proc.reload, which writes a wake byte to the pipe; the byte can be
         // dropped if the pipe is full). Consume it every iteration, BEFORE the
@@ -649,17 +740,17 @@ pub fn run() !void {
         // snapshot) before the successor boots from that snapshot. A reload
         // that fails keeps the last-good snapshot, so the re-exec still lands
         // on the previously live config.
-        if (utils.consumeReload())
-            handleConfigReload() catch |err| debug.err("Reload failed: {}", .{err});
+        if (lifecycle.consumeReload())
+            handleConfigReload() catch |err| log.err("Reload failed: {}", .{err});
 
         if (restart.consumeReexec())
-            handleReexec() catch |err| debug.err("Re-exec failed: {}", .{err});
+            handleReexec() catch |err| log.err("Re-exec failed: {}", .{err});
 
         if (ready == 0 and poll_timeout_ms >= 0) {
-            if (build_options.has_bar) surfaces.onPollWakeup();
+            surfaces.onPollWakeup();
             _ = xcb.xcb_flush(cs.conn);
         } else if ((fds[fd_xcb].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP)) != 0) {
-            debug.err("X11 connection error, shutting down", .{});
+            log.err("X11 connection error, shutting down", .{});
             break;
         } else if ((fds[fd_xcb].revents & std.posix.POLL.IN) != 0) {
             handleXcbEvents();
@@ -669,7 +760,7 @@ pub fn run() !void {
         // performs synchronous XCB round-trips, so it must run here, outside
         // event dispatch, never mid-batch. RandR is a bar feature: without a
         // bar the extension is never queried and nothing is ever pending.
-        if (build_options.has_bar) surfaces.runPendingRedetect(cs.conn);
+        surfaces.runPendingRedetect(cs.conn);
 
         if (build_options.has_bar) surfaces.updateClock();
     }

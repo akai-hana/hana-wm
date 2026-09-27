@@ -2,7 +2,6 @@
 //! Places windows in half-screen slots along a scrollable horizontal strip.
 
 const std = @import("std");
-const utils = @import("utils");
 const model = @import("model");
 const tiling = @import("tiling");
 
@@ -53,7 +52,7 @@ pub fn compute(v: *const tiling.View, out: *tiling.List) void {
     // adjacent windows together share exactly one full gap.
     const gap_i32: i32 = @intCast(m.gap);
     const gap_half: i32 = @intCast(tiling.seamGap(m));
-    const border2: i32 = @as(i32, utils.doubledBorder(m));
+    const border2: i32 = @as(i32, model.doubledBorder(m));
 
     for (windows, 0..) |win, i| {
         const col: i32 = @intCast(i);
@@ -98,7 +97,7 @@ fn preReconcileHook(p: model.LayoutParams, n: usize, wa_width: u16) model.Layout
 }
 
 /// This layout's registry contribution: metadata plus the dispatch hooks.
-pub const module = tiling.layoutModule("scroll", "[|]", compute, .{
+pub const module = tiling.layoutModule("scroll", "[|]", compute, &.{}, .{
     .slotWidth = slotWidth,
     .maxOffset = maxOffset,
     .preReconcile = preReconcileHook,

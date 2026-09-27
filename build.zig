@@ -30,9 +30,44 @@ const max_fallback_toml_bytes = 1024 * 1024; // Memory limit just in case.
 
 // Entry point
 
+/// hana's default build is ReleaseFast, not Debug.
+///
+/// `standardOptimizeOption` only applies `preferred_optimize_mode` when the
+/// build is *already* in a release mode, so a bare `zig build` silently
+/// produced a Debug binary (and rejected `-Doptimize` outright, because that
+/// path registers no such option). Debug is not a harmless default here: it
+/// keeps every `std.log.debug` call in the binary and measures far slower
+/// startup work, so the release/fallback distinction belongs in this script
+/// rather than in a flag nobody passes.
+///
+/// Precedence, highest first:
+///   -Doptimize=<Debug|ReleaseSafe|ReleaseFast|ReleaseSmall>
+///   --release=<fast|safe|small>          (or the legacy `-Drelease`)
+///   ReleaseFast                          (the default)
+fn resolveOptimize(b: *std.Build) std.builtin.OptimizeMode {
+    if (b.option(
+        std.builtin.OptimizeMode,
+        "optimize",
+        "Prioritize performance, safety, or binary size (default: ReleaseFast)",
+    )) |mode| return mode;
+
+    // Registered so the historical `-Drelease` keeps working; it means the
+    // same thing as `--release=fast`, which is what it always meant here.
+    const legacy_release = b.option(bool, "release", "Optimize for end users (same as --release=fast)") orelse false;
+    if (legacy_release) return .ReleaseFast;
+
+    return switch (b.release_mode) {
+        // `.off` is the bare `zig build` case, and `.any` is a bare
+        // `--release`; both mean "whatever release mode hana prefers".
+        .off, .any, .fast => .ReleaseFast,
+        .safe => .ReleaseSafe,
+        .small => .ReleaseSmall,
+    };
+}
+
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{ .default_target = .{ .cpu_model = .native } });
-    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseFast });
+    const optimize = resolveOptimize(b);
 
     if (target.result.os.tag != .linux) {
         std.debug.print(
@@ -134,7 +169,7 @@ pub fn build(b: *std.Build) !void {
     var registry = try OwnerRegistry.run(&discovery);
     try validateRegistryNames(b, &registry, &discovery.modules);
     // Contract names are read from the modules' own `pub const module`
-    // declarations (typed or via segdraw), never from a hand-written table.
+    // declarations (typed or via scaffold), never from a hand-written table.
     // The classification is single-read memoized during discovery, so this
     // pass adds no source re-reads.
     try deriveOwnerContracts(b, &discovery, &registry);
@@ -263,7 +298,7 @@ pub fn build(b: *std.Build) !void {
         .{ .name = "perf_test", .gate = has_minimize and has_fullscreen and has_workspaces, .x_gated = false },
         .{ .name = "schema_test", .gate = true, .x_gated = false },
         .{ .name = "tiling_test", .gate = has_tiling, .x_gated = false },
-        .{ .name = "sync_test", .gate = has_tiling and has_minimize and has_fullscreen, .x_gated = false },
+        .{ .name = "reconcile_test", .gate = has_tiling and has_minimize and has_fullscreen, .x_gated = false },
         .{ .name = "tracking_test", .gate = has_tiling and has_minimize and has_fullscreen, .x_gated = false },
         .{ .name = "workspaces_test", .gate = has_workspaces, .x_gated = false },
         .{ .name = "config_test", .gate = true, .x_gated = false },
@@ -460,10 +495,69 @@ fn buildFallbackTomlModule(
 /// stays byte-identical.
 const surfaces_generated_source =
     \\const build_options = @import("build_options");
+    \\const core = @import("core");
+    \\const xcb = core.xcb;
+    \\const types = @import("types");
     \\
-    \\/// The active chrome-surface hook set, or the comptime `null` type when no
-    \\/// surface module is compiled in.
-    \\pub const Surfaces = if (build_options.has_bar) @import("bar").surfaces else null;
+    \\// No-op hooks for a build with no surface module compiled in. The point
+    \\// of a real struct rather than `null` is that `Surfaces` is then ONE
+    \\// type in every build: core never tests a build flag before calling a
+    \\// hook, so a hook ADDED to the contract cannot be forgotten at one of
+    \\// the call sites (the `null` design let `surfaces.handleRandrEvent`
+    \\// compile in some permutations and not others, and the call was only
+    \\// safe because the guard in front of it happened to be comptime).
+    \\// These bodies are trivial, so the unused surface really does no work.
+    \\fn noopVoid() void {}
+    \\fn noopBool() bool {
+    \\    return false;
+    \\}
+    \\fn noopKeypress(_: *const xcb.xcb_key_press_event_t, _: ?*const types.Action) bool {
+    \\    return false;
+    \\}
+    \\fn noopExpose(_: *const xcb.xcb_expose_event_t) void {}
+    \\fn noopButtonPress(_: *const xcb.xcb_button_press_event_t) void {}
+    \\fn noopButtonMotion(_: *const xcb.xcb_motion_notify_event_t) void {}
+    \\fn noopButtonRelease(_: *const xcb.xcb_button_release_event_t) void {}
+    \\fn noopAction(_: types.Action) void {}
+    \\fn noopU8(_: u8) void {}
+    \\fn noopTimeout() i32 {
+    \\    return -1;
+    \\}
+    \\fn noopFirstEvent() u8 {
+    \\    return 0;
+    \\}
+    \\fn noopOpaque(_: *anyopaque) void {}
+    \\fn noopConn(_: core.Connection) void {}
+    \\fn noopWin(_: u32) bool {
+    \\    return false;
+    \\}
+    \\fn noopInit() anyerror!void {}
+    \\
+    \\/// The active chrome-surface hook set. With no surface module compiled
+    \\/// in, every hook is the no-op above; with one, the module's own set.
+    \\pub const Surfaces = if (build_options.has_bar) @import("bar").surfaces else .{
+    \\    .init = noopInit,
+    \\    .deinit = noopVoid,
+    \\    .handleExpose = noopExpose,
+    \\    .updateIfDirty = noopVoid,
+    \\    .pollTimeoutMs = noopTimeout,
+    \\    .onPollWakeup = noopVoid,
+    \\    .updateClock = noopVoid,
+    \\    .randrFirstEvent = noopFirstEvent,
+    \\    .handleRandrEvent = noopOpaque,
+    \\    .runPendingRedetect = noopConn,
+    \\    .onReload = noopVoid,
+    \\    .chromeHandleKeypress = noopKeypress,
+    \\    .isBarWindow = noopWin,
+    \\    .handleButtonPress = noopButtonPress,
+    \\    .handleButtonMotion = noopButtonMotion,
+    \\    .handleButtonRelease = noopButtonRelease,
+    \\    .setBarState = noopAction,
+    \\    .updateBarVisibilityForWorkspace = noopU8,
+    \\    .hideBarForFullscreen = noopVoid,
+    \\    .toggleBarSegmentAnchor = noopVoid,
+    \\    .chromeToggleOverlay = noopVoid,
+    \\};
 ;
 
 /// A named import to wire into a generated module.
@@ -509,8 +603,14 @@ fn buildSurfacesModule(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
+    // The no-op hook set needs `core` and `types` for the parameter types
+    // (xcb comes from core's re-export, same as contract.zig:39), so both are
+    // registered up front -- the generated source is analyzed for its
+    // signatures whether or not a surface module is present.
     const mod = makeGeneratedModule(b, target, optimize, "surfaces.zig", surfaces_generated_source, &[_]Import{
         .{ .name = "build_options", .module = build_opts },
+        .{ .name = "core", .module = discovered.get("core").? },
+        .{ .name = "types", .module = discovered.get("types").? },
     });
     // The chrome-surface module is referenceable (`@import("bar")`) only when
     // its source was discovered; the comptime has_bar guard keeps the
@@ -666,8 +766,8 @@ fn validateRegistryNames(
 ///      form used by the window/tiling sub-systems (floating, fullscreen,
 ///      minimize, workspaces, the tiling layouts) and by the explicitly
 ///      typed bar segments (prompt, systatus, tags, title, slider).
-///   2. `pub const module = segdraw.module(...)` — the bar-core convenience
-///      shim (clock, layout, variants); `segdraw.module` returns
+///   2. `pub const module = scaffold.module(...)` — the bar-core convenience
+///      shim (clock, layout, variants); `scaffold.module` returns
 ///      `contract.Segment` by construction, so the contract is the same name.
 ///   3. `pub const module = tiling.layoutModule(...)` — the tiling layouts;
 ///      `layoutModule` returns `contract.Layout` by construction.
@@ -685,7 +785,7 @@ fn classifyFile(b: *std.Build, rel_path: []const u8) !Module.FileClass {
     defer b.allocator.free(src);
 
     const typed_needle = "pub const module: @import(\"contract\").";
-    const segdraw_needle = "pub const module = segdraw.module(";
+    const scaffold_needle = "pub const module = scaffold.module(";
     const layout_needle = "pub const module = tiling.layoutModule(";
     // Any `pub const module` declaration in an unrecognized spelling.
     const module_needle = "pub const module";
@@ -709,7 +809,7 @@ fn classifyFile(b: *std.Build, rel_path: []const u8) !Module.FileClass {
             }
             return .{ .pub_module = true, .contract = try b.allocator.dupe(u8, rest[0..n]) };
         }
-        if (std.mem.indexOf(u8, trimmed, segdraw_needle) != null)
+        if (std.mem.indexOf(u8, trimmed, scaffold_needle) != null)
             return .{ .pub_module = true, .contract = "Segment" };
         if (std.mem.indexOf(u8, trimmed, layout_needle) != null)
             return .{ .pub_module = true, .contract = "Layout" };
@@ -718,7 +818,7 @@ fn classifyFile(b: *std.Build, rel_path: []const u8) !Module.FileClass {
     }
     if (saw_unrecognized) {
         std.debug.print(
-            "Error: module '{s}' declares `pub const module` in an unrecognized shape; bind one of the typed forms (`pub const module: @import(\"contract\").<Contract> = ...`, `pub const module = segdraw.module(...)`, or `pub const module = tiling.layoutModule(...)`).\n",
+            "Error: module '{s}' declares `pub const module` in an unrecognized shape; bind one of the typed forms (`pub const module: @import(\"contract\").<Contract> = ...`, `pub const module = scaffold.module(...)`, or `pub const module = tiling.layoutModule(...)`).\n",
             .{rel_path},
         );
         return error.UnrecognizedModuleSpelling;
@@ -1584,24 +1684,30 @@ const Module = struct {
     /// cross-wiring — one graph, so it cannot drift from a second hand-kept
     /// dependency list. The hub layers (core, window, input, bar) may import
     /// each other at will (hub-and-spoke); the pure layers may only depend on
-    /// the shared utility shelf and their own neighborhood. Because any
+    /// the pure vocabulary (src/core/pure/) and their own neighborhood. Because any
     /// import cycle with a pure member needs the pure module to reach INTO
     /// the hub, this makes pure-layer cycles structurally impossible and
     /// catches regressions like the old config -> xkbcommon -> core -> config
     /// cycle (config now parses keysym names through the pure `keysyms`).
     ///
     /// This check is the IMPORT-EDGE guard only. The complementary body/
-    /// reference sweep (any bare `xcb` token in model/ and tiling/, comments
-    /// stripped) lives in check-layers.sh Rule 3 — an import of an xcb-using
-    /// module passes here yet still lets `xcb` reach a pure file by
-    /// re-export, so Rule 3 -- not this function -- is the sole guard on
-    /// pure-layer xcb BODIES.
+    /// reference sweep (any bare `xcb` token in the model vocabulary, tiling,
+    /// and config, comments stripped) lives in check-layers.sh Rule 3 — an
+    /// import of an xcb-using module passes here yet still lets `xcb` reach a
+    /// pure file by re-export, so Rule 3 -- not this function -- is the sole
+    /// guard on pure-layer xcb BODIES.
     fn assertPureLayerImports(
         name: []const u8,
         rel_path: []const u8,
         edges: []const []const u8,
     ) !void {
-        const layer = if (std.mem.startsWith(u8, rel_path, "src/model/"))
+        // The model is the one pure root: it holds the WM's state AND the
+        // Rect/Margins value objects that state holds. `satI16` is also needed
+        // by the pure tiling layer, which is why the coordinate helpers cannot
+        // live on the x11 side. The shelf siblings in src/core/pure/ are
+        // xcb-free by construction; contract's xcb event TYPES keep
+        // architecture/contract.zig out of both this guard and Rule 3's sweep.
+        const layer = if (std.mem.endsWith(u8, rel_path, "src/core/architecture/model.zig"))
             "model"
         else if (std.mem.startsWith(u8, rel_path, "src/tiling/"))
             "tiling"
@@ -1621,16 +1727,18 @@ const Module = struct {
         }
     }
 
-    /// The allowed-import policy behind `assertPureLayerImports`. The shared
-    /// utility shelf is xcb-free by construction and safe for every layer;
-    /// `model` is the shared data model; the per-layer extras are the pure
+    /// The allowed-import policy behind `assertPureLayerImports`. The pure
+    /// shelf (src/core/pure/) is xcb-free by construction and safe for every
+    /// layer; `model` is the shared data model AND the geometry vocabulary
+    /// (Rect/Margins) that the state holds; the per-layer extras are the pure
     /// neighborhoods each layer legitimately reaches (tiling's own seam plus
-    /// the `contract` decls; config's own parsing siblings plus the
-    /// pure `keysyms`). Anything else is hub wiring and belongs behind an
+    /// the `contract` decls; config's own parsing siblings plus the pure
+    /// `keysyms`). Anything else is hub wiring and belongs behind an
     /// interface, not an import.
     fn pureLayerAllows(layer: []const u8, dep: []const u8) bool {
         const shelf = [_][]const u8{
-            "constants", "debug", "ids", "masks", "utils", "paths", "proc", "bounded", "idmap",
+            "constants", "log",     "ids",  "masks",     "paths", "bounded",
+            "idmap",     "scaling", "time", "lifecycle",
         };
         for (shelf) |m| if (std.mem.eql(u8, m, dep)) return true;
         if (std.mem.eql(u8, dep, "model")) return true;

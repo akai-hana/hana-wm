@@ -4,17 +4,18 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const utils = @import("utils");
 const spawn = @import("spawn");
 const restart = @import("restart");
 
+const lifecycle = @import("lifecycle");
 // End indices of the self-pipe: signal handlers write to pipe_write; the
 // event loop polls pipe_read.
 const pipe_read = 0;
 const pipe_write = 1;
 
-/// Bytes drained per read from the self-pipe: draining a burst in one syscall
-/// rather than one per byte keeps the signal handler and the event loop cheap.
+/// Bytes read per syscall from the self-pipe. The pipe holds only wake tokens
+/// (whose value is ignored), so this is just a read size: big enough that a
+/// coalesced burst is cleared in one call.
 const drain_buf_size: usize = 16;
 
 var signal_pipe: [2]std.posix.fd_t = .{ -1, -1 };
@@ -37,31 +38,32 @@ var pending_signals: std.atomic.Value(u64) = .init(0);
 
 // Async-signal-safe handler: records the signal and wakes the loop.
 fn signalHandler(signo: std.posix.SIG) callconv(.c) void {
-    const bit: u6 = @intCast(@intFromEnum(signo));
+    // The u64 bitmap only has 64 bits, so clamp rather than panic when the
+    // runtime hands us a signal number past 63: a panic inside an
+    // async-signal handler cannot unwind, it would abort the process. A
+    // clamped signal still lands in the bitmap and still gets dispatched.
+    const bit: u6 = @intCast(@min(@intFromEnum(signo), 63));
     _ = pending_signals.fetchOr(@as(u64, 1) << bit, .release);
-    const byte: u8 = @intCast(@intFromEnum(signo));
-    writeSignalByte(byte);
+    writeWakeToken();
 }
 
-/// Async-signal-safe, non-blocking write of one signal byte to the self-pipe,
-/// with full-pipe recovery. When the pipe is full (EAGAIN) the queued backlog
-/// is drained and the write retried so THIS byte lands; the drained bytes carry
-/// no state (the handler records signal state in `pending_signals`), so
-/// discarding them only coalesces wakeups.
-fn writeSignalByte(byte: u8) void {
-    const rfd = signal_pipe[pipe_read];
+/// The one byte written to the self-pipe. Its VALUE carries nothing: the
+/// reader (`drainAndDispatch`) drains whatever is there and then consumes the
+/// whole `pending_signals` bitmap, so the pipe is a wake token, not a queue.
+/// The handler used to write the signal number and, on EAGAIN, drain the
+/// backlog in the handler itself and retry -- which spent a read loop in
+/// async-signal context to preserve a value nothing read.
+const wake_token: u8 = 1;
+
+/// Async-signal-safe, non-blocking write of the single wake token.
+///
+/// EAGAIN needs no recovery: a full pipe means an UNCONSUMED token is already
+/// queued, which is precisely the state this write exists to create, and the
+/// reader's bitmap swap collects every signal that arrived in the meantime.
+fn writeWakeToken() void {
     const wfd = signal_pipe[pipe_write];
-    while (true) {
-        const rc: isize = @bitCast(std.os.linux.write(wfd, &[_]u8{byte}, 1));
-        if (rc > 0) return; // landed
-        const err: usize = @intCast(-rc);
-        if (err == @intFromEnum(std.posix.E.AGAIN) and rfd >= 0) {
-            var buf: [drain_buf_size]u8 = undefined;
-            while (@as(isize, @bitCast(std.os.linux.read(rfd, &buf, buf.len))) > 0) {}
-            continue;
-        }
-        return; // other error or closed fd: give up (lossy, as before)
-    }
+    const rc: isize = @bitCast(std.os.linux.write(wfd, &[_]u8{wake_token}, 1));
+    if (rc <= 0) return; // pipe full (already awake) or closed fd: lossy, as before
 }
 
 // Re-entry guard for the SIGUSR2 backtrace dump: a second USR2 arriving
@@ -181,8 +183,8 @@ fn setupBacktraceHandler() void {
 
 /// Creates the signal self-pipe and installs handlers for SIGHUP/SIGTERM/SIGINT/SIGCHLD.
 pub fn setup() !void {
-    signal_pipe = try utils.makePipe();
-    utils.setSignalWriteFd(signal_pipe[pipe_write]);
+    signal_pipe = try lifecycle.makePipe();
+    lifecycle.setSignalWriteFd(signal_pipe[pipe_write]);
 
     const sa: std.posix.Sigaction = .{
         .handler = .{ .handler = signalHandler },
@@ -227,7 +229,7 @@ pub fn setup() !void {
 
 // Closes both ends of the signal pipe.
 pub fn deinit() void {
-    utils.setSignalWriteFd(-1);
+    lifecycle.setSignalWriteFd(-1);
     for (&signal_pipe) |*fd| {
         if (fd.* == -1) continue;
         _ = std.os.linux.close(fd.*);
@@ -244,12 +246,12 @@ pub fn readFd() std.posix.fd_t {
 // set bit in the pending-signals bitmap).
 fn dispatchSignal(pending_sig: u8) void {
     switch (@as(std.posix.SIG, @enumFromInt(pending_sig))) {
-        .HUP => utils.reload(),
+        .HUP => lifecycle.reload(),
         // Unconditional in-place re-exec of the current binary (no change
         // check). Dispatch runs on the event loop, NOT in the signal
         // handler, so flag work is safe.
         .USR1 => restart.requestReexec(),
-        .TERM, .INT => utils.quit(),
+        .TERM, .INT => lifecycle.quit(),
         // SIGCHLD: an intermediate double-fork child has exited.
         // Reap it with WNOHANG, then immediately drain the spawn pipes so
         // registerSpawn fires without waiting for the next XCB event batch.
@@ -262,10 +264,10 @@ fn dispatchSignal(pending_sig: u8) void {
 }
 /// Drains the non-blocking signal pipe and dispatches each pending signal.
 ///
-/// The pipe is read purely as a wake token; signal state lives in
-/// `pending_signals`. Reading first, then consuming the bitmap, means a signal
-/// that arrives after the swap re-arms the pipe (writeSignalByte always lands
-/// once it has drained the backlog), so the next poll drains and consumes it.
+/// The pipe is read purely as a wake token (see `wake_token`); signal state
+/// lives in `pending_signals`. Reading first, then consuming the bitmap, means a
+/// signal that arrives after the swap re-arms the pipe, so the next poll drains
+/// and consumes it.
 ///
 /// std.os.linux.read returns usize; a kernel error wraps a negative value into
 /// a huge unsigned number an unsigned comparison would never catch. Bitcast to

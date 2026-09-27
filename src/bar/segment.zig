@@ -16,11 +16,11 @@
 const std = @import("std");
 const core = @import("core");
 const constants = @import("constants");
-const utils = @import("utils");
 
 const drawing = @import("drawing");
 const types = @import("types");
 const contract = @import("contract");
+const model = @import("model");
 
 /// Service handles the bar passes into mechanism segments (the prompt) at
 /// init. Passed once so segments never import the bar orchestrator;
@@ -95,7 +95,7 @@ pub const DrawCtx = struct {
     current_ws_wins: []const u32 = &.{},
     minimized_set: *const std.AutoHashMapUnmanaged(u32, void) = &.{},
     titles: []const []const u8 = &.{},
-    geoms: []const ?utils.Rect = &.{},
+    geoms: []const ?model.Rect = &.{},
 
     /// The title renderer's stable per-frame context (dc/config/height/
     /// start_x/width/conn). The start_x/width are the segment's on-screen box.
@@ -135,7 +135,7 @@ pub const title_min_width: u16 = 100;
 pub const max_visible_windows = constants.max_tiled_windows;
 
 /// Off-screen sentinel: sorts last in position, drawing is skipped.
-pub const offscreen_rect: utils.Rect = .{
+pub const offscreen_rect: model.Rect = .{
     .x = std.math.maxInt(i16),
     .y = std.math.maxInt(i16),
     .width = 0,
@@ -169,7 +169,7 @@ pub const TitleSnapshot = struct {
     minimized_set: *const std.AutoHashMapUnmanaged(u32, void),
 
     titles: []const []const u8 = &.{},
-    geoms: []const ?utils.Rect = &.{},
+    geoms: []const ?model.Rect = &.{},
 };
 
 /// Builds the sorted WindowInfo list for the split view from the snapshot's
@@ -185,11 +185,11 @@ fn gatherAndSortWindowInfos(
     var info_count: usize = 0;
     const win_count = @min(windows.len, max_visible_windows);
     for (windows[0..win_count], 0..) |win, i| {
-        const geom = snapshot.geoms[i] orelse continue;
+        const wgeom = snapshot.geoms[i] orelse continue;
         out_window_info_buf[info_count] = .{
             .window = win,
-            .x = geom.x,
-            .y = geom.y,
+            .x = wgeom.x,
+            .y = wgeom.y,
             .title = snapshot.titles[i],
             .minimized = snapshot.minimized_set.contains(win),
         };
@@ -316,19 +316,26 @@ pub fn idByName(modules: []const contract.Segment, name: []const u8) ?usize {
 }
 
 /// Resolves the registry index of every module whose capability field `name`
-/// is set (e.g. "self_ticking"), in registry order. Used by the bar as its
-/// ROLE SET: capabilities with multiple binders (self_ticking, center_slot)
-/// fan out / split evenly over the whole set rather than first-match wins.
+/// is set, in registry order. Used by the bar as its ROLE SET: capabilities
+/// with multiple binders (self_ticking, center_slot) fan out / split evenly
+/// over the whole set rather than first-match wins.
+///
+/// `name` is a FIELD, not a string: it is typed `std.meta.FieldEnum(Segment)`
+/// so a renamed or removed capability is a compile error at every call site.
+/// The string form made a typo silently resolve the empty set, which is the
+/// same shape as "this role has no binders" -- the failure mode that reads as
+/// a working bar with one segment missing.
+///
 /// Comptime-friendly: when `modules` is comptime-known (a generated registry)
 /// the returned slice is a comptime value, so empty-set guards
 /// (`.len == 0`) dead-code-eliminate.
 pub fn findAllByCapability(
     modules: []const contract.Segment,
-    comptime name: []const u8,
+    comptime name: std.meta.FieldEnum(contract.Segment),
 ) []const usize {
     var result: []const usize = &.{};
     for (modules, 0..) |m, idx| {
-        if (@field(m, name)) {
+        if (@field(m, @tagName(name))) {
             result = result ++ [_]usize{idx};
         }
     }

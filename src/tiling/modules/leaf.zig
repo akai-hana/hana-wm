@@ -1,7 +1,6 @@
 //! BSP (leaf) tiling layout.
 //! Recursively bisects the screen along the longer axis to produce balanced regions.
 
-const utils = @import("utils");
 const model = @import("model");
 const tiling = @import("tiling");
 const Region = tiling.Region;
@@ -28,7 +27,7 @@ fn tileRegion(
 
     if (n == 1) {
         // All leaf placements are visible; hints applied by tiling.emitView.
-        const border2: u16 = utils.doubledBorder(ctx.m);
+        const border2: u16 = model.doubledBorder(ctx.m);
         tiling.emitView(ctx.v, ctx.out, windows[0], tiling.insetRect(r.x, r.y, r.w, r.h, border2, ctx.min_dim));
         return;
     }
@@ -65,4 +64,4 @@ fn tileRegion(
 }
 
 /// This layout's registry contribution: metadata plus the dispatch hook.
-pub const module = tiling.layoutModule("leaf", "BSP", compute, .{});
+pub const module = tiling.layoutModule("leaf", "BSP", compute, &.{}, .{});

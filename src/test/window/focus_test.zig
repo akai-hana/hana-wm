@@ -192,7 +192,58 @@ test "focus: switch lands xcb_set_input_focus on globally_active window" {
     try std.testing.expect(focus.protocolParityHolds());
 }
 
-test "focus: parked cursor cannot steal a fresh spawn's focus (one-shot suppression)" {
+// The Mod+j/k cycle must follow the arrangement on screen, not the order the
+// windows were created in: after a move or a master swap the windows sit
+// somewhere else, so the next cycle step has to land on the new neighbour.
+// Four windows, so both mutations below are transpositions. A three-window
+// swap_master can only ever produce a ROTATION of the spawn order, and a
+// rotation cycles identically -- the old id-ordered pool would agree with the
+// layout and hide the bug.
+test "focus: cycle steps follow the tiled order after a move and a swap" {
+    var fx = fixture.setUp("focus_test") orelse return;
+    defer fx.deinit();
+    const m = pipeline.model();
+
+    // Created in id order, which is also the spawn order, so the pool's
+    // first version (store order) is indistinguishable from the layout here.
+    const w1 = fx.createWindow();
+    const w2 = fx.createWindow();
+    const w3 = fx.createWindow();
+    const w4 = fx.createWindow();
+    for ([_]u32{ w1, w2, w3, w4 }) |w| {
+        try admit(w);
+        fx.flush();
+    }
+    const order = &m.ws[m.current.index].tiled_order;
+    try std.testing.expectEqualSlices(u32, &.{ w1, w2, w3, w4 }, order.constSlice());
+    try std.testing.expectEqual(w4, m.focused.?);
+
+    // Mod+Shift+j (the key dispatches to actions.moveFocused) walks the
+    // focused window one slot toward the head: [w1,w2,w4,w3]. From w4 the
+    // next step must be w3 (its new neighbour), where the id order would
+    // have wrapped around to w1.
+    actions.moveFocused(-1);
+    fx.flush();
+    try std.testing.expectEqualSlices(u32, &.{ w1, w2, w4, w3 }, order.constSlice());
+    try std.testing.expectEqual(w3, focus.cycleTarget(.forward).?);
+    try std.testing.expectEqual(w2, focus.cycleTarget(.reverse).?);
+
+    // Mod+Tab (swap_master) exchanges the focused and previous slots: with
+    // w3 then w2 focused, [w1,w2,w4,w3] becomes [w1,w3,w4,w2]. w2 now sits
+    // in the LAST slot, so a forward step must wrap to w1, not step to w3
+    // the way the id order would.
+    focus.grabFocusWithDuty(w3, .user_command, null);
+    focus.grabFocusWithDuty(w2, .user_command, null);
+    fx.flush();
+    actions.swapPrimaryAction(false);
+    fx.flush();
+    try std.testing.expectEqualSlices(u32, &.{ w1, w3, w4, w2 }, order.constSlice());
+    try std.testing.expectEqual(w2, m.focused.?);
+    try std.testing.expectEqual(w1, focus.cycleTarget(.forward).?);
+    try std.testing.expectEqual(w4, focus.cycleTarget(.reverse).?);
+}
+
+test "focus: parked cursor cannot steal a fresh spawn's focus (sticky-at-pixel suppression)" {
     var fx = fixture.setUp("focus_test") orelse return;
     defer fx.deinit();
     const m = pipeline.model();
@@ -214,17 +265,24 @@ test "focus: parked cursor cannot steal a fresh spawn's focus (one-shot suppress
     admitViaMapRequest(w2);
     try std.testing.expectEqual(w2, m.focused.?);
 
-    // The crossing the spawn's map generates lands exactly on the snapshot
-    // position: it is synthetic, so it must NOT re-hover-focus w1. w2 keeps
-    // both model and X focus.
+    // The crossings the spawn's map generates land exactly on the snapshot
+    // position: they are synthetic (an enter into the spawned window and the
+    // return crossing into the window it displaced), so NEITHER may
+    // re-hover-focus w1. w2 keeps both model and X focus.
+    enterNotify(fx, w1, 200, 200);
+    fx.flush();
+    try std.testing.expectEqual(w2, m.focused.?);
+    try std.testing.expectEqual(w2, fx.inputFocus());
     enterNotify(fx, w1, 200, 200);
     fx.flush();
     try std.testing.expectEqual(w2, m.focused.?);
     try std.testing.expectEqual(w2, fx.inputFocus());
 
-    // The guard is one-shot: a second crossing at the same pixel is a real
-    // hover and hands focus back to the window under the cursor.
-    enterNotify(fx, w1, 200, 200);
+    // The guard releases only on a genuine pointer move: a hover at a
+    // different pixel is real and hands focus back to the window under it.
+    _ = xcb.xcb_warp_pointer(fx.conn, xcb.XCB_NONE, fx.root, 0, 0, 0, 0, 400, 400);
+    fx.flush();
+    enterNotify(fx, w1, 400, 400);
     fx.flush();
     try std.testing.expectEqual(w1, m.focused.?);
     try std.testing.expect(focus.protocolParityHolds());

@@ -4,15 +4,15 @@
 const std = @import("std");
 const testing = std.testing;
 
-const utils = @import("utils");
 const model = @import("model");
 const constants = @import("constants");
 
-const sync = @import("sync");
 const helpers = @import("helpers");
 const build_options = @import("build_options");
 const minimize = if (build_options.has_minimize) @import("minimize") else struct {};
 const fullscreen = if (build_options.has_fullscreen) @import("fullscreen") else struct {};
+const ledger = @import("ledger");
+const recon = @import("reconcile");
 
 const cfg_bw = helpers.cfg_bw;
 const focused_pixel = helpers.focused_pixel;
@@ -25,7 +25,7 @@ const Recorder = helpers.TestSink(.record);
 const Fixture = struct {
     m: model.Model,
     rec: Recorder,
-    ctx: sync.Ctx,
+    ctx: recon.Ctx,
 
     fn init(self: *Fixture) void {
         // setUpModel resets the minimize/fullscreen module stores, so
@@ -36,18 +36,18 @@ const Fixture = struct {
             .rec = .{},
             .ctx = undefined,
         };
-        sync.init();
+        ledger.init();
         self.ctx = helpers.makeCtx(self.rec.sink(), testColor, helpers.std_wa);
     }
 
     fn deinit(self: *Fixture) void {
         self.rec.deinit();
         minimize.deinit();
-        sync.init();
+        ledger.init();
     }
 
-    fn reconcile(self: *Fixture, opts: sync.ReconcileOpts) void {
-        sync.reconcile(&self.m, &self.ctx, opts);
+    fn reconcile(self: *Fixture, opts: recon.Opts) void {
+        recon.run(&self.m, &self.ctx, opts);
     }
 };
 
@@ -333,7 +333,7 @@ test "all-view orphan resurfaces at last real rect; history-less orphan parks" {
     fx.reconcile(.{}); // baseline: placed at master slot on ws 0
 
     // The live rect IS what we last sent (ledger read #3 feeds assertions).
-    const real_rect = sync.lastRectFor(701).?;
+    const real_rect = ledger.lastRectFor(701).?;
     try testing.expectEqual(@as(i32, golden.single.x), @as(i32, real_rect.x));
     try testing.expectEqual(@as(u16, golden.single.width), real_rect.width);
 
@@ -349,11 +349,14 @@ test "all-view orphan resurfaces at last real rect; history-less orphan parks" {
     // the window is already mapped at that rect with that color, so there is
     // nothing to emit.
     try fx.rec.expectLen(0);
-    try testing.expectEqual(real_rect, sync.lastRectFor(701).?);
+    try testing.expectEqual(real_rect, ledger.lastRectFor(701).?);
 
     // History-less variant: registered here with mask bit for ws 1 but NEVER
     // reconciled on its home ws (nothing ever sent): first sighting as an
-    // orphan must PARK, not materialize a bogus geometry.
+    // orphan must PARK, not materialize a bogus geometry. A window that was
+    // never mapped still has to reach the server viewable, so the first park
+    // is preceded by a single map (the WM maps on behalf of a redirecting
+    // substructure client); the parked configure stays ONE merged request.
     fx.m.current = model.WSId.fromIndex(0);
     helpers.regCur(&fx.m, 702); // home ws 0
     fx.m.store.getPtr(702).?.mask |= model.bit(model.WSId.fromIndex(1));
@@ -361,9 +364,10 @@ test "all-view orphan resurfaces at last real rect; history-less orphan parks" {
     fx.m.current = model.WSId.fromIndex(1);
     fx.rec.clear();
     fx.reconcile(.{});
-    try fx.rec.expectLen(1);
-    try fx.rec.expectPark(0, 702);
-    try testing.expectEqual(@as(?utils.Rect, null), sync.lastRectFor(702));
+    try fx.rec.expectLen(2);
+    try fx.rec.expectMap(0, 702);
+    try fx.rec.expectPark(1, 702);
+    try testing.expectEqual(@as(?model.Rect, null), ledger.lastRectFor(702));
 }
 
 // forget() / ledger lifecycle (X ids recycle)
@@ -376,17 +380,17 @@ test "forget clears the sent ledger; next pass treats the window as first sight"
     helpers.regCur(&fx.m, 801);
     model.setFocus(&fx.m, 801);
     fx.reconcile(.{});
-    try testing.expect(sync.lastRectFor(801) != null);
+    try testing.expect(ledger.lastRectFor(801) != null);
 
     // truthRect prefers the floating anchor once the model says floating
     // (ledger read #3 contract: actions' detach base).
-    const float_rect: utils.Rect = .{ .x = 42, .y = 43, .width = 300, .height = 200 };
+    const float_rect: model.Rect = .{ .x = 42, .y = 43, .width = 300, .height = 200 };
     fx.m.store.getPtr(801).?.anchor = .{ .floating = float_rect };
-    try testing.expectEqual(@as(?utils.Rect, float_rect), sync.truthRect(&fx.m, 801));
+    try testing.expectEqual(@as(?model.Rect, float_rect), recon.truthRect(&fx.m, 801));
     fx.m.store.getPtr(801).?.anchor = .tiled;
 
-    sync.forget(801);
-    try testing.expectEqual(@as(?utils.Rect, null), sync.lastRectFor(801));
+    ledger.forget(801);
+    try testing.expectEqual(@as(?model.Rect, null), ledger.lastRectFor(801));
 
     // Ledger gone => first_send => moved => winner raise replays exactly
     // like first sight. This is why stale records MUST die with unmanage:
@@ -408,7 +412,7 @@ test "park: offscreen-X constant, ONE merged request per parked window per pass"
     defer fx.deinit();
 
     // Production Sink.park folds X-offscreen + BELOW into ONE configure:
-    // the X value is this constant, the stack half is BELOW (wire.zig).
+    // the X value is this constant, the stack half is BELOW (requests.zig).
     try testing.expectEqual(@as(i32, -30000), constants.offscreen_x_position);
 
     try model.register(&fx.m, 901, model.WSId.fromIndex(0));
@@ -416,22 +420,26 @@ test "park: offscreen-X constant, ONE merged request per parked window per pass"
     model.setFocus(&fx.m, 901);
     fx.reconcile(.{});
 
-    // Baseline: exactly ONE park op for the parked window - never a separate
-    // offscreen configure plus a stack configure.
-    try fx.rec.expectLen(4);
+    // Baseline: 902 lives off-ws with NO sent history - its first sight is
+    // parked, but substructure-redirect means IT is only viewable once the WM
+    // maps it, so the first park carries a single preceding map. The parked
+    // configure itself is exactly ONE merged request (never a separate
+    // offscreen configure plus a stack configure).
+    try fx.rec.expectLen(5);
     try fx.rec.expectMap(0, 901);
     try fx.rec.expectPixel(1, 901, focused_pixel);
     try fx.rec.expectGeomBw(2, 901, golden.single, cfg_bw, .above);
-    try fx.rec.expectPark(3, 902);
+    try fx.rec.expectMap(3, 902);
+    try fx.rec.expectPark(4, 902);
 
     // Steady state: nothing changed since the baseline reconcile, so delta-send
-    // elides every op (901's map/pixel/geom+bw and 902's park were all sent).
+    // elides every op (901's map/pixel/geom+bw and 902's map+park were all sent).
     fx.rec.clear();
     fx.reconcile(.{});
     try fx.rec.expectLen(0);
 
     // Minimized windows ride the same single-op park shape. Only 901's park
-    // is new: 902's park was already sent on the baseline reconcile.
+    // is new: 902's map+park were already sent on the baseline reconcile.
     try minimize.minimize(&fx.m, 901);
     fx.rec.clear();
     fx.reconcile(.{});

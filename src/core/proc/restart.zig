@@ -4,7 +4,7 @@
 //! event-loop trigger flag. xcb-free and model-free: it never touches the X
 //! connection or the model. The event loop performs the actual re-exec
 //! sequence (save state, close the X connection, then execNext) so this
-//! module stays a pure flag surface, mirroring how proc.zig owns the reload
+//! module stays a pure flag surface, mirroring how lifecycle.zig owns the reload
 //! flag but events.zig consumes it.
 //!
 //! The reload is UNCONDITIONAL: every request re-execs whatever image is at
@@ -19,14 +19,14 @@
 //! exclusively through the `reload_config` action / SIGHUP.
 //!
 //! This is the *re-exec* coordinator only. Config-only reloads (the
-//! `reload_config` keybind, SIGHUP) stay in proc.zig's flag surface and never
+//! `reload_config` keybind, SIGHUP) stay in lifecycle.zig's flag surface and never
 //! re-exec the process.
 
 const std = @import("std");
 
-const utils = @import("utils");
-const debug = @import("debug");
+const log = @import("log");
 
+const lifecycle = @import("lifecycle");
 // libc bindings for execv/setenv (no Zig stdlib wrappers exist for them, and
 // the executable links libc, so mirroring spawn.zig's pattern is the honest
 // route). execv (not execvp) is deliberate: we hand it the absolute self
@@ -42,14 +42,14 @@ const c = @cImport({
 /// there is nothing left to do but end the session.
 fn mustDupeZ(src: []const u8, what: []const u8) [:0]const u8 {
     return std.heap.c_allocator.dupeZ(u8, src) catch {
-        debug.err("restart: out of memory copying {s}", .{what});
+        log.err("restart: out of memory copying {s}", .{what});
         std.process.exit(1);
     };
 }
 
 /// Null-terminated absolute path to exec on re-exec (readLink of
 /// `/proc/self/exe`). c_allocator-owned, process-lifetime: never freed.
-var exec_path_z: ?[*:0]const u8 = null;
+var exec_path_z: ?[:0]const u8 = null;
 
 /// Re-exec request flag. Set by `requestReexec` (the `reload_hana` action and
 /// SIGUSR1), consumed by `consumeReexec` in the main event loop.
@@ -65,7 +65,7 @@ pub fn init() void {
     // the truncated bytes as the exec path. Treat a full buffer as
     // unresolvable so a re-exec can never hand execv a cut-off path.
     if (std.posix.errno(n) != .SUCCESS or n == buf.len) {
-        debug.warn(
+        log.warn(
             "restart: readlink /proc/self/exe failed or truncated; in-place re-exec disabled",
             .{},
         );
@@ -79,7 +79,7 @@ pub fn init() void {
 /// current in-place binary, skipping any change check.
 pub fn requestReexec() void {
     should_reexec.store(true, .release);
-    utils.wake();
+    lifecycle.wake();
 }
 
 /// Atomic, mirrors proc.consumeReload: true exactly once per request.
@@ -93,7 +93,14 @@ pub fn consumeReexec() bool {
 /// exec path.
 pub fn selfPath() ?[]const u8 {
     const z = exec_path_z orelse return null;
-    return z[0..std.mem.len(z)];
+    return z[0..z.len];
+}
+
+/// The same path, still sentinel-terminated, for callers that hand it to
+/// `execv`. `execNext` takes this form so the hand-off does not re-duplicate a
+/// string the process is already holding.
+pub fn selfPathZ() ?[:0]const u8 {
+    return exec_path_z;
 }
 
 /// Execs `self_path` IN PLACE, inheriting environ/DISPLAY. Never returns.
@@ -112,20 +119,73 @@ pub fn selfPath() ?[]const u8 {
 /// the parent's exit made the session script return and xinit tore down
 /// Xorg mid-hand-off.)
 ///
-/// The restore path crosses the hand-off in HANA_RESTORE: execv inherits
+/// The restore path crosses the hand-off in `restore_env`: execv inherits
 /// environ, and Zig 0.16's classic `main() !void` cannot read argv, so the
 /// environment is the one channel a fresh boot can see.
-pub fn execNext(self_path: []const u8, restore_path: []const u8) noreturn {
-    const self_z = mustDupeZ(self_path, "self path");
-    const restore_z = mustDupeZ(restore_path, "restore path");
+/// The complete re-exec hand-off, assembled once and owned by `restart`.
+///
+/// These three values used to travel separately: the event loop held the exec
+/// path, built the restore path, and called into config for the snapshot path
+/// before handing each to `execNext` as loose arguments. Three sources of truth
+/// for one transition means the sequence has to be re-derived at every call
+/// site, and nothing can assert the set is complete. Naming the record makes
+/// "what crosses the hand-off" a single declaration.
+/// The environment variables that carry the re-exec hand-off. The WRITER
+/// (`execNext`) and the READER (boot, via `restorePathFromEnv`) have to agree
+/// exactly, and both sides used to spell the names as string literals at their
+/// own site. A typo on the reading side is the worst kind of bug here: the
+/// lookup simply returns null, so a re-exec'd instance boots as a COLD boot
+/// and silently adopts nothing, with no error anywhere.
+pub const restore_env = "HANA_RESTORE";
+pub const config_dir_env = "HANA_CONFIG_DIR";
 
-    if (c.setenv("HANA_RESTORE", restore_z, 1) != 0) {
-        debug.err("restart: setenv failed", .{});
+/// The restore path a previous instance handed over, or null when this is a
+/// cold boot. Borrowed from the process environment -- do not free, and do not
+/// retain past the adoption.
+pub fn restorePathFromEnv() ?[*:0]const u8 {
+    return std.c.getenv(restore_env);
+}
+
+pub const Handoff = struct {
+    /// Sentinel-terminated (`selfPathZ()`); this process's own image.
+    self_path: [:0]const u8,
+    /// The session state file. Not sentinel-terminated: the only copy is made
+    /// here, inside the call that needs it.
+    restore_path: []const u8,
+    /// Frozen last-good config directory, or null when no user config was ever
+    /// loaded (a fallback-only session has nothing to pin).
+    config_snapshot: ?[:0]const u8 = null,
+};
+
+/// The hand-off for this process, or null when re-exec was never armed
+/// (`init` saw no `/proc`, so there is no exec path to hand over).
+///
+/// `config_snapshot` is passed in rather than resolved here: the snapshot
+/// lives in the config layer, and importing config from `core/proc` to fetch
+/// one path would invert the dependency for no gain. The caller already has
+/// both values; this only fixes their order and names them.
+pub fn currentHandoff(restore_path: []const u8, config_snapshot: ?[:0]const u8) ?Handoff {
+    const self_path = selfPathZ() orelse return null;
+    return .{
+        .self_path = self_path,
+        .restore_path = restore_path,
+        .config_snapshot = config_snapshot,
+    };
+}
+
+pub fn execNext(handoff: Handoff) noreturn {
+    const self_z = handoff.self_path;
+    const restore_z = mustDupeZ(handoff.restore_path, "restore path");
+
+    if (c.setenv(restore_env, restore_z, 1) != 0) {
+        log.err("restart: setenv failed", .{});
         std.process.exit(1);
     }
+    if (handoff.config_snapshot) |snap_z|
+        _ = c.setenv(config_dir_env, snap_z, 1);
     _ = c.execv(self_z, @ptrCast(&[_:null]?[*:0]const u8{ self_z, null }));
     // Only reachable when exec failed; the X connection is already closed,
     // so there is nothing left to do but end the session.
-    debug.err("restart: execv failed", .{});
+    log.err("restart: execv failed", .{});
     std.process.exit(1);
 }

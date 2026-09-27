@@ -6,11 +6,10 @@ const std = @import("std");
 const core = @import("core");
 const xcb = core.xcb;
 const types = @import("types");
-const utils = @import("utils");
 const restart = @import("restart");
 const constants = @import("constants");
 const masks = @import("masks");
-const debug = @import("debug");
+const log = @import("log");
 const window = @import("window");
 const tracking = @import("tracking");
 const focus = @import("focus");
@@ -28,6 +27,9 @@ const surfaces = @import("surfaces").Surfaces;
 // `grabKeybindings` lives in events.zig (mutual runtime-only dependency).
 const events = @import("events");
 
+const atoms = @import("atoms");
+const lifecycle = @import("lifecycle");
+const time = @import("time");
 // Constants
 
 var xkb_state: ?xkbcommon.XkbState = null;
@@ -37,6 +39,7 @@ var xkb_state: ?xkbcommon.XkbState = null;
 // Rebuilt on startup and every config reload (buildKeybinds); the entries
 // borrow `*const Action` pointers from the live config's keybindings.
 var keybind_resolver: keybind.KeybindResolver = .{};
+var resolved_binds: []keybind.ResolvedBind = &.{};
 
 /// Initialises the XKB context, keymap, and key state
 /// from the server's current keyboard configuration.
@@ -63,8 +66,25 @@ pub fn getXkbState() ?*xkbcommon.XkbState {
 /// every config reload with the new config's keybindings. No-op without XKB.
 pub fn buildKeybinds(keybindings: []types.Keybind) void {
     const state = getXkbState() orelse return;
-    keybind.resolveKeycodes(keybindings, state);
-    keybind_resolver.rebuildDispatchMap(keybindings, core.getState().alloc);
+    const alloc = core.getState().alloc;
+    // The compiled list lives here, not in config: it is derived from the live
+    // keyboard, and `grabKeybindings` needs it on every regrab (including
+    // reloads that did not change the bindings). Rebuilt here so a keyboard
+    // change and a binding change take the same path.
+    resolved_binds = alloc.realloc(resolved_binds, keybindings.len) catch {
+        resolved_binds = &.{};
+        return;
+    };
+    resolved_binds = keybind.resolveKeycodes(keybindings, state, resolved_binds);
+    keybind.reportUnresolved(resolved_binds);
+    keybind_resolver.rebuildDispatchMap(keybindings, alloc);
+}
+
+/// The keybindings with keycodes resolved against the live XKB state, for
+/// `events.grabKeybindings`. Empty when XKB is unavailable (no keyboard to
+/// resolve against), which is also when nothing can be grabbed.
+pub fn resolvedKeybinds() []const keybind.ResolvedBind {
+    return resolved_binds;
 }
 
 /// Releases the dispatch map. Call before the config whose keybindings the
@@ -85,9 +105,11 @@ pub fn handleMappingNotify() void {
     const state = getXkbState() orelse return;
     state.rebuild(cs.conn);
 
-    // Re-resolve per-binding keycodes from the new table, then atomically
-    // re-grab (ungrab all, grab the updated set).
-    keybind.resolveKeycodes(cs.config.keybindings.items, state);
+    // Re-resolve the compiled list from the new table, then atomically re-grab
+    // (ungrab all, grab the updated set). `buildKeybinds` is the single place
+    // that produces the list, so a mapping change cannot leave the grab path
+    // reading a list resolved against the old keyboard.
+    buildKeybinds(cs.config.keybindings.items);
     events.grabKeybindings();
 }
 
@@ -129,10 +151,10 @@ fn setupGrabs(conn: core.Connection, root: u32) void {
 // event receipt (entry to handleKeyPress) to the bound action's dispatch,
 // accumulated over a window so a periodic summary can be logged. Gated by
 // `build_options.profile_key` so release WMs compile it out entirely.
-const key_profile = utils.WindowedProfiler(
+const key_profile = log.WindowedProfiler(
     build_options.profile_key,
     "[KPROF] receive->action last {} keys: avg={d:.0}ns min={d}ns max={d}ns",
-    debug.info,
+    log.info,
 );
 
 // Event handlers
@@ -140,16 +162,16 @@ const key_profile = utils.WindowedProfiler(
 pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) void {
     // Timing: wall-clock from event receipt to the bound action's dispatch.
     // Compiled out when `build_options.profile_key` is false.
-    const key_t0: i128 = if (key_profile.enabled) utils.monotonicNs() else 0;
+    const key_t0: i128 = if (key_profile.enabled) time.monotonicNs() else 0;
 
     focus.setLastEventTime(event.time);
 
     const state = getXkbState() orelse {
-        debug.warn("[KEY] keypress before XKB init; ignoring", .{});
+        log.warn("[KEY] keypress before XKB init; ignoring", .{});
         return;
     };
 
-    const mods = utils.normalizeModifiers(event.state);
+    const mods = masks.normalizeModifiers(event.state);
     const keysym = state.keycodeToKeysym(event.detail);
 
     // O(1) dispatch via the (modifiers << 32 | keysym) map built by
@@ -164,15 +186,15 @@ pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) void {
         // Per-key dispatch logs are `.debug` so release WMs (default log
         // level `.info`) compile them out of the hot path; folding them into
         // a summary keeps tracing available without per-key formatting+write.
-        debug.debug("[KEY] mods=0x{x} keysym=0x{x} action={s}", .{
+        log.debug("[KEY] mods=0x{x} keysym=0x{x} action={s}", .{
             mods, keysym, @tagName(action.*),
         });
-        if (key_profile.enabled) key_profile.note(utils.monotonicNs() - key_t0);
+        if (key_profile.enabled) key_profile.note(time.monotonicNs() - key_t0);
         executeAction(action);
     } else if (mods != 0 or !masks.isModifierKeysym(keysym)) {
         // Bare modifier press (Shift/Ctrl/Alt/Super/Hyper L/R) can never
         // match a binding; staying silent keeps logs free of keystroke noise.
-        debug.debug("[KEY] mods=0x{x} keysym=0x{x} no binding", .{ mods, keysym });
+        log.debug("[KEY] mods=0x{x} keysym=0x{x} no binding", .{ mods, keysym });
     }
 }
 
@@ -218,7 +240,7 @@ fn handleBarButtonPress(event: *const xcb.xcb_button_press_event_t, super_held: 
 /// lookup, drag, and the unbound-Super replay fallback.
 fn handleWindowButtonPress(event: *const xcb.xcb_button_press_event_t, super_held: bool, clicked_window: u32) void {
     const cs = core.getState();
-    const mods = utils.normalizeModifiers(event.state);
+    const mods = masks.normalizeModifiers(event.state);
 
     // Scroll-wheel binds (buttons 4/5) are viewport actions that don't target
     // a specific window, so they're checked before the managed-window guard
@@ -294,8 +316,8 @@ pub fn handleMotionNotify(event: *const xcb.xcb_motion_notify_event_t) void {
 fn closeWindow(win: u32) void {
     const conn = core.getState().conn;
     if (window.supportsWMDeleteCached(conn, win)) blk: {
-        const protocols_atom = utils.getAtomCached("WM_PROTOCOLS") orelse break :blk;
-        const delete_atom = utils.getAtomCached("WM_DELETE_WINDOW") orelse break :blk;
+        const protocols_atom = atoms.getAtomCached("WM_PROTOCOLS") orelse break :blk;
+        const delete_atom = atoms.getAtomCached("WM_DELETE_WINDOW") orelse break :blk;
 
         var event = std.mem.zeroes(xcb.xcb_client_message_event_t);
         event.response_type = xcb.XCB_CLIENT_MESSAGE;
@@ -314,14 +336,11 @@ fn closeWindow(win: u32) void {
 // Action dispatch
 
 /// Directional actions carry a `Dir`; map it to the signed step used by the
-/// tiling ops (`.forward` = +1, `.reverse` = -1).
-inline fn dirSign(dir: types.Dir) i32 {
+/// tiling ops (`.forward` = +1, `.reverse` = -1). One generic serves both the
+/// integer step and the scaled f32 rate, so the two can never disagree about
+/// which direction is positive.
+inline fn dirSign(comptime T: type, dir: types.Dir) T {
     return if (dir == .forward) 1 else -1;
-}
-
-/// Float form of dirSign, for scaled-step actions that multiply a f32 rate.
-inline fn dirSignFloat(dir: types.Dir) f32 {
-    return if (dir == .forward) 1.0 else -1.0;
 }
 
 /// Top-level action dispatcher. Routes each action tag to its handler inline
@@ -335,11 +354,11 @@ fn executeAction(action: *const types.Action) void {
             if (a.* == .exec) spawn.execSynchronous(a.exec) else executeAction(a),
         // Core
         .close_window => if (focus.getFocused()) |win| closeWindow(win),
-        .reload_config => utils.reload(),
+        .reload_config => lifecycle.reload(),
         .reload_hana => restart.requestReexec(),
         .dump_state => dumpState(),
         .exec => |cmd| spawn.executeShellCommand(cmd) catch |err|
-            debug.err("exec failed: {}", .{err}),
+            log.err("exec failed: {}", .{err}),
         // A `+` batch is fire-and-forget: members are launched together, no
         // member waits on another, and execs spawn as detached children that
         // keep running after the batch moves on.
@@ -352,15 +371,15 @@ fn executeAction(action: *const types.Action) void {
         },
 
         .toggle_floating_window => if (focus.getFocused()) |win| tilingOp(actions.toggleFloating, win),
-        .cycle_layout => |dir| tilingOp(actions.cycleLayoutKind, dirSign(dir)),
-        .cycle_variants => |dir| tilingOp(actions.stepVariantDir, dirSign(dir)),
-        .set_master_width => |dir| actions.adjustPrimaryWidthAction(dirSignFloat(dir) * constants.master_width_step),
-        .set_master_count => |dir| actions.adjustPrimaryCount(dirSign(dir)),
-        .grow_stack => |dir| actions.adjustSecondaryBalance(dirSignFloat(dir) * constants.stack_balance_step),
+        .cycle_layout => |dir| tilingOp(actions.cycleLayoutKind, dirSign(i32, dir)),
+        .cycle_variants => |dir| tilingOp(actions.stepVariantDir, dirSign(i32, dir)),
+        .set_master_width => |dir| actions.adjustPrimaryWidthAction(dirSign(f32, dir) * constants.master_width_step),
+        .set_master_count => |dir| actions.adjustPrimaryCount(dirSign(i32, dir)),
+        .grow_stack => |dir| actions.adjustSecondaryBalance(dirSign(f32, dir) * constants.stack_balance_step),
         .swap_master => |mode| actions.swapPrimaryAction(mode == .focus_swap),
         .move_window_next => actions.moveFocused(1),
         .move_window_prev => actions.moveFocused(-1),
-        .scroll_view => |dir| actions.viewportStep(dirSign(dir)),
+        .scroll_view => |dir| actions.viewportStep(dirSign(i32, dir)),
 
         // Cycle focus forward/backward. The viewport snap runs as a duty
         // inside the focus transition's single grab (see
@@ -406,12 +425,16 @@ inline fn tilingOp(comptime op: anytype, arg: anytype) void {
 
 /// Logs a full WM state snapshot at info level. Used for diagnostics only.
 fn dumpState() void {
-    const all = tracking.allWindows();
+    // Diagnostics only, called from the log hook: a stack array is the right
+    // owner here (no State to hang it off), and it keeps tracking free of
+    // module-level scratch.
+    var scratch: [model.store_capacity]tracking.Entry = undefined;
+    const all = tracking.allWindowsInto(&scratch);
 
-    debug.info("========== STATE DUMP ==========", .{});
-    debug.info("Focused:        {?x}", .{focus.getFocused()});
-    debug.info("Total windows:  {}", .{all.len});
-    debug.info("Suppress focus: {s}", .{@tagName(focus.getSuppressReason())});
+    log.info("========== STATE DUMP ==========", .{});
+    log.info("Focused:        {?x}", .{focus.getFocused()});
+    log.info("Total windows:  {}", .{all.len});
+    log.info("Suppress focus: {s}", .{@tagName(focus.getSuppressReason())});
 
     if (build_options.has_workspaces) {
         const ws_count = tracking.getWorkspaceCount();
@@ -420,7 +443,7 @@ fn dumpState() void {
             for (all) |e| {
                 if (model.maskedOn(e.mask, core.WorkspaceId.fromIndex(i))) n += 1;
             }
-            debug.info(
+            log.info(
                 "  WS{}: {} windows",
                 .{ i + 1, n },
             );
@@ -429,19 +452,19 @@ fn dumpState() void {
 
     if (build_options.has_tiling and core.tilingEnabled()) {
         const m = pipeline.model();
-        debug.info("Tiling enabled: true", .{});
-        debug.info("Tiling layout:  {s}", .{tiling.moduleName(pipeline.getCurrentLayout())});
-        debug.info("Tiled windows:  {}", .{model.tiledCountOnWs(m, m.current)});
+        log.info("Tiling enabled: true", .{});
+        log.info("Tiling layout:  {s}", .{tiling.moduleName(pipeline.getCurrentLayout())});
+        log.info("Tiled windows:  {}", .{model.tiledCountOnWs(m, m.current)});
     }
 
-    debug.info("================================", .{});
+    log.info("================================", .{});
 }
 
 // Helpers
 
 /// Searches config mouse bindings for a modifier+button match and executes it.
 /// Returns true and releases the grab if a binding is found, false otherwise.
-fn tryConfigMouseBind(mods: u16, button: u8, win: u32, time: u32) bool {
+fn tryConfigMouseBind(mods: u16, button: u8, win: u32, ts: u32) bool {
     // Linear scan is intentional: mouse bindings are few (~5-10), hash overhead not worth it.
     for (core.getState().config.mouse_bindings.items) |*mb|
         if (mb.modifiers == mods and mb.button == button) {
@@ -452,7 +475,7 @@ fn tryConfigMouseBind(mods: u16, button: u8, win: u32, time: u32) bool {
                 .toggle_floating_window => tilingOp(actions.toggleFloating, win),
                 else => executeAction(&mb.action),
             }
-            releaseGrab(time);
+            releaseGrab(ts);
             return true;
         };
     return false;
@@ -461,10 +484,10 @@ fn tryConfigMouseBind(mods: u16, button: u8, win: u32, time: u32) bool {
 /// Shared tail for releasing grab sequences. The two callers differ only in
 /// the pointer mode: REPLAY_POINTER (release the grab, let the click through)
 /// vs ASYNC_POINTER (keep the grab for drag tracking).
-inline fn finishGrab(time: u32, pointer_mode: c_uint) void {
+inline fn finishGrab(ts: u32, pointer_mode: c_uint) void {
     const conn = core.getState().conn;
-    _ = xcb.xcb_allow_events(conn, pointer_mode, time);
-    _ = xcb.xcb_allow_events(conn, xcb.XCB_ALLOW_ASYNC_KEYBOARD, time);
+    _ = xcb.xcb_allow_events(conn, pointer_mode, ts);
+    _ = xcb.xcb_allow_events(conn, xcb.XCB_ALLOW_ASYNC_KEYBOARD, ts);
     _ = xcb.xcb_flush(conn);
 }
 
@@ -472,16 +495,16 @@ inline fn finishGrab(time: u32, pointer_mode: c_uint) void {
 /// the click reaches the app underneath. Only safe for click paths that don't
 /// need to keep tracking the pointer afterward; NOT for drag start; use
 /// keepDragGrab. Always pass event.time, never XCB_CURRENT_TIME.
-inline fn releaseGrab(time: u32) void {
-    finishGrab(time, xcb.XCB_ALLOW_REPLAY_POINTER);
+inline fn releaseGrab(ts: u32) void {
+    finishGrab(ts, xcb.XCB_ALLOW_REPLAY_POINTER);
 }
 
 /// Un-freezes the pointer for a drag while keeping the Super+Button grab
 /// engaged: AsyncPointer resumes delivery without replaying or ending the
 /// grab, so MotionNotify/ButtonRelease keep reaching us. The grab ends on
 /// release; the keyboard grab drops immediately. Always pass event.time.
-inline fn keepDragGrab(time: u32) void {
-    finishGrab(time, xcb.XCB_ALLOW_ASYNC_POINTER);
+inline fn keepDragGrab(ts: u32) void {
+    finishGrab(ts, xcb.XCB_ALLOW_ASYNC_POINTER);
 }
 
 // XcbCursor, declared manually because xcb_cursor_load_cursor is a static
@@ -515,7 +538,7 @@ const XcbCursor = struct {
             &[_]u32{cursor},
         );
         if (xcb.xcb_request_check(conn, cookie)) |err| {
-            debug.err("Failed to set root cursor: error_code={}", .{err.*.error_code});
+            log.err("Failed to set root cursor: error_code={}", .{err.*.error_code});
             std.c.free(err);
         }
 

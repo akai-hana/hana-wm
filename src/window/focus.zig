@@ -5,14 +5,15 @@ const std = @import("std");
 
 const core = @import("core");
 const xcb = core.xcb;
-const utils = @import("utils");
 const types = @import("types");
 const window = @import("window");
 const tracking = @import("tracking");
-const debug = @import("debug");
+const log = @import("log");
 const pipeline = @import("pipeline");
 const model_mod = @import("model");
 
+const atoms = @import("atoms");
+const requests = @import("requests");
 // Private transition-layer gate for mutable model access (per-owner token,
 // see tracking.gate).
 const gate: @import("pipeline").Gate = .{};
@@ -30,12 +31,6 @@ const State = struct {
     /// bookkeeping). Not a second store; readers go through getFocused().
     last_applied: ?u32 = null,
     suppress_reason: core.FocusSuppressReason = .none,
-    /// True when the most recent prepareFocus returned `.none` because the
-    /// target resolved to a no_input input model (as opposed to the
-    /// already-applied dedup). Call sites that mutate the model themselves
-    /// read `lastRejectWasNoInput()` synchronously after prepareFocus.
-    no_input_reject: bool = false,
-
     // Most recent X event timestamp, maintained for external consumers that
     // need it for protocol ordering. focus.zig itself always uses CurrentTime
     // (0), see "Timestamp handling" below.
@@ -64,7 +59,7 @@ var state: ?State = null;
 pub fn init() void {
     // Reset every field so a deinit()+init() cycle starts from a clean slate.
     state = .{};
-    state.?.net_active_window = utils.getAtomCached("_NET_ACTIVE_WINDOW") orelse 0;
+    state.?.net_active_window = atoms.getAtomCached("_NET_ACTIVE_WINDOW") orelse 0;
 }
 
 pub fn deinit() void {
@@ -79,7 +74,7 @@ pub fn deinit() void {
 /// Focus truth: reads model.focused; falls back to the protocol
 /// cache only before pipeline.init (boot).
 pub inline fn getFocused() ?u32 {
-    if (pipeline.initialized) {
+    if (pipeline.initialized()) {
         return pipeline.model().focused;
     }
     return state.?.last_applied;
@@ -100,15 +95,6 @@ pub inline fn getSuppressReason() core.FocusSuppressReason {
 /// private `state`.
 pub fn protocolParityHolds() bool {
     return getFocused() == state.?.last_applied;
-}
-
-/// True when the most recent prepareFocus returned `.none` because the
-/// target resolved to a no_input input model. prepareFocus returns `.none`
-/// for both the no_input verdict and the already-applied dedup; call sites
-/// that write the model on their own read this right after prepareFocus to
-/// tell the two apart (a no_input target must never take model focus).
-pub inline fn lastRejectWasNoInput() bool {
-    return state.?.no_input_reject;
 }
 
 /// True when an incoming EnterNotify should be silently ignored.
@@ -230,7 +216,7 @@ pub const Reason = enum {
 // CommitFlags: controls which side effects applyPendingFocus applies.
 // All fields are non-defaulted so every call site must be explicit; an
 // accidental zero-flags call fails to compile, preventing silent
-// no-protocol transitions that are hard to debug.
+// no-protocol transitions that are hard to log.
 const CommitFlags = struct {
     /// Send xcb_set_input_focus. False for no_input (never receives focus
     /// protocol) and globally_active (manages its own focus, ICCCM 4.1.7).
@@ -242,18 +228,10 @@ const CommitFlags = struct {
     /// and globally_active hover (raising is its only focus signal).
     raise: bool,
 
-    /// Send WM_TAKE_FOCUS after xcb_set_input_focus. Required for
-    /// locally_active and globally_active input models.
-    send_wm_take_focus: bool,
-
-    /// Authoritative WM_TAKE_FOCUS advertisement from the caller's own live
-    /// protocol query (setFocus path, one round trip saved).
+    /// Authoritative WM_TAKE_FOCUS advertisement: the caller already holds a
+    /// live protocol answer, so the round trip is saved. True means "the new
+    /// input focus is ours, advertise it".
     take_focus_known: bool,
-
-    /// Bump the core focus fact so focus-consuming surfaces (e.g. the bar's
-    /// title segment) redraw. False only inside a server grab; the caller
-    /// triggers the synchronous in-grab redraw (bar.redrawInsideGrab) instead.
-    schedule_bar: bool,
 
     /// New suppress_reason. setFocus derives it via suppressionFor(); direct
     /// callers hardcode `.none`.
@@ -294,6 +272,13 @@ pub const ClearFocusIntent = struct {
 pub const FocusTransition = union(enum) {
     set: SetFocusIntent,
     clear: ClearFocusIntent,
+    /// Focus must not move: the target's input model is `no_input`. Distinct
+    /// from `.none`, which is the already-applied dedup. This used to be a
+    /// module-global flag read synchronously after the call, with the rule
+    /// "a no_input target must never take model focus" living only in a
+    /// comment; as a union limb the compiler carries the verdict to every
+    /// consumer and no read can be forgotten or reordered.
+    no_input: void,
     none: void,
 };
 
@@ -324,9 +309,7 @@ fn setIntent(win: u32, old: ?u32, resolved: anytype, opts: struct {
         .flags = .{
             .set_input_focus = opts.force_set_input_focus or resolved.model != .globally_active,
             .raise = opts.raise,
-            .send_wm_take_focus = true,
             .take_focus_known = resolved.take_focus,
-            .schedule_bar = true,
             .new_suppress = opts.new_suppress,
         },
     } };
@@ -334,7 +317,6 @@ fn setIntent(win: u32, old: ?u32, resolved: anytype, opts: struct {
 
 pub fn prepareFocus(win: u32, reason: Reason) FocusTransition {
     const conn = core.getState().conn;
-    state.?.no_input_reject = false;
     if (window.isInvalidWindow(win)) return .none;
 
     // Liveness guard first: a destroyed window must never be re-focused or
@@ -347,13 +329,11 @@ pub fn prepareFocus(win: u32, reason: Reason) FocusTransition {
 
     const resolved = window.peekInputModelResolved(win) orelse window.provisionalResolution();
     if (resolved.model == .no_input) {
-        // Expose the no_input verdict to call sites: it returns the same
-        // `.none` as a dedup skip, and callers that mutate the model on their
-        // own need to tell them apart (a no_input target must never take
-        // model focus, and a lone no_input window should leave X focus on the
-        // root rather than anywhere it can't be reached).
-        state.?.no_input_reject = true;
-        return .none;
+        // Its own limb, not `.none`: callers that mutate the model on their
+        // own must be able to tell this apart from a dedup skip (a no_input
+        // target must never take model focus, and a lone no_input window
+        // should leave X focus on the root rather than anywhere unreachable).
+        return .no_input;
     }
 
     // Dedup: the same window already owns applied focus. A no-op for most
@@ -366,11 +346,12 @@ pub fn prepareFocus(win: u32, reason: Reason) FocusTransition {
     const same_applied = state.?.last_applied == win;
     if (same_applied and !raise) return .none;
     const old: ?u32 = if (same_applied) null else state.?.last_applied;
-    return setIntent(win, old, resolved, .{
+    const out = setIntent(win, old, resolved, .{
         .raise = raise,
         .new_suppress = suppressionFor(reason, state.?.suppress_reason),
         .force_set_input_focus = force,
     });
+    return out;
 }
 
 /// Phase 1: prepare a focus-clear transition (outside grab).
@@ -392,7 +373,7 @@ pub fn prepareClearFocus() FocusTransition {
     if (applied == null) return .none; // model-only focus (none) -- nothing applied to clear
     if (focused) |f| {
         if (f != applied) {
-            debug.warn(
+            log.warn(
                 "focus: clear divergence last_applied=0x{x} model.focused=0x{x}; clearing applied",
                 .{ applied.?, f },
             );
@@ -427,12 +408,16 @@ pub fn applyPendingFocus(t: FocusTransition) void {
             const conn = core.getState().conn;
 
             if (intent.flags.set_input_focus) focusNow(conn, intent.win);
-            if (intent.flags.raise) utils.raiseWindow(conn, intent.win);
+            if (intent.flags.raise) requests.raiseWindow(conn, intent.win);
 
-            if (intent.flags.send_wm_take_focus and intent.flags.take_focus_known)
+            if (intent.flags.take_focus_known)
                 window.sendWMTakeFocusKnown(conn, intent.win, 0, true);
 
-            if (intent.flags.schedule_bar) core.focus.bump();
+            // Always bump: focus-consuming surfaces (the bar's title segment)
+            // must redraw whenever focus moved. Inside a server grab the
+            // redraw happens synchronously via bar.redrawInsideGrab, and the
+            // fact bump is what orders it.
+            core.focus.bump();
 
             advertiseActiveWindow(intent.win);
         },
@@ -440,7 +425,7 @@ pub fn applyPendingFocus(t: FocusTransition) void {
             if (intent.old) |old_win| grabButtons(old_win, false);
             clearTail();
         },
-        .none => {},
+        .no_input, .none => {},
     }
 }
 
@@ -520,6 +505,9 @@ pub fn grabFocusWithDuty(win: u32, reason: Reason, duty: ?*const fn () void) voi
         pipeline.focusOnlyCommit(ft);
         return;
     }
+    // The duty runs on the .before leg only; reaching here means this is that
+    // call site, so the handoff must still be pending.
+    std.debug.assert(duty != null);
     pipeline.reconcileGrabFocus(.{}, ft, .before, duty);
 }
 
@@ -567,43 +555,20 @@ pub fn drainTilingOpSettle() void {
 
 var cycle_buf: [model_mod.store_capacity]u32 = undefined;
 
-/// Build an ordered list of currently-visible windows for cycling.
-///
-/// A covering (fullscreen) occupant owns the viewed workspace's screen: it
-/// is the only window actually on screen, so the cycle pool collapses to it.
-/// Cycling then re-focuses/re-raises the occupant instead of fading focus
-/// into windows parked behind fullscreen.
-/// Otherwise, all visible windows in tracking-table order (the store scan's
-/// per-entry mask/presence, so no per-window re-lookups); the pool list is
-/// never fed. Emits exactly the predicate `visibleEntry` uses -- skipped when
-/// parked, tagged-on-current OR in view-all (`all_view_active`) -- so the
-/// cycle pool can never disagree with the focus-visible model (this was the
-/// prior divergence: the pool tested the tag bit while visibleEntry honored
-/// view-all).
-/// Returns the count written into `cycle_buf`, or 0 if none.
+/// Count of currently-visible windows on the current workspace, in on-screen
+/// order, written into `cycle_buf`; 0 when none. The ordering itself lives in
+/// model.collectCyclePool, which anchors the cycle on the workspace's
+/// tiled_order -- so Mod+j/k follows the arrangement and a move/swap reorders
+/// the cycle with it.
 fn collectVisibleWindows() usize {
     const m = pipeline.model();
-    if (model_mod.coveringOccupantOnWs(m, m.current)) |occ| {
-        cycle_buf[0] = occ;
-        return 1;
-    }
-    var len: usize = 0;
-    for (tracking.allWindows()) |entry| {
-        if (len == cycle_buf.len) break;
-        // Mirrors model.visibleEntry: parked never cycles, and the tag test is
-        // relaxed while all_view_active drives visibility (see the parent doc).
-        if (entry.presence == .parked) continue;
-        if (!m.all_view_active and !model_mod.maskedOn(entry.mask, m.current)) continue;
-        cycle_buf[len] = entry.win;
-        len += 1;
-    }
-    return len;
+    return model_mod.collectCyclePool(m, m.current, cycle_buf[0..]);
 }
 
 /// Returns the next (forward=true) or previous (forward=false) index in a
 /// circular list of `len` elements, starting from `idx`.
 inline fn cycleIndex(forward: bool, idx: usize, len: usize) usize {
-    return utils.wrapIndex(idx, if (forward) 1 else -1, len);
+    return model_mod.wrapIndex(idx, if (forward) 1 else -1, len);
 }
 
 /// Resolve the visible window a focus-cycle step would land on, or null when

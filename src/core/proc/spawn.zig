@@ -17,11 +17,12 @@ const c = @cImport({
 });
 
 const core = @import("core");
-const utils = @import("utils");
-const debug = @import("debug");
+const log = @import("log");
 const tracking = @import("tracking");
 const window = @import("window");
 
+const bounded = @import("bounded");
+const lifecycle = @import("lifecycle");
 /// Tags for the two possible messages written onto the spawn pipe. Sent as
 /// a leading byte so the reader can tell them apart no matter which order
 /// they arrive in (see finishSpawn()).
@@ -56,13 +57,18 @@ fn execAsGrandchild(pipe_write: c_int, cmd_z: [*:0]const u8) noreturn {
     failWithTag(pipe_write);
 }
 
+const second_fork_failed = "hana: second fork failed\n";
+
 /// Intermediate child: forks the grandchild, forwards its PID over the
 /// spawn pipe tagged as tag_pid, then exits so the grandchild is
 /// re-parented to init.
 fn forkIntermediate(pipe_write: c_int, cmd_z: [*:0]const u8) noreturn {
     const grandchild_pid = c.fork();
     if (grandchild_pid < 0) {
-        debug.err("Second fork failed", .{});
+        // Raw write(2) only (same discipline as signals.writeLiteral):
+        // anything that allocates or takes a lock is unsafe in a forked
+        // child before exec.
+        _ = std.os.linux.write(2, second_fork_failed.ptr, second_fork_failed.len);
         std.process.exit(1);
     }
     if (grandchild_pid == 0) {
@@ -126,10 +132,10 @@ const PendingSpawn = struct {
     spawn_ws: ?u8, // Target workspace for window.registerSpawn.
 };
 
-// std.BoundedArray was removed in the Zig 0.16 toolchain; utils.BoundedList
+// std.BoundedArray was removed in the Zig 0.16 toolchain; bounded.BoundedList
 // is the shared fixed-buffer-plus-length stand-in used everywhere this shape
 // is needed.
-var g_pending: utils.BoundedList(PendingSpawn, max_pending_spawns) = .{};
+var g_pending: bounded.BoundedList(PendingSpawn, max_pending_spawns) = .{};
 
 /// Spawns `cmd` as a detached grandchild (double-fork). Returns immediately;
 /// lifecycle is tracked in g_pending and resolved by drainPendingSpawns() /
@@ -149,12 +155,12 @@ pub fn executeShellCommand(cmd: []const u8) !void {
     // to a synchronous waitpid on the event loop and silently dropped
     // workspace routing for the spawn.
     if (g_pending.len >= max_pending_spawns) {
-        debug.err("spawn: pending spawn table full, rejecting '{s}'", .{cmd});
+        log.err("spawn: pending spawn table full, rejecting '{s}'", .{cmd});
         return error.SpawnQueueFull;
     }
 
-    const pipe_fds = utils.makePipe() catch {
-        debug.err("pipe2() failed (spawn pipe): {s}", .{cmd});
+    const pipe_fds = lifecycle.makePipe() catch {
+        log.err("pipe2() failed (spawn pipe): {s}", .{cmd});
         return error.PipeFailed;
     };
 
@@ -162,7 +168,7 @@ pub fn executeShellCommand(cmd: []const u8) !void {
     if (pid < 0) {
         _ = c.close(pipe_fds[0]);
         _ = c.close(pipe_fds[1]);
-        debug.err("First fork failed: {s}", .{cmd});
+        log.err("First fork failed: {s}", .{cmd});
         return error.ForkFailed;
     }
 
@@ -185,8 +191,35 @@ pub fn executeShellCommand(cmd: []const u8) !void {
     }));
 }
 
-/// Drains pending spawn entries non-blockingly (every event batch and on
-/// SIGCHLD), until EOF or a full buffer; a full buffer already holds both
+/// Upper bound on `readFds` output, so the event loop can size its poll set
+/// once instead of growing it. Matches the table capacity, so a full table is
+/// representable.
+pub const max_read_fds: usize = max_pending_spawns;
+
+/// Copies the read end of every pending spawn pipe into `buf` and returns how
+/// many were written. Entries whose pipe is already closed (buffer full, or
+/// EOF already seen) are skipped, so the count can shrink between calls.
+///
+/// The event loop polls exactly these fds, which is what removes the last
+/// unbounded-latency path in the spawn hand-off: a spawn whose output is ready
+/// but which produced no X event and no signal used to wait for the next
+/// unrelated wakeup, because the pipe was only drained from inside the X event
+/// batch (`drainPendingSpawns` at the end of `handleXcbEvents`) and from
+/// SIGCHLD. A command that prints and exits while the X socket stays silent
+/// therefore stalled until some other client happened to talk to the server.
+pub fn readFds(buf: []std.posix.fd_t) []std.posix.fd_t {
+    var n: usize = 0;
+    for (g_pending.slice()) |*entry| {
+        if (entry.spawn_fd == null) continue;
+        if (n == buf.len) break;
+        buf[n] = entry.spawn_fd.?;
+        n += 1;
+    }
+    return buf[0..n];
+}
+
+/// Drains pending spawn entries non-blockingly (every event batch, on SIGCHLD,
+/// and now on spawn-pipe readiness), until EOF or a full buffer; a full buffer already holds both
 /// possible messages, so EOF needn't be awaited. finishSpawn() classifies.
 pub fn drainPendingSpawns() void {
     if (g_pending.len == 0) return;
@@ -304,7 +337,7 @@ pub fn execSynchronous(cmd: []const u8) void {
 
     const pid = c.fork();
     if (pid < 0) {
-        debug.err("Fork failed (synchronous exec): {s}", .{cmd});
+        log.err("Fork failed (synchronous exec): {s}", .{cmd});
         return;
     }
     if (pid == 0) {
@@ -321,7 +354,7 @@ pub fn execSynchronous(cmd: []const u8) void {
             .SUCCESS => break,
             .INTR => continue, // SIGCHLD from an unrelated child interrupts; retry.
             else => {
-                debug.err("waitpid failed (synchronous exec): {s}", .{cmd});
+                log.err("waitpid failed (synchronous exec): {s}", .{cmd});
                 return;
             },
         }

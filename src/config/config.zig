@@ -4,7 +4,7 @@
 const std = @import("std");
 const constants = @import("constants");
 const fallback = @import("fallback");
-const debug = @import("debug");
+const log = @import("log");
 const ids = @import("ids");
 const keysyms = @import("keysyms");
 const masks = @import("masks");
@@ -12,7 +12,7 @@ const model = @import("model");
 const parser = @import("parser");
 const schema = @import("schema");
 const types = @import("types");
-const utils = @import("utils");
+const scaling = @import("scaling");
 
 /// Longest section name a mis-case warning must lower (bounded helper buffer;
 /// real-world section names are far shorter, this just caps a pathological
@@ -25,11 +25,11 @@ const max_modifier_key_bytes = 16;
 /// exceeding `max` (the workspace count / constants.max_workspaces ceiling).
 fn checkWorkspaceBound(ws_1based: usize, context: []const u8, max: usize) bool {
     if (ws_1based < 1 or ws_1based > constants.max_workspace_number_1based) {
-        debug.warn("{s}: workspace {} out of range, skipping", .{ context, ws_1based });
+        log.warn("{s}: workspace {} out of range, skipping", .{ context, ws_1based });
         return false;
     }
     if (ws_1based > max) {
-        debug.warn(
+        log.warn(
             "{s}: workspace {} exceeds the {}-workspace limit, skipping",
             .{ context, ws_1based, max },
         );
@@ -44,14 +44,14 @@ fn checkWorkspaceBound(ws_1based: usize, context: []const u8, max: usize) bool {
 /// to skip it.
 fn tryParseWsToken(tok: []const u8, max: usize, comptime fmt: []const u8, args: anytype) ?usize {
     const ws_1based = std.fmt.parseInt(usize, tok, 10) catch {
-        debug.warn(fmt, args);
+        log.warn(fmt, args);
         return null;
     };
     if (ws_1based < 1 or
         ws_1based > constants.max_workspace_number_1based or
         ws_1based > max)
     {
-        debug.warn(fmt, args);
+        log.warn(fmt, args);
         return null;
     }
     return ws_1based;
@@ -117,7 +117,7 @@ const max_key_name_bytes = 64;
 pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const io = std.Options.debug_io;
     const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| {
-        if (err == error.FileNotFound) debug.info("Not found: {s}", .{path});
+        if (err == error.FileNotFound) log.info("Not found: {s}", .{path});
         return err;
     };
     defer file.close(io);
@@ -177,10 +177,10 @@ fn tryParseTomlFile(
 ) ?parser.Document {
     const doc = parseTomlFile(allocator, path) catch |err| {
         dst.had_errors = true;
-        debug.warn("Skipping '{s}': {}", .{ path, err });
+        log.warn("Skipping '{s}': {}", .{ path, err });
         return null;
     };
-    if (doc == null) debug.info("Skipping empty file: {s}", .{path});
+    if (doc == null) log.info("Skipping empty file: {s}", .{path});
     return doc;
 }
 
@@ -189,24 +189,30 @@ fn tryParseTomlFile(
 fn mergeOneFile(
     allocator: std.mem.Allocator,
     dst: *parser.Document,
+    read: *std.ArrayList([]const u8),
     dir_path: []const u8,
     name: []const u8,
 ) !void {
     const path = try std.fs.path.join(allocator, &.{ dir_path, name });
-    var doc = (try parseAndMerge(allocator, dst, path, "Merged: {s}")) orelse return;
-    try mergeIncludes(allocator, dst, &doc, dir_path);
+    var doc = (try parseAndMerge(allocator, dst, read, path, "Merged: {s}")) orelse return;
+    try mergeIncludes(allocator, dst, &doc, read, dir_path);
 }
 
-/// Parse-merge-log tail shared by mergeOneFile and mergeIncludes.
+/// Parse-merge-log tail shared by mergeOneFile and mergeIncludes. A file that
+/// parses and merges is appended to `read`, which is how the re-exec snapshot
+/// learns what the load actually consumed; a file that fails returns before
+/// recording, so `read` ends up holding exactly the files that contributed.
 fn parseAndMerge(
     allocator: std.mem.Allocator,
     dst: *parser.Document,
+    read: *std.ArrayList([]const u8),
     path: []const u8,
     comptime msg: []const u8,
 ) !?parser.Document {
     var doc = tryParseTomlFile(allocator, path, dst) orelse return null;
     try parser.mergeDocumentsInto(allocator, dst, &doc);
-    debug.info(msg, .{path});
+    log.info(msg, .{path});
+    try read.append(allocator, path);
     return doc;
 }
 
@@ -219,8 +225,15 @@ fn mergeIncludes(
     allocator: std.mem.Allocator,
     dst: *parser.Document,
     src_doc: *parser.Document,
+    read: *std.ArrayList([]const u8),
     dir_path: []const u8,
 ) !void {
+    // `src_doc` and `dst` are the SAME document on the parseFileDoc path, and
+    // that is the intent: each included file is merged into the document whose
+    // `include` list we are walking. It is safe because the arena never moves
+    // an existing allocation, so the `includes` slice below stays valid while
+    // the loop merges into it.
+    //
     // The `include` key is copied into `dst` by mergeDocumentsInto, so mark it
     // consumed there as well: otherwise warnUnconsumed would flag it as a typo.
     dst.root.markConsumed("include");
@@ -229,13 +242,13 @@ fn mergeIncludes(
     for (includes) |item| {
         const rel = item.asScalar([]const u8) orelse continue;
         if (!std.mem.endsWith(u8, rel, ".toml")) {
-            debug.warn("include '{s}': path must end in .toml; skipping", .{rel});
+            log.warn("include '{s}': path must end in .toml; skipping", .{rel});
             continue;
         }
         const abs = try std.fs.path.join(allocator, &.{ dir_path, rel });
-        var inc_doc = (try parseAndMerge(allocator, dst, abs, "Merged (include): {s}")) orelse continue;
+        var inc_doc = (try parseAndMerge(allocator, dst, read, abs, "Merged (include): {s}")) orelse continue;
         if (inc_doc.root.get("include")) |_| {
-            debug.warn("{s}: nested 'include' inside an included file is not " ++ "supported; its include list is skipped", .{abs});
+            log.warn("{s}: nested 'include' inside an included file is not " ++ "supported; its include list is skipped", .{abs});
         }
     }
 }
@@ -259,7 +272,7 @@ pub fn loadConfigFromDir(allocator: std.mem.Allocator, dir_path: []const u8) !ty
         const io = std.Options.debug_io;
         var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch |err| {
             if (err == error.FileNotFound or err == error.NotDir)
-                debug.info("Config dir not found: {s}", .{dir_path});
+                log.info("Config dir not found: {s}", .{dir_path});
             return err;
         };
         defer dir.close(io);
@@ -273,13 +286,13 @@ pub fn loadConfigFromDir(allocator: std.mem.Allocator, dir_path: []const u8) !ty
     }
 
     if (names.items.len == 0) {
-        debug.info("No .toml files in config dir: {s}", .{dir_path});
+        log.info("No .toml files in config dir: {s}", .{dir_path});
         return error.FileNotFound;
     }
 
     std.mem.sort([]u8, names.items, {}, sliceLessThan);
     const cfg = try parseAndBuild(allocator, parseDirDoc, DirInput{ .dir_path = dir_path, .names = names.items });
-    debug.info("Loaded config from dir: {s} ({} file(s))", .{ dir_path, names.items.len });
+    log.info("Loaded config from dir: {s} ({} file(s))", .{ dir_path, names.items.len });
     return cfg;
 }
 
@@ -288,10 +301,10 @@ pub fn loadConfigFromDir(allocator: std.mem.Allocator, dir_path: []const u8) !ty
 const DirInput = struct { dir_path: []const u8, names: []const []u8 };
 
 /// Merges every file named in `in.names` (directory-loading order) into one
-/// arena document.
-fn parseDirDoc(a: std.mem.Allocator, in: DirInput) !parser.Document {
+/// arena document, recording each consumed file in `read`.
+fn parseDirDoc(a: std.mem.Allocator, read: *std.ArrayList([]const u8), in: DirInput) !parser.Document {
     var merged = parser.Document.init(a);
-    for (in.names) |name| try mergeOneFile(a, &merged, in.dir_path, name);
+    for (in.names) |name| try mergeOneFile(a, &merged, read, in.dir_path, name);
     return merged;
 }
 
@@ -310,7 +323,7 @@ fn tryLoadOrWarn(
         // user's typo'd config.
         if (err == error.ConfigParseFailed) return err;
         for (silent) |e| if (err == e) return null;
-        debug.warn(err_msg, .{ path, err });
+        log.warn(err_msg, .{ path, err });
         return null;
     };
 }
@@ -387,7 +400,73 @@ const GoodSource = struct {
     /// Heap-allocated copy of the winning search location (a dir or a file).
     path: []u8,
     is_dir: bool,
+    /// The config files the winning load actually read, in merge order, each
+    /// owned by the same allocator as `path`. The snapshot copies exactly
+    /// these rather than the whole tree: the config dir is a user-owned
+    /// location that also holds plenty hana never reads (a vendored
+    /// `.opencode` tree, a `node_modules`, VCS metadata), and freezing all of
+    /// it turned a three-file config into a thousands-of-files tmpfs copy on
+    /// every boot.
+    files: [][]u8,
+    /// Size and mtime of each entry in `files` as of the last successful
+    /// refresh, or null when the snapshot is not known to mirror the source.
+    /// An unchanged reload compares these and writes nothing at all.
+    stamps: ?[]FileStamp,
 };
+
+/// One resolved config file's identity, captured when it is snapshotted.
+const FileStamp = struct { size: u64, mtime: i96 };
+
+/// Backing storage for the resolved-config file set of the most recent load.
+/// Module-level because the set must outlive the load-scoped parse arena (it
+/// is consumed at snapshot time, after the load has returned), and because
+/// discarding it wholesale is then one arena reset instead of per-path free
+/// bookkeeping. `publishReadFiles` installs a FRESH arena per load and frees
+/// the previous one, so a set is never released by a different load's
+/// allocator.
+var read_files_arena: ?std.heap.ArenaAllocator = null;
+
+/// The config files the most recent successful load consumed, in merge order.
+/// Read (never owned) by `rememberGoodSource` at the end of a winning load.
+var load_read_files: [][]const u8 = &.{};
+
+/// Publishes this load's resolved file set, releasing the previous load's.
+fn publishReadFiles(items: []const []const u8) !void {
+    if (read_files_arena) |arena| arena.deinit();
+    read_files_arena = null;
+    load_read_files = &.{};
+    var fresh: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    errdefer fresh.deinit();
+    const a = fresh.allocator();
+    var out: std.ArrayList([]const u8) = .empty;
+    try out.ensureTotalCapacity(a, items.len);
+    // Copy the bytes, not just the slice headers: `items` aliases the
+    // load-scoped parse arena, which the caller resets as soon as this load
+    // returns, long before refreshSnapshot reads the set.
+    for (items) |p| try out.append(a, try a.dupe(u8, p));
+    read_files_arena = fresh;
+    load_read_files = out.items;
+}
+
+/// Dupe `items` into a freshly allocated list owned by `allocator`; released
+/// with `freeFileList`. An empty input yields a zero-length slice, which
+/// `freeFileList` releases as a no-op.
+fn dupeFileList(allocator: std.mem.Allocator, items: []const []const u8) ![][]u8 {
+    const out = try allocator.alloc([]u8, items.len);
+    errdefer allocator.free(out);
+    for (items, 0..) |item, i| {
+        out[i] = allocator.dupe(u8, item) catch |err| {
+            for (out[0..i]) |done| allocator.free(done);
+            return err;
+        };
+    }
+    return out;
+}
+
+fn freeFileList(allocator: std.mem.Allocator, files: [][]u8) void {
+    for (files) |f| allocator.free(f);
+    allocator.free(files);
+}
 
 /// The most recently loaded-and-validated user config location. Mutated by
 /// every successful load/reload; read by refreshSnapshot at re-exec time.
@@ -395,11 +474,54 @@ const GoodSource = struct {
 /// after the winning load holds it.
 var last_good_source: ?GoodSource = null;
 
+/// True when two resolved file lists name the same files in the same order.
+/// The lists are merge-ordered, so a positional compare is exact.
+fn sameFileList(a: []const []u8, b: []const []u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!std.mem.eql(u8, x, y)) return false;
+    }
+    return true;
+}
+
 fn rememberGoodSource(allocator: std.mem.Allocator, path: []const u8, is_dir: bool) void {
     // OOM is silent: the snapshot just keeps the previous good source.
     const duped = allocator.dupe(u8, path) catch return;
-    if (last_good_source) |g| allocator.free(g.path);
-    last_good_source = .{ .path = duped, .is_dir = is_dir };
+    const files = dupeFileList(allocator, load_read_files) catch {
+        allocator.free(duped);
+        return;
+    };
+    var kept_stamps: ?[]FileStamp = null;
+    if (last_good_source) |g| {
+        // Carry the stamps over when this load resolved the very same source
+        // to the very same files. That is what lets a no-op reload take the
+        // "nothing changed" fast path instead of re-freezing the snapshot on
+        // every SIGHUP. The stamps are parallel to `files`, so reusing them
+        // against an identical list is index-for-index correct.
+        const same = g.is_dir == is_dir and std.mem.eql(u8, g.path, path) and sameFileList(g.files, files);
+        if (same) kept_stamps = g.stamps;
+        // The freshly duped path/files supersede the old pair either way, so
+        // the old ones are always released here; the stamps are the only state
+        // that can survive into the new record.
+        allocator.free(g.path);
+        freeFileList(allocator, g.files);
+        if (!same) {
+            if (g.stamps) |s| allocator.free(s);
+        }
+    }
+    last_good_source = .{ .path = duped, .is_dir = is_dir, .files = files, .stamps = kept_stamps };
+}
+
+/// Releases the good-source state. In a running hana this lives for the whole
+/// process in a long-lived arena and is only ever replaced, never torn down;
+/// tests call this so the DebugAllocator can account for every byte.
+pub fn deinitGoodSource(allocator: std.mem.Allocator) void {
+    if (last_good_source) |g| {
+        allocator.free(g.path);
+        freeFileList(allocator, g.files);
+        if (g.stamps) |s| allocator.free(s);
+    }
+    last_good_source = null;
 }
 
 /// Snapshot dir a re-exec boots from. XDG_RUNTIME_DIR is already per-user, so
@@ -427,18 +549,83 @@ pub fn reexecSnapshotPathZ() ?[:0]const u8 {
     return std.heap.c_allocator.dupeZ(u8, snap) catch null;
 }
 
-/// Best-effort empty of `d`'s immediate entries (recursive via deleteTree), so
-/// a refresh that lost a file never leaves a stale copy behind.
-fn clearDir(io: std.Io, d: std.Io.Dir) void {
-    var it = d.iterate();
-    while (it.next(io) catch return) |entry| {
-        d.deleteTree(io, entry.name) catch {};
-    }
+/// Removes `abs_path` and everything under it. `deleteTree` is a Dir method
+/// with no absolute-path variant, so this splits off the parent and deletes
+/// the final component by name.
+fn deleteTreeAbsolute(io: std.Io, abs_path: []const u8) void {
+    const base = std.fs.path.basename(abs_path);
+    const parent = std.fs.path.dirname(abs_path) orelse return;
+    if (base.len == 0) return;
+    var d = std.Io.Dir.openDirAbsolute(io, parent, .{}) catch return;
+    defer d.close(io);
+    d.deleteTree(io, base) catch {};
 }
 
-/// Freezes the last-good config source into the snapshot dir, so a re-exec
-/// boots an identical config without re-reading the live config tree.
-/// Best-effort: a failed copy keeps the previous snapshot, still self-consistent.
+/// One resolved config file paired with the path it takes inside the snapshot.
+const SnapFile = struct { rel: []const u8 };
+
+/// `path` relative to `root`, or null when it does not live under it. An
+/// `include` may point outside the config dir (`../shared.toml`), and such a
+/// file is deliberately not snapshotted: the tree walk this replaced never
+/// copied it either, so the successor resolves it the same way the original
+/// load did.
+fn relativeTo(allocator: std.mem.Allocator, root: []const u8, path: []const u8) !?[]const u8 {
+    if (!std.mem.startsWith(u8, path, root)) return null;
+    var rel = path[root.len..];
+    while (rel.len != 0 and std.fs.path.isSep(rel[0])) rel = rel[1..];
+    if (rel.len == 0) return null;
+    return try allocator.dupe(u8, rel);
+}
+
+/// True when the snapshot already holds exactly `files` and the source files
+/// are untouched since the last successful refresh -- the no-op-reload fast
+/// path, so a reload that changes nothing does no writes at all. Contents are
+/// compared as an exact set (not just presence), so a source that was RENAMED
+/// cannot leave its old name behind in the snapshot for the successor to load
+/// as a config file the user deleted.
+fn snapshotCurrent(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    snap: []const u8,
+    files: []const SnapFile,
+    prev: ?[]const FileStamp,
+    now: []const FileStamp,
+) bool {
+    const old = prev orelse return false;
+    if (old.len != now.len or files.len != now.len) return false;
+    for (old, now) |a, b| {
+        if (a.size != b.size or a.mtime != b.mtime) return false;
+    }
+    var d = std.Io.Dir.openDirAbsolute(io, snap, .{ .iterate = true }) catch return false;
+    defer d.close(io);
+    var w = d.walk(allocator) catch return false;
+    defer w.deinit();
+    var seen: std.ArrayList([]const u8) = .empty;
+    while (w.next(io) catch return false) |entry| {
+        if (entry.kind == .directory) continue;
+        seen.append(allocator, entry.path) catch return false;
+    }
+    if (seen.items.len != files.len) return false;
+    for (files) |f| {
+        var found = false;
+        for (seen.items) |s| {
+            if (std.mem.eql(u8, s, f.rel)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+/// Freezes the last-good config's resolved file set into the snapshot dir, so
+/// a re-exec boots an identical config without re-reading the live config tree.
+/// Only the files the load actually consumed are copied (see `GoodSource.files`
+/// for why the whole tree is not), and the new snapshot is assembled beside the
+/// old one and swapped in, so a copy that fails part-way leaves the previous
+/// snapshot intact. Best-effort: a failed refresh keeps the previous snapshot,
+/// still self-consistent.
 pub fn refreshSnapshot(allocator: std.mem.Allocator) void {
     const g = last_good_source orelse return;
     const io = std.Options.debug_io;
@@ -446,34 +633,79 @@ pub fn refreshSnapshot(allocator: std.mem.Allocator) void {
     defer allocator.free(snap);
     // A re-exec boot whose own source IS the snapshot has nothing to copy.
     if (std.mem.eql(u8, g.path, snap)) return;
+    if (g.files.len == 0) return;
 
-    var dest = std.Io.Dir.openDirAbsolute(io, snap, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => blk: {
-            std.Io.Dir.createDirAbsolute(io, snap, std.Io.File.Permissions.default_dir) catch return;
-            break :blk std.Io.Dir.openDirAbsolute(io, snap, .{ .iterate = true }) catch return;
-        },
-        else => return,
-    };
-    defer dest.close(io);
-    clearDir(io, dest);
+    // Scratch for the resolved-to-snapshot path mapping; outlives no call here.
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
 
-    if (g.is_dir) {
-        const src = std.Io.Dir.openDirAbsolute(io, g.path, .{ .iterate = true }) catch return;
-        defer src.close(io);
-        var w = src.walk(allocator) catch return;
-        defer w.deinit();
-        while (w.next(io) catch return) |entry| {
-            // createDirPath for the entry's parents is implied by make_path.
-            if (entry.kind == .directory) continue;
-            // Every file is copied (not just .toml): includes resolve relative
-            // to the config dir and may reference non-.toml assets.
-            std.Io.Dir.copyFile(src, entry.path, dest, entry.path, io, .{ .make_path = true, .replace = true }) catch {};
-        }
-    } else {
-        // A single-file config becomes <snapshot>/config.toml, which the
-        // directory loader picks up (fallback.toml is skipped by name).
-        std.Io.Dir.copyFile(std.Io.Dir.cwd(), g.path, dest, "config.toml", io, .{ .replace = true }) catch return;
+    // Snapshot destinations are relative to the source ROOT: for a directory
+    // source that is the config dir itself, for a single-file source the file's
+    // own directory -- so the file lands as `config.toml` and its includes keep
+    // the subdirectory the loader will resolve them against.
+    const root = if (g.is_dir) g.path else (std.fs.path.dirname(g.path) orelse ".");
+    var files: std.ArrayList(SnapFile) = .empty;
+    for (g.files) |f| {
+        const rel = (relativeTo(sa, root, f) catch return) orelse {
+            log.warn("Snapshot: '{s}' is outside '{s}'; not freezing it", .{ f, root });
+            continue;
+        };
+        files.append(sa, .{ .rel = rel }) catch return;
     }
+    if (files.items.len == 0) return;
+
+    const src = std.Io.Dir.openDirAbsolute(io, root, .{ .iterate = true }) catch return;
+    defer src.close(io);
+
+    const stamps = allocator.alloc(FileStamp, files.items.len) catch return;
+    defer allocator.free(stamps);
+    for (files.items, 0..) |f, i| {
+        const st = src.statFile(io, f.rel, .{}) catch return;
+        stamps[i] = .{ .size = st.size, .mtime = st.mtime.nanoseconds };
+    }
+    if (snapshotCurrent(io, sa, snap, files.items, g.stamps, stamps)) return;
+
+    const staging = std.fmt.allocPrint(sa, "{s}.new", .{snap}) catch return;
+    deleteTreeAbsolute(io, staging);
+    if (!writeSnapshot(io, src, snap, staging, files.items)) {
+        deleteTreeAbsolute(io, staging);
+        return;
+    }
+    deleteTreeAbsolute(io, snap);
+    std.Io.Dir.renameAbsolute(staging, snap, io) catch {
+        deleteTreeAbsolute(io, staging);
+        return;
+    };
+
+    // Remember what was frozen so the next unchanged reload can skip all of it.
+    const kept = allocator.dupe(FileStamp, stamps) catch return;
+    if (last_good_source) |cur| {
+        if (cur.stamps) |old| allocator.free(old);
+    }
+    last_good_source.?.stamps = kept;
+}
+
+/// Assembles the complete snapshot under `staging`. Returns false (leaving
+/// `staging` to the caller to remove) if any file fails to copy, so a partial
+/// snapshot is never swapped into place.
+fn writeSnapshot(
+    io: std.Io,
+    src: std.Io.Dir,
+    snap: []const u8,
+    staging: []const u8,
+    files: []const SnapFile,
+) bool {
+    _ = snap;
+    std.Io.Dir.createDirAbsolute(io, staging, .default_dir) catch return false;
+    var dest = std.Io.Dir.openDirAbsolute(io, staging, .{ .iterate = true }) catch return false;
+    defer dest.close(io);
+    for (files) |f| {
+        // make_path for the entry's parents is implied by an include's
+        // `themes/...` subdirectory.
+        std.Io.Dir.copyFile(src, f.rel, dest, f.rel, io, .{ .make_path = true, .replace = true }) catch return false;
+    }
+    return true;
 }
 
 /// Loads config in priority order: (1) ~/.config/hana/, (2) ./config/,
@@ -505,7 +737,7 @@ pub fn loadConfigDefault(allocator: std.mem.Allocator, source: *DefaultSource, a
                 return cfg;
             } else |err| switch (err) {
                 error.FileNotFound, error.NotDir, error.ConfigParseFailed => {
-                    debug.warn("Re-exec config snapshot {s} unusable ({s}); falling back to the user's config", .{ env, @errorName(err) });
+                    log.warn("Re-exec config snapshot {s} unusable ({s}); falling back to the user's config", .{ env, @errorName(err) });
                 },
                 else => return err,
             }
@@ -529,14 +761,14 @@ pub fn loadConfigDefault(allocator: std.mem.Allocator, source: *DefaultSource, a
             return cfg;
         };
 
-    debug.info("No config found, using fallback with auto-detection", .{});
+    log.info("No config found, using fallback with auto-detection", .{});
     source.* = .fallback;
     return try loadFallbackConfig(allocator);
 }
 
 /// Validates domain invariants on a freshly loaded config.
 fn invalid(comptime fmt: []const u8, args: anytype) error{InvalidConfig} {
-    debug.err("Invalid config: " ++ fmt ++ ", keeping old", args);
+    log.err("Invalid config: " ++ fmt ++ ", keeping old", args);
     return error.InvalidConfig;
 }
 
@@ -547,7 +779,7 @@ pub fn validate(cfg: *const types.Config) !void {
     // a pixel-vs-ratio check would wrongly refuse `master_width = 600`.
     const mw = cfg.tiling.master_width;
     if (mw.is_percentage) {
-        const mw_ratio: f32 = utils.scaling.asRatio(mw);
+        const mw_ratio: f32 = scaling.asRatio(mw);
         if (mw_ratio < constants.min_master_width or mw_ratio > constants.max_master_width)
             return invalid("master_width {d:.0}% out of [{d:.0}%, {d:.0}%]", .{
                 mw_ratio * 100.0,
@@ -563,12 +795,12 @@ pub fn validate(cfg: *const types.Config) !void {
 pub fn loadConfig(allocator: std.mem.Allocator, path: []const u8) !types.Config {
     const cfg = parseAndBuild(allocator, parseFileDoc, FileInput{ .path = path, .base_dir = std.fs.path.dirname(path) orelse "." }) catch |err| switch (err) {
         error.ConfigEmpty => {
-            debug.info("Empty config file: {s}, using fallback", .{path});
+            log.info("Empty config file: {s}, using fallback", .{path});
             return try loadFallbackConfig(allocator);
         },
         else => return err,
     };
-    debug.info("Loaded: {s}", .{path});
+    log.info("Loaded: {s}", .{path});
     return cfg;
 }
 
@@ -576,18 +808,22 @@ pub fn loadConfig(allocator: std.mem.Allocator, path: []const u8) !types.Config 
 /// resolution base directory.
 const FileInput = struct { path: []const u8, base_dir: []const u8 };
 
-/// Parses one config file plus its `include`s into an arena document.
-fn parseFileDoc(a: std.mem.Allocator, in: FileInput) !parser.Document {
+/// Parses one config file plus its `include`s into an arena document,
+/// recording the file and every consumed include in `read`.
+fn parseFileDoc(a: std.mem.Allocator, read: *std.ArrayList([]const u8), in: FileInput) !parser.Document {
     var doc = try parseTomlFile(a, in.path) orelse return error.ConfigEmpty;
-    try mergeIncludes(a, &doc, &doc, in.base_dir);
+    try read.append(a, in.path);
+    try mergeIncludes(a, &doc, &doc, read, in.base_dir);
     return doc;
 }
 
 /// Parse inputs for `parseFallbackDoc`: the embedded fallback TOML text.
 const FallbackInput = struct { toml: []const u8 };
 
-/// Parses the embedded fallback TOML into an arena document.
-fn parseFallbackDoc(a: std.mem.Allocator, in: FallbackInput) !parser.Document {
+/// Parses the embedded fallback TOML into an arena document. The fallback
+/// lives in the binary, so it contributes no files to the snapshot.
+fn parseFallbackDoc(a: std.mem.Allocator, read: *std.ArrayList([]const u8), in: FallbackInput) !parser.Document {
+    _ = read;
     return try parser.parse(a, in.toml, "<embedded fallback>");
 }
 
@@ -595,7 +831,9 @@ fn parseFallbackDoc(a: std.mem.Allocator, in: FallbackInput) !parser.Document {
 /// parsed Document(s) (and their aliased file buffers) while `parse` fills a
 /// document from the arena allocator; `buildConfigFromDoc` then dupes every
 /// owned Config string from the backing `allocator` before the arena reset
-/// reclaims the documents.
+/// reclaims the documents. `parse` also fills `read` with the config files it
+/// consumed, which is republished into module state (see publishReadFiles)
+/// because the re-exec snapshot needs it after this arena dies.
 fn parseAndBuild(
     allocator: std.mem.Allocator,
     comptime parse: anytype,
@@ -604,32 +842,39 @@ fn parseAndBuild(
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var doc = try parse(a, in);
-    return buildConfigFromDoc(allocator, &doc);
+    var read: std.ArrayList([]const u8) = .empty;
+    var doc = try parse(a, &read, in);
+    var cfg = try buildConfigFromDoc(allocator, &doc);
+    publishReadFiles(read.items) catch |err| {
+        cfg.deinit(allocator);
+        return err;
+    };
+    return cfg;
 }
 
 fn loadFallbackConfig(allocator: std.mem.Allocator) !types.Config {
     const fallback_toml = fallback.getFallbackToml() orelse return error.FallbackMissing;
-    var cfg = try parseAndBuild(allocator, parseFallbackDoc, FallbackInput{ .toml = fallback_toml });
-    // If the terminal detection/dupe below errors, free the built config
-    // rather than leaking it (the `try` above means buildConfigFromDoc's own
-    // errdefer already handled its internal failures).
-    errdefer cfg.deinit(allocator);
-    const terminal = fallback.detectTerminal();
-    for (cfg.keybindings.items) |*kb| {
-        if (kb.action == .exec and std.mem.eql(u8, kb.action.exec, "auto_terminal")) {
-            // Dupe BEFORE freeing the old string: if the dupe throws (OOM),
-            // the `try` propagates and the `errdefer cfg.deinit(allocator)`
-            // above frees kb.action.exec — which must still point at the live
-            // "auto_terminal" allocation, not an already-freed pointer.
-            const new_exec = try allocator.dupe(u8, terminal);
-            allocator.free(kb.action.exec);
-            kb.action.exec = new_exec;
-        }
-    }
+    // The auto_terminal substitution happens in parseAction, so the embedded
+    // fallback and a user config go through the identical path.
+    const cfg = try parseAndBuild(allocator, parseFallbackDoc, FallbackInput{ .toml = fallback_toml });
 
-    debug.info("Loaded fallback configuration with auto-detection", .{});
+    log.info("Loaded fallback configuration with auto-detection", .{});
     return cfg;
+}
+
+/// Cached terminal probe. `auto_terminal` is resolved at parse time so a user
+/// config gets the same substitution the embedded fallback always had -- the
+/// PATH walk is a sequence of blocking exec probes, so it runs at most once
+/// per process. Holds a `'static` string (see fallback.detectTerminal).
+var cached_terminal: ?[]const u8 = null;
+
+fn resolveAutoTerminal(allocator: std.mem.Allocator) ![]const u8 {
+    const t = cached_terminal orelse blk: {
+        const probed = fallback.detectTerminal();
+        cached_terminal = probed;
+        break :blk probed;
+    };
+    return allocator.dupe(u8, t);
 }
 
 /// Builds the built-in default Config: every scalar knob seeds from
@@ -711,14 +956,14 @@ fn warnMisCasedSections(doc: *parser.Document) void {
         var buf: [max_section_name_bytes]u8 = undefined;
         const lowered = types.lowerSlice(buf.len, &buf, name) orelse continue;
         if (!std.mem.eql(u8, lowered, name) and known_sections.has(lowered)) {
-            debug.warn("Section [{s}] is mis-cased; hana recognizes [{s}], ignoring the section", .{ name, lowered });
+            log.warn("Section [{s}] is mis-cased; hana recognizes [{s}], ignoring the section", .{ name, lowered });
             continue;
         }
         for (known_section_prefixes) |pfx| {
             if (name.len > pfx.len and std.ascii.startsWithIgnoreCase(name, pfx) and
                 !std.mem.startsWith(u8, name, pfx))
             {
-                debug.warn("Section [{s}] is mis-cased; hana recognizes the [{s}...] family (all lowercase), ignoring", .{ name, pfx });
+                log.warn("Section [{s}] is mis-cased; hana recognizes the [{s}...] family (all lowercase), ignoring", .{ name, pfx });
                 break;
             }
         }
@@ -732,13 +977,13 @@ fn warnInertSectionFamilies(doc: *parser.Document) void {
         var iter = doc.sections.iterator();
         while (iter.next()) |entry| {
             if (std.mem.startsWith(u8, entry.key_ptr.*, types.section_prefix_tiling)) {
-                debug.warn("[tiling.*] sections present but bare [tiling] is missing; their knobs are inert", .{});
+                log.warn("[tiling.*] sections present but bare [tiling] is missing; their knobs are inert", .{});
                 break;
             }
         }
     }
     if (doc.getSection(types.section_bar) == null and doc.getSection(types.section_bar_properties) != null)
-        debug.warn("[bar.properties] present but [bar] is missing; its knobs are inert", .{});
+        log.warn("[bar.properties] present but [bar] is missing; its knobs are inert", .{});
 }
 
 const mod_map = std.StaticStringMap(u16).initComptime(.{
@@ -865,7 +1110,7 @@ fn expandRangeToken(
     var ch = t[0];
     const end = t[2];
     if (ch > end) {
-        debug.warn("Keybind glob '{s}': descending range '{c}-{c}', skipping", .{ key_pattern, ch, end });
+        log.warn("Keybind glob '{s}': descending range '{c}-{c}', skipping", .{ key_pattern, ch, end });
         return;
     }
     while (ch <= end) : (ch += 1) try appendExpandedEntry(allocator, entries, prefix, suffix, &.{ch});
@@ -879,7 +1124,7 @@ fn expandGlobKeys(allocator: std.mem.Allocator, key_pattern: []const u8) ![]Glob
     const lbrace = std.mem.indexOfScalar(u8, key_pattern, '{') orelse
         return singleGlobEntry(allocator, key_pattern);
     const rbrace = std.mem.indexOfScalarPos(u8, key_pattern, lbrace + 1, '}') orelse {
-        debug.warn("Keybind glob missing closing '}}' in '{s}', treating as literal", .{key_pattern});
+        log.warn("Keybind glob missing closing '}}' in '{s}', treating as literal", .{key_pattern});
         return singleGlobEntry(allocator, key_pattern);
     };
     const prefix = key_pattern[0..lbrace];
@@ -1096,7 +1341,7 @@ fn parseKeybindings(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *t
             defer if (keybind_str.ptr != ge.key.ptr) allocator.free(keybind_str);
             var action = try actionFromValue(allocator, entry.value, ge.ws_idx, kill_placeholder) orelse continue;
             const bind = parseBindString(keybind_str) catch |err| {
-                debug.warn("Failed to parse keybind '{s}': {}", .{ keybind_str, err });
+                log.warn("Failed to parse keybind '{s}': {}", .{ keybind_str, err });
                 // The action just built owns heap strings; it isn't stored
                 // anywhere on this path, so free it before skipping the bind.
                 action.deinit(allocator);
@@ -1204,15 +1449,21 @@ fn parseAction(allocator: std.mem.Allocator, cmd: []const u8) !types.Action {
     inline for (workspace_action_specs) |spec| {
         if (tryParseWorkspace(cmd, spec.base ++ "_")) |ws| return spec.make(ws);
     }
+    // Resolved here, not in the fallback loader: a USER config binding
+    // "auto_terminal" used to reach the shell verbatim, where it is not a
+    // command, so the bind parsed fine and then silently did nothing.
+    if (std.mem.eql(u8, cmd, "auto_terminal")) {
+        return .{ .exec = try resolveAutoTerminal(allocator) };
+    }
     // The fallback is exec so any shell command can be bound, but a bare word
     // resembling a built-in action is almost always a typo, and running it as
     // an exec (which fails or does nothing) hides the mistake, so warn.
     if (looksLikeActionWord(cmd))
-        debug.warn("Unrecognized action '{s}': running it as an exec command: " ++
+        log.warn("Unrecognized action '{s}': running it as an exec command: " ++
             "check the spelling (action names are matched exactly)", .{cmd});
     // Never let an unresolved `{...}` placeholder reach the shell verbatim.
     if (hasPlaceholderFragment(cmd))
-        debug.warn("Action '{s}' still contains a '{{...}}' placeholder; executing it verbatim", .{cmd});
+        log.warn("Action '{s}' still contains a '{{...}}' placeholder; executing it verbatim", .{cmd});
     return .{ .exec = try allocator.dupe(u8, cmd) };
 }
 
@@ -1231,7 +1482,7 @@ pub fn load(allocator: std.mem.Allocator) !types.Config {
         // config (the WM must still start). On reload the parse error
         // propagates instead, so the live config is kept.
         error.ConfigParseFailed => blk: {
-            debug.warn("Config parse error at startup; using the embedded fallback", .{});
+            log.warn("Config parse error at startup; using the embedded fallback", .{});
             break :blk try loadFallbackConfig(allocator);
         },
         else => return err,
@@ -1349,11 +1600,11 @@ fn parseTilingLayoutSubtables(
                     counts_sec.markConsumed(p.key);
                     if (tryParseWsToken(p.key, constants.max_workspaces, "master-stack.counts: invalid workspace key '{s}', skipping", .{p.key})) |ws_1based| {
                         const count_val = p.value.asScalar(i64) orelse {
-                            debug.warn("master-stack.counts: non-integer count for workspace {}, skipping", .{ws_1based});
+                            log.warn("master-stack.counts: non-integer count for workspace {}, skipping", .{ws_1based});
                             continue;
                         };
                         if (count_val < 0 or count_val > max_master_count)
-                            debug.warn("master-stack.counts: count {} for workspace {} out of range [0,{d}], skipping", .{ count_val, ws_1based, max_master_count })
+                            log.warn("master-stack.counts: count {} for workspace {} out of range [0,{d}], skipping", .{ count_val, ws_1based, max_master_count })
                         else
                             try cfg.tiling.workspace_master_count_overrides.append(allocator, .{
                                 .workspace_idx = ids.WorkspaceId.fromIndex(ws_1based - 1),
@@ -1497,19 +1748,19 @@ fn parseLayoutsArray(
     var i: usize = 0;
     while (i < arr.len) : (i += 1) {
         const raw_name = arr[i].asScalar([]const u8) orelse {
-            debug.warn("layouts array: expected a string at index {}, skipping", .{i});
+            log.warn("layouts array: expected a string at index {}, skipping", .{i});
             continue;
         };
         var name_lower_buf: [max_layout_name]u8 = undefined;
         const name_lower = normalizeLayoutName(&name_lower_buf, raw_name) orelse {
-            debug.warn("layouts array: layout name '{s}' at index {} is longer than the {d}-byte limit, skipping", .{ raw_name, i, max_layout_name });
+            log.warn("layouts array: layout name '{s}' at index {} is longer than the {d}-byte limit, skipping", .{ raw_name, i, max_layout_name });
             continue;
         };
         const is_dup = for (cfg.tiling.layouts.items) |existing| {
             if (std.mem.eql(u8, existing, name_lower)) break true;
         } else false;
         if (is_dup) {
-            debug.warn("layouts array: duplicate layout '{s}' at index {}, skipping", .{ name_lower, i });
+            log.warn("layouts array: duplicate layout '{s}' at index {}, skipping", .{ name_lower, i });
             continue;
         }
         // Stored canonical (config.canonicalLayoutName) so every downstream
@@ -1519,7 +1770,7 @@ fn parseLayoutsArray(
         // u8), checked BEFORE the cast so an overlong config can't trap in
         // ReleaseFast.
         if (cfg.tiling.layouts.items.len >= max_layouts) {
-            debug.warn("layouts array: maximum of {d} unique layouts reached, skipping '{s}'", .{ max_layouts, raw_name });
+            log.warn("layouts array: maximum of {d} unique layouts reached, skipping '{s}'", .{ max_layouts, raw_name });
             continue;
         }
         const layout_idx: u8 = @intCast(cfg.tiling.layouts.items.len);
@@ -1554,7 +1805,7 @@ fn appendDupedStrings(
         if (item.asScalar([]const u8)) |s| {
             try dst.append(allocator, try allocator.dupe(u8, s));
         } else if (warn) {
-            debug.warn("Non-string entry in bar segment list, skipping", .{});
+            log.warn("Non-string entry in bar segment list, skipping", .{});
         }
     }
 }
@@ -1569,7 +1820,7 @@ fn parseBar(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *types.Con
     if (section.getAs([]const parser.Value, "fonts")) |arr| {
         types.freeStrings(&cfg.bar.fonts, allocator, types.keep_capacity);
         try appendDupedStrings(ignore_bad_font_entries, allocator, arr, &cfg.bar.fonts);
-        debug.info("Loaded {} fonts for bar", .{cfg.bar.fonts.items.len});
+        log.info("Loaded {} fonts for bar", .{cfg.bar.fonts.items.len});
     }
     // indicator_focused/unfocused: if only one is set, the other mirrors it.
     // A pair interaction, so it stays bespoke rather than joining the table.
@@ -1666,7 +1917,7 @@ fn parseNumberedRuleSections(
         const name = entry.key_ptr.*;
         const suffix_len = if (std.mem.startsWith(u8, name, types.section_prefix_workspace_rules)) types.section_prefix_workspace_rules.len else if (std.mem.startsWith(u8, name, types.section_prefix_rules)) types.section_prefix_rules.len else continue;
         const ws_num = std.fmt.parseInt(usize, name[suffix_len..], 10) catch {
-            debug.warn("Section [{s}]: workspace suffix is not a number, skipping", .{name});
+            log.warn("Section [{s}]: workspace suffix is not a number, skipping", .{name});
             continue;
         };
         if (!checkWorkspaceBound(ws_num, name, cfg.workspaces.count)) continue;
@@ -1687,15 +1938,15 @@ fn tryAddClassRule(allocator: std.mem.Allocator, cfg: *types.Config, class_name:
             try addRule(allocator, cfg, class_name, null);
             return;
         }
-        debug.warn("Rule for '{s}' has string value '{s}', only integer or \"float\" supported, skipping", .{ class_name, s });
+        log.warn("Rule for '{s}' has string value '{s}', only integer or \"float\" supported, skipping", .{ class_name, s });
         return;
     }
     const ws_num = value.asScalar(i64) orelse {
-        debug.warn("Rule for '{s}' has non-integer value, skipping", .{class_name});
+        log.warn("Rule for '{s}' has non-integer value, skipping", .{class_name});
         return;
     };
     if (ws_num < 1)
-        debug.warn("Rule workspace {d} for '{s}' below minimum 1, skipping", .{ ws_num, class_name })
+        log.warn("Rule workspace {d} for '{s}' below minimum 1, skipping", .{ ws_num, class_name })
     else if (checkWorkspaceBound(@intCast(ws_num), class_name, cfg.workspaces.count))
         try addRule(allocator, cfg, class_name, @intCast(ws_num));
 }
@@ -1728,7 +1979,7 @@ fn parseWorkspaceRuleSection(
             continue;
         }
         if (digit_run != entry.key.len) {
-            debug.warn("[workspace.rules]: key '{s}' starts with a digit but isn't a workspace number, treating it as a class name", .{entry.key});
+            log.warn("[workspace.rules]: key '{s}' starts with a digit but isn't a workspace number, treating it as a class name", .{entry.key});
             try tryAddClassRule(allocator, cfg, entry.key, entry.value);
             continue;
         }
@@ -1736,7 +1987,7 @@ fn parseWorkspaceRuleSection(
         // plausible workspace number), so warn-and-skip rather than coerce
         // into a class rule.
         const ws_num = std.fmt.parseInt(usize, entry.key, 10) catch {
-            debug.warn("[workspace.rules]: workspace number '{s}' is too large, skipping", .{entry.key});
+            log.warn("[workspace.rules]: workspace number '{s}' is too large, skipping", .{entry.key});
             continue;
         };
         if (!checkWorkspaceBound(ws_num, entry.key, cfg.workspaces.count)) continue;
@@ -1785,58 +2036,126 @@ pub const ConfigChanges = struct {
     keys: bool = false,
 };
 
-/// The three detectors compare per-subsystem content summaries. They
-/// deliberately stay hand-maintained field lists, not derivations from
-/// `schema.knobs`: keysChanged is entirely bespoke (bindings have no knob
-/// entries and compare pair-based), while bar/tiling carry non-knob content
-/// (fonts, workspace icons, color overrides, layout/rule tables) a knob scan
-/// could not see.
-/// Bar-subsystem content: every field of BarConfig compared logically
-/// (arrays by items, optionals by inner value, strings by contents).
+/// The three detectors compare per-subsystem content summaries. They stay
+/// field lists, not derivations from `schema.knobs`: keysChanged is entirely
+/// bespoke (bindings have no knob entries and compare pair-based), while
+/// bar/tiling carry non-knob content (fonts, workspace icons, color overrides,
+/// layout/rule tables) a knob scan could not see. `barChanged` at least binds
+/// its list to a comptime coverage check, so the list cannot fall behind
+/// `BarConfig`.
+/// How one `BarConfig` field is compared on reload. `direct` is `==` for
+/// scalars/enums/colors; `meta` is `std.meta.eql` for the types `==` does
+/// not resolve (the `ScalableValue` union, an `ArrayList` string slice, an
+/// optional string); the rest need their own deep compare.
+const BarCmp = union(enum) {
+    direct,
+    meta,
+    string_map: type,
+    layouts,
+};
+
+/// ONE declared entry per `BarConfig` field. The comparison is generated from
+/// this table rather than hand-written, because the hand-written list was the
+/// silent-drift hazard it looks like: every one of the 43 fields happened to be
+/// listed, so nothing failed, and a 44th field added later would compile, parse
+/// and reload -- and simply never rebuild the bar. The comptime block below
+/// turns that into a compile error.
+const bar_cmp = [_]struct { field: std.meta.FieldEnum(types.BarConfig), by: BarCmp }{
+    .{ .field = .enabled, .by = .direct },
+    .{ .field = .vim_mode, .by = .direct },
+    .{ .field = .bar_position, .by = .direct },
+    .{ .field = .bg, .by = .direct },
+    .{ .field = .fg, .by = .direct },
+    .{ .field = .selected_bg, .by = .direct },
+    .{ .field = .selected_fg, .by = .direct },
+    .{ .field = .primary_color, .by = .direct },
+    .{ .field = .secondary_color, .by = .direct },
+    .{ .field = .alternative_color, .by = .direct },
+    .{ .field = .text_color, .by = .direct },
+    .{ .field = .title_accent_color, .by = .direct },
+    .{ .field = .title_unfocused_accent, .by = .direct },
+    .{ .field = .title_minimized_accent, .by = .direct },
+    .{ .field = .indicator_location, .by = .direct },
+    .{ .field = .indicator_padding, .by = .direct },
+    .{ .field = .indicator_color, .by = .direct },
+    .{ .field = .selected_indicator_color, .by = .direct },
+    .{ .field = .carousel_enabled, .by = .direct },
+    .{ .field = .carousel_speed_px_s, .by = .direct },
+    .{ .field = .drun_bg, .by = .direct },
+    .{ .field = .drun_fg, .by = .direct },
+    .{ .field = .drun_prompt_color, .by = .direct },
+    .{ .field = .transparency, .by = .direct },
+
+    .{ .field = .height, .by = .meta },
+    .{ .field = .fonts, .by = .meta },
+    .{ .field = .font_size, .by = .meta },
+    .{ .field = .spacing, .by = .meta },
+    .{ .field = .workspace_icons, .by = .meta },
+    .{ .field = .indicator_size, .by = .meta },
+    .{ .field = .workspace_tag_width, .by = .meta },
+    .{ .field = .indicator_focused, .by = .meta },
+    .{ .field = .indicator_unfocused, .by = .meta },
+    .{ .field = .clock_format, .by = .meta },
+    .{ .field = .volume_format, .by = .meta },
+    .{ .field = .volume_muted_format, .by = .meta },
+    .{ .field = .brightness_format, .by = .meta },
+    .{ .field = .brightness_device, .by = .meta },
+    .{ .field = .drun_prompt, .by = .meta },
+
+    .{ .field = .segment_fg, .by = .{ .string_map = types.Color } },
+    .{ .field = .segment_value_fg, .by = .{ .string_map = types.Color } },
+    .{ .field = .segment_props, .by = .{ .string_map = types.SegmentProps } },
+    .{ .field = .layout, .by = .layouts },
+};
+
+comptime {
+    // 43 fields x 43 entries, plus the reverse check.
+    @setEvalBranchQuota(20_000);
+    for (std.meta.fields(types.BarConfig)) |f| {
+        var count: usize = 0;
+        for (bar_cmp) |c| {
+            if (std.mem.eql(u8, @tagName(c.field), f.name)) count += 1;
+        }
+        if (count != 1) @compileError(
+            "BarConfig field '" ++ f.name ++ "' appears " ++
+                std.fmt.comptimePrint("{d}", .{count}) ++
+                " times in bar_cmp; it must appear exactly once, or a bar " ++
+                "config change is silently ignored on reload",
+        );
+    }
+    for (bar_cmp) |c| {
+        if (!@hasField(types.BarConfig, @tagName(c.field))) @compileError(
+            "bar_cmp lists '" ++ @tagName(c.field) ++ "', which is not a BarConfig field",
+        );
+    }
+}
+
+/// `old` and `new` agree on one field, per the table's declared strategy.
+fn barFieldEql(
+    comptime field: std.meta.FieldEnum(types.BarConfig),
+    comptime by: BarCmp,
+    old: *const types.BarConfig,
+    new: *const types.BarConfig,
+) bool {
+    const a = @field(old, @tagName(field));
+    const b = @field(new, @tagName(field));
+    return switch (by) {
+        .direct => a == b,
+        .meta => std.meta.eql(a, b),
+        .string_map => |T| eqlStringMap(T, &a, &b),
+        .layouts => eqlBarLayouts(a.items, b.items),
+    };
+}
+
+/// Bar-subsystem content: every field of BarConfig, compared by the declared
+/// strategy in `bar_cmp` (see the drift note there).
 fn barChanged(old: *const types.BarConfig, new: *const types.BarConfig) bool {
-    return old.enabled != new.enabled or
-        old.vim_mode != new.vim_mode or
-        old.bar_position != new.bar_position or
-        !std.meta.eql(old.height, new.height) or
-        !std.meta.eql(old.fonts.items, new.fonts.items) or
-        !std.meta.eql(old.font_size, new.font_size) or
-        !std.meta.eql(old.spacing, new.spacing) or
-        old.bg != new.bg or
-        old.fg != new.fg or
-        old.selected_bg != new.selected_bg or
-        old.selected_fg != new.selected_fg or
-        old.primary_color != new.primary_color or
-        old.secondary_color != new.secondary_color or
-        old.alternative_color != new.alternative_color or
-        old.text_color != new.text_color or
-        old.title_accent_color != new.title_accent_color or
-        old.title_unfocused_accent != new.title_unfocused_accent or
-        old.title_minimized_accent != new.title_minimized_accent or
-        !std.meta.eql(old.workspace_icons.items, new.workspace_icons.items) or
-        !std.meta.eql(old.indicator_size, new.indicator_size) or
-        !std.meta.eql(old.workspace_tag_width, new.workspace_tag_width) or
-        old.indicator_location != new.indicator_location or
-        old.indicator_padding != new.indicator_padding or
-        !std.meta.eql(old.indicator_focused, new.indicator_focused) or
-        !std.meta.eql(old.indicator_unfocused, new.indicator_unfocused) or
-        old.indicator_color != new.indicator_color or
-        old.selected_indicator_color != new.selected_indicator_color or
-        !std.meta.eql(old.clock_format, new.clock_format) or
-        !std.meta.eql(old.volume_format, new.volume_format) or
-        !std.meta.eql(old.volume_muted_format, new.volume_muted_format) or
-        !std.meta.eql(old.brightness_format, new.brightness_format) or
-        !std.meta.eql(old.brightness_device, new.brightness_device) or
-        old.carousel_enabled != new.carousel_enabled or
-        old.carousel_speed_px_s != new.carousel_speed_px_s or
-        old.drun_bg != new.drun_bg or
-        old.drun_fg != new.drun_fg or
-        old.drun_prompt_color != new.drun_prompt_color or
-        !std.meta.eql(old.drun_prompt, new.drun_prompt) or
-        !eqlStringMap(types.Color, &old.segment_fg, &new.segment_fg) or
-        !eqlStringMap(types.Color, &old.segment_value_fg, &new.segment_value_fg) or
-        !eqlStringMap(types.SegmentProps, &old.segment_props, &new.segment_props) or
-        !eqlBarLayouts(old.layout.items, new.layout.items) or
-        old.transparency != new.transparency;
+    // `inline for`: the strategy union carries a `type` payload, so each
+    // entry is comptime-only and `c` has to be bound at comptime.
+    inline for (bar_cmp) |c| {
+        if (!barFieldEql(c.field, c.by, old, new)) return true;
+    }
+    return false;
 }
 
 /// Tiling-subsystem content: TilingConfig, plus the workspaces/fullscreen/

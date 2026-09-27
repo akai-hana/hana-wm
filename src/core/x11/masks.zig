@@ -56,7 +56,7 @@ pub const lock_modifiers: [8]u16 = .{
 /// under a SendEvent, so masking recovers the true code; extension bases can
 /// legitimately sit at/above 0x80, so extension-range tests compare the RAW
 /// type byte before any mask (see isRandrEvent).
-pub const synthetic_event_mask: u8 = 0x7f;
+pub const core_event_code_mask: u8 = 0x7f;
 
 pub const EventMasks = struct {
     // DWM verbatim (setup() in dwm.c): SubstructureRedirect|Notify, ButtonPress,
@@ -108,3 +108,13 @@ pub const EventMasks = struct {
         xcb.XCB_EVENT_MASK_PROPERTY_CHANGE | // DWM: PropertyChangeMask
         xcb.XCB_EVENT_MASK_STRUCTURE_NOTIFY; // DWM: StructureNotifyMask
 };
+
+/// Strips lock-key and pointer-button bits from a raw event modifier state,
+/// leaving only the modifier bits the WM uses for keybinding matching.
+///
+/// A mask operation, so it lives with the masks it filters: the input layer
+/// is the only caller and needed it from a general-purpose utility module
+/// before the module was dissolved.
+pub inline fn normalizeModifiers(state: u16) u16 {
+    return state & mod_mask_binding;
+}

@@ -9,9 +9,8 @@ const std = @import("std");
 
 const core = @import("core");
 const xcb = core.xcb;
-const debug = @import("debug");
-
-const utils = @import("utils");
+const log = @import("log");
+const time = @import("time");
 
 /// Fallback used when RandR is unavailable or returns an invalid value.
 const default_hz: f64 = 60.0;
@@ -102,7 +101,7 @@ pub fn handleRandrNotifyEvent(event: *anyopaque) void {
         return;
     }
 
-    const now = utils.monotonicNs();
+    const now = time.monotonicNs();
     if (now -| last_redetect_ns < min_redetect_interval_ns) return;
     last_redetect_ns = now;
     redetect_pending = true;
@@ -151,7 +150,7 @@ fn cacheModes(modes: []xcb.xcb_randr_mode_info_t) void {
         // cache, and RandR has no targeted per-mode rate request to fetch one
         // on demand. Overflowed modes therefore always fall back to a full
         // re-detect when they become active; surface it rather than stall it.
-        debug.warn(
+        log.warn(
             "refresh: {} modes exceed the {}-mode cache; extra modes fall back to full re-detection",
             .{ modes.len, max_cached_modes },
         );
@@ -187,7 +186,7 @@ fn rateFromNotifyEvent(event: *anyopaque) ?f64 {
     // union. The screen-change event (base) has a rotation byte in the same
     // offset as subCode, so trust it only when response_type matches base + 1.
     if (randr_first_event == 0) return null;
-    const notify = utils.eventCast(*xcb.xcb_randr_notify_event_t, event);
+    const notify = core.eventCast(*xcb.xcb_randr_notify_event_t, event);
     // Widen before adding 1: an extension base of 255 would wrap the u8 add
     // to 0 and silently disable re-detection for that server.
     if (notify.*.response_type != @as(u16, randr_first_event) + 1) return null;
@@ -309,9 +308,9 @@ fn pipelinedRefreshRateFromOutputs(
 fn publishDetectedRate(rate: f64) void {
     if (std.math.isFinite(rate) and rate >= min_sane_hz and rate <= max_sane_hz) {
         detected_rate_hz.store(rate, .monotonic);
-        debug.info("Detected monitor refresh rate: {d:.2} Hz", .{rate});
+        log.info("Detected monitor refresh rate: {d:.2} Hz", .{rate});
     } else {
-        debug.warn("Detected invalid refresh rate {d:.2} Hz, keeping fallback", .{rate});
+        log.warn("Detected invalid refresh rate {d:.2} Hz, keeping fallback", .{rate});
     }
 }
 

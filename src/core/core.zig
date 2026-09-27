@@ -5,10 +5,11 @@ const std = @import("std");
 
 const types = @import("types");
 const constants = @import("constants");
-const utils = @import("utils");
+const scaling = @import("scaling");
 
 // Centralized here to avoid repeated @cImport translation across compilation units.
-pub const xcb = @import("xcb").xcb;
+const xcbmod = @import("xcb");
+pub const xcb = xcbmod.xcb;
 
 /// X11 keysym constants, matching <X11/keysymdef.h>. Cast to xcb_keysym_t with @intFromEnum.
 pub const XK = enum(u32) {
@@ -24,8 +25,16 @@ pub const XK = enum(u32) {
 };
 
 /// Thin wrappers over raw XCB types, decoupling public APIs from the C binding.
-pub const Connection = *xcb.xcb_connection_t;
-pub const Screen = *xcb.xcb_screen_t;
+/// Re-exported from the x11 leaf (`x11/xcb.zig`) so there is one definition of
+/// each alias and the x11 layer never has to reach back into this hub.
+pub const Connection = xcbmod.Connection;
+pub const Screen = xcbmod.Screen;
+
+/// Narrows a queued `*anyopaque` event to its concrete xcb event type. Lives in
+/// the x11 leaf beside the cImport; re-exported here because the event loop
+/// and the bar's refresh path are its only callers and both already speak
+/// through `core`.
+pub const eventCast = xcbmod.eventCast;
 
 /// Alias of the canonical @import("ids").WindowId (xcb_window_t); see the
 /// ids.zig header for the single-definition rationale.
@@ -106,7 +115,7 @@ pub inline fn tilingEnabled() bool {
 /// Scaled tiling border width in pixels (config fact).
 pub inline fn borderWidth() u16 {
     const cs = getState();
-    return utils.scaling.scaleBorderWidth(
+    return scaling.scaleBorderWidth(
         cs.config.tiling.border_width,
         cs.screen.height_in_pixels,
     );
@@ -114,10 +123,63 @@ pub inline fn borderWidth() u16 {
 
 var state: ?State = null;
 
-/// True once init() ran. Guards boot-time config latches (e.g. the tracking
-/// workspace-count latch) that a test harness may invoke before core.is ready.
+/// How far boot has progressed. ONE answer to "is it safe to touch the model
+/// yet?", replacing the two independent latches this used to have: `state !=
+/// null` here and `pipeline.initialized` there. Two latches meant the
+/// pipeline could be initialized while core was not, or vice versa, and every
+/// consumer had to pick one and hope -- a test harness that set
+/// `pipeline.initialized = true` by hand was in a state the real boot sequence
+/// could never produce. Phase is monotone: init() advances it, and every
+/// consumer reads this one.
+pub const Phase = enum {
+    /// Nothing initialized: getState() would panic, no model exists.
+    uninit,
+    /// core.init() has run: State is live, so config/conn/screen are safe to
+    /// read. The model may not exist yet.
+    core_ready,
+    /// pipeline.init() has run: the model instance and its sink exist, so
+    /// model()/mut() are safe to call. Terminal.
+    model_ready,
+};
+
+var phase: Phase = .uninit;
+
+/// The current boot phase. Single source of truth for readiness.
+pub inline fn currentPhase() Phase {
+    return phase;
+}
+
+/// Records that core.init() has run, i.e. State is live. Asserts boot starts
+/// clean: a second core.init() would silently orphan the first State and the
+/// config box it owns.
+pub inline fn markCoreReady() void {
+    std.debug.assert(phase == .uninit);
+    phase = .core_ready;
+}
+
+/// Records that the model pipeline is live. Deliberately does NOT require
+/// .core_ready first: a headless unit-test fixture has no X connection and so
+/// can never establish State, yet still needs a model (the old
+/// `pipeline.initialized = true` latch did exactly that). In production the
+/// order is core.init() then pipeline.init(), fixed by main's call sequence.
+pub inline fn markModelReady() void {
+    phase = .model_ready;
+}
+
+/// True once core.init() ran, i.e. State (conn/screen/config/alloc) is live.
+/// Guards boot-time config latches (e.g. the tracking workspace-count latch)
+/// that a test harness may invoke before core is ready. Reads State itself
+/// rather than the phase: "is State populated" is a fact about State, and a
+/// headless fixture legitimately answers no while still having a model.
 pub inline fn isReady() bool {
     return state != null;
+}
+
+/// True once the model exists and model()/mut() are safe. This is the single
+/// replacement for the old `pipeline.initialized` latch, and the one answer
+/// every model consumer reads.
+pub inline fn isModelReady() bool {
+    return phase == .model_ready;
 }
 
 /// Panics if called before init().
@@ -138,6 +200,25 @@ pub fn init(
     config: *types.Config,
 ) void {
     state = .{ .conn = conn, .screen = screen, .root = root, .alloc = alloc, .config = config };
+    markCoreReady();
+}
+
+/// Deinit and free the config box `State` owns, using the allocator `State`
+/// was initialized with. `core.init` is the only producer, so this is the
+/// only way the box is ever released.
+pub fn deinitOwnedConfig() void {
+    const cs = &state.?;
+    cs.config.deinit(cs.alloc);
+    cs.alloc.destroy(cs.config);
+}
+
+/// Swap in a freshly allocated config box and release the one being displaced.
+/// Ownership moves with the pointer, which is what makes the two call sites
+/// (shutdown and reload) able to share this one call: neither has to reason
+/// about whether the box it is holding is still the live one.
+pub fn replaceOwnedConfig(new_config: *types.Config) void {
+    deinitOwnedConfig();
+    state.?.config = new_config;
 }
 
 /// Stays outside State: unlike State's fields it has a safe default
