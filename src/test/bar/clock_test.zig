@@ -3,9 +3,14 @@
 //! wall clock; deadlineFromMs, effectiveFormatFor, and cycledMode are the only
 //! pieces with input-independent behavior worth pinning down.
 
+// (28.6) Declared here, next to the imports that make it necessary, rather than in a
+// build.zig table that had to be kept in agreement with them by hand.
+// build-gate: seg_clock
+
 const std = @import("std");
 const clock = @import("clock");
 const scaffold = @import("scaffold");
+const contract = @import("contract");
 
 test "deadlineFromMs returns ms to next whole-second boundary" {
     // Exactly on a boundary: a full second to the next one.
@@ -76,7 +81,7 @@ test "a width stored for one mode is not reserved for the next" {
     // bar's fresh probe for that mode. Reporting the stale slot is what left
     // the row laid out at the previous mode's length after a click.
     const W = scaffold.keyedWidthState("clock_test", clock.DisplayMode);
-    const ctx: *const anyopaque = undefined;
+    const ctx: *const contract.Frame = undefined; // the clock hook reads nothing from it
     const wide: u16 = 190; // date_time
     const narrow: u16 = 80; // time
 
@@ -92,4 +97,19 @@ test "a width stored for one mode is not reserved for the next" {
     // measured for either.
     try std.testing.expectEqual(narrow, W.naturalWidth(.date, ctx, narrow));
     W.invalidate();
+}
+
+test "staleness keys on the format's bytes, not its address" {
+    // Same second, same bytes, different slices: NOT stale.
+    try std.testing.expect(!clock.stalenessFor(7, 7, "%H:%M", "%H:%M"));
+    // Same second, same address, different bytes: stale (the pointer compare
+    // this replaced would have called this unchanged).
+    var buf: [5]u8 = "%H:%M".*;
+    try std.testing.expect(clock.stalenessFor(7, 7, "%H:%M:%S", &buf));
+    // Different second: stale regardless of format.
+    try std.testing.expect(clock.stalenessFor(8, 7, "%H:%M", "%H:%M"));
+    // Format change of equal length: stale.
+    try std.testing.expect(clock.stalenessFor(7, 7, "%I:%M", "%H:%M"));
+    // Prefix relationship: stale.
+    try std.testing.expect(clock.stalenessFor(7, 7, "%H:%M:%S", "%H:%M"));
 }

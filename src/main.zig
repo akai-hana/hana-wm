@@ -42,7 +42,46 @@ pub const std_options: std.Options = .{
     .allow_stack_tracing = true,
 };
 
-pub fn main() !void {
+/// The longest captured diagnostic line `--check-config` can print without
+/// truncating it; a longer one is clipped rather than wrapped, so the count is
+/// never the thing a reader has to reconstruct.
+const check_line_buf = 1024;
+
+/// True when the process was asked to validate its config and stop. Checked
+/// before ANY X11 work on purpose: a config check that needs a display (or
+/// claims a window-manager role) is unusable from CI, which is the only place
+/// it earns its keep.
+fn checkConfigRequested(args: std.process.Args) bool {
+    var it = std.process.Args.Iterator.init(args);
+    _ = it.skip(); // argv[0]
+    while (it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--check-config")) return true;
+    }
+    return false;
+}
+
+fn runCheckConfig() !void {
+    var diag: log.Collector = .{ .allocator = alloc };
+    defer diag.deinit();
+    try config.checkConfig(alloc, &diag);
+    const n = diag.count();
+    var buf: [check_line_buf]u8 = undefined;
+    for (diag.items.items) |d| {
+        // A diagnostic longer than the buffer is clipped with a marker rather
+        // than silently cut, so a truncated line is never mistaken for a
+        // complete one.
+        const line = try log.Collector.line(d, &buf);
+        std.debug.print("{s}{s}\n", .{ line, if (line.len == buf.len) "  [truncated]" else "" });
+    }
+    std.debug.print("hana --check-config: {d} diagnostic(s) in the loaded config\n", .{n});
+    // Non-zero ONLY for warn/err: a clean load and a clean check agree, which
+    // is what lets a CI job gate on this.
+    std.process.exit(if (n == 0) 0 else 1);
+}
+
+pub fn main(init: std.process.Init) !void {
+    if (checkConfigRequested(init.minimal.args)) try runCheckConfig();
+
     const x = try connectToX();
     defer x.deinit();
 
@@ -51,13 +90,23 @@ pub fn main() !void {
     // first or Xft.dpi would never be read.
     try atoms.initAtomCache(x.conn);
 
-    core.dpi_info = scale.detectDpi(x.conn, x.screen);
-
     input.setup(x.conn, x.screen);
     try input.initXkb(x.conn);
     defer input.deinitXkb();
 
     const loaded_config = try config.load(alloc);
+
+    // DPI is resolved here, once, because it has two possible sources and the
+    // winner is a config question: detection reads Xft.dpi and falls back to
+    // a physical-size guess, so a nested-X or HiDPI panel the compositor has
+    // not described yields a value that is merely plausible. A configured
+    // [display] dpi overrides it. Resolving after `config.load` is what makes
+    // the override possible; resolving before meant the config could not be
+    // consulted, which is why the override had to live in main anyway.
+    const dpi = if (loaded_config.dpi) |configured|
+        configured
+    else
+        scale.detectDpi(x.conn, x.screen);
 
     // Heap-allocate config so core.State holds a pointer; this allows
     // atomic pointer-swap on reload instead of by-value copy aliasing.
@@ -66,7 +115,7 @@ pub fn main() !void {
 
     // core.init() takes ownership of config_ptr; must run before any
     // core.getState() call.
-    core.init(x.conn, x.screen, x.root, alloc, config_ptr);
+    core.init(x.conn, x.screen, x.root, alloc, config_ptr, dpi);
 
     // Build the key dispatch map now that both the live config and the XKB
     // state exist. Owned by the input layer (see input/keybind.zig); rebuilt

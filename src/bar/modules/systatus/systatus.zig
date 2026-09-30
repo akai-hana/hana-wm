@@ -24,6 +24,7 @@ const drawing = @import("drawing");
 const segmod = @import("segment");
 const contract = @import("contract");
 
+const scaffold = @import("scaffold");
 const time = @import("time");
 const read_interval_ms: i64 = 2000;
 
@@ -46,36 +47,107 @@ pub const Sub = struct {
     name: []const u8,
     /// Label prefix rendered before the value ("RAM", "CPU", ...).
     label: []const u8,
-    /// Current readout as a 0-100 percent, or null when unreadable / not
-    /// present this tick (the segment then renders nothing, zero width).
-    read: *const fn () ?u8,
+    /// Current readout, or null when unreadable / not present this tick (the
+    /// segment then renders nothing, zero width).
+    read: *const fn () ?Sample,
 };
+
+/// One reading from a readout, carrying its DISPLAY text. (25.3)
+///
+/// This used to be `?u8` -- a bare 0-100 percent -- and the core hardcoded
+/// "{d}%" when rendering it. That put the readout's presentation in the wrong
+/// place: a module could not report a temperature, a byte count, or "up", and
+/// the only way to express one was to abandon the systatus registry. The sample
+/// now carries the formatted text, so the module owns its own presentation and
+/// the core just paints two spans.
+///
+/// `text` is borrowed from storage the module owns (typically a module-level
+/// buffer); the core COPIES it into the render buffer, so it need not outlive
+/// the call.
+pub const Sample = struct {
+    /// Display form of the value, e.g. "42%". Rendered in the segment's
+    /// value colour.
+    text: []const u8,
+};
+
+/// Builds a percentage `Sample` into `buf`, the common case. Kept so the
+/// existing percentage readouts do not each hand-roll the same format.
+pub fn percentSample(buf: []u8, value: u8) Sample {
+    return .{ .text = std.fmt.bufPrint(buf, "{d}%", .{value}) catch "?" };
+}
 
 /// The readout registry, generated from file presence (build.zig). Each
 /// entry becomes one standalone bar segment named `sub.name`.
 pub const subs = @import("systatus_subs").subs;
 
-/// Opens `path` and reads its full contents into `buf`, returning the
-/// bytes read, or null when the file is absent/unreadable. Shared open+read
-/// stanza behind every readout's /proc or /sys probe.
-pub fn readSmallFile(path: []const u8, buf: []u8) ?[]const u8 {
+/// One file read, with truncation reported rather than hidden.
+pub const FileRead = struct {
+    bytes: []const u8,
+    /// True when the read filled `buf` completely, so the tail was dropped and
+    /// the contents cannot be trusted whole. `readSmallFile` used to discard
+    /// this, which made a /proc/meminfo larger than the buffer
+    /// indistinguishable from a meminfo with no MemAvailable: a truncated file
+    /// read as "no RAM" rather than as the I/O problem it is.
+    truncated: bool,
+};
+
+/// Opens `path` and reads its contents into `buf`, reporting whether the
+/// buffer was filled (see `FileRead.truncated`). Null when absent/unreadable.
+pub fn readFileChecked(path: []const u8, buf: []u8) ?FileRead {
     const io = std.Options.debug_io;
     var f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
     defer f.close(io);
     const n = f.readPositionalAll(io, buf, 0) catch return null;
-    return buf[0..n];
+    return .{ .bytes = buf[0..n], .truncated = n == buf.len };
 }
+
+/// Opens `path` and reads its full contents into `buf`, returning the
+/// bytes read, or null when the file is absent/unreadable. Shared open+read
+/// stanza behind every readout's /proc or /sys probe. Callers that can be
+/// hurt by a short read (a /proc file that grows past the buffer) should use
+/// `readFileChecked` and treat `truncated` as a failed read.
+pub fn readSmallFile(path: []const u8, buf: []u8) ?[]const u8 {
+    const r = readFileChecked(path, buf) orelse return null;
+    return r.bytes;
+}
+
+/// Consecutive failed reads tolerated before a readout collapses. One
+/// transient miss (a sysfs attribute mid-update, an EAGAIN on procfs) must not
+/// blank the segment: collapsing the row on a single failure caused a visible
+/// blink plus a spurious re-lay on every hiccup. After this many consecutive
+/// misses the readout is treated as genuinely gone (battery removed, file
+/// deleted) and the slot collapses for real.
+const miss_tolerance: u8 = 3;
+
+/// How long a readout that has collapsed as ABSENT goes unprobed before it is
+/// given one more chance. Without this, a desktop with no battery paid eight
+/// futile /sys/class/power_supply opens every 2 s forever; with a plain
+/// one-way latch it would never notice a battery being hot-swapped in. The
+/// slow re-probe is the cost of not being wrong in either direction: the
+/// absent readout is silent (no slot reserved) but not abandoned.
+const absent_reprobe_ms: i64 = 30_000;
 
 /// Per-segment state, indexed by registry position (segment i == subs[i]).
 var g_armed: [subs.len]bool = @splat(false);
+/// Consecutive failed reads for readout `idx`; reset on every successful read.
+/// Drives the sticky last-good window (see `miss_tolerance`).
+var g_misses: [subs.len]u8 = @splat(0);
+/// True once readout `idx` exhausted its miss tolerance and collapsed: its
+/// segment reserves nothing, and its poll slows to `absent_reprobe_ms` instead
+/// of hammering an answer that is not coming. Cleared by the first success.
+var g_absent: [subs.len]bool = @splat(false);
 var g_pending_redraw: [subs.len]bool = @splat(false);
 var g_next_read_ms: [subs.len]i64 = @splat(0);
-var g_slot_width: [subs.len]u16 = @splat(0);
-/// Last drawn width of readout `idx` (the row reservation): 0 until the first
-/// draw (and forever when a readout has no value to show, e.g. `batt` with no
-/// battery), so an absent readout's slot fully collapses and never opens a
-/// gap -- the bar lays out exactly what the segment paints. Mirrors scaffold's
-/// widthState default. Read by the segment's naturalWidth hook.
+/// The last drawn width of a readout is NOT tracked here any more: it is the
+/// shared `scaffold.widthState` singleton for that readout's name, which owns
+/// the store / consume / naturalWidth triple. The bar-private copy of that
+/// triple (a `g_slot_width` array plus an inline "did the width change? mark
+/// dirty" at the draw site) was a second implementation of code that already
+/// existed, and the two could drift; every readout is comptime-indexed by
+/// `segmentFor`, so one instantiation per name is exactly the state each needs.
+fn widthStateFor(comptime idx: usize) type {
+    return scaffold.widthState(subs[idx].name);
+}
 var g_last: [subs.len][render_buf_len]u8 = undefined;
 var g_len: [subs.len]usize = @splat(0);
 /// Byte range of the numeric readout ("42%") inside `g_last`; `g_value_len ==
@@ -84,6 +156,34 @@ var g_len: [subs.len]usize = @splat(0);
 /// drawing.drawPaddedSegmentValue).
 var g_value_start: [subs.len]usize = @splat(0);
 var g_value_len: [subs.len]usize = @splat(0);
+
+/// A rendered readout: the full segment text plus the span of the value within
+/// it. (25.3) Offsets, not a subslice, so the painter never has to recover a
+/// position from an address.
+pub const Rendered = struct {
+    text: []const u8,
+    value_start: usize,
+    value_len: usize,
+};
+
+/// PURE (25.3): renders "<label> <value>" into `buf` from a sample. No globals,
+/// no I/O, no latching -- the absence and tolerance POLICY stays in `refresh`,
+/// so this half of the segment is directly testable. Before the split, the
+/// formatting, the value-span bookkeeping, the miss latching and the change
+/// detection were one function over module globals, which is why none of it
+/// could be tested at all.
+pub fn render(label: []const u8, sample: Sample, buf: []u8) Rendered {
+    var n = appendText(buf, 0, label);
+    n = appendText(buf, n, " ");
+    const value_start = n;
+    n = appendText(buf, n, sample.text);
+    return .{
+        .text = buf[0..n],
+        .value_start = value_start,
+        // Truncation must shorten the span, or it would point past `text`.
+        .value_len = n - value_start,
+    };
+}
 
 fn appendText(dst: []u8, start: usize, text: []const u8) usize {
     if (start >= dst.len) return start;
@@ -102,14 +202,27 @@ fn refresh(idx: usize) bool {
     var n: usize = 0;
     var value_start: usize = 0;
     var value_len: usize = 0;
-    if (sub.read()) |value| {
-        var num: [16]u8 = undefined;
-        const value_text = std.fmt.bufPrint(&num, "{d}%", .{value}) catch "";
-        n = appendText(&buf, n, sub.label);
-        n = appendText(&buf, n, " ");
-        value_start = n;
-        n = appendText(&buf, n, value_text);
-        value_len = value_text.len;
+    if (sub.read()) |sample| {
+        g_misses[idx] = 0;
+        // Recovering from absence re-fills the rendered text, so the ordinary
+        // `changed` check below requests the redraw and the width store
+        // re-expands the slot -- nothing extra is needed for the recovery
+        // path, only the latch itself has to be cleared.
+        g_absent[idx] = false;
+        const r = render(sub.label, sample, buf[0..]);
+        n = r.text.len;
+        value_start = r.value_start;
+        value_len = r.value_len;
+    } else {
+        // Sticky last-good: within the tolerance window KEEP whatever is
+        // already in g_last and report no change, so the segment keeps
+        // painting the last known-good reading. Once the window is exhausted
+        // fall through with n == 0, which is the real collapse.
+        if (g_misses[idx] < miss_tolerance) g_misses[idx] += 1;
+        if (g_misses[idx] < miss_tolerance) return false;
+        // Tolerated window exhausted: genuinely absent, so latch it and let
+        // the poll back off to the slow re-probe cadence.
+        g_absent[idx] = true;
     }
 
     const changed = g_len[idx] != n or !std.mem.eql(u8, g_last[idx][0..n], buf[0..n]);
@@ -124,27 +237,38 @@ fn refresh(idx: usize) bool {
 /// first draw (when the bar actually renders it), so an unconfigured readout
 /// never wakes the loop. Returns -1 while unarmed, ms until the next read
 /// otherwise (0 = due now).
-fn pollDeadlineMsFor(idx: usize) i32 {
+fn pollDeadlineMsFor(comptime idx: usize) i32 {
     if (!g_armed[idx]) return -1;
+    // An absent readout still contributes a wakeup, but only on the slow
+    // re-probe cadence: stopping entirely would make a hot-swapped battery or
+    // a since-boot /sysfs file invisible forever.
+    const interval: i64 = if (g_absent[idx]) absent_reprobe_ms else read_interval_ms;
     const left = g_next_read_ms[idx] - time.realtimeMs();
     if (left <= 0) return 0;
-    return @intCast(@min(left, read_interval_ms));
+    return @intCast(@min(left, interval));
 }
 
-fn onPollWakeupFor(idx: usize) void {
+fn onPollWakeupFor(comptime idx: usize) void {
     if (!g_armed[idx]) return;
     if (time.realtimeMs() < g_next_read_ms[idx]) return;
-    g_next_read_ms[idx] = time.realtimeMs() + read_interval_ms;
+    // The next deadline is set from the same absent/present decision the poll
+    // itself makes, so the backing-off and the wakeup cannot disagree.
+    g_next_read_ms[idx] = time.realtimeMs() +
+        (if (g_absent[idx]) absent_reprobe_ms else read_interval_ms);
     if (refresh(idx)) g_pending_redraw[idx] = true;
 }
 
-fn consumeRedrawRequestFor(idx: usize) bool {
+/// A redraw is owed for either reason the segment can change shape: the
+/// TEXT changed (refresh), or the painted WIDTH changed (widthState). Both are
+/// consumed here, so the caller sees one answer and neither source can leak a
+/// stale request.
+fn consumeRedrawRequestFor(comptime idx: usize) bool {
     const p = g_pending_redraw[idx];
     g_pending_redraw[idx] = false;
-    return p;
+    return p or widthStateFor(idx).consumeRedrawRequest();
 }
 
-fn drawFor(idx: usize, ctx: *anyopaque, x: u16) !u16 {
+fn drawFor(comptime idx: usize, ctx: *anyopaque, x: u16) !contract.Painted {
     const c = segmod.castDraw(ctx);
     if (!g_armed[idx]) {
         g_armed[idx] = true;
@@ -156,27 +280,23 @@ fn drawFor(idx: usize, ctx: *anyopaque, x: u16) !u16 {
     // readout -- no battery, unreadable file -- takes no space. The reserved
     // slot collapses on the next re-layout.
     if (g_len[idx] == 0) {
-        if (g_slot_width[idx] != 0) {
-            g_slot_width[idx] = 0;
-            g_pending_redraw[idx] = true;
-        }
-        return x;
+        // An absent readout paints nothing. Reporting a 0 width is enough:
+        // the bar feeds it back through onPainted, whose store raises the
+        // redraw request on change, so the collapse needs no private
+        // bookkeeping here.
+        return contract.Painted.nothing(x);
     }
 
-    const value = if (g_value_len[idx] != 0)
-        g_last[idx][g_value_start[idx] .. g_value_start[idx] + g_value_len[idx]]
-    else
-        null;
-    const end_x = try drawing.drawPaddedSegmentValue(c.dc, c.config, c.height, x, subs[idx].name, g_last[idx][0..g_len[idx]], value, c.config.segmentProps(subs[idx].name));
+    // (25.3) The stored offsets go straight to the painter; no subslice is
+    // manufactured here just to carry a position.
+    const end_x = try drawing.drawPaddedSegmentValue(c.dc, c.config, c.height, x, subs[idx].name, g_last[idx][0..g_len[idx]], g_value_start[idx], g_value_len[idx], c.config.segmentProps(subs[idx].name));
 
-    // Track the ACTUAL painted width, not the row reservation: the row must
+    // Report the ACTUAL painted width, not the row reservation: the row must
     // follow the text or the segment locks onto the startup probe and paints
-    // over its right neighbors ("RAM 42%" clipped by the next slot). A width
-    // change marks the segment dirty so the bar re-lays out.
-    const drawn = end_x - x;
-    if (drawn != g_slot_width[idx]) g_pending_redraw[idx] = true;
-    g_slot_width[idx] = drawn;
-    return end_x;
+    // over its right neighbors ("RAM 42%" clipped by the next slot). The bar
+    // hands that width back through onPainted, whose store raises the redraw
+    // request on change (21.7), so the re-layout is not this module's job.
+    return contract.Painted.span(x, end_x);
 }
 
 /// The bar-module binding for readout `i` (comptime so each instantiation is
@@ -194,11 +314,16 @@ pub fn segmentFor(comptime i: usize) contract.Segment {
         fn redraw() bool {
             return consumeRedrawRequestFor(i);
         }
-        fn naturalWidth(_: *const anyopaque, _: u16) u16 {
-            return g_slot_width[i];
+        fn naturalWidth(frame: *const contract.Frame, fallback: u16) u16 {
+            return widthStateFor(i).naturalWidth(frame, fallback);
         }
-        fn draw(ctx: *anyopaque, x: u16) anyerror!u16 {
+        fn draw(ctx: *anyopaque, x: u16) anyerror!contract.Painted {
             return drawFor(i, ctx, x);
+        }
+        /// Where the bar's painted-width report lands: this readout's own
+        /// width state, which its naturalWidth hook reads back.
+        fn onPainted(width: u16) void {
+            widthStateFor(i).store(width);
         }
     };
     return .{
@@ -209,5 +334,6 @@ pub fn segmentFor(comptime i: usize) contract.Segment {
         .consumeRedrawRequest = Hooks.redraw,
         .naturalWidth = Hooks.naturalWidth,
         .draw = Hooks.draw,
+        .onPainted = Hooks.onPainted,
     };
 }

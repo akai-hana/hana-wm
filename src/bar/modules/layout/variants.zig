@@ -6,12 +6,15 @@ const drawing = @import("drawing");
 const pipeline = @import("pipeline");
 const actions = @import("actions");
 const contract = @import("contract");
+const core = @import("core");
 const scaffold = @import("scaffold");
 
 // Layout registry (build-generated); the active layout is a `u8` index into
 // it, and each module carries its own variant indicator list. Empty when the
 // tiling subsystem is absent.
-const tiling_mods = contract.tiling_mods;
+
+// No `tiling_mods` local: the variants module resolves its metadata through
+// contract.activeLayoutMeta, so it never names the tiling registry at all.
 
 /// Empty-indicator sentinel: a layout with no variant indicator reserves no
 /// row width (the segment draws nothing and contributes a 0-width slot).
@@ -22,21 +25,30 @@ const no_variant_icon = "";
 /// (pipeline); the contract's pure `activeLayoutKind` applies the
 /// registry/tiling gates for both this module and its layout sibling.
 fn getIndicator() []const u8 {
-    if (tiling_mods.len == 0) return no_variant_icon;
-    const kind = contract.activeLayoutKind(pipeline.getCurrentLayout()) orelse return no_variant_icon;
-    const mod = tiling_mods[kind];
-    const inds = mod.indicators orelse return no_variant_icon;
-    const m = pipeline.model();
-    const idx = m.ws[m.current.index].params.variant_idx;
-    if (idx >= inds.len) return no_variant_icon;
-    return inds[idx];
+    return contract.activeLayoutMeta(
+        pipeline.getCurrentLayout(),
+        core.tilingEnabled(),
+        struct {
+            /// The indicator is the ACTIVE VARIANT's entry, so the variant
+            /// lookup happens here (inside the pick, which owns the registry
+            /// module) rather than in the shared helper: the layout segment
+            /// has no variant dimension, and this is the only place that does.
+            fn pick(m: contract.Layout) ?[]const u8 {
+                const inds = m.indicators orelse return null;
+                const idx = pipeline.getCurrentVariantIdx();
+                if (idx >= inds.len) return null;
+                return inds[idx];
+            }
+        }.pick,
+        no_variant_icon,
+    );
 }
 
-/// Returns the updated x position after drawing the segment, or the original
-/// start_x when tiling is disabled or no indicator is available (a 0-width
-/// reservation, per drawAndStore's empty-text path).
-fn draw(dc: *drawing.DrawContext, config: types.BarConfig, height: u16, start_x: u16) !u16 {
+/// Paints the variant indicator, or nothing at all when tiling is disabled or
+/// no indicator is available -- a successful zero-width draw, which is not the
+/// same thing as a failed one (see contract.Painted).
+fn draw(dc: *drawing.DrawContext, config: types.BarConfig, height: u16, start_x: u16) !contract.Painted {
     return scaffold.drawAndStore("variants", dc, config, height, start_x, getIndicator());
 }
 
-pub const module = scaffold.module("variants", draw, actions.stepVariantDir, .{ .with_collapse = true });
+pub const module = scaffold.module("variants", draw, actions.stepVariantDir, .{ .mode = .measured_relayout });

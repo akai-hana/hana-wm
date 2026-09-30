@@ -112,14 +112,14 @@ fn readRawValue(base: []const u8, class: Class, dev: []const u8) ?u32 {
 /// Maps a raw level onto the 0-100 scale; null when the device is unusable
 /// (max unknown or zero). The linear map itself is the shared
 /// `slider.pctFromRaw` (nearest-rounding).
-fn pctFromRaw(raw: u32, max: u32) ?u8 {
+pub fn pctFromRaw(raw: u32, max: u32) ?u8 {
     if (max == 0) return null;
     return slider.pctFromRaw(u32, raw, 0, max);
 }
 
 /// Maps a 0-100 percent onto the device's raw scale (the shared
 /// `slider.rawFromPct`, nearest-rounding).
-fn rawFromPct(pct: u8, max: u32) u32 {
+pub fn rawFromPct(pct: u8, max: u32) u32 {
     return slider.rawFromPct(u32, pct, 0, max);
 }
 
@@ -137,34 +137,50 @@ pub fn readPctFrom(base: []const u8, class: Class, dev: []const u8) ?u8 {
 /// (missing device, permission denied, read-only mount). Raw POSIX I/O: the
 /// node must be written as-is, and O_TRUNC keeps file-backed lookalikes
 /// (used by tests) from keeping stale tail bytes.
-fn writeU32File(path: []const u8, val: u32) bool {
+/// Why a sysfs write did not happen. `denied` is the ONLY outcome that says
+/// something about this user's authority on the node; every other failure is
+/// transient and says nothing, so it must not latch the module read-only.
+pub const WriteResult = enum { ok, denied, transient };
+
+/// Maps an errno to the two failure classes. EACCES/EPERM mean the kernel
+/// refused this user; anything else (ENOENT while a driver rebinds, EIO, EISDIR
+/// on a file-backed lookalike, ENOSPC) is a condition that can differ on the
+/// very next commit.
+fn classify(err: std.posix.E) WriteResult {
+    return switch (err) {
+        .ACCES, .PERM => .denied,
+        else => .transient,
+    };
+}
+
+fn writeU32File(path: []const u8, val: u32) WriteResult {
     var pz: [std.fs.max_path_bytes]u8 = undefined;
-    if (path.len >= pz.len) return false;
+    if (path.len >= pz.len) return .transient;
     @memcpy(pz[0..path.len], path);
     pz[path.len] = 0;
     var vbuf: [16]u8 = undefined;
-    const txt = std.fmt.bufPrint(&vbuf, "{d}", .{val}) catch return false;
+    const txt = std.fmt.bufPrint(&vbuf, "{d}", .{val}) catch return .transient;
     const fd = c.open(&pz, c.O_WRONLY | c.O_TRUNC);
-    if (fd < 0) return false;
+    if (fd < 0) return classify(std.posix.errno(-fd));
     defer _ = c.close(fd);
     var off: usize = 0;
     while (off < txt.len) {
         const n = c.write(fd, txt.ptr + off, txt.len - off);
-        if (n <= 0) return false;
+        if (n <= 0) return classify(std.posix.errno(-n));
         off += @intCast(n);
     }
-    return true;
+    return .ok;
 }
 
 /// Applies a normalized 0-100 level straight to the kernel's `brightness`
 /// node. Returns false when the write did not happen (no device, denied).
-pub fn applyPctTo(base: []const u8, class: Class, dev: []const u8, pct: u8) bool {
-    if (dev.len == 0) return false;
-    const max = readMaxOf(base, class, dev) orelse return false;
-    if (max == 0) return false;
+pub fn applyPctTo(base: []const u8, class: Class, dev: []const u8, pct: u8) WriteResult {
+    if (dev.len == 0) return .transient;
+    const max = readMaxOf(base, class, dev) orelse return .transient;
+    if (max == 0) return .transient;
     const raw = rawFromPct(@min(pct, 100), max);
     var p: [std.fs.max_path_bytes]u8 = undefined;
-    const path = attrPath(&p, base, class, dev, "brightness") orelse return false;
+    const path = attrPath(&p, base, class, dev, "brightness") orelse return .transient;
     return writeU32File(path, raw);
 }
 
@@ -276,10 +292,12 @@ fn brightnessctlApply(pct: u8) bool {
     return slider.runOk(cmd);
 }
 
-/// True when the current backend commits with a single native sysfs write
-/// (microseconds, no subprocess) -- the case that needs no throttling.
-fn commitIsNative() bool {
-    return g_backend == .sysfs;
+/// The latency class of one commit on the live backend: a direct sysfs write
+/// is microseconds and needs no window, while the `brightnessctl` fallback is
+/// a fork+exec that does. Named value (see `slider.CommitCost`) rather than
+/// the bare bool this used to be.
+fn commitCost() slider.CommitCost {
+    return if (g_backend == .sysfs) .immediate else .rate_limited;
 }
 
 /// Applies a level to whatever backend can write: a direct sysfs write when
@@ -288,32 +306,64 @@ fn commitIsNative() bool {
 /// set only when every path fails (sysfs denied and no working
 /// brightnessctl). Scheduled by the slider core's throttle, which owns the
 /// commit clock.
+/// The one clamp every level passes: 0-100 % is all the backend ever
+/// receives. Every `write` mode MUST go through this -- they used to clamp
+/// independently in three separate functions, and when the preview one forgot,
+/// a scroll/drag motion could display a level the backend then refused.
+pub fn clampPct(v: u8) u8 {
+    return @min(v, 100);
+}
+
 fn commitPct(v: u8) void {
-    const pct = @min(v, 100);
+    const pct = clampPct(v);
     const direct = g_backend == .sysfs;
     // A usable device may still deny the write (root-only node, no udev
     // rule): fall back to the spawn, and remember the flip so every later
     // commit spawns and stays rate-limited (once per window, not per event).
-    const ok = if (direct and applyPctTo("", g_class, g_dev[0..g_dev_len], pct))
-        true
-    else if (brightnessctlApply(pct)) blk: {
-        if (direct) g_backend = .brightnessctl;
-        break :blk true;
-    } else false;
-    g_read_only = !ok;
+    const wrote: WriteResult = if (direct) applyPctTo("", g_class, g_dev[0..g_dev_len], pct) else .transient;
+    var ok = wrote == .ok;
+    if (!ok) {
+        // A usable device may still refuse the write (root-only node, no udev
+        // rule): fall back to the spawn, and remember the flip so every later
+        // commit spawns and stays rate-limited (once per window, not per event).
+        if (brightnessctlApply(pct)) {
+            if (direct) g_backend = .brightnessctl;
+            ok = true;
+        }
+    }
+    // Latch read-only ONLY on a permission denial that the fallback also could
+    // not work around. The old `g_read_only = !ok` latched on ANY failure, so
+    // one transient EIO -- or the brightness node briefly vanishing while a
+    // driver rebound -- turned the module into a permanent, silent no-op for
+    // the rest of the session, with the segment still rendering a level the
+    // user could not actually change.
+    g_read_only = !ok and wrote == .denied;
 }
 
 /// One-shot apply (press, drag end): commit then re-read so the display
 /// follows the device immediately rather than on the next poll tick.
-fn applyPct(v: u8) void {
-    commitPct(v);
-    _ = readBrightness();
-}
-
-/// Optimistic display update from a scroll/drag motion: the label follows
-/// immediately while the backend write is committed by the core's scheduler.
-fn previewPct(v: u8) void {
-    g_pct = v;
+/// The one write entry point (26.8), replacing `previewPct` / `commitPct` /
+/// `applyPct`.
+///
+/// The three were one function each, and the clamp and the display update were
+/// written three times, so they could drift: a preview that forgot to clamp
+/// showed a level the backend then refused, and an apply that forgot to
+/// re-read left the label behind the device. Here the mode names the
+/// difference and there is one copy of each thing that differs.
+fn write(w: slider.Write, v: u8) void {
+    switch (w) {
+        // Scroll/drag motion: the label follows immediately, the backend write
+        // is the core scheduler's business.
+        .preview => g_pct = clampPct(v),
+        // The scheduler's commit: write, and let the next read reconcile.
+        .commit => commitPct(v),
+        // Press set / drag end: write, then re-read so the label follows the
+        // device immediately rather than on the next poll tick.
+        .apply => {
+            commitPct(v);
+            _ = readBrightness();
+        },
+    }
 }
 
 /// Renders the display string into `buf`, substituting every `{pct}`
@@ -333,18 +383,31 @@ fn cacheConfigPin(config: types.BarConfig) void {
 }
 
 /// Idle label hook: the slider core renders this during the segment's draw.
-fn label(config: types.BarConfig, buf: []u8) slider.Label {
+/// Test-only seam: the display state `label` reads (`g_pct`) is module-private,
+/// and the inline tests that used to live in this file had direct access to it.
+/// They are dead for good reason, not just unused: this harness runs tests from
+/// the test ROOT, so an inline test in an imported module is never even
+/// ANALYZED. The two `label` tests below were still calling the pre-26.8
+/// by-pointer signature, so they could not have compiled had they run. They now
+/// live in `src/test/bar/brightness_test.zig` and need this to set their state.
+/// A plain `pub` on the global would export mutable global state to every
+/// importer; this scopes the write to an obviously test-shaped name.
+pub fn setDisplayForTest(pct: u8) void {
+    g_pct = pct;
+}
+
+pub fn label(config: types.BarConfig, buf: []u8) slider.Label {
     cacheConfigPin(config);
     return renderDisplay(config, g_pct, buf);
 }
 
 // Current level / presence / write-gate hooks for the core.
-fn currentPct() u8 {
-    return g_pct;
-}
 
-fn hasValue() bool {
-    return g_has_value;
+/// The displayed level, or null while no backlight device has answered. The
+/// absence and the value were a `{bool, u8}` pair latched together; they are
+/// one optional now (26.8).
+fn currentLevel() ?u8 {
+    return if (g_has_value) g_pct else null;
 }
 
 fn writable() bool {
@@ -354,55 +417,12 @@ fn writable() bool {
 pub const sub: slider.Sub = .{
     .name = "brightness",
     .read_interval_ms = 1000,
-    .has_value = hasValue,
+    .level = currentLevel,
     .writable = writable,
     .read = readBrightness,
-    .pct = currentPct,
-    .preview = previewPct,
-    .commit_is_native = commitIsNative,
-    .commit = commitPct,
-    .apply = applyPct,
+    .write = write,
+    .commit_cost = commitCost,
+
     .label = label,
     .probeNaturalWidth = 44,
 };
-
-// Tests exercise the pure, sysfs-free geometry, scaling, and formatting
-// helpers. The file-backed read/write round trips live in the dedicated
-// brightness_test module, which fabricates a sysfs tree in a temp dir.
-const testing = std.testing;
-
-test "pctFromRaw maps raw onto the 0-100 scale" {
-    try testing.expectEqual(@as(?u8, 75), pctFromRaw(49151, 65535));
-    try testing.expectEqual(@as(?u8, 0), pctFromRaw(0, 100));
-    try testing.expectEqual(@as(?u8, 100), pctFromRaw(100, 100));
-    try testing.expectEqual(@as(?u8, null), pctFromRaw(50, 0));
-}
-
-test "rawFromPct maps percent back onto the raw scale" {
-    try testing.expectEqual(@as(u32, 65535), rawFromPct(100, 65535));
-    try testing.expectEqual(@as(u32, 0), rawFromPct(0, 65535));
-    try testing.expectEqual(@as(u32, 32768), rawFromPct(50, 65535));
-    try testing.expectEqual(@as(u32, 15), rawFromPct(100, 15));
-    try testing.expectEqual(@as(u32, 0), rawFromPct(1, 15));
-}
-
-test "rawFromPct round-trips through pctFromRaw" {
-    try testing.expectEqual(@as(?u8, 50), pctFromRaw(rawFromPct(50, 255), 255));
-    try testing.expectEqual(@as(?u8, 24), pctFromRaw(rawFromPct(24, 1000), 1000));
-}
-
-test "label honors configuration" {
-    var cfg = types.BarConfig{};
-    cfg.brightness_format = "Level {pct}";
-    var buf: [128]u8 = undefined;
-    g_pct = 42;
-    try testing.expectEqualStrings("Level 42", label(&cfg, &buf).text);
-    try testing.expectEqualStrings("42", label(&cfg, &buf).value.?);
-}
-
-test "label default format" {
-    var buf: [128]u8 = undefined;
-    g_pct = 33;
-    try testing.expectEqualStrings("BRT 33%", label(&(types.BarConfig{}), &buf).text);
-    try testing.expectEqualStrings("33%", label(&(types.BarConfig{}), &buf).value.?);
-}

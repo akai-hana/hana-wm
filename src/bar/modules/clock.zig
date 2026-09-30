@@ -17,6 +17,7 @@ const std = @import("std");
 const types = @import("types");
 const drawing = @import("drawing");
 const scaffold = @import("scaffold");
+const contract = @import("contract");
 
 const time = @import("time");
 const c = @cImport(@cInclude("time.h"));
@@ -97,17 +98,26 @@ pub fn cycledMode(m: DisplayMode, forward: bool) DisplayMode {
 var rendered_sec: i64 = -1;
 var rendered_fmt: []const u8 = "";
 
+/// The staleness predicate, pure so a test can drive it without a live wall
+/// clock. Keyed on the format's BYTES, not on its pointer: a reload frees the
+/// old config arena, so a re-parse can land a different format at a recycled
+/// address, and a pointer compare would call that "unchanged" (or, worse,
+/// "changed" for a format that did not move).
+pub fn stalenessFor(sec: i64, rendered_sec_val: i64, fmt: []const u8, rendered_fmt_val: []const u8) bool {
+    return sec != rendered_sec_val or !std.mem.eql(u8, fmt, rendered_fmt_val);
+}
+
 /// True when the segment on screen no longer matches (sec, fmt).
 /// Callers pass the base configured format so reloads invalidate without a
 /// separate flag; the segment folds its own display-mode format in on top of
-/// it (the effective format), so a mode cycle changes the compared pointer
-/// and the next bar.updateClock repaints the clock. Drawing clears staleness
+/// it (the effective format), so a mode cycle changes the compared bytes and
+/// the next bar.updateClock repaints the clock. Drawing clears staleness
 /// as a side effect of rendering; a failed draw leaves it stale so the next
 /// boundary retries.
 fn secondElapsed(base_fmt: []const u8) bool {
     const sec = currentEpochSeconds();
     const fmt = effectiveFormatFor(base_fmt, mode);
-    return sec != rendered_sec or fmt.ptr != rendered_fmt.ptr;
+    return stalenessFor(sec, rendered_sec, fmt, rendered_fmt);
 }
 
 /// Deadline arithmetic, factored out pure so tests can drive the clock.
@@ -132,10 +142,25 @@ fn tickDeadlineMs() i32 {
 /// here on the main thread. Covers the reserved slot with the active mode's
 /// own probe so a region-scoped repaint (mode cycle) leaves no stale pixels
 /// from the previous wider view.
-fn draw(dc: *drawing.DrawContext, config: types.BarConfig, height: u16, start_x: u16) !u16 {
+fn draw(dc: *drawing.DrawContext, config: types.BarConfig, height: u16, start_x: u16) !contract.Painted {
     var buf: [64]u8 = undefined;
     const sec = currentEpochSeconds();
     const fmt = effectiveFormatFor(drawing.clockFormat(config), mode);
+    // Record the attempt BEFORE rendering. A persistent render failure (e.g.
+    // fonts unavailable) must degrade to one retry per boundary -- the
+    // second-boundary cadence -- never to a per-event-batch retry storm, and
+    // only an assignment placed ahead of the fallible call can promise that.
+    // (Placed after, as this once was, a failing formatTime left the record
+    // untouched and every event batch retried -- the exact storm the comment
+    // promised to prevent. A >=128-byte clock_format made it permanent, since
+    // the stack buffer could never be large enough.) A genuine transient miss
+    // simply shows the previous second for up to one extra second, exactly as
+    // the cadence design intends.
+    rendered_sec = sec;
+    rendered_fmt = fmt;
+    // Propagation is fine: the record above is already written, so a failure
+    // still leaves the next retry one boundary away rather than one event
+    // batch away.
     const str = try formatTime(&buf, sec, fmt);
     // Refresh the mode's reserved width once per mode; the probe is stable, so
     // per-second text-width drift never re-lays the row.
@@ -146,14 +171,16 @@ fn draw(dc: *drawing.DrawContext, config: types.BarConfig, height: u16, start_x:
                 2 * config.scaledSegmentPadding(height),
         );
     }
-    // Record the attempt before rendering: a persistent render failure
-    // (e.g. fonts unavailable) must degrade to one retry per boundary --
-    // the second-boundary cadence -- never to a per-event-batch retry storm.
-    // A genuine transient miss simply shows the previous second for up to
-    // one extra second, exactly as the cadence design intends.
-    rendered_sec = sec;
-    rendered_fmt = fmt;
-    return drawing.drawPaddedSegment(dc, config, height, start_x, "clock", str, measureStringFor(mode), config.segmentProps("clock"));
+    return contract.Painted.span(start_x, try drawing.drawPaddedSegment(
+        dc,
+        config,
+        height,
+        start_x,
+        "clock",
+        str,
+        measureStringFor(mode),
+        config.segmentProps("clock"),
+    ));
 }
 
 /// Reserved row width: the current mode's slot (measured once per mode) once
@@ -163,8 +190,12 @@ fn draw(dc: *drawing.DrawContext, config: types.BarConfig, height: u16, start_x:
 /// A mode cycle that has NOT drawn yet reports the bar's fresh probe instead
 /// of the outgoing mode's cached slot, so a reflow pass reserves the incoming
 /// mode's span instead of the one being left behind.
-fn naturalWidthHook(_: *const anyopaque, fallback: u16) u16 {
-    return W.naturalWidth(mode, @as(*const anyopaque, undefined), fallback);
+fn naturalWidthHook(_: *const contract.Frame, fallback: u16) u16 {
+    // The clock reads nothing from the frame, so it passes an undefined
+    // pointer straight through rather than materializing one. Now that the
+    // parameter is a real `*const Frame` this stays honest: the W-level hook
+    // ignores it, and the type says so at every hop.
+    return W.naturalWidth(mode, @as(*const contract.Frame, undefined), fallback);
 }
 
 /// Resets the mode width reservation so the next draw re-measures the active
@@ -207,15 +238,8 @@ fn formatTime(buf: []u8, sec: i64, fmt: []const u8) ![]const u8 {
 /// path re-lays the row for the new mode's slot width (a narrower mode's text
 /// cannot be blitted into the outgoing mode's wider reservation), which is why
 /// this hook neither redraws nor measures anything itself.
-fn onClickHook(
-    _: u16,
-    left: bool,
-    _: bool,
-    _: *anyopaque,
-    _: *const fn (*anyopaque, u16) void,
-    _: *const fn () void,
-) bool {
-    mode = cycledMode(mode, left);
+fn onClickHook(ctx: *const contract.ClickCtx) bool {
+    mode = cycledMode(mode, ctx.is_left);
     return true;
 }
 
@@ -233,6 +257,9 @@ pub const module = scaffold.module(
         .secondsElapsed = secondElapsed,
         .measureString = measureString,
         .natural_width = naturalWidthHook,
+        // The clock's reserved width is measured per mode, not observed from
+        // what painted -- see SlotMode.self_measured.
+        .mode = .self_measured,
         .invalidate = invalidateWidth,
         .invalidateReloadCaches = invalidateWidth,
     },

@@ -8,9 +8,13 @@ const actions = @import("actions");
 const focus = @import("focus");
 const build_options = @import("build_options");
 const segmod = @import("segment");
+const contract = @import("contract");
 
-/// Reserved row width when no workspaces are configured (moved here from
-/// bar.zig: width policy belongs to the segment that owns the pixels).
+/// Reserved row width when the workspaces module is compiled in but reports
+/// zero workspaces (moved here from bar.zig: width policy belongs to the
+/// segment that owns the pixels). WITH the module removed entirely this
+/// reserve is not just unused, it is wrong: nothing can be drawn, so the
+/// honest answer is zero -- see naturalWidthHook.
 const fallback_width: u16 = 270;
 
 // Sized to workspace_labels, the largest label source. Every workspace index
@@ -141,7 +145,7 @@ fn drawCell(
 
     // baselineY returns the same value for every cell; hoist it once outside.
     const text_x = x + (cell_w -| label_w) / 2;
-    try dc.drawTextStyled(text_x, dc.baselineY(height), label, fg, config.workspaceIconProps(is_current));
+    dc.drawTextStyled(text_x, dc.baselineY(height), label, fg, config.workspaceIconProps(is_current));
 
     if (has_windows) {
         const glyph = if (is_current)
@@ -175,8 +179,8 @@ fn drawFrame(
     ws_current: u8,
     ws_has_windows: []const bool,
     ws_all_active: bool,
-) !u16 {
-    if (ws_has_windows.len == 0) return start_x;
+) !contract.Painted {
+    if (ws_has_windows.len == 0) return contract.Painted.nothing(start_x);
     ensureCache(dc, config, height, ws_current, ws_all_active);
     var x = start_x;
 
@@ -193,20 +197,20 @@ fn drawFrame(
             true,
         );
         x += all_view_cell_width;
-        return x;
+        return contract.Painted.span(start_x, x);
     }
 
     for (ws_has_windows, 0..) |has_windows, i| {
         try drawCell(dc, config, height, x, ws_width, getLabel(i, config), label_widths[i], has_windows, i == ws_current);
         x += ws_width;
     }
-    return x;
+    return contract.Painted.span(start_x, x);
 }
 
 /// Draw workspace tags: the per-frame frame state (current workspace,
 /// per-workspace window flags, all-view) lives in the shared DrawCtx the bar
 /// builds every frame, so no separate frame-arg draw signature is needed.
-fn draw(ctx: *segmod.DrawCtx, start_x: u16) !u16 {
+fn draw(ctx: *segmod.DrawCtx, start_x: u16) !contract.Painted {
     const f = ctx.frame;
     return drawFrame(
         ctx.dc,
@@ -220,8 +224,12 @@ fn draw(ctx: *segmod.DrawCtx, start_x: u16) !u16 {
 }
 
 /// This module's bar-segment contribution (registry binding).
-fn naturalWidthHook(frame: *const anyopaque, _: u16) u16 {
-    const f: *const segmod.Frame = @ptrCast(@alignCast(frame));
+fn naturalWidthHook(f: *const contract.Frame, _: u16) u16 {
+    // Without the workspaces module the bar never fills workspace_count (the
+    // only writer is build_options.has_workspaces-gated), so the old code
+    // reserved 270px for a segment that can never paint: "remove a module,
+    // recompile" was not free. Reserve what there is.
+    if (comptime !build_options.has_workspaces) return 0;
     if (f.workspace_count > 0) {
         // All-view collapses 8 tags -> 1: the row reservation narrows with it.
         if (f.is_all_view_active) return all_view_cell_width;
@@ -242,25 +250,18 @@ fn resolveWorkspaceClick(offset: u16) ?usize {
     return idx;
 }
 
-fn onClickHook(
-    offset: u16,
-    left: bool,
-    right: bool,
-    _: *anyopaque,
-    _: *const fn (*anyopaque, u16) void,
-    _: *const fn () void,
-) bool {
-    const idx = resolveWorkspaceClick(offset) orelse return true;
-    if (left) {
+fn onClickHook(ctx: *const contract.ClickCtx) bool {
+    const idx = resolveWorkspaceClick(ctx.offset) orelse return true;
+    if (ctx.is_left) {
         actions.switchTo(@intCast(idx));
-    } else if (right) {
+    } else if (ctx.is_right) {
         const win = focus.getFocused() orelse return true;
         actions.moveWindowTo(win, @intCast(idx));
     }
     return true;
 }
 
-fn drawHook(ctx: *anyopaque, x: u16) !u16 {
+fn drawHook(ctx: *anyopaque, x: u16) !contract.Painted {
     return draw(segmod.castDraw(ctx), x);
 }
 

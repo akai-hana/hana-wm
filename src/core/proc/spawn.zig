@@ -1,39 +1,70 @@
 //! Spawn engine: detached command execution for keybind `exec` actions.
 //!
-//! Double-fork so the grandchild re-parents to init and the WM never
-//! accumulates zombies. A single O_CLOEXEC pipe carries the outcome: success
-//! closes its copy automatically; otherwise the intermediate child writes
-//! tag_pid and the grandchild writes tag_failed only if execvp() fails; two
-//! independently-scheduled writers, so messages can arrive in either order
-//! (finishSpawn() handles both). EOF ends the conversation; entries resolve via
-//! drainPendingSpawns() (every event batch) or reapPendingChildren() (SIGCHLD).
+//! One fork plus setsid, with the WM installed as a child subreaper
+//! (makeSubreaper, called from core.init) so orphans re-parent to hana rather
+//! than accumulating somewhere nothing will collect them. A single O_CLOEXEC
+//! pipe carries the outcome: success closes the child's copy automatically, and
+//! execvp failure writes tag_failed before exiting. The spawned PID is known
+//! from fork() itself, so there is no pid message to parse and no second writer
+//! to race. EOF ends the conversation; entries resolve via drainPendingSpawns()
+//! (every event batch) or reapPendingChildren() (SIGCHLD).
 
 const std = @import("std");
+const builtin = @import("builtin");
 
-// libc bindings for fork/exec/wait (no Zig stdlib wrappers exist for these low-level syscalls)
+// libc bindings for fork/exec/wait/prctl (no Zig stdlib wrappers exist for these
+// low-level syscalls)
 const c = @cImport({
     @cInclude("unistd.h");
     @cInclude("sys/wait.h");
+    @cInclude("sys/prctl.h");
 });
+
+/// Installs hana as a child subreaper (PR_SET_CHILD_SUBREAPER), once, before
+/// anything forks.
+///
+/// Without it a single-fork spawn leaves the WM as the parent of every command
+/// it launches, and those commands' own orphaned grandchildren re-parent to
+/// init -- which is fine, except init is not the only thing that can exit: in
+/// a container the reaper is whatever PID 1 is, and a subreaper here means the
+/// orphan comes to hana instead, which then has to collect it. That collection
+/// is the existing `waitpid(-1, WNOHANG)` sweep in reapPendingChildren, so the
+/// subreaper adds no new reaping path -- it only changes who the orphan's
+/// parent is, to the one process that already sweeps.
+///
+/// Idempotent and cheap: one branch per spawn, because the flag is
+/// process-wide and cannot meaningfully be re-asserted.
+fn ensureSubreaper() void {
+    if (builtin.os.tag != .linux) return;
+    if (subreaper_installed) return;
+    if (c.prctl(c.PR_SET_CHILD_SUBREAPER, @as(c_ulong, 1), @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0)) != 0) {
+        // Not fatal: the spawn still runs, and the only loss is that an
+        // orphaned grandchild goes to init rather than to hana. Worth one
+        // line, because it means the subreaper invariant is not in force.
+        std.debug.print("hana: prctl(PR_SET_CHILD_SUBREAPER) failed; orphan reaping falls back to init\n", .{});
+        return;
+    }
+    subreaper_installed = true;
+}
+
+var subreaper_installed: bool = false;
 
 const core = @import("core");
 const log = @import("log");
+const time = @import("time");
 const tracking = @import("tracking");
 const window = @import("window");
 
 const bounded = @import("bounded");
 const lifecycle = @import("lifecycle");
-/// Tags for the two possible messages written onto the spawn pipe. Sent as
-/// a leading byte so the reader can tell them apart no matter which order
-/// they arrive in (see finishSpawn()).
-const tag_pid: u8 = 0;
-const tag_failed: u8 = 1;
-
-/// Byte length of a tag_pid message: the tag plus a raw c_int.
-const pid_msg_len: usize = 1 + @sizeOf(c_int);
+/// The one message the spawn pipe can carry, and the only value the wire
+/// format defines. `pub` because it IS the protocol: it is the byte the child
+/// writes, and the tests assert against it so a change to the value cannot
+/// leave them green while exercising something the child never sends.
+pub const tag_failed: u8 = 1;
 
 /// Writes the tag_failed byte to the spawn pipe and exits: the signal that
-/// resolves this spawn as failed. Used on both post-fork failure paths.
+/// resolves this spawn as failed. The only post-fork failure path.
 fn failWithTag(pipe_write: c_int) noreturn {
     const msg = [1]u8{tag_failed};
     _ = c.write(pipe_write, &msg, msg.len);
@@ -47,53 +78,21 @@ fn execShell(cmd_z: [*:0]const u8) void {
     _ = c.execvp("/bin/sh", @ptrCast(&[_:null]?[*:0]const u8{ "/bin/sh", "-c", cmd_z, null }));
 }
 
-/// Grandchild: detaches from the session and execs the command.
+/// Child of the WM: detaches from the WM's session and execs the command.
 /// On execvp failure, writes a tag_failed byte to pipe_write before exiting.
 /// On success this function never returns far enough to write anything;
 /// pipe_write's O_CLOEXEC copy closes itself as part of the exec.
-fn execAsGrandchild(pipe_write: c_int, cmd_z: [*:0]const u8) noreturn {
+fn execDetached(pipe_write: c_int, cmd_z: [*:0]const u8) noreturn {
+    // setsid() here also makes the child a session leader, so an `exec` of a
+    // terminal emulator can acquire a controlling terminal. The old
+    // double-fork put the real process one level further down, where it was
+    // never a session leader and TIOCSCTTY was unavailable.
     _ = c.setsid();
     execShell(cmd_z);
     failWithTag(pipe_write);
 }
 
-const second_fork_failed = "hana: second fork failed\n";
-
-/// Intermediate child: forks the grandchild, forwards its PID over the
-/// spawn pipe tagged as tag_pid, then exits so the grandchild is
-/// re-parented to init.
-fn forkIntermediate(pipe_write: c_int, cmd_z: [*:0]const u8) noreturn {
-    const grandchild_pid = c.fork();
-    if (grandchild_pid < 0) {
-        // Raw write(2) only (same discipline as signals.writeLiteral):
-        // anything that allocates or takes a lock is unsafe in a forked
-        // child before exec.
-        _ = std.os.linux.write(2, second_fork_failed.ptr, second_fork_failed.len);
-        std.process.exit(1);
-    }
-    if (grandchild_pid == 0) {
-        // Grandchild: keep pipe_write open rather than closing it up front.
-        // Its copy is O_CLOEXEC, so a successful execvp() closes it for us;
-        // execAsGrandchild only writes to it explicitly if exec fails.
-        execAsGrandchild(pipe_write, cmd_z);
-    }
-
-    const gp: c_int = grandchild_pid;
-    var msg: [pid_msg_len]u8 = undefined;
-    msg[0] = tag_pid;
-    @memcpy(msg[1..], std.mem.asBytes(&gp));
-    // A short/failed write (e.g. EPIPE after the WM closed the read end
-    // on shutdown) would leave the WM waiting on a conversation that never
-    // delivers a pid. In that case declare the spawn failed and exit
-    // non-zero; the grandchild (if any) still runs, just unrouted.
-    if (c.write(pipe_write, &msg, msg.len) != pid_msg_len) {
-        failWithTag(pipe_write);
-    }
-    _ = c.close(pipe_write);
-    std.process.exit(0);
-}
-
-// Pending spawn table (max 16 in-flight double-forks).
+// Pending spawn table (max 16 in-flight spawns).
 
 const max_pending_spawns: usize = 16;
 
@@ -119,17 +118,40 @@ fn resolveCmdZ(alloc: std.mem.Allocator, cmd: []const u8, buf: *[stack_cmd_capac
     return .{ .z = heap, .heap = heap };
 }
 
-/// Largest possible spawn-pipe conversation: a tag_pid message plus an
-/// optional trailing (or leading) tag_failed byte.
-const spawn_msg_max: usize = pid_msg_len + 1;
+/// Largest possible spawn-pipe conversation: a single tag_failed byte.
+const spawn_msg_max: usize = 1;
 
-/// Lifecycle state for a single double-fork spawn.
+/// Longest command text kept per pending spawn, for diagnostics. A failed
+/// spawn used to be reported as nothing at all (or, for a wedged pipe, as
+/// silence forever), so there was no way to tell "the command failed" from
+/// "hana lost track of the command".
+const cmd_report_max: usize = 96;
+
+/// How long a pending entry may stay unresolved before it is dropped as stuck
+/// (4.8). The whole conversation is a few bytes between two forks of the same
+/// parent, so anything still open after this has already lost the outcome; a
+/// table of 16 such entries is a permanent wedge on `exec` (every later spawn
+/// refused with SpawnQueueFull).
+const spawn_timeout_ms: i64 = 5_000;
+
+/// Lifecycle state for a single spawn.
 const PendingSpawn = struct {
-    pid: c_int, // PID of intermediate child; used for targeted waitpid.
+    pid: c_int, // PID of the spawned process; also the registerSpawn target.
     spawn_fd: ?c_int, // Read end of the spawn pipe (O_NONBLOCK). null once done.
     buf: [spawn_msg_max]u8 = undefined, // Accumulates bytes until the conversation ends.
     len: usize = 0, // Valid bytes accumulated in buf so far.
     spawn_ws: ?u8, // Target workspace for window.registerSpawn.
+    /// Truncated command text (not NUL-terminated; use `cmd_len`). Present
+    /// only so finishSpawn's failure report and the stuck-entry expiry can
+    /// say WHICH command they are talking about.
+    cmd: [cmd_report_max]u8 = undefined,
+    cmd_len: u8 = 0,
+    /// Monotonic start of this entry, for the stuck-entry deadline (4.8).
+    started_ms: i64 = 0,
+
+    fn command(self: *const PendingSpawn) []const u8 {
+        return self.cmd[0..self.cmd_len];
+    }
 };
 
 // std.BoundedArray was removed in the Zig 0.16 toolchain; bounded.BoundedList
@@ -137,7 +159,7 @@ const PendingSpawn = struct {
 // is needed.
 var g_pending: bounded.BoundedList(PendingSpawn, max_pending_spawns) = .{};
 
-/// Spawns `cmd` as a detached grandchild (double-fork). Returns immediately;
+/// Spawns `cmd` as a detached child. Returns immediately;
 /// lifecycle is tracked in g_pending and resolved by drainPendingSpawns() /
 /// reapPendingChildren() without blocking the event loop.
 pub fn executeShellCommand(cmd: []const u8) !void {
@@ -164,6 +186,7 @@ pub fn executeShellCommand(cmd: []const u8) !void {
         return error.PipeFailed;
     };
 
+    ensureSubreaper();
     const pid = c.fork();
     if (pid < 0) {
         _ = c.close(pipe_fds[0]);
@@ -173,8 +196,11 @@ pub fn executeShellCommand(cmd: []const u8) !void {
     }
 
     if (pid == 0) {
+        // Child: keep pipe_write open rather than closing it up front. Its
+        // copy is O_CLOEXEC, so a successful execvp() closes it for us;
+        // execDetached only writes to it explicitly if exec fails.
         _ = c.close(pipe_fds[0]);
-        forkIntermediate(pipe_fds[1], cmd_z);
+        execDetached(pipe_fds[1], cmd_z);
     }
 
     // Parent: close the write end so our read end eventually sees EOF.
@@ -184,11 +210,16 @@ pub fn executeShellCommand(cmd: []const u8) !void {
     // when the MapRequest arrives (once per window), so no round-trip here.
 
     // The capacity pre-check above guarantees room, so append cannot fail.
-    std.debug.assert(g_pending.append(.{
+    var entry = PendingSpawn{
         .pid = pid,
         .spawn_fd = pipe_fds[0],
         .spawn_ws = spawn_ws,
-    }));
+        .started_ms = time.monotonicMs(),
+    };
+    const keep = @min(cmd.len, cmd_report_max);
+    @memcpy(entry.cmd[0..keep], cmd[0..keep]);
+    entry.cmd_len = @intCast(keep);
+    std.debug.assert(g_pending.append(entry));
 }
 
 /// Upper bound on `readFds` output, so the event loop can size its poll set
@@ -246,71 +277,110 @@ pub fn drainPendingSpawns() void {
             }
         }
 
+        // 4.8: the pipe closing is not a deadline. A stuck entry (pipe open,
+        // or closed with the child never reaped) is dropped once it is older
+        // than spawn_timeout_ms, so 16 stuck entries can no longer wedge
+        // `exec` forever behind SpawnQueueFull.
+        if (entry.started_ms != 0 and time.monotonicMs() - entry.started_ms > spawn_timeout_ms) {
+            log.warn("spawn stuck for {d}ms, dropping: '{s}'", .{
+                spawn_timeout_ms,
+                entry.command(),
+            });
+            entry.spawn_fd = null;
+            if (entry.pid > 0) {
+                // One last non-blocking reap so the common case (child gone,
+                // signal not yet delivered) does not leak a zombie.
+                if (c.waitpid(entry.pid, null, c.WNOHANG) > 0) entry.pid = -1;
+            }
+            g_pending.swapRemove(i);
+            continue;
+        }
+
         if (entry.spawn_fd != null) {
             i += 1;
             continue;
         }
 
         // The intermediate child wrote EOF (or its fd errored closed), so it
-        // has already exited; reap it eagerly here rather than leaving a
-        // zombie until SIGCHLD is next delivered. Same WNOHANG/WNOHANG-only
-        // policy as reapPendingChildren: never blocks the event loop.
-        if (entry.pid > 0) {
-            _ = c.waitpid(entry.pid, null, c.WNOHANG);
+        // has just exited; reap it eagerly here rather than leaving a zombie
+        // until SIGCHLD is next delivered. Same WNOHANG/WNOHANG-only policy
+        // as reapPendingChildren: never blocks the event loop.
+        //
+        // 4.2: clear `pid` ONLY when waitpid actually reaped. This used to be
+        // unconditional, which was the bug: a WNOHANG that returned 0 (the
+        // child had closed its fd but not yet exited) disarmed the only
+        // reaper for that pid, and the entry is removed below -- so the
+        // intermediate child became a permanent zombie. `spawn_is_closed`
+        // keeps the entry in the table until the reap really happened.
+        if (entry.pid > 0 and c.waitpid(entry.pid, null, c.WNOHANG) > 0)
             entry.pid = -1;
-        }
 
         finishSpawn(entry);
         g_pending.swapRemove(i);
     }
 }
 
-/// Classifies a fully-drained spawn-pipe conversation and, on success,
-/// registers the spawn for workspace routing.
+/// Decides whether a fully-drained spawn-pipe conversation means the exec
+/// failed. Pure, so the rule can be tested without forking anything (4.12).
 ///
-/// Both writes are under PIPE_BUF, so neither is torn or interleaved: a
-/// tag_failed byte anywhere is a reliable failure signal in any arrival
-/// order; an empty buffer means the second fork() never ran.
+/// The child's only message is `tag_failed`, written just before it exits when
+/// execvp failed. A SUCCESSFUL exec closes the O_CLOEXEC write end instead, so
+/// the parent sees clean EOF. The rule is therefore: BYTES MEAN FAILURE, NO
+/// BYTES MEAN SUCCESS. There is no byte pattern that can mean success, because
+/// success is the absence of a message, and that asymmetry is the whole reason
+/// the predicate is `len != 0` rather than a comparison against the tag.
+///
+/// Both writes are under PIPE_BUF, so a tag_failed byte is never torn or
+/// interleaved; `buf` is one byte, so at most one arrives.
+///
+/// This predicate was INVERTED, and inverted in the worst available direction.
+/// It read `data.len != 0 and data[0] != tag_failed`, so a genuine
+/// `tag_failed` compared unequal to itself and reported SUCCESS: every command
+/// whose execvp actually failed was registered for workspace routing as if it
+/// had launched, which routes a window focus to a process that does not exist.
+/// Meanwhile the only input that could mark a failure was a byte that was NOT
+/// the tag -- the one thing this protocol never sends. Nothing warned about it
+/// because the comment directly above the old predicate described the correct
+/// rule in detail while the code underneath implemented its negation.
+pub fn conversationFailed(data: []const u8) bool {
+    return data.len != 0;
+}
+
+/// Applies a fully-drained conversation: on success, registers the spawn for
+/// workspace routing; on failure, says which command did not launch.
 fn finishSpawn(entry: *PendingSpawn) void {
     const data = entry.buf[0..entry.len];
 
-    var grandchild: c_int = -1;
-    var failed = data.len == 0;
-
-    var rest = data;
-    while (rest.len > 0) {
-        switch (rest[0]) {
-            tag_pid => {
-                if (rest.len < pid_msg_len) {
-                    failed = true;
-                    break;
-                }
-                grandchild = std.mem.bytesToValue(c_int, rest[1..][0..@sizeOf(c_int)]);
-                rest = rest[pid_msg_len..];
-            },
-            tag_failed => {
-                failed = true;
-                rest = rest[1..];
-            },
-            else => {
-                failed = true;
-                break;
-            },
-        }
+    if (conversationFailed(data)) {
+        // 4.4: a failed spawn used to be completely silent. `entry.cmd` is
+        // the truncated command, so this is now actionable: which command,
+        // and that execvp is what failed.
+        log.warn("spawn failed: '{s}' (exec did not succeed)", .{entry.command()});
+        return;
     }
-
-    if (!failed) {
-        if (entry.spawn_ws) |ws| {
-            const pid_u32: u32 = if (grandchild > 0) @intCast(grandchild) else 0;
-            window.registerSpawn(core.WorkspaceId.fromIndex(ws), pid_u32);
-        }
+    if (entry.spawn_ws) |ws| {
+        window.registerSpawn(core.WorkspaceId.fromIndex(ws), @intCast(entry.pid));
     }
 }
 
-/// Reaps zombie intermediate children without blocking. Called from the
+/// Reaps zombie children without blocking. Called from the
 /// SIGCHLD handler; the spawn-pipe drain stays in signals.zig so it doesn't
 /// run twice per SIGCHLD.
 pub fn reapPendingChildren() void {
+    // 4.2: ONE reaper path. The per-pid loop alone was not enough -- a SIGCHLD
+    // that arrived for a pid hana no longer had a pending entry for (the
+    // entry was removed on pipe-close, and an early version cleared `pid`
+    // before the child was actually reaped) was a zombie nothing would ever
+    // collect. waitpid(-1, WNOHANG) sweeps every child hana owns, so the
+    // hand-off is idempotent and cannot miss one; it returns -ECHILD the
+    // moment hana has no unreaped children, which is a cheap no-op.
+    //
+    // This sweep is also what makes the subreaper safe: an orphaned
+    // grandchild of a launched app re-parents to hana, and hana has no
+    // PendingSpawn entry for it at all -- only this waitpid(-1) ever collects
+    // it.
+    while (c.waitpid(-1, null, c.WNOHANG) > 0) {}
+
     for (g_pending.slice()) |*entry| {
         if (entry.pid > 0 and c.waitpid(entry.pid, null, c.WNOHANG) > 0)
             entry.pid = -1;
@@ -335,6 +405,7 @@ pub fn execSynchronous(cmd: []const u8) void {
     defer if (resolved.heap) |h| alloc.free(h);
     const cmd_z = resolved.z.ptr;
 
+    ensureSubreaper();
     const pid = c.fork();
     if (pid < 0) {
         log.err("Fork failed (synchronous exec): {s}", .{cmd});

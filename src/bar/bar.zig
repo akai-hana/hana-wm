@@ -40,7 +40,10 @@ const window = @import("window");
 
 const drawing = @import("drawing");
 const metrics = @import("metrics");
+const Metrics = metrics.Metrics;
 const segmod = @import("segment");
+const scaffold = @import("scaffold");
+const title_geom = @import("geom");
 const barwin = @import("win");
 
 // Bar visibility subsystem (pure decisions only; bar.zig keeps the wire glue).
@@ -183,58 +186,53 @@ fn anyBoolHook(comptime hook: std.meta.FieldEnum(contract.Segment), args: anytyp
 
 // Bar height / font-size resolution.
 //
-// Owns everything needed to decide the bar's pixel height and effective font
-// size from config + font metrics, including the percentage-font-size probe
-// (which measures through drawing.probeFontMetrics' throwaway surface, no
-// live DrawContext is touched). The resolved font size is published to the
-// bar-owned metrics module (metrics.zig) for drawing to read; no config is
-// mutated.
+// The RULES live in bar/metrics.zig (`metrics.resolve`), which is pure: it
+// takes the configured values, the screen, and a font probe, and returns a
+// `Metrics` value. This section only supplies the two live pieces -- the
+// current config, and a probe that measures through
+// drawing.probeFontMetrics' throwaway surface (no live DrawContext is
+// touched) -- and threads the result into bar creation, draw-context
+// construction, and the surviving State's own value. No global, no config
+// mutation, and no save/restore: a bar's metrics belong to that bar (21.5).
 
-fn probeMetrics(size_override: ?u16) ?drawing.FontMetrics {
+/// Measures the configured fonts at `trial_pt`. The point size is always
+/// explicit: the only two callers are the metric probe itself (a fixed trial
+/// size) and `metrics.resolve`'s height decision, which measures at the
+/// DPI-scaled base.
+fn probeMetrics(trial_pt: u16) ?drawing.FontMetrics {
     const cs = core.getState();
-    const sized = drawing.buildSizedFontList(cs.alloc, size_override) catch return null;
-    defer drawing.freeSizedFontList(cs.alloc, sized);
+    var sized = drawing.SizedFontList.build(cs.alloc, trial_pt) catch return null;
+    defer sized.deinit();
     return drawing.probeFontMetrics(
         cs.alloc,
-        core.dpi_info,
-        sized,
+        core.dpi(),
+        sized.items,
     );
 }
 
-fn resolvePercentageFontSize(bar_height: u16) ?u16 {
-    // Probe metrics at a trial point size via the override parameter, so
-    // there is no save/mutate/restore round on cs.config. 100 pt is an
-    // arbitrary stable probe; only the ascent+descent ratio is used.
-    const trial_pt: u16 = 100;
+/// Resolves the bar's metrics from the live config and screen. The rules
+/// themselves live in `metrics.resolve` (21.5); this only supplies them.
+fn resolveBarMetrics() Metrics {
     const cs = core.getState();
+    return metrics.resolve(.{
+        .font_size = cs.config.bar.font_size,
+        .height = cs.config.bar.height,
+        .screen_height = cs.screen.height_in_pixels,
+    }, probeTextHeight);
+}
+
+/// The `metrics.Probe` adapter: the configured fonts' ascent+descent at a
+/// trial point size, or null when none could be measured.
+///
+/// Pango reports i16 and a descent is a positive-downward distance here, so
+/// the total is taken in i32 and floored at 0: a font that reports a
+/// pathological negative total must clamp to "no measurement" rather than
+/// wrap through `@intCast` in ReleaseFast.
+fn probeTextHeight(trial_pt: u16) ?u32 {
     const m = probeMetrics(trial_pt) orelse return null;
-    const px_per_pt: f32 = @as(f32, @floatFromInt(@max(1, m.ascent + m.descent))) /
-        @as(f32, @floatFromInt(trial_pt));
-    const max_size_pt = @as(f32, @floatFromInt(bar_height)) / px_per_pt;
-    const cfg_pct = cs.config.bar.font_size.value / 100.0;
-    // Clamp before casting, mirroring types.scaleToU16: a large font_size
-    // percentage must not wrap the u16 cast into UB in ReleaseFast.
-    const clamped = std.math.clamp(
-        max_size_pt * cfg_pct,
-        1.0,
-        @as(f32, std.math.maxInt(u16)),
-    );
-    return @as(u16, @intFromFloat(@round(clamped)));
-}
-
-fn calcBarHeightAndFontSize() u16 {
-    const cs = core.getState();
-    metrics.recompute();
-    if (cs.config.bar.height) |h| {
-        const height = scale.scaleBarHeight(h, cs.screen.height_in_pixels);
-        if (cs.config.bar.font_size.is_percentage) {
-            if (resolvePercentageFontSize(height)) |sz|
-                metrics.setScaledFontSize(sz);
-        }
-        return height;
-    }
-    const m = probeMetrics(null) orelse return scale.default_bar_height_px;
-    return scale.clampBarHeight(@max(1, m.ascent + m.descent));
+    const total: i32 = @as(i32, m.ascent) + @as(i32, m.descent);
+    if (total <= 0) return null;
+    return @intCast(total);
 }
 
 /// Uniform poll wakeup: runs every module's onPollWakeup hook (prompt caret
@@ -255,10 +253,11 @@ pub fn onPollWakeup() void {
 }
 
 /// Combines every module's poll deadline (clock tick, prompt caret blink,
-/// carousel scroll) into the shortest non-negative wait. Negatives mean
-/// "no wake needed" and are ignored; when every module returns negative the
-/// bar sleeps without polling.
-pub fn pollTimeoutMs() i32 {
+/// carousel scroll) into the shortest non-negative wait, or null when no
+/// module wants one. Module hooks still speak in negatives ("no wake needed");
+/// THIS is the single place that turns that into absence, because it is the
+/// bar's whole contribution to core's deadline reduction (see core/loop/timers).
+pub fn pollTimeoutMs() ?i32 {
     // A hidden bar paints nothing, so no per-frame deadline (clock tick,
     // caret blink, carousel scroll) can make progress: the modules would
     // re-arm polling forever without ever being drawn to, spinning the event
@@ -268,14 +267,14 @@ pub fn pollTimeoutMs() i32 {
     if (gBar.state) |s| {
         if (!s.vis.shown) return -1;
     }
-    var timeout: i32 = -1;
+    var nearest: ?i32 = null;
     for (bar_mods) |m| {
         if (m.pollTimeoutMs) |h| {
             const t = h();
-            if (t >= 0) timeout = if (timeout < 0) t else @min(timeout, t);
+            if (t >= 0 and (nearest == null or t < nearest.?)) nearest = t;
         }
     }
-    return timeout;
+    return nearest;
 }
 
 /// Routes a keypress through every module that consumes one (the chrome
@@ -284,7 +283,11 @@ pub fn chromeHandleKeypress(
     event: *const xcb.xcb_key_press_event_t,
     matched: ?*const types.Action,
 ) bool {
-    return anyBoolHook(.handleKeypress, .{ event, matched });
+    // `Segment.handleKeypress` takes the OPAQUE `contract.KeyPressEvent`, so
+    // the cast happens here: this is the one place a real X key-press event
+    // enters the segment registry, and the bar is the only producer of it.
+    const key_event: *const contract.KeyPressEvent = @ptrCast(event);
+    return anyBoolHook(.handleKeypress, .{ key_event, matched });
 }
 
 /// Toggles the chrome overlay. Routed through the resolved title module's
@@ -313,8 +316,21 @@ fn titleIdBound(s: *State) ?SegBound {
 /// focus for the title). Exported as a `BarHandlers.dispatchClick`-shaped
 /// trampoline (see titleClickTrampoline).
 fn dispatchClick(s: *State, id: usize, offset: u16, is_left: bool, is_right: bool) void {
-    if (segAt(id).onClick) |oc|
-        _ = oc(offset, is_left, is_right, s, titleClickTrampoline, redrawInsideGrab);
+    if (segAt(id).onClick) |oc| {
+        // Named, not inline `&.{}`: the temporary is only guaranteed to live
+        // to the end of the call expression, and a `ctx` that outlived it (a
+        // module storing the pointer) would be a silent lifetime bug. This
+        // says the ctx cannot outlive the call.
+        const ctx: contract.ClickCtx = .{
+            .offset = offset,
+            .is_left = is_left,
+            .is_right = is_right,
+            .state = s,
+            .title_click = titleClickTrampoline,
+            .redraw = redrawInsideGrab,
+        };
+        _ = oc(&ctx);
+    }
 }
 
 /// Global bar coordination flags. Read and written exclusively on the main
@@ -345,8 +361,16 @@ const WindowCtx = struct {
     win_id: u32,
     colormap: u32,
 
+    /// Destroys the window AND frees its colormap, in that order, through
+    /// win.zig's single teardown (20.4). This used to free only the colormap,
+    /// so both real teardown paths -- shutdown and the reload-time recreate --
+    /// had to remember to call `xcb_destroy_window` themselves, and did, in
+    /// two places. The one that forgot would leak the window and keep the bar
+    /// on screen with no way back to it. win.zig owns both halves now, and
+    /// the errdefer on a half-built bar is the only place left that has to
+    /// reach past this.
     fn deinit(self: *WindowCtx) void {
-        barwin.freeColormap(self.conn, self.colormap);
+        barwin.destroyBarWindow(self.conn, self.win_id, self.colormap);
     }
 };
 
@@ -381,6 +405,17 @@ const max_click_bounds: usize = bar_mods.len;
 /// falls back to re-measuring at draw time (layout math identical, no win).
 const max_right_segments: usize = 16;
 
+/// Cap on solved row slots in one frame.
+///
+/// The layout is RUNTIME config (`BarLayout.segments` is an ArrayList) and a
+/// config may list the same segment in several layouts, so there is no
+/// comptime ceiling to derive: this is a generous fixed bound, and overflow is
+/// handled rather than trusted (see RowPlan.push). Generous on purpose -- the
+/// alternative, a cap that silently dropped slots, would drop click bounds and
+/// paints with no trace, and `plan.slots[0..len]` past the end is a panic in
+/// Debug and out-of-bounds reads in ReleaseFast.
+const max_row_slots: usize = 64;
+
 /// Cap on updateIfDirty's re-request redraw loop: a module that keeps
 /// re-requesting a full redraw past this many iterations is treated as a
 /// stall (logged), keeping a rogue module from busy-spinning the batch.
@@ -400,8 +435,91 @@ const RightCluster = struct {
     /// Reserved width the right cluster occupies: segment widths plus the
     /// inter-segment spacing, minus the trailing gap of each right layout.
     total: u16 = 0,
-    /// Running draw index, advanced by `take` per right layout.
+    /// Running solve index, advanced per right layout so each layout reads
+    /// its own slice of `widths`.
     ridx: usize = 0,
+    /// u32 accumulator for `total`; saturates into the u16 on conversion.
+    total_raw: u32 = 0,
+    /// Scaled inter-segment spacing, cached by solve so the backward pass
+    /// does not re-derive it per layout.
+    scaled_spacing: u16 = 0,
+    /// Continuation cursor across right layouts, so they lay out back-to-back
+    /// rather than each restarting from the bar's right edge and overlapping
+    /// the previous layout's pixels.
+    right_x: u16 = 0,
+};
+
+/// One solved row slot: the geometry and the flags the paint pass needs,
+/// with no draw call anywhere near it. (20.1)
+///
+/// The split exists because geometry, hit-testing and painting were one unit
+/// of change in drawAllInner: adding a segment meant editing a loop that
+/// measured it, recorded its click bound, scoped its ticker, cleared its
+/// region and drew it, all interleaved. Solve produces these; paint walks them.
+const RowSlot = struct {
+    /// Segment name, as it appears in the layout.
+    name: []const u8,
+    /// Reserved width, from the measure pass (or the center share).
+    w: u16,
+    /// Left edge of the reservation, SOLVED. Only set for right-cluster slots,
+    /// where placement is purely measurement-derived and therefore final.
+    /// Left/center slots deliberately leave it 0 and let paint thread its own
+    /// cursor: their advance depends on the width a segment actually PAINTS,
+    /// which is only known once it has been drawn (see paintRowPlan).
+    x: u16 = 0,
+    /// Center-slot segments carry no trailing gap.
+    omit_gap: bool = false,
+    /// Center-slot index, for the share arithmetic in the paint advance.
+    center_idx: u16 = 0,
+    /// Segment owns its pixels this frame (dirty or full redraw).
+    repaintable: bool = false,
+    /// Self-ticker: needs a scope recorded in whichever cluster it lands.
+    self_ticking: bool = false,
+    /// Right cluster (solved backwards), vs left/center (solved forwards).
+    is_right: bool = false,
+    /// First slot of its right LAYOUT. Right layouts butt against each other
+    /// with no inter-layout gap, so the first slot of each one starts a fresh
+    /// gap run: the slot to its left is in a different layout, and the
+    /// inter-layout space is already accounted for in `right_total`.
+    right_layout_start: bool = false,
+};
+
+/// The whole row's solved geometry for one frame, in PAINT order.
+///
+/// Paint order is the order slots must be drawn, not solve order: the right
+/// cluster is measured forwards but painted right-to-left, so it is reversed
+/// into paint order here rather than at draw time. That reversal is the
+/// fiddly part the item warned about, and doing it once in solve is what lets
+/// paint be a single flat loop with no backward cursor.
+const RowPlan = struct {
+    slots: [max_row_slots]RowSlot = undefined,
+    len: usize = 0,
+    /// The right cluster's reserved width, subtracted from left/center budgets.
+    right_total: u16 = 0,
+    /// Where the right cluster's left edge ended up; the continuation cursor
+    /// shared across right layouts so they butt against each other.
+    right_x: u16 = 0,
+    /// Scratch for the right-cluster measure pass.
+    cluster: RightCluster = .{},
+    /// Latched once a slot was dropped, so the log is one line per frame
+    /// instead of one per segment.
+    overflowed: bool = false,
+
+    /// Appends a solved slot. On overflow the slot is DROPPED and `len` is left
+    /// alone, so `slots[0..len]` can never index past the array. Dropping is
+    /// still wrong (that segment loses its paint and its click bound), so it is
+    /// logged once per frame rather than swallowed.
+    inline fn push(self: *RowPlan, slot: RowSlot) void {
+        if (self.len >= max_row_slots) {
+            if (!self.overflowed) {
+                self.overflowed = true;
+                log.warnOnErr(error.RowPlanOverflow, "bar solveRowPlan");
+            }
+            return;
+        }
+        self.slots[self.len] = slot;
+        self.len += 1;
+    }
 };
 
 /// On-screen hit-test bound of one segment, recorded by recordClickBound
@@ -537,6 +655,17 @@ const TitleScratch = struct {
     /// points into them and click hit-testing reuses them after the draw.
     titles_buf: [max_frame_windows][]const u8 = undefined,
     geoms_buf: [max_frame_windows]?model.Rect = undefined,
+    /// Storage for the focused window's title. (11.9) The `titles_buf` entries
+    /// above are copies; the focused title used to be a slice straight into
+    /// the wincache's per-window `title_buf`, so the DrawCtx retained a
+    /// borrowed pointer into a cache that a title change overwrites in place.
+    /// That is the same window as often as not -- the focused window is
+    /// usually also in `wins_slice`, and it is copied on the line above --
+    /// so the one field with the widest lifetime had the only unguarded
+    /// borrow. Copying costs one memcpy and removes the question of which
+    /// readers may hold the slice across a cache write.
+    focused_title_buf: [wincache.max_title_len]u8 = undefined,
+    focused_title_len: u16 = 0,
 };
 
 /// Last-seen core fact revisions (see core.Facts). Each is diffed against the
@@ -782,9 +911,9 @@ const State = struct {
     /// naturalWidth hook, or 0 for an unknown/removed segment name.
     fn measureSegmentWidth(self: *State, frame: *const segmod.Frame, name: []const u8) u16 {
         const id = segId(name) orelse return 0;
-        // The hook's first parameter is `*const anyopaque` (the contract keeps
-        // no import edge into the bar layer), so the cast to the shared
-        // segment Frame happens HERE, once, instead of at each call site.
+        // The hook takes a real `*const contract.Frame` (21.1), and
+        // `segmod.Frame` is an alias for exactly that, so this passes the
+        // frame through with no cast and no promise-in-a-comment.
         if (segAt(id).naturalWidth) |nw| return nw(frame, self.clock.width);
         return 0;
     }
@@ -836,7 +965,18 @@ const State = struct {
         if (wins_slice.len > 0 and self.title_data.minimized.contains(wins_slice[0]))
             minimized_title = self.title_data.titles_buf[0];
         ctx.focused_window = focus.getFocused();
-        ctx.focused_title = if (ctx.focused_window) |fw| wincache.peekTitle(fw) else "";
+        // Copy, do not borrow (11.9): `peekTitle` returns a slice of the
+        // cache's own storage, and this ctx outlives the draw through
+        // `frame.last_ctx`. See focused_title_buf.
+        if (ctx.focused_window) |fw| {
+            const src = wincache.peekTitle(fw);
+            @memcpy(self.title_data.focused_title_buf[0..src.len], src);
+            self.title_data.focused_title_len = @intCast(src.len);
+            ctx.focused_title = self.title_data.focused_title_buf[0..src.len];
+        } else {
+            self.title_data.focused_title_len = 0;
+            ctx.focused_title = "";
+        }
         ctx.minimized_title = minimized_title;
         ctx.current_ws_wins = wins_slice;
         ctx.minimized_set = &self.title_data.minimized;
@@ -902,24 +1042,54 @@ const State = struct {
 
     /// Warns on a draw failure and reports the position unchanged, so a broken
     /// segment can't corrupt the layout.
-    inline fn reportDrewNothing(x: u16) u16 {
+    /// One segment's draw result: what it painted, and whether that counts as
+    /// a paint. They differ only in the zero-width case, which is the whole
+    /// point of returning both (see contract.Painted).
+    const Drawn = struct {
+        painted: contract.Painted,
+        drew: bool,
+    };
+
+    /// An unknown or draw-less segment name: nothing was painted, and the
+    /// row falls back to the reservation.
+    inline fn reportDrewNothing(x: u16) contract.Painted {
         log.warnOnErr(error.DrewInvalidSegment, "bar drawSegment");
-        return x;
+        return contract.Painted.nothing(x);
     }
 
     /// Draws a segment by registry dispatch, catching and logging errors
-    /// instead of propagating them. On failure returns `x` unchanged (the
-    /// "drew nothing" signal) so a broken segment can't corrupt the layout.
-    fn drawSegment(self: *State, ctx: *segmod.DrawCtx, name: []const u8, x: u16, width: ?u16) u16 {
-        const id = segId(name) orelse return reportDrewNothing(x);
-        if (segAt(id).draw == null) return reportDrewNothing(x);
+    /// instead of propagating them, and reports the width it actually painted
+    /// back to the segment.
+    ///
+    /// The width handback and the painted/nothing decision live in
+    /// `scaffold.finishDraw` (21.7) rather than inline here: they are the
+    /// bar's post-draw policy, but testing them through this loop would need a
+    /// live DrawContext and an X connection, so in practice they would go
+    /// untested -- and a segment that forgets to record its own drawn width
+    /// stays locked onto its startup width with its neighbours overlapping it
+    /// forever, with no symptom but a bar that looks wrong.
+    fn drawSegment(self: *State, ctx: *segmod.DrawCtx, name: []const u8, x: u16, width: ?u16) Drawn {
+        const id = segId(name) orelse return .{ .painted = reportDrewNothing(x), .drew = false };
+        if (segAt(id).draw == null) return .{ .painted = reportDrewNothing(x), .drew = false };
         // The DrawCtx is shared mutable scratch: pin the reserved width into it
         // immediately before the draw so width-reading renderers (the title)
-        // advance correctly.
+        // advance correctly. `name` goes in the same way, so a module can
+        // resolve its own themed colors (the slider's fill reads
+        // segmentValueFg(name)) without the draw hook carrying a per-segment
+        // argument.
+        ctx.name = name;
         ctx.width = width orelse self.measureSegmentWidth(&ctx.frame, name);
-        return segAt(id).draw.?(ctx, x) catch |e| {
+        const painted = segAt(id).draw.?(ctx, x) catch |e| {
             log.warnOnErr(e, "bar drawSegment");
-            return x;
+            // A caught error is a broken segment, not a segment with nothing
+            // to show: it painted nothing either way, but reporting it as a
+            // zero-width PAINT would let the next layout collapse a slot that
+            // only failed this once.
+            return .{ .painted = contract.Painted.nothing(x), .drew = false };
+        };
+        return .{
+            .painted = painted,
+            .drew = scaffold.finishDraw(segAt(id), painted),
         };
     }
 
@@ -937,17 +1107,20 @@ const State = struct {
         scaled_spacing: u16,
     ) u16 {
         const x_before = x;
-        const drew_x = self.drawSegment(ctx, name, x, w);
-        const drew = drew_x != x_before;
-        // A successful draw paints its trailing gap (omitted after the title so
-        // the next center segment sits flush). On failure drawSegment returned
-        // x unchanged, but the full reserved `w` (+ gap unless omitted) is
-        // still consumed so the next segment leftward starts where the layout
-        // pass expects -- leaving x unchanged would let it paint over this
-        // failed slot and desync the cluster.
-        if (drew and !omit_gap) self.paintGap(drew_x, scaled_spacing);
+        const drawn = self.drawSegment(ctx, name, x, w);
+        const painted = drawn.painted;
+        // The segment says whether it painted, instead of the bar guessing it
+        // from "did you move x?". A successful zero-width draw (an absent
+        // readout) and a caught error both end up here with width == 0, and
+        // both correctly consume the whole reserved `w` so the next segment
+        // leftward starts where the layout pass expects -- leaving x unchanged
+        // would let it paint over this slot and desync the cluster.
+        const drew = drawn.drew;
+        // A real draw paints its trailing gap (omitted after the title so the
+        // next center segment sits flush).
+        if (drew and !omit_gap) self.paintGap(painted.end_x, scaled_spacing);
         return if (drew)
-            drew_x + (if (omit_gap) 0 else scaled_spacing)
+            painted.end_x + (if (omit_gap) 0 else scaled_spacing)
         else
             x_before + w;
     }
@@ -956,70 +1129,16 @@ const State = struct {
         self.clearRegion(gap_x, scaled_spacing);
     }
 
-    fn drawRightSegments(
-        self: *State,
-        ctx: *segmod.DrawCtx,
-        names: []const []const u8,
-        widths: ?[]const u16,
-        is_full_redraw: bool,
-        right_x: *u16,
-    ) void {
-        const frame = &ctx.frame;
-        const scaled_spacing = renderBar().scaledSpacing(self.render.height);
-        // Runs across the whole right cluster, NOT per layout: multiple right
-        // layouts butt against each other (no inter-layout spacing, matching
-        // the reservation computed up front in drawAllInner) instead of each
-        // restarting from the bar's right edge and overlapping the previous
-        // layout's pixels.
-        var cur_x = right_x.*;
-        var pending_gap = false;
-        var i = names.len;
-        while (i > 0) {
-            i -= 1;
-            // Widths measured once up front in drawAllInner (null only when the
-            // right cluster exceeds the scratch buffer, which falls back to the
-            // original measure-at-draw re-measurement below).
-            const seg_w = if (widths) |ws| ws[i] else self.measureSegmentWidth(frame, names[i]);
-            // Saturating subtraction: a pathological width sum must clamp at 0,
-            // not underflow into a wrap-around rightward paint.
-            cur_x = cur_x -| seg_w;
-            if (pending_gap) cur_x = cur_x -| scaled_spacing;
-
-            if (isRole(names[i], self_ticking_ids)) self.recordSelfTickerScope(frame, names[i], cur_x);
-            self.recordClickBound(names[i], cur_x, seg_w);
-
-            if (self.isSegmentRepaintable(names[i])) {
-                if (!is_full_redraw) {
-                    self.clearRegion(cur_x, seg_w);
-                }
-                const drew = self.drawSegment(ctx, names[i], cur_x, null) != cur_x;
-                if (drew) {
-                    if (pending_gap) {
-                        self.paintGap(cur_x + seg_w, scaled_spacing);
-                    }
-                }
-                // A failed draw still occupies its reserved slot as empty
-                // (background) space, so the next segment leftward gets the
-                // same inter-segment gap the layout pass computed. Keeping the
-                // bookkeeping uniform here prevents desyncing downstream
-                // placement on the next frame.
-                pending_gap = true;
-                self.clearSegmentDirty(names[i]);
-            } else {
-                pending_gap = true;
-            }
-        }
-        right_x.* = cur_x;
-    }
-
     /// Repaints the bar into the off-screen pixmap. When every segment is
     /// dirty (full redraw) the whole background is cleared once;
     /// otherwise only the dirty segments' regions are repainted, leaving
     /// unchanged pixels from the previous frame untouched.
+    /// Solves the frame's row geometry and paints it. The two halves talk
+    /// through one `RowPlan` (20.1): solve measures and pins every slot, paint
+    /// walks the plan in paint order. Nothing in solve draws, and nothing in
+    /// paint measures.
     fn drawAllInner(self: *State, ctx: *segmod.DrawCtx) void {
         const r = &self.render;
-        const frame = &ctx.frame;
-        const scaled_spacing = renderBar().scaledSpacing(r.height);
         const is_full_redraw = self.isFullDirty();
         self.dirty.span_x = 0;
         self.dirty.span_w = 0;
@@ -1028,92 +1147,201 @@ const State = struct {
             self.clearRegion(0, r.width);
         }
 
-        var right_widths: [max_right_segments]u16 = undefined;
-        var right_count: usize = 0;
-        var right_ridx: usize = 0;
-        var right_total_raw: u32 = 0;
-        // Measure every right-position segment once up front: reserved width
-        // for left/center placement plus the per-segment widths the draw uses.
-        // Accumulate the reservation in u32 (segment widths + gaps could push
-        // past u16 on a very wide desktop) and clamp into the u16 handled below.
+        var plan: RowPlan = .{ .right_x = r.width };
+        self.solveRowPlan(ctx, &plan, is_full_redraw);
+        self.paintRowPlan(ctx, &plan, is_full_redraw);
+    }
+
+    /// Measures the frame into `plan`: right-cluster widths and their backward
+    /// positions first (so left/center know how much room is gone), then the
+    /// left/center rows forwards. Records nothing on `self` -- the click and
+    /// ticker-scope bookkeeping belongs to paint, which is the only half that
+    /// knows a slot actually got drawn.
+    fn solveRowPlan(self: *State, ctx: *segmod.DrawCtx, plan: *RowPlan, is_full_redraw: bool) void {
+        _ = is_full_redraw;
+        const r = &self.render;
+        const frame = &ctx.frame;
+        const scaled_spacing = renderBar().scaledSpacing(r.height);
+        plan.cluster.scaled_spacing = scaled_spacing;
+        plan.cluster.right_x = r.width;
+
+        // Right cluster: measure once, up front, for two reasons. Left/center
+        // placement must shrink around the space it will occupy, and the draw
+        // must not re-measure what solve already knows.
         for (renderBar().layout.items) |lay| {
             if (lay.position != .right) continue;
             for (lay.segments.items) |seg| {
                 const w = self.measureSegmentWidth(frame, seg);
-                if (right_count < max_right_segments) right_widths[right_count] = w;
-                right_count += 1;
-                right_total_raw += @as(u32, w) + scaled_spacing;
+                if (plan.cluster.count < max_right_segments) {
+                    plan.cluster.widths[plan.cluster.count] = w;
+                }
+                plan.cluster.count += 1;
+                // u32: segment widths plus gaps can exceed u16 on a very wide
+                // desktop, and this feeds a u16 field.
+                plan.cluster.total_raw += @as(u32, w) + scaled_spacing;
             }
-            if (lay.segments.items.len > 0) right_total_raw -= scaled_spacing;
+            if (lay.segments.items.len > 0) plan.cluster.total_raw -= scaled_spacing;
         }
-        const right_total: u16 = @intCast(@min(right_total_raw, std.math.maxInt(u16)));
+        plan.right_total = @intCast(@min(plan.cluster.total_raw, std.math.maxInt(u16)));
 
-        self.clicks.len = 0;
-        var x: u16 = 0;
-        // Continuation cursor for the right cluster. Shared across ALL right
-        // layouts so they lay out back-to-back (measure reserves one span for
-        // the whole cluster); see drawRightSegments.
-        var right_x = r.width;
+        // Left/center rows, forwards. The center share is computed here because
+        // it is geometry, not painting: the budget is `avail` minus whatever
+        // the right cluster reserved AND whatever the preceding left/center
+        // layouts will claim. This cursor tracks the CLAIM (reserved width plus
+        // gap), which is what the next row's budget has to shrink around; the
+        // painted cursor paint threads separately can differ by a segment that
+        // over- or under-ran its reservation, and deliberately so, since a
+        // click bound has to match the pixels rather than the plan.
+        var claimed: u16 = 0;
         for (renderBar().layout.items) |lay| {
             switch (lay.position) {
                 .left, .center => {
-                    // Available horizontal space before the right cluster.
-                    const avail = r.width -| x -| right_total;
+                    // Space before the right cluster; saturating because a
+                    // pathological reservation must clamp at 0, not wrap.
+                    const avail = r.width -| claimed -| plan.right_total;
                     const budget = centerRowBudget(self, frame, lay, avail, scaled_spacing);
                     const remaining = budget.remaining;
                     const center_count = budget.center_count;
                     var center_idx: u16 = 0;
                     for (lay.segments.items) |seg| {
                         const is_center = (lay.position == .center) and isRole(seg, center_slot_ids);
-                        const omit_gap = is_center;
-                        // Center-slot segments in a center row split the whole
-                        // remaining budget evenly, left-to-right in config
-                        // order (centerShare); widths stay contiguous (no gap),
-                        // so duplicates can't overlap the right cluster.
+                        // Center slots split the whole remaining budget evenly,
+                        // left-to-right in config order, and stay contiguous
+                        // (no gap) so duplicates cannot reach the right cluster.
                         const w: u16 = if (is_center)
                             centerShare(remaining, center_count, center_idx)
                         else
                             self.measureSegmentWidth(frame, seg);
-                        self.recordClickBound(seg, x, w);
-                        // The self-ticker bound must be recorded in ANY
-                        // cluster (not just right): drawClockOnly relies on it
-                        // regardless of where the clock is laid out.
-                        if (isRole(seg, self_ticking_ids)) self.recordSelfTickerScope(frame, seg, x);
-                        if (self.isSegmentRepaintable(seg)) {
-                            if (!is_full_redraw) {
-                                const clear_w = if (omit_gap) w else w + scaled_spacing;
-                                self.clearRegion(x, clear_w);
-                            }
-                            const x_before = x;
-                            x = self.drawRowSegment(
-                                ctx,
-                                seg,
-                                x,
-                                w,
-                                omit_gap,
-                                scaled_spacing,
-                            );
-                            if (x != x_before) self.extendDirtySpan(x_before, x - x_before);
-                            self.clearSegmentDirty(seg);
-                        } else {
-                            x += w;
-                            if (!omit_gap) x += scaled_spacing;
-                        }
+                        // Center slots are contiguous, so neither the claim
+                        // nor the paint cursor adds a gap after one.
+                        claimed = claimed +% w +% (if (is_center) 0 else scaled_spacing);
+                        plan.push(.{
+                            .name = seg,
+                            .w = w,
+                            .omit_gap = is_center,
+                            .center_idx = center_idx,
+                            .repaintable = self.isSegmentRepaintable(seg),
+                            .self_ticking = isRole(seg, self_ticking_ids),
+                        });
                         if (is_center) center_idx += 1;
                     }
                 },
                 .right => {
-                    const start = right_ridx;
-                    right_ridx += lay.segments.items.len;
-                    // Null when the measurement buffer overflowed: the draw
-                    // falls back to measure-at-draw per segment.
-                    const widths: ?[]const u16 = if (right_count > max_right_segments)
-                        null
+                    // Backward layout, measured widths, across ALL right
+                    // layouts so they butt together with no inter-layout gap
+                    // (matching `right_total` above). Reversed into paint order
+                    // here so paint is a single forward loop.
+                    const start = plan.cluster.ridx;
+                    plan.cluster.ridx += lay.segments.items.len;
+                    const widths: ?[]const u16 = if (plan.cluster.count > max_right_segments)
+                        null // overflowed the scratch: fall back to measure-at-draw
                     else
-                        right_widths[start..][0..lay.segments.items.len];
-                    self.drawRightSegments(ctx, lay.segments.items, widths, is_full_redraw, &right_x);
+                        plan.cluster.widths[start..][0..lay.segments.items.len];
+                    const n = lay.segments.items.len;
+                    var local: [max_right_segments]u16 = undefined;
+                    if (widths) |ws| @memcpy(local[0..n], ws);
+                    var cur_x = plan.cluster.right_x;
+                    var pending_gap = false;
+                    var i = n;
+                    while (i > 0) {
+                        i -= 1;
+                        const seg_w = if (widths) |ws| ws[i] else self.measureSegmentWidth(frame, lay.segments.items[i]);
+                        // Saturating: a pathological width sum clamps at 0
+                        // instead of wrapping into a rightward paint.
+                        cur_x = cur_x -| seg_w;
+                        if (pending_gap) cur_x = cur_x -| scaled_spacing;
+                        plan.push(.{
+                            .name = lay.segments.items[i],
+                            .w = seg_w,
+                            .x = cur_x,
+                            .repaintable = self.isSegmentRepaintable(lay.segments.items[i]),
+                            .self_ticking = isRole(lay.segments.items[i], self_ticking_ids),
+                            .is_right = true,
+                            // Reverse order means the LAST index pushed is the
+                            // leftmost, i.e. the one that starts the layout.
+                            .right_layout_start = i == n - 1,
+                        });
+                        pending_gap = true;
+                    }
+                    plan.cluster.right_x = cur_x;
                 },
             }
+        }
+    }
+
+    /// Walks the solved plan in paint order and draws it. The single flat loop
+    /// replaces the old interleaved placement loop: the backward right-cluster
+    /// cursor, which used to live in drawRightSegments, is already baked into
+    /// the plan's slot positions.
+    fn paintRowPlan(self: *State, ctx: *segmod.DrawCtx, plan: *const RowPlan, is_full_redraw: bool) void {
+        const frame = &ctx.frame;
+        const scaled_spacing = renderBar().scaledSpacing(self.render.height);
+        // Left/center advance, threaded separately from the plan's right-cluster
+        // positions: a right slot's `x` is final, but a left/center slot's is
+        // only where it started, because the draw can move the cursor.
+        var x: u16 = 0;
+        var pending_gap = false;
+
+        self.clicks.len = 0;
+        for (plan.slots[0..plan.len]) |slot| {
+            // Right slots carry a solved x; left/center slots take the live
+            // cursor. Both feed the same two recordings, which is why this is
+            // the only place they are made: a self-ticker's scope and a
+            // segment's click bound must agree with where the paint landed.
+            //
+            // Self-ticker scope is recorded in ANY cluster: drawClockOnly
+            // depends on it regardless of where the clock is laid out.
+            const slot_x = if (slot.is_right) slot.x else x;
+            if (slot.self_ticking) self.recordSelfTickerScope(frame, slot.name, slot_x);
+            self.recordClickBound(slot.name, slot_x, slot.w);
+
+            if (!slot.repaintable) {
+                // Not repaintable: the slot is reserved space only, and the
+                // cursor still has to move past it. Plain `+=` on purpose, to
+                // keep the wrap-in-debug arithmetic identical to the loop this
+                // replaced; a config that overflows u16 here is a config bug,
+                // and silently saturating would hide it behind a wrong layout
+                // instead of a loud failure.
+                if (!slot.is_right) {
+                    x += slot.w;
+                    if (!slot.omit_gap) x += scaled_spacing;
+                } else {
+                    pending_gap = true;
+                }
+                continue;
+            }
+
+            if (!is_full_redraw) {
+                // The right cluster clears per segment; a left/center clear
+                // also covers the trailing gap it is about to advance past.
+                const clear_w = if (slot.is_right)
+                    slot.w
+                else if (slot.omit_gap)
+                    slot.w
+                else
+                    slot.w +| scaled_spacing;
+                self.clearRegion(slot_x, clear_w);
+            }
+
+            if (slot.is_right) {
+                // Right cluster, already positioned backwards by solve. A new
+                // layout starts a fresh gap run: layouts are spaced by
+                // `right_total`, not by a painted gap, so inheriting the
+                // previous layout's pending gap would clear a second time
+                // where the old per-layout loop started clean.
+                if (slot.right_layout_start) pending_gap = false;
+                const drew = self.drawSegment(ctx, slot.name, slot.x, null).drew;
+                if (drew and pending_gap) self.paintGap(slot.x +| slot.w, scaled_spacing);
+                // A failed draw still occupies its slot as empty space, so the
+                // next leftward segment gets the same gap solve computed. That
+                // uniformity is what keeps placement from desyncing next frame.
+                pending_gap = true;
+            } else {
+                const x_before = x;
+                x = self.drawRowSegment(ctx, slot.name, x, slot.w, slot.omit_gap, scaled_spacing);
+                if (x != x_before) self.extendDirtySpan(x_before, x - x_before);
+            }
+            self.clearSegmentDirty(slot.name);
         }
     }
 
@@ -1243,12 +1471,13 @@ const BarSetup = struct {
 
 /// Creates the bar window, off-screen draw context, and live State.
 /// On any failure, everything already created is freed before returning.
-fn createBar(height: u16, y_pos: i16) !BarSetup {
+fn createBar(m: Metrics, y_pos: i16) !BarSetup {
+    const height = m.height;
     const cs = core.getState();
-    const setup = barwin.createBarWindow(height, y_pos);
+    const setup = barwin.createBarWindow(height, y_pos, cs.config.bar.getAlpha16() < 0xFFFF);
     errdefer barwin.destroyBarWindow(cs.conn, setup.win_id, setup.colormap);
     barwin.setWindowProperties(setup.win_id, height);
-    const dc = try barwin.createDrawContext(setup, height);
+    const dc = try barwin.createDrawContext(setup, height, m.font_size);
     errdefer dc.deinit();
     log.info(
         "Bar transparency: {s}",
@@ -1272,10 +1501,11 @@ fn createBar(height: u16, y_pos: i16) !BarSetup {
 pub fn init() !void {
     const cs = core.getState();
     std.debug.assert(cs.config.bar.enabled);
+    warnUnknownSegments();
     barwin.initAtoms();
     hz.ensureRefreshRateDetected(cs.conn);
-    const height = calcBarHeightAndFontSize();
-    const bar = try createBar(height, barwin.calcBarYPos(height));
+    const m = resolveBarMetrics();
+    const bar = try createBar(m, barwin.calcBarYPos(cs.config.bar.bar_position, cs.screen.height_in_pixels, m.height));
     gBar.state = bar.state;
     usable_area.setSurfaceWindow(bar.setup.win_id);
     // Map before the first draw (same rationale as applyVisibility: a blit to
@@ -1295,19 +1525,14 @@ pub fn init() !void {
         .dismissAfterPrompt = dismissAfterPrompt,
         .isBarWindow = isBarWindow,
     };
-    for (bar_mods) |m| {
-        if (m.init) |h| try h(cs.alloc, cs.conn, &g_bar_handlers);
-    }
+    try contract.callAllTry(contract.Segment, bar_mods[0..], .init, .{ cs.alloc, cs.conn, &g_bar_handlers });
     syncScreenClaim();
 }
 
 pub fn deinit() void {
     const alloc = core.getState().alloc;
-    for (bar_mods) |m| {
-        if (m.deinit) |h| h(alloc);
-    }
+    contract.callAll(contract.Segment, bar_mods[0..], .deinit, .{alloc});
     if (gBar.state) |s| {
-        _ = xcb.xcb_destroy_window(s.win.conn, s.win.win_id);
         s.render.dc.deinit();
         s.deinit();
         gBar.state = null;
@@ -1316,9 +1541,34 @@ pub fn deinit() void {
     usable_area.clearSurfaceWindow();
 }
 
+/// Warns about every segment name in the live bar layout that does not resolve
+/// to a registry entry. All four layout consumers skip an unresolvable name
+/// (`segId(name) orelse continue`), so a typo -- or a segment dropped from the
+/// build -- silently shortens the bar with nothing on stderr to say which entry
+/// is the problem. The layout tree is flat (`BarLayout` is a position plus a
+/// segment list), so one nested loop is the whole walk.
+///
+/// This lives here, not in `config.validate`, because the registry is a
+/// `bar_modules` comptime table: config sits below the bar in the dependency
+/// graph and importing upward would break the no-bar build.
+fn warnUnknownSegments() void {
+    if (comptime !hasRegisteredSegments()) return;
+    const cfg = &core.getState().config.bar;
+    for (cfg.layout.items) |lay| {
+        for (lay.segments.items) |name| {
+            if (segId(name) == null) log.warn(
+                "Bar: segment '{s}' is not registered; ignoring it. Check the " ++
+                    "spelling, or whether this build includes the module.",
+                .{name},
+            );
+        }
+    }
+}
+
 pub fn reload() void {
     const old = gBar.state orelse {
         if (core.getState().config.bar.enabled) {
+            warnUnknownSegments();
             init() catch |err| log.err("Bar init failed: {}", .{err});
         }
         return;
@@ -1327,13 +1577,14 @@ pub fn reload() void {
         deinit();
         return;
     }
-    const height = calcBarHeightAndFontSize();
-    applyReload(old, height) catch |err| {
+    warnUnknownSegments();
+    applyReload(old, resolveBarMetrics()) catch |err| {
         log.err("Bar reload failed ({s}), keeping old bar", .{@errorName(err)});
     };
 }
 
-fn applyReload(old: *State, height: u16) !void {
+fn applyReload(old: *State, m: Metrics) !void {
+    const height = m.height;
     const cs = core.getState();
     // The reload tears down and rebuilds the bar window, so the whole swap has
     // to be atomic: without a grab the old bar can be destroyed and the new one
@@ -1349,18 +1600,16 @@ fn applyReload(old: *State, height: u16) !void {
     // front, including on the failure path below, where the surviving bar
     // re-points at the NEW live config too.
     runVoidHook(.invalidateReloadCaches);
-    // calcBarHeightAndFontSize already re-derived the scaled font size from
-    // the NEW config (percentage sizes refine against the new height); if the
-    // new bar fails to materialize, the surviving bar must keep whatever font
-    // size actually matches its own height.
-    const old_scaled_font_size = metrics.getScaledFontSize();
-    const new_bar = createBar(height, barwin.calcBarYPos(height)) catch |err| {
+    // The new bar's metrics were resolved from the NEW config (percentage
+    // sizes refine against the new height). If it fails to materialize the
+    // surviving bar keeps its OWN metrics -- they live on the old State's
+    // value now, so there is no global left to save and put back (21.5).
+    const new_bar = createBar(m, barwin.calcBarYPos(cs.config.bar.bar_position, cs.screen.height_in_pixels, height)) catch |err| {
         // The caller has already swapped cs.config to the new config and frees
         // the OLD config when this returns. The old bar survives this failed
         // reload; it used to need its cached config copy re-pointed here or the
         // next draw would read freed memory. It reads the live config now
         // (renderBar), so there is nothing to repair.
-        metrics.setScaledFontSize(old_scaled_font_size);
         return err;
     };
     const new_state = new_bar.state;
@@ -1371,7 +1620,7 @@ fn applyReload(old: *State, height: u16) !void {
     syncScreenClaim();
     submitDrawBlockingFull();
     if (new_state.vis.shown) _ = xcb.xcb_map_window(cs.conn, new_bar.setup.win_id);
-    _ = xcb.xcb_destroy_window(cs.conn, old.win.win_id);
+    // No explicit destroy: `deinit` now owns the window and its colormap.
     old.render.dc.deinit();
     old.deinit();
 }
@@ -1390,22 +1639,29 @@ fn minimizedCollect(
         wm.collectHiddenSet.?(mm, set, allocator);
 }
 
-pub fn toggleBarSegmentAnchor() void {
-    const s = gBar.state orelse return;
+/// Moves the bar window to the edge the config now names, and publishes the
+/// resulting screen claim. Returns the new edge-relative y.
+///
+/// Strictly the renderer's half of a position change: it moves its own window
+/// and reports its new occupancy. It does NOT decide which edge that is (core
+/// owns that flip), and it does NOT reconcile -- reconciling takes the X grab,
+/// and doing that from a rendering module was the layering violation this
+/// split exists to remove (20.2). The caller reconciles, after this has
+/// published the claim, so window placement is re-derived from the new usable
+/// area.
+pub fn applyBarScreenPosition() i16 {
+    const s = gBar.state orelse return 0;
     const cs = core.getState();
-    cs.config.bar.bar_position = switch (cs.config.bar.bar_position) {
-        .top => .bottom,
-        .bottom => .top,
-    };
-    const new_y = barwin.calcBarYPos(s.render.height);
+    const new_y = barwin.calcBarYPos(cs.config.bar.bar_position, cs.screen.height_in_pixels, s.render.height);
     barwin.setWindowProperties(s.win.win_id, s.render.height);
     requestFullRedraw();
     // The shared bar window is being re-anchored; drop every recorded
     // self-ticker bound so a stale tick cannot region-scope a repaint before
     // the layout pass re-records them.
     for (&s.clock.segs) |*sc| sc.valid = false;
-    // One token owns grab+ungrab+flush, so the early return below (and any
-    // future one) releases it without having to remember.
+    // One token owns grab+ungrab+flush. The claim publish is inside the token
+    // because it writes a core fact that a reconcile reads; publishing it
+    // outside would leave a window between the move and the grab flush.
     const grab = pipeline.grabScoped();
     defer grab.deinit();
     _ = xcb.xcb_configure_window(
@@ -1414,26 +1670,21 @@ pub fn toggleBarSegmentAnchor() void {
         xcb.XCB_CONFIG_WINDOW_Y,
         &[_]u32{model.toXcbCoord(new_y)},
     );
-    // Publish the new edge BEFORE any early return. The bar window has
-    // already moved and bar_position changed, so bailing out below without
-    // syncing would leave core.screen claiming the old edge.
+    // The bar window has already moved and bar_position changed, so this
+    // publishes the new edge to core BEFORE the caller's reconcile re-derives
+    // any placement from it. Core owns the area math; the bar only
+    // contributes "I take this many pixels from this edge."
     syncScreenClaim();
-    const current_ws = tracking.getCurrentWorkspace() orelse {
-        window.updateWorkspaceBorders();
-        window.markBordersFlushed();
-        return;
-    };
-    const no_fullscreen = !visibility.barForcedHiddenByFullscreen(current_ws);
-    // The bar's edge changed (claim synced above); the reconcile below
-    // re-derives every placement from the new usable area.
-    // LAYERING NOTE: The bar triggers reconciliation after visibility/position
-    // changes because the work area geometry changed, affecting all window
-    // placements. This is a write-path side effect from a rendering module,
-    // documented in the check-layers.sh allowlist.
-    if (no_fullscreen) grab.reconcileNow();
-    window.updateFloatingWindowBorders();
-    window.markBordersFlushed();
-    log.info("Bar position toggled to: {s}", .{@tagName(cs.config.bar.bar_position)});
+    return new_y;
+}
+
+/// The surface hook for the toggle-bar-position action: ask core to flip the
+/// edge, then re-anchor. The reconcile that follows is the caller's (see
+/// input.zig's `.toggle_bar_position` action), because it is a layout
+/// decision made outside the renderer.
+pub fn toggleBarSegmentAnchor() void {
+    _ = core.toggleBarScreenPosition();
+    _ = applyBarScreenPosition();
 }
 
 pub fn isBarWindow(win: u32) bool {
@@ -1503,11 +1754,13 @@ fn redrawSlotScoped(s: *State, id: usize, x: u16, bound_w: u16, pinned_w: ?u16, 
     // background (not the previous wider frame's content) for the blit.
     s.clearRegion(x, bound_w);
     var ctx = frameCtx(s);
-    // Shared harness: catches/logs draw errors; returns x unchanged
-    // ("drew nothing") on failure, which must skip the blit below.
-    const drawn_end = s.drawSegment(&ctx, segAt(id).name, x, pinned_w);
-    if (drawn_end == x) return;
-    const drawn_w: u16 = drawn_end -| x;
+    // Shared harness: catches/logs draw errors, and a segment that painted
+    // nothing (an error, or genuinely nothing to show) reports width 0, which
+    // must skip the blit below. The segment states that rather than the bar
+    // inferring it from an unchanged x (21.7).
+    const drawn = s.drawSegment(&ctx, segAt(id).name, x, pinned_w);
+    if (!drawn.drew) return;
+    const drawn_w: u16 = drawn.painted.width;
     if (flush_blit) {
         s.render.dc.blitRegion(x, @max(bound_w, drawn_w));
     } else {
@@ -1578,7 +1831,7 @@ pub fn dismissAfterPrompt() void {
     if (!gBar.prompt_forced_visible) return;
     gBar.prompt_forced_visible = false;
     const current_ws = tracking.getCurrentWorkspace() orelse 0;
-    const should_show = visibility.keepPromptOverride(current_ws, s.vis.preferred);
+    const should_show = visibility.keepPromptOverride(pipeline.model(), current_ws, s.vis.preferred);
     if (should_show) return; // conditions changed while the prompt was open; stay visible
     s.vis.shown = false;
     _ = xcb.xcb_unmap_window(s.win.conn, s.win.win_id);
@@ -1687,12 +1940,15 @@ pub fn applyFullscreenVisibility() void {
 /// vs the fullscreen-fact reaction (reconciles inside the claim).
 fn applyVisibilityDecision(ws: u8, do_reconcile: bool) void {
     const s = gBar.state orelse return;
-    const decision = visibility.desiredVisibility(ws, s.vis.shown, s.vis.preferred);
-    if (!decision.needs_change) return;
+    const decision = visibility.desiredVisibility(pipeline.model(), ws, s.vis.preferred);
+    // The comparison against the bar's mapped state is the ORCHESTRATOR's, not
+    // the policy's: the policy returns the target and why, and deciding whether
+    // to touch the wire stays here.
+    if (decision.should_be_visible == s.vis.shown) return;
     applyVisibility(s, decision.should_be_visible, do_reconcile);
     log.info(
-        "Bar {s} for workspace {d}",
-        .{ if (decision.should_be_visible) "shown" else "hidden", ws },
+        "Bar {s} for workspace {d} ({s})",
+        .{ if (decision.should_be_visible) "shown" else "hidden", ws, @tagName(decision.reason) },
     );
 }
 
@@ -1895,7 +2151,7 @@ pub fn handleButtonRelease(_: *const xcb.xcb_button_release_event_t) void {
 
 /// `offset` is the click position relative to the title segment's start.
 /// Resolves which window is under the click via the title snapshot captured
-/// by the last draw (hitTest never touches X11: titles/geoms come from the
+/// by the last draw (title_geom.hitTest never touches X11: titles/geoms come from the
 /// frame's in-process per-window caches), then:
 ///   - no window under the click -> no-op (empty title is handled by the
 ///     right-click prompt path in `handleButtonPress`, before this is called)
@@ -1906,7 +2162,7 @@ fn handleTitleClick(s: *State, offset: u16) void {
     if (s.frame.wins_len == 0) return;
     const tb = titleIdBound(s) orelse return;
 
-    const target = segmod.hitTest(
+    const target = title_geom.hitTest(
         s.frame.last_ctx.titleRenderContext(tb.x, tb.w),
         s.frame.last_ctx.titleSnapshot(),
         offset,
@@ -1934,7 +2190,7 @@ fn titleClickTrampoline(ptr: *anyopaque, offset: u16) void {
 /// lives in this module, so detaching the bar detaches its handlers. The hook
 /// types themselves live in the core-owned `plugin` interface contract, not
 /// here: this module only binds its functions to that contract.
-pub const surfaces = @import("contract").Surfaces{
+pub const surfaces = @import("contract_x11").Surfaces{
     .init = init,
     .deinit = deinit,
     .handleExpose = handleExpose,
@@ -1955,5 +2211,6 @@ pub const surfaces = @import("contract").Surfaces{
     .hideBarForFullscreen = hideBarForFullscreen,
     .updateBarVisibilityForWorkspace = updateBarVisibilityForWorkspace,
     .toggleBarSegmentAnchor = toggleBarSegmentAnchor,
+    .barForcedHiddenByFullscreen = visibility.barForcedHiddenByFullscreen,
     .chromeToggleOverlay = chromeToggleOverlay,
 };

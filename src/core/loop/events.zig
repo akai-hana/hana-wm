@@ -6,9 +6,11 @@ const std = @import("std");
 const core = @import("core");
 const xcb = core.xcb;
 const masks = @import("masks");
+const constants = @import("constants");
 
 const log = @import("log");
 const config = @import("config");
+const scale = @import("dpi");
 const input = @import("input");
 const window = @import("window");
 const ledger = @import("ledger");
@@ -20,6 +22,7 @@ const actions = @import("actions");
 const restart = @import("restart");
 const persist = @import("persist");
 const spawn = @import("spawn");
+const timers = @import("timers");
 const build_options = @import("build_options");
 // The bar's hook set lives in the `surfaces` composition root (comptime `null`
 const lifecycle = @import("lifecycle");
@@ -108,12 +111,12 @@ fn handleDestroyNotify(event: *anyopaque) void {
     window.handleDestroyNotify(e);
 }
 
-// Adapts input.handleMappingNotify to the EventHandler shape. The keymap
-// rebuild it triggers doesn't consult any MappingNotify fields, so the
-// event pointer is discarded.
+// Adapts input.handleMappingNotify to the EventHandler shape. Only the
+// `request` field matters: it says WHICH mapping changed, and only a keyboard
+// mapping change invalidates the keycode->keysym table (19.2).
 fn handleMappingNotify(event: *anyopaque) void {
-    _ = event;
-    input.handleMappingNotify();
+    const e = core.eventCast(*xcb.xcb_mapping_notify_event_t, event);
+    input.handleMappingNotify(e.request == xcb.XCB_MAPPING_KEYBOARD);
 }
 
 // O(1) dispatch via a comptime-built table indexed by XCB event type (low 7 bits).
@@ -181,6 +184,23 @@ fn dispatch(event_type: u8, event: *anyopaque) void {
     // dropped by the bounds guard below. isRandrEvent already returns false
     // when the bar is absent, pruning the branch (and the `surfaces` calls).
     if (isRandrEvent(event_type)) {
+        // Re-read the screen size BEFORE the surface path runs, and only when
+        // it really changed (6.2). Core's cached `Screen` is the pointer the
+        // server filled in at setup, so without this a resolution change left
+        // the work area, percentage heights and font scaling all sized for
+        // the display as it was at startup. The boolean check is what keeps
+        // this cheap: a mode change arrives as a BURST of RandR events, and
+        // only the first one that moves a dimension pays for the round-trip.
+        //
+        // DPI is re-derived in the same place, because a different screen size
+        // usually means a different physical size too, and every font metric
+        // the bar probes is scaled by it. A DPI refresh is a few X resource
+        // reads -- no grab -- so it is safe here, unlike a reconcile, which
+        // this deliberately does not trigger (see refreshScreenGeometry).
+        if (core.refreshScreenGeometry(core.getState().conn)) {
+            const cs = core.getState();
+            core.setDpi(scale.detectDpi(cs.conn, cs.screen));
+        }
         // Pass the raw event: a CRTC-change payload carries the active mode id,
         // letting the bar resolve the rate from its cached mode table with zero
         // XCB round-trips (see hz.handleRandrNotifyEvent).
@@ -271,6 +291,73 @@ fn checkGrabCookies(cookies: []const CookieEntry) usize {
     }
     return failed;
 }
+
+/// The buttons the root mouse grab covers, in grab order. Published because
+/// `input.undeliverableMouseBindReason` has to judge reachability against the
+/// very set that is grabbed here; one list, so the grab and the check cannot
+/// disagree about which buttons can ever arrive.
+pub const mouse_grab_buttons = [_]u8{
+    constants.mouse_button_left,
+    constants.mouse_button_middle,
+    constants.mouse_button_right,
+    constants.mouse_button_scroll_up,
+    constants.mouse_button_scroll_down,
+};
+
+/// Grabs Super+Button{1,2,3,4,5} (including the scroll buttons) on the root
+/// window for every lock-modifier combination, checking each one.
+///
+/// Lives beside `grabKeybindings` and uses its discipline on purpose. This
+/// used to fire forty unverified grabs in the input layer: a grab that failed
+/// (another client already holds Super+Button1 -- a screenshot tool, a
+/// keymap tool, or the WM that was here before) was indistinguishable from one
+/// that succeeded, so the mouse binds silently stopped firing with nothing on
+/// stderr to say why. Each failure now names the button and modifier that did
+/// not take.
+pub fn grabMouseButtons() void {
+    const cs = core.getState();
+    var cookies: [mouse_grab_buttons.len * masks.lock_modifiers.len]xcb.xcb_void_cookie_t = undefined;
+    var labels: [mouse_grab_buttons.len * masks.lock_modifiers.len]MouseGrabLabel = undefined;
+    var n: usize = 0;
+    for (mouse_grab_buttons) |button| {
+        for (masks.lock_modifiers) |lock| {
+            cookies[n] = xcb.xcb_grab_button(
+                cs.conn,
+                0,
+                cs.root,
+                xcb.XCB_EVENT_MASK_BUTTON_PRESS |
+                    xcb.XCB_EVENT_MASK_BUTTON_RELEASE |
+                    xcb.XCB_EVENT_MASK_POINTER_MOTION,
+                xcb.XCB_GRAB_MODE_SYNC,
+                xcb.XCB_GRAB_MODE_SYNC,
+                cs.root,
+                xcb.XCB_NONE,
+                button,
+                @intCast(masks.mod_super | lock),
+            );
+            labels[n] = .{ .button = button, .lock = lock };
+            n += 1;
+        }
+    }
+    // Fire every cookie before reading any reply, the same round-trip
+    // discipline as the key grabs.
+    var failed: usize = 0;
+    for (cookies[0..n], labels[0..n]) |cookie, label| {
+        if (xcb.xcb_request_check(cs.conn, cookie)) |err| {
+            std.c.free(err);
+            failed += 1;
+            if (failed <= 4) log.warn(
+                "Failed to grab Super+Button{d}{s} on the root window; " ++
+                    "another client is holding it, so that mouse binding will not fire",
+                .{ label.button, if (label.lock == 0) "" else " (with a lock modifier held)" },
+            );
+        }
+    }
+    if (failed > 4) log.warn("{} further mouse grab(s) failed", .{failed - 4});
+    _ = xcb.xcb_flush(cs.conn);
+}
+
+const MouseGrabLabel = struct { button: u8, lock: u16 };
 
 /// Ungrabs all keys, then re-grabs every configured keybinding across all
 /// lock modifier combinations. Fires all grab cookies before reading any
@@ -375,12 +462,13 @@ fn handleConfigReload() !void {
     // (possibly mid-edit or broken) config files.
     config.refreshSnapshot(cs.alloc);
 
-    if (build_options.has_bar) {
-        // The bar survives a reload that does not touch it: it reads the live
-        // config at draw time, so nothing has to be re-pointed and no copy can
-        // be left borrowing the config the caller is about to free.
-        if (changes.bar) surfaces.onReload();
-    }
+    // The bar survives a reload that does not touch it: it reads the live
+    // config at draw time, so nothing has to be re-pointed and no copy can
+    // be left borrowing the config the caller is about to free.
+    //
+    // No `has_bar` guard: `surfaces.onReload` is the no-op hook when no
+    // surface module is compiled in, so the gate is already inside the type.
+    if (changes.bar) surfaces.onReload();
     if (changes.tiling) {
         actions.applyConfigReload();
         // Borders sweep AFTER applyConfigReload: its reconcile rebuilds geometry,
@@ -684,18 +772,25 @@ pub fn run() void {
     };
     const fds: []std.posix.pollfd = poll_buf[0 .. 2 + n_spawn];
 
+    // Core owns the timer list; the surfaces hook is one entry in it (see
+    // timers.Timers). Built once, outside the loop, because the source set
+    // cannot change while the loop runs.
+    var source_buf: [1]timers.Source = undefined;
+    const n_sources: usize = if (build_options.has_bar) blk: {
+        source_buf[0] = surfaces.pollTimeoutMs;
+        break :blk 1;
+    } else 0;
+    const loop_timers: timers.Timers = .{ .sources = source_buf[0..n_sources] };
+
     while (lifecycle.running.load(.acquire)) {
         // No built-in deadline: with no timer sources the loop blocks until
-        // an X event or signal arrives. Timer sources are exclusively a bar
-        // concern (clock segment, prompt cursor blink, carousel marquee) and
-        // contribute deadlines through surfaces.pollTimeoutMs(); a non-negative
-        // deadline means a timeout wake must be handed to the bar for repaint,
-        // never worked around in core.
-        var poll_timeout_ms: i32 = -1;
-        if (build_options.has_bar) {
-            const ms = surfaces.pollTimeoutMs();
-            if (ms >= 0) poll_timeout_ms = ms;
-        }
+        // an X event or signal arrives. Timer sources today are exclusively a
+        // bar concern (clock segment, prompt cursor blink, carousel marquee),
+        // and the bar contributes exactly ONE entry -- it reduces over its own
+        // modules. A second core-side timer is a new list entry here, not a
+        // new branch at the call site, and a timeout wake must be handed to
+        // the bar for repaint rather than worked around in core.
+        const poll_timeout_ms: i32 = loop_timers.deadlineMs() orelse -1;
 
         const poll_rc = std.os.linux.poll(fds.ptr, fds.len, poll_timeout_ms);
         const ready: usize = switch (std.posix.errno(poll_rc)) {
@@ -762,6 +857,9 @@ pub fn run() void {
         // bar the extension is never queried and nothing is ever pending.
         surfaces.runPendingRedetect(cs.conn);
 
-        if (build_options.has_bar) surfaces.updateClock();
+        // No `has_bar` guard: `updateClock` is a no-op hook with no surface
+        // module compiled in, which is the whole point of the generated
+        // `surfaces` table.
+        surfaces.updateClock();
     }
 }

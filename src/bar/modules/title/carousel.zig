@@ -24,10 +24,8 @@ const title_mod = @import("title");
 /// sub-registry generation), so dropping this file degrades the title to its
 /// built-in static (ellipsis) rendering with zero core edits.
 pub const addon: title_mod.Scroller = .{
-    .cyclePx = cyclePx,
-    .scrollingActive = scrollingActive,
     .offsetFor = offsetFor,
-    .resetForShow = resetForShow,
+    .pivot = pivot,
     .pollDeadlineMs = pollDeadlineMs,
 };
 
@@ -40,30 +38,54 @@ fn cyclePx(text_w: u16) f32 {
     return @as(f32, @floatFromInt(text_w)) + @as(f32, @floatFromInt(inter_title_gap_px));
 }
 
-/// Frame cadence follows the detected monitor refresh rate (see
-/// hz.detectedHz), so each frame advances by one display period
-/// and motion is locked to the monitor's scanout. Motion itself is
-/// sub-pixel: the fractional offset is handed straight to cairo, so at
-/// high refresh rates frames differ by less than a pixel and scrolling
-/// stays smooth instead of stuttering between integer pixels.
-var offset_px: f32 = 0;
-var last_frame_ms: i64 = 0;
+/// The motion clock (24.2).
+///
+/// This USED to be an accumulator: `offset_px += speed * dt/1000` once per
+/// frame, with `last_frame_ms` remembered so the next frame could measure the
+/// gap. That made the position a function of the whole call HISTORY, which
+/// has three bad properties, all of them latent bugs rather than visible
+/// ones. A duplicated draw advanced the offset twice, so the marquee ran at
+/// double speed for that step. A late draw integrated the entire gap in one
+/// step, which is a jump rather than motion. And a frame whose `dt` was lost
+/// (a path that returned early without updating `last_frame_ms`) silently
+/// changed the scroll speed forever after, because every later `dt` was
+/// measured from a stale base.
+///
+/// Instead there is an ANCHOR and the position is a pure function of the
+/// frame time: `mod((now - anchor_ms) * speed / 1000, cycle)`. Frame-rate
+/// independence is then true by construction rather than by argument -- any
+/// number of draws at any times agree on the position, so a duplicate frame
+/// is a no-op and a late frame shows where the marquee actually is.
+///
+/// `shown_off_px` is NOT an accumulator: nothing adds to it. It remembers the
+/// last offset actually handed out, and its only use is the `pivot` rebase
+/// below, which has to continue from the position on screen rather than from a
+/// position recomputed with a clock that has since moved.
+var anchor_ms: i64 = 0;
+/// The last offset handed to the renderer. Read only by `pivot`'s rebase.
+var shown_off_px: f32 = 0;
+/// When a frame was last handed out, for `pollDeadlineMs` to pace the bar's
+/// poll timeout to the display period. Deliberately NOT derived from
+/// `anchor_ms` + offset: after a `pivot` re-anchor that sum no longer names
+/// the last draw, and poll pacing that drifts is exactly the stutter the
+/// sub-pixel path exists to avoid.
+var last_drawn_ms: i64 = 0;
 var active_win: u32 = 0;
 var active_hash: u64 = 0;
 var scrolling: bool = false;
-/// Set when the bar re-appears after a hide (see resetForShow): consumed by the
-/// next offsetFor call so the first frame after a show continues from the last
-/// shown offset instead of advancing across the whole hidden gap.
-var bar_shown: bool = false;
+/// Set when the bar re-appears after a hide, or when config changed and the
+/// scroller must re-measure (see `pivot`): consumed by the next offsetFor call
+/// so that frame rebases its elapsed-time clock at `now` instead of integrating
+/// across the whole gap.
+var pivot_next_frame: bool = false;
 
-/// True while the last offsetFor() call produced an active scroll. The title
-/// segment forwards this through its Segment needsRepaint hook, which the
-/// bar consults on every draw to keep the title segment out of the
-/// snapshot-diff skip: marquee frames repaint moving pixels whose data
-/// hasn't changed.
-pub fn scrollingActive() bool {
-    return scrolling;
-}
+/// The `enabled` policy the last `offsetFor` call was handed. The scroller is
+/// GIVEN its policy by draw and never goes looking for it: `pollDeadlineMs`
+/// reads this instead of the live config, so the bar module stops reading
+/// global config for a value a draw already had. At most one frame stale, and
+/// config cannot change without a draw following (a reload invalidates and
+/// redraws).
+var marquee_enabled: bool = true;
 
 /// Advances the marquee by the time elapsed since the previous call and
 /// returns the SUB-PIXEL pixel offset the text should be drawn at (0 is the
@@ -82,64 +104,84 @@ pub fn offsetFor(
     enabled: bool,
     speed_px_s: u16,
     now_ms: i64,
-) f32 {
+) title_mod.Scroll {
     const hash = std.hash.Wyhash.hash(0, title);
     const continues = scrolling and win == active_win and hash == active_hash;
 
+    marquee_enabled = enabled;
     scrolling = enabled and text_w > avail_w;
     active_win = win;
     active_hash = hash;
-    if (bar_shown) {
-        // The bar was hidden between frames: dt would span the entire hidden
-        // gap and teleport the marquee to an arbitrary point of its cycle.
-        // Pivot this frame at "now" so motion resumes from the last shown
-        // offset (a continuation, not a jump).
-        bar_shown = false;
-        last_frame_ms = now_ms;
-    }
-    const dt_ms = now_ms - last_frame_ms;
-    last_frame_ms = now_ms;
-
     if (!scrolling or !continues) {
         // Inactive, or the first frame of a cell (focus change, rename,
         // enable, overflow start): show the head of the title and let
-        // motion begin next frame.
-        offset_px = 0;
-        return 0;
+        // motion begin next frame. Anchoring at `now` is what makes the next
+        // frame read as "one frame's worth of motion from the head".
+        anchor_ms = now_ms;
+        shown_off_px = 0;
+        last_drawn_ms = now_ms;
+        pivot_next_frame = false;
+        return .{ .off = 0, .cycle = cyclePx(text_w), .active = false };
     }
 
-    if (dt_ms > 0)
-        offset_px += @as(f32, @floatFromInt(speed_px_s)) * @as(f32, @floatFromInt(dt_ms)) / 1000.0;
+    const speed: f32 = @floatFromInt(speed_px_s);
+
+    if (pivot_next_frame) {
+        // The bar was hidden between frames, or config changed. The new speed
+        // and width change what a cycle even is, so evaluating
+        // `mod((now - anchor) * speed, cycle)` now would teleport the marquee
+        // to an arbitrary point of the NEW cycle. Re-anchor so the position at
+        // `now` is exactly the one still on screen: a continuation, not a
+        // jump. Speed 0 has no inverse, and at 0 the offset is 0 regardless.
+        pivot_next_frame = false;
+        anchor_ms = if (speed > 0)
+            now_ms - @as(i64, @intFromFloat(@round(shown_off_px * 1000.0 / speed)))
+        else
+            now_ms;
+    }
+
     const cycle = cyclePx(text_w);
-    offset_px = @mod(offset_px, cycle);
-    return offset_px;
+    // `cycle` is text_w + gap, so it is zero only if both are; a marquee needs
+    // an overflowing title, and `@mod` by zero is undefined rather than
+    // an error, so this is guarded rather than left to that invariant holding.
+    const off: f32 = if (cycle > 0)
+        @mod((@as(f32, @floatFromInt(now_ms - anchor_ms))) * speed / 1000.0, cycle)
+    else
+        0;
+    shown_off_px = off;
+    last_drawn_ms = now_ms;
+    return .{ .off = off, .cycle = cycle, .active = true };
 }
 
 /// Milliseconds until the next marquee frame, for the bar's poll-timeout
 /// minimum: one display period at `hz`, rounded up so wakes never land past
 /// a scanout. Returns -1 when inactive (no wakeup contribution), mirroring
 /// prompt.blinkPollTimeoutMs.
-pub fn pollDeadlineMs(now_ms: i64, enabled: bool, hz: f64) i32 {
-    if (!enabled or !scrolling) return -1;
+pub fn pollDeadlineMs(now_ms: i64, hz: f64) i32 {
+    if (!marquee_enabled or !scrolling) return -1;
     const period_ms: i64 = @intFromFloat(@ceil(1000.0 / @max(hz, 1.0)));
-    const until_next = period_ms - (now_ms - last_frame_ms);
+    const until_next = period_ms - (now_ms - last_drawn_ms);
     return @intCast(@max(1, until_next));
 }
 
-/// Called by the bar on show (map). Flags the next offsetFor call to pivot its
-/// elapsed-time base at that frame, so resuming a scroll across a hidden gap
-/// continues from the last shown offset instead of teleporting.
-fn resetForShow() void {
-    bar_shown = true;
+/// Rebase the elapsed-time clock at the next `offsetFor` call, so motion
+/// continues from the last shown offset instead of integrating the whole gap
+/// that passed while nothing was drawn. Two callers, one operation: the bar
+/// showing again after a hide, and a config reload (the new speed/width change
+/// what a cycle even is, so the next frame must not integrate across them).
+pub fn pivot() void {
+    pivot_next_frame = true;
 }
 
 /// Clears all marquee state. Test hook: the vars are module-global by
 /// design (single bar, main thread only).
 pub fn resetForTesting() void {
-    offset_px = 0;
-    last_frame_ms = 0;
+    anchor_ms = 0;
+    shown_off_px = 0;
+    last_drawn_ms = 0;
     active_win = 0;
     active_hash = 0;
     scrolling = false;
-    bar_shown = false;
+    pivot_next_frame = false;
+    marquee_enabled = true;
 }

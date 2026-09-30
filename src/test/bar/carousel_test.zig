@@ -3,10 +3,17 @@
 //! The module is pure deadline/offset math driven by an injected monotonic
 //! clock, so every scenario below is deterministic: no sleeps, no rendering.
 
+// (28.6) Declared here, next to the imports that make it necessary, rather than in a
+// build.zig table that had to be kept in agreement with them by hand.
+// build-gate: seg_carousel
+
 const std = @import("std");
 const testing = std.testing;
 
 const carousel = @import("carousel");
+// `Scroll` lives in the title CONTRACT, not in this extensor -- the seam's
+// shape must not depend on carousel.zig being present.
+const Scroll = @import("title").Scroll;
 
 const short_title = "Short";
 const long_title = "A window title long enough to overflow any reasonable bar slot";
@@ -21,29 +28,34 @@ fn reset() void {
 }
 
 /// Convenience wrapper: enabled scroll of `text_w` in an `avail_w` slot.
-fn tick(win: u32, text_w: u16, avail_w: u16, speed: u16, now_ms: i64) f32 {
+/// Returns the whole Scroll; `tickOff` unwraps it to the offset.
+fn tickScroll(win: u32, text_w: u16, avail_w: u16, speed: u16, now_ms: i64) Scroll {
     return carousel.offsetFor(win, long_title, text_w, avail_w, true, speed, now_ms);
+}
+
+fn tick(win: u32, text_w: u16, avail_w: u16, speed: u16, now_ms: i64) f32 {
+    return tickScroll(win, text_w, avail_w, speed, now_ms).off;
 }
 
 test "fitting title stays static and inactive" {
     reset();
-    const off = carousel.offsetFor(1, short_title, 40, 100, true, 30, 1000);
-    try expectOffset(0, off);
-    try testing.expect(!carousel.scrollingActive());
+    const scroll = carousel.offsetFor(1, short_title, 40, 100, true, 30, 1000);
+    try expectOffset(0, scroll.off);
+    try testing.expect(!scroll.active);
 }
 
 test "disabled carousel never scrolls" {
     reset();
-    const off = carousel.offsetFor(1, long_title, 500, 100, false, 30, 1000);
-    try expectOffset(0, off);
-    try testing.expect(!carousel.scrollingActive());
+    const scroll = carousel.offsetFor(1, long_title, 500, 100, false, 30, 1000);
+    try expectOffset(0, scroll.off);
+    try testing.expect(!scroll.active);
 }
 
 test "overflow starts at zero and advances with elapsed time" {
     reset();
     // First frame of a new cell: head of the title, motion begins next frame.
     try expectOffset(0, tick(1, 500, 100, 30, 1000));
-    try testing.expect(carousel.scrollingActive());
+    try testing.expect(tickScroll(1, 500, 100, 30, 1000).active);
 
     // 30 px/s for one second.
     try expectOffset(30, tick(1, 500, 100, 30, 2000));
@@ -82,7 +94,7 @@ test "title content change resets the scroll" {
     _ = carousel.offsetFor(1, long_title, 500, 100, true, 30, 0);
     _ = carousel.offsetFor(1, long_title, 500, 100, true, 30, 5_000);
     // Renamed title (same window): restart from the head.
-    try expectOffset(0, carousel.offsetFor(1, long_title ++ " (edited)", 500, 100, true, 30, 5_001));
+    try expectOffset(0, carousel.offsetFor(1, long_title ++ " (edited)", 500, 100, true, 30, 5_001).off);
 }
 
 test "re-enabling after a fit title starts over" {
@@ -92,22 +104,136 @@ test "re-enabling after a fit title starts over" {
     _ = tick(1, 500, 100, 30, 1_000);
     // Title shrinks to fit: marquee deactivates.
     try expectOffset(0, tick(1, 80, 100, 30, 2_000));
-    try testing.expect(!carousel.scrollingActive());
+    try testing.expect(!tickScroll(1, 80, 100, 30, 2_000).active);
     // Overflows again: fresh start at zero.
     try expectOffset(0, tick(1, 500, 100, 30, 3_000));
 }
 
 test "poll deadline paces to the monitor refresh rate" {
     reset();
-    try testing.expectEqual(@as(i32, -1), carousel.pollDeadlineMs(1000, true, 60));
+    try testing.expectEqual(@as(i32, -1), carousel.pollDeadlineMs(1000, 60));
 
     _ = tick(1, 500, 100, 30, 1000);
     // One display period at 60 Hz: ceil(1000/60) = 17 ms.
-    try testing.expectEqual(@as(i32, 17), carousel.pollDeadlineMs(1000, true, 60));
+    try testing.expectEqual(@as(i32, 17), carousel.pollDeadlineMs(1000, 60));
     // At 144 Hz the wake lands sooner: ceil(1000/144) = 7 ms.
-    try testing.expectEqual(@as(i32, 7), carousel.pollDeadlineMs(1000, true, 144));
+    try testing.expectEqual(@as(i32, 7), carousel.pollDeadlineMs(1000, 144));
     // Overdue by any amount clamps to an immediate wake.
-    try testing.expectEqual(@as(i32, 1), carousel.pollDeadlineMs(1000 + 9999, true, 60));
-    // Config-disabled: no contribution even mid-scroll.
-    try testing.expectEqual(@as(i32, -1), carousel.pollDeadlineMs(1020, false, 60));
+    try testing.expectEqual(@as(i32, 1), carousel.pollDeadlineMs(1000 + 9999, 60));
+
+    // A disabled draw arms nothing: the scroller was handed `enabled` at
+    // draw time, so a config reload that turns the carousel off stops the
+    // wakeups on the next frame instead of needing a separate policy channel.
+    reset();
+    _ = carousel.offsetFor(1, long_title, 500, 100, false, 30, 1000);
+    try testing.expectEqual(@as(i32, -1), carousel.pollDeadlineMs(1000, 60));
+}
+
+test "one call returns the offset, the cycle and the active bit together" {
+    reset();
+    // First frame of a new cell: inactive, offset at rest, but the cycle is
+    // still reported so the caller never has to re-derive it.
+    const first = carousel.offsetFor(1, long_title, 100, 50, true, 30, 1000);
+    try testing.expect(!first.active);
+    try expectOffset(0, first.off);
+    try expectOffset(148, first.cycle); // text_w + inter_title_gap_px
+
+    // Second frame: live motion, and the same cycle -- the agreement between
+    // offset and cycle is what the single-value return now guarantees.
+    const second = carousel.offsetFor(1, long_title, 100, 50, true, 30, 1000);
+    try testing.expect(second.active);
+    try expectOffset(first.cycle, second.cycle);
+
+    // The offset is always inside the cycle it was returned with.
+    const third = carousel.offsetFor(1, long_title, 100, 50, true, 200, 9000);
+    try testing.expect(third.off >= 0 and third.off < third.cycle);
+}
+
+// --- 24.2: the offset is a pure function of frame time, not of call history ---
+
+test "cadence does not change the position: coarse and fine ticks agree" {
+    // The property the accumulator could not have. Driving the same 1000ms of
+    // scroll in 1 tick, 10 ticks and 100 ticks must land on the same pixel,
+    // because the offset is now mod((now - anchor) * speed, cycle) rather than
+    // a running sum. Under the old `offset_px += speed * dt` this only held
+    // when the frame rate was exactly what the sum assumed.
+    reset();
+    try expectOffset(0, tick(1, 500, 100, 30, 0)); // anchor at the head
+    const coarse = tick(1, 500, 100, 30, 1000);
+
+    reset();
+    try expectOffset(0, tick(1, 500, 100, 30, 0));
+    var fine: f32 = 0;
+    for (1..11) |i| fine = tick(1, 500, 100, 30, @intCast(i * 100)); // ends at 1000ms
+    try expectOffset(coarse, fine);
+}
+
+test "a duplicated draw is a no-op, not a double step" {
+    // A repeated frame at the same timestamp is something the event loop
+    // genuinely does (a wakeup that turns out to have nothing new to redraw).
+    // Worth pinning, but note it is NOT a case the old accumulator got wrong:
+    // its dt was zero for a repeated timestamp, so it already answered the
+    // same. Mutation against a reconstruction of the accumulator confirms this
+    // test does not discriminate -- the defects it actually fixes are the two
+    // below, not this one.
+    reset();
+    _ = tick(1, 500, 100, 30, 0);
+    const first = tick(1, 500, 100, 30, 500);
+    const again = tick(1, 500, 100, 30, 500);
+    try expectOffset(first, again);
+}
+
+test "a late draw shows where the marquee is, not where it was" {
+    // The other half of the same property: skipping frames must not lose the
+    // motion that happened in the gap. A 40ms gap at 30 px/s is 1.2px, and
+    // the offset must be there whether or not anyone asked in between.
+    //
+    // It also fixes the direction: a frame at a time EARLIER than one already
+    // drawn moves the marquee backward, because the position is a function of
+    // the clock and the clock is what is passed in. The old accumulator could
+    // not express that -- its dt went negative and its answer depended on the
+    // order of the calls rather than on the times.
+    reset();
+    _ = tick(1, 500, 100, 30, 0);
+    try expectOffset(1.2, tick(1, 500, 100, 30, 40));
+}
+
+test "pivot continues from the shown offset after a config change" {
+    // pivot() exists so a speed or width change does not teleport the marquee.
+    // With the anchor model that is a re-anchor rather than a suppressed dt, so
+    // it is worth pinning: the position at the pivot instant is unchanged, and
+    // motion then proceeds at the NEW speed.
+    reset();
+    _ = tick(1, 500, 100, 30, 0);
+    const before = tick(1, 500, 100, 30, 1000); // 30px in at 30 px/s
+    try expectOffset(30, before);
+
+    carousel.pivot(); // e.g. a reload changed the speed
+    const at_pivot = tick(1, 500, 100, 60, 1000);
+    try expectOffset(before, at_pivot); // same instant, same pixel
+    // ... and the new speed takes effect from there: 60 px/s for 1s.
+    try expectOffset(90, tick(1, 500, 100, 60, 2000));
+}
+
+test "pivot at speed 0 holds position instead of dividing by zero" {
+    // A reload to carousel speed 0 is reachable. The re-anchor divides by the
+    // speed to recover the anchor time, and there is no inverse at 0; the
+    // offset is 0 for any anchor, so anchoring at `now` is the whole answer.
+    reset();
+    _ = tick(1, 500, 100, 30, 0);
+    _ = tick(1, 500, 100, 30, 1000);
+    carousel.pivot();
+    try expectOffset(0, tick(1, 500, 100, 0, 1000));
+    try expectOffset(0, tick(1, 500, 100, 0, 9000));
+}
+
+test "a zero-width title cannot divide the modulo" {
+    // cycle = text_w + gap, and a marquee needs an overflowing title, so this
+    // is unreachable through offsetFor's own guard -- but @mod by zero is
+    // undefined rather than an error, and this asserts the guard rather than
+    // the invariant it depends on.
+    reset();
+    const s = carousel.offsetFor(1, "", 0, 0, true, 30, 1000);
+    try expectOffset(0, s.off);
+    try testing.expect(std.math.isFinite(s.cycle) or s.cycle == 0);
 }

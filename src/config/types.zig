@@ -57,6 +57,7 @@ pub const section_tiling_layouts_master_stack = "tiling.layouts.master-stack";
 pub const section_binds = "binds";
 pub const section_binds_alt = "Keybindings";
 pub const section_drag = "drag";
+pub const section_display = "display";
 pub const section_fullscreen = "fullscreen";
 pub const section_workspaces = "workspaces";
 pub const section_bar_modules_workspaces = "bar.modules.workspaces";
@@ -166,6 +167,65 @@ pub const Action = union(enum) {
         }
     }
 };
+
+/// Actions that need the tiling-op focus scaffold: transient focus noise
+/// suppressed, then a settle grab, wrapped around the mutation.
+///
+/// This is a property OF THE ACTION, so it is declared here beside the union
+/// rather than left implicit in whichever switch arm happens to call the
+/// helper. The failure mode that motivated it: the graft lived at three
+/// dispatch arms, so a new mutating tag was scaffolded or not by which arm
+/// somebody wrote, and the answer was invisible at the type. The `switch` below
+/// has no `else` on purpose -- adding a variant is a compile error naming
+/// this decision, not a silent default.
+///
+/// Why only these three, when `set_master_width`, `swap_master`,
+/// `move_window_*` and `scroll_view` also mutate the layout: those reconcile
+/// inside the action itself (`actions.adjustPrimaryWidthAction` and friends
+/// each end in `pipeline.reconcileGrab`) and never move focus, so there is no
+/// transient focus event to suppress and no settle grab owed. The three
+/// grafted tags DO move focus as a side effect -- toggling float and cycling
+/// layout/variants re-derive the focused window -- so they take one grab for
+/// the whole operation instead of paying focus-then-reconcile's two.
+pub fn needsTilingFocusScaffold(comptime tag: std.meta.Tag(Action)) bool {
+    return switch (tag) {
+        // Re-derives focus as a side effect of the mutation.
+        .toggle_floating_window, .cycle_layout, .cycle_variants => true,
+        // Pure layout mutations: self-reconciling, focus-preserving.
+        .set_master_width,
+        .set_master_count,
+        .grow_stack,
+        .swap_master,
+        .move_window_next,
+        .move_window_prev,
+        .scroll_view,
+        .toggle_fullscreen,
+        // Everything else (lifecycle, bar chrome, workspaces/tags, exec,
+        // diagnostics, min/unminimize, sequence/parallel) touches neither the
+        // layout nor focus: each has its own focus transition where it needs
+        // one, and grafting here would suppress focus changes users asked for.
+        .close_window,
+        .reload_config,
+        .reload_hana,
+        .exec,
+        .sequence,
+        .parallel,
+        .dump_state,
+        .cycle_focus,
+        .switch_workspace,
+        .move_to_workspace,
+        .toggle_tag,
+        .all_workspaces,
+        .pin_window,
+        .toggle_bar_visibility,
+        .toggle_bar_position,
+        .toggle_prompt,
+        .minimize_window,
+        .unminimize,
+        .unminimize_all,
+        => false,
+    };
+}
 
 pub const Keybind = struct {
     modifiers: u16, // u16 per XCB spec; xcb_grab_key rejects wider types
@@ -296,7 +356,8 @@ pub const TilingConfig = struct {
     pub fn masterCountLookup(self: *const TilingConfig) [constants.max_workspaces]?u8 {
         var lookup: [constants.max_workspaces]?u8 = .{null} ** constants.max_workspaces;
         for (self.workspace_master_count_overrides.items) |o| {
-            if (o.workspace_idx.index < constants.max_workspaces)
+            // One validity notion, not a second inline range test (7.6).
+            if (o.workspace_idx.isValid())
                 lookup[o.workspace_idx.index] = o.count;
         }
         return lookup;
@@ -311,7 +372,7 @@ pub const TilingConfig = struct {
     pub fn workspaceLayoutLookup(self: *const TilingConfig) [constants.max_workspaces]?usize {
         var lookup: [constants.max_workspaces]?usize = .{null} ** constants.max_workspaces;
         for (self.workspace_layout_overrides.items, 0..) |o, oi| {
-            if (o.workspace_idx.index < constants.max_workspaces)
+            if (o.workspace_idx.isValid())
                 lookup[o.workspace_idx.index] = oi;
         }
         return lookup;
@@ -408,7 +469,7 @@ pub const BarLayout = struct {
 /// Type-level defaults for optional string fields in BarConfig.
 /// When a field is `null`, the corresponding default is used at read time.
 pub const default_clock_format: []const u8 = "%Y-%m-%d %H:%M:%S";
-pub const default_drun_prompt: []const u8 = "run: ";
+pub const default_run_prompt: []const u8 = "run: ";
 pub const default_indicator_focused: []const u8 = "■";
 pub const default_indicator_unfocused: []const u8 = "□";
 
@@ -467,6 +528,53 @@ pub fn freeSegmentMap(comptime V: type, map: *std.StringHashMapUnmanaged(V), all
     map.* = .empty;
 }
 
+/// Every `?[]const u8` field of `BarConfig`, by name: the set `BarConfig.deinit`
+/// owns and frees. Declared ONCE and checked both ways at comptime, because this
+/// list used to be an inline tuple of field POINTERS with no check at all, which
+/// is the silent-drift shape the sibling `bar_cmp` table (config.zig) had before
+/// it got the same treatment: adding an optional-string field compiled, parsed,
+/// reloaded, and then leaked once per config load, forever, with nothing in the
+/// build to say so. One decl plus this assertion is the whole cost of a new
+/// field.
+const bar_owned_str_fields = [_][]const u8{
+    "brightness_device",
+    "brightness_format",
+    "clock_format",
+    "run_prompt",
+    "indicator_focused",
+    "indicator_unfocused",
+    "volume_format",
+    "volume_muted_format",
+};
+
+comptime {
+    // 45 fields x 8 names, both directions.
+    @setEvalBranchQuota(10_000);
+    // Forward: an owned optional string nobody frees is a leak.
+    for (std.meta.fields(BarConfig)) |f| {
+        if (f.type != ?[]const u8) continue;
+        var listed = false;
+        for (bar_owned_str_fields) |name| {
+            if (std.mem.eql(u8, name, f.name)) listed = true;
+        }
+        if (!listed) @compileError(
+            "BarConfig." ++ f.name ++ " is an owned ?[]const u8 but is not in " ++
+                "bar_owned_str_fields; BarConfig.deinit would leak it",
+        );
+    }
+    // Reverse: a renamed or removed field would fail the loop above as an
+    // unknown member, which is a confusing error, so name it here.
+    for (bar_owned_str_fields) |name| {
+        var exists = false;
+        for (std.meta.fields(BarConfig)) |f| {
+            if (std.mem.eql(u8, name, f.name)) exists = true;
+        }
+        if (!exists) @compileError(
+            "bar_owned_str_fields lists '" ++ name ++ "', which is not a field of BarConfig",
+        );
+    }
+}
+
 pub const BarConfig = struct {
     enabled: bool = true,
 
@@ -492,7 +600,7 @@ pub const BarConfig = struct {
     // Palette canon (the former `accent_color` renamed primary). Declared in
     // the theme's palette section; the other three exist so the palette is
     // first-class config even though rendering consumes them through the
-    // title/drun chains below.
+    // title/run chains below.
     primary_color: Color = default_accent,
     secondary_color: Color = default_accent,
     alternative_color: Color = default_accent,
@@ -541,11 +649,11 @@ pub const BarConfig = struct {
     /// Marquee scroll speed in pixels per second.
     carousel_speed_px_s: u16 = 125,
 
-    // drun segment colors and prompt; all nullable, falling back to bar-wide defaults.
-    drun_bg: ?Color = null, // Background; falls back to bg
-    drun_fg: ?Color = null, // Typed text color; falls back to fg
-    drun_prompt_color: ?Color = null, // Prompt text color; falls back to primary_color
-    drun_prompt: ?[]const u8 = null, // Prefix rendered left of the text input cursor
+    // run segment colors and prompt; all nullable, falling back to bar-wide defaults.
+    run_bg: ?Color = null, // Background; falls back to bg
+    run_fg: ?Color = null, // Typed text color; falls back to fg
+    run_prompt_color: ?Color = null, // Prompt text color; falls back to primary_color
+    run_prompt: ?[]const u8 = null, // Prefix rendered left of the text input cursor
 
     /// Per-segment text-color overrides, keyed by bar segment registry name
     /// ("cpu", "ram", "volume", "brightness", ...). Populated from
@@ -584,17 +692,19 @@ pub const BarConfig = struct {
         freeSegmentMap(Color, &self.segment_fg, allocator);
         freeSegmentMap(Color, &self.segment_value_fg, allocator);
         freeSegmentMap(SegmentProps, &self.segment_props, allocator);
-        inline for (.{ &self.clock_format, &self.drun_prompt, &self.indicator_focused, &self.indicator_unfocused, &self.volume_format, &self.volume_muted_format, &self.brightness_format, &self.brightness_device }) |f| if (f.*) |s| allocator.free(s);
+        inline for (bar_owned_str_fields) |name| {
+            if (@field(self, name)) |s| allocator.free(s);
+        }
     }
 
-    pub inline fn drunBg(self: *const BarConfig) Color {
-        return self.drun_bg orelse self.bg;
+    pub inline fn runBg(self: *const BarConfig) Color {
+        return self.run_bg orelse self.bg;
     }
-    pub inline fn drunFg(self: *const BarConfig) Color {
-        return self.drun_fg orelse self.fg;
+    pub inline fn runFg(self: *const BarConfig) Color {
+        return self.run_fg orelse self.fg;
     }
-    pub inline fn drunPromptColor(self: *const BarConfig) Color {
-        return self.drun_prompt_color orelse self.primary_color;
+    pub inline fn runPromptColor(self: *const BarConfig) Color {
+        return self.run_prompt_color orelse self.primary_color;
     }
 
     /// Text color for bar segment `name`: its [bar.properties] override, or
@@ -746,6 +856,17 @@ pub const Config = struct {
     /// How close (in px or %) a window edge must be to a monitor/bar boundary
     /// before it snaps. Set to 0 to disable. Percentage is relative to screen width.
     snap_distance: ScalableValue = ScalableValue.absolute(8.0),
+
+    /// Overrides detected display DPI. null = detect (Xft.dpi, then geometry).
+    ///
+    /// An override exists because detection is a heuristic: a headless or
+    /// nested-X server can report a screen size in millimetres that is a
+    /// guess, and a HiDPI panel whose physical size the compositor has not
+    /// told X about yields a DPI that is simply wrong. Both produce a bar
+    /// whose text is the wrong size, with nothing in the config to correct it
+    /// by. The value is validated for reasonableness on load, exactly like a
+    /// detected one, so a typo cannot buy a font the size of a billboard.
+    dpi: ?f32 = null,
 
     pub fn deinit(self: *Config, allocator: std.mem.Allocator) void {
         for (self.keybindings.items) |*kb| kb.action.deinit(allocator);

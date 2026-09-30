@@ -35,8 +35,6 @@
 //!     gate-holding restore path.
 
 const std = @import("std");
-const core = @import("core");
-const xcb = core.xcb;
 const types = @import("types");
 const build_options = @import("build_options");
 const model = @import("model");
@@ -45,6 +43,10 @@ const bounded = @import("bounded");
 /// The tiling registry (build-generated). Re-exported here so consumers share
 /// one conditional-import definition instead of copy-pasting the
 /// `has_tiling` guard across files. Empty when the tiling subsystem is absent.
+///
+/// This is the file's ONE edge into a generated implementation module, and it
+/// is intentional -- see `activeLayoutKind`'s comment for the correction to
+/// the "no implementation-module edge" claim that used to sit here.
 pub const tiling_mods =
     if (build_options.has_tiling) @import("tiling_modules").modules else &[_]Layout{};
 
@@ -73,70 +75,59 @@ pub fn moduleOf(kind: u8) ?*const Layout {
 /// The active tiling layout registry index, when the model-derived `kind` is
 /// live for the built layout registry under the tiling-enabled config fact;
 /// null otherwise (disabled, or the tiling subsystem absent: all windows float
-/// by definition). Pure, so the contract stays free of an
-/// implementation-module edge: callers pass the live kind from
-/// `pipeline.getCurrentLayout()` (the layout/variants bar segments), and this
-/// applies the registry/tiling gates they would otherwise each repeat.
-pub fn activeLayoutKind(kind: u8) ?u8 {
-    if (!core.tilingEnabled()) return null;
+/// by definition). Takes the kind as a PARAMETER, so callers pass the live
+/// value from `pipeline.getCurrentLayout()` (the layout/variants bar segments)
+/// and this applies the registry/tiling gates they would otherwise each repeat.
+///
+/// One caveat on "no implementation-module edge", because this file used to
+/// claim it had none: it does have exactly one, the generated `tiling_modules`
+/// registry re-exported at the top of this file (see `tiling_mods`). That edge
+/// is deliberate -- it is what lets `moduleOf` resolve a name and a variant
+/// count through the same registry the layout modules bind to -- and it is why
+/// the claim, not the import, is what was wrong. Everything else here reaches
+/// a module through the registry passed in by the caller, and the bar layer is
+/// reached only as `*anyopaque` (see `Segment`).
+/// `tiling_enabled` is passed in rather than read from `core` because this file
+/// is X-free and `core` is not: the caller already has the live config fact,
+/// and making it a parameter is what keeps the gate visible in the signature
+/// instead of hidden behind an import.
+pub fn activeLayoutKind(kind: u8, tiling_enabled: bool) ?u8 {
+    if (!tiling_enabled) return null;
     if (moduleOf(kind) == null) return null;
     return kind;
 }
 
-/// The chrome-surface hook set a surface module binds to. The bar binds its
-/// `surfaces` value to this; when no surface is compiled in, the generated
-/// `surfaces.Surfaces` is a full set of no-op hooks (see build.zig), so this is
-/// ONE type in every build and call sites never test a build flag.
-pub const Surfaces = struct {
-    // Boot lifecycle, invoked from startup through surfaces.Surfaces so the
-    // boot sequence never needs to name the bar module directly.
-    init: *const fn () anyerror!void,
-    deinit: *const fn () void,
-    // Event-loop hooks.
-    handleExpose: *const fn (*const xcb.xcb_expose_event_t) void,
-    /// No error union: the bar records its own failures (module draw errors
-    /// are logged and leave the segment dirty) rather than propagating, and an
-    /// `anyerror!void` here forced every call site to write a `catch` arm that
-    /// could only ever log the same thing.
-    updateIfDirty: *const fn () void,
-    pollTimeoutMs: *const fn () i32,
-    onPollWakeup: *const fn () void,
-    updateClock: *const fn () void,
-    // RandR hooks (refresh-rate detection). The engine lives with the bar
-    // (render pacing is its only consumer); core's event loop forwards
-    // extension events and defers re-detection through these when a bar is
-    // compiled in, and drops the machinery entirely when it is not.
-    randrFirstEvent: *const fn () u8,
-    handleRandrEvent: *const fn (*anyopaque) void,
-    runPendingRedetect: *const fn (core.Connection) void,
-    onReload: *const fn () void,
-    // Input routing. The chrome overlay pre-empts key handling (returns true
-    // when it consumed the key), button presses on the surface window are
-    // routed to it, and the three surface config actions mutate chrome state.
-    chromeHandleKeypress: *const fn (*const xcb.xcb_key_press_event_t, ?*const types.Action) bool,
-    isBarWindow: *const fn (u32) bool,
-    handleButtonPress: *const fn (*const xcb.xcb_button_press_event_t) void,
-    /// Press-hold motion over the surface: X's implicit grab keeps delivering
-    /// motion to the surface window while a button is held, so a scrub-drag
-    /// (e.g. a slider sub, volume) can track the pointer even past the bar's
-    /// edge. The surface decides whether a segment drag is live and routes it.
-    handleButtonMotion: *const fn (*const xcb.xcb_motion_notify_event_t) void,
-    /// Releases end a press-hold scrub on the surface; the surface clears its
-    /// drag anchor here.
-    handleButtonRelease: *const fn (*const xcb.xcb_button_release_event_t) void,
-    setBarState: *const fn (types.Action) void,
-    /// Pre-computes and applies bar visibility for `ws` (X-free, no
-    /// reconcile) so the workspace-switch path gets the correct workarea on
-    /// the first reconcile.
-    updateBarVisibilityForWorkspace: *const fn (u8) void,
-    /// Immediately unmaps the bar and updates the screen claim, without a
-    /// separate reconcile. Called from the fullscreen-enter grab so the bar
-    /// disappears atomically with the fullscreen geometry — no deferred
-    /// ConfigureNotify wait. No-ops when the bar is already hidden.
-    hideBarForFullscreen: *const fn () void,
-    toggleBarSegmentAnchor: *const fn () void,
-    chromeToggleOverlay: *const fn () void,
-};
+/// The active layout's bar metadata, as one call the layout and variants
+/// segments share instead of each repeating the gate-plus-lookup pair and
+/// supplying its own fallback. `pick` receives the resolved registry module so
+/// the caller owns only its OWN fallback text, which is genuinely
+/// per-segment ("no variant icon" vs "><>").
+///
+/// The two callers were the section's only copy-paste and would have drifted
+/// the moment a third consumer appeared; the shape that actually differs
+/// between them is the fallback, so that is the only thing left parameterised.
+/// `kind` stays a parameter (the live value from `pipeline.getCurrentLayout()`)
+/// for the same reason `activeLayoutKind` takes one: this file reads no
+/// pipeline state.
+///
+/// The parameter is `Layout` by name, not `@TypeOf(tiling_mods[0])`: with the
+/// tiling module removed the registry is EMPTY, and indexing [0] to name a
+/// type is a compile error in exactly the build that needs the signature.
+/// `pick` returns null when the layout has no entry for this segment's
+/// dimension (no icon, no indicator, variant out of range), which is a
+/// DIFFERENT condition from the gates above -- so null propagates to the
+/// caller's own fallback rather than being an empty string the caller might
+/// legitimately want to draw.
+pub fn activeLayoutMeta(
+    kind: u8,
+    tiling_enabled: bool,
+    comptime pick: fn (Layout) ?[]const u8,
+    fallback: []const u8,
+) []const u8 {
+    if (tiling_mods.len == 0) return fallback;
+    const resolved = activeLayoutKind(kind, tiling_enabled) orelse return fallback;
+    return pick(tiling_mods[resolved]) orelse fallback;
+}
 
 /// The window sub-system hook set. Every module under a window-owner's
 /// `modules/` directory binds its `pub const module` value to this type,
@@ -144,6 +135,73 @@ pub const Surfaces = struct {
 /// order == the generated registry's order == deterministic filesystem scan
 /// order.
 pub const WindowModule = struct {
+    /// The hooks whose contract is "at most one module binds this": dispatch is
+    /// first-match (`providerOf`/`callFirst`/`callFirstBool`), so a second
+    /// binder would be silently ignored. Every other hook is adopted by
+    /// explicit registry loops (init/deinit, notifyConfigureIfPending,
+    /// onWindowGone, the serialize/deserialize persistence seam,
+    /// setEwmhFullscreenState, armPendingBarHide/Show) and may have many
+    /// binders. The build-generated `window_modules` registry asserts at
+    /// comptime that each field below has <= 1 binder.
+    pub const single_binder_hooks = [_][]const u8{
+        "hideWindow",          "restoreWindow",    "restoreCandidateOn",
+        "restoreOnWs",         "latestHiddenOnWs", "isWindowHidden",
+        "collectHiddenSet",    "toggleCovering",   "visibleCoveringOnWs",
+        "releaseCovering",     "moveCoveringTo",   "sendToWs",
+        "addToWs",             "removeFromWs",     "togglePin",
+        "toggleAllView",       "setFloatingRect",  "honorConfigureRequest",
+        "startDrag",           "stopDrag",         "updateDrag",
+        "isDragging",          "isResizingWindow", "getDragLastRect",
+        "cancelDragForWindow",
+    };
+
+    /// The complementary half of the classification: `WindowModule` hooks whose
+    /// dispatch is an explicit registry LOOP, so several modules may bind them
+    /// and every one is adopted. Together with `single_binder_hooks` this is a
+    /// PARTITION of the contract, asserted below -- which is the point. The
+    /// at-most-one check for a newly added first-match hook only runs if the
+    /// name is listed, so an unlisted new hook silently escaped it; naming both
+    /// halves makes a new hook a compile error instead.
+    pub const multi_binder_hooks = [_][]const u8{
+        "init",                     "deinit",
+        "notifyConfigureIfPending", "onWindowGone",
+        "serializeWindow",          "deserializeWindow",
+        "setEwmhFullscreenState",   "armPendingBarHide",
+        "armPendingBarShow",
+    };
+
+    /// `WindowModule` fields that are DATA rather than hooks, so they belong
+    /// in neither cardinality list: nothing dispatches them, and they have no
+    /// binder count.
+    ///
+    /// This exists because the partition assert below used to be stated as
+    /// "every field is a hook", which was true while the type carried nothing
+    /// but hooks, and stopped being true the moment a stable identity field
+    /// was added for persistence. The honest form of the invariant is "every
+    /// field is classified, as single-dispatch, multi-dispatch, or data" --
+    /// and a field still has to be classified to get here, so adding one
+    /// without a decision is still a compile error.
+    pub const non_hook_fields = [_][]const u8{"name"};
+
+    /// Stable identity for this module, used by persistence to stamp a saved
+    /// window with its CLAIMANT rather than the claimant's registry position.
+    /// Required (non-empty, unique) for any module binding `serializeWindow`;
+    /// the generated registry rejects the other case at compile time.
+    ///
+    /// Why a name and not the ordinal it replaces: the ordinal is a position
+    /// in a build-generated list, so removing or reordering an unrelated module
+    /// renumbers every module after it and a saved session's fast path starts
+    /// pointing at a DIFFERENT module -- which then either declines (recovered
+    /// by the magic-byte scan, after a wasted call that may mis-adopt) or
+    /// claims a blob it does not own. A name cannot shift. The cost is that a
+    /// rename invalidates that one module's saved blobs, which degrade to the
+    /// same scan -- strictly less damage than a reordering.
+    ///
+    /// The magic-byte scan stays the fallback either way, because a name only
+    /// narrows WHICH module is asked first; it is the payload's own self-
+    /// identifying tag that decides.
+    name: []const u8 = "",
+
     // Lifecycle. Uniform `anyerror!void` so the dispatch loop can `try` each.
     init: ?*const fn () anyerror!void = null,
     deinit: ?*const fn () void = null,
@@ -203,19 +261,26 @@ pub const WindowModule = struct {
     /// Toggle the covering (fullscreen) capture on/off for `win`.
     /// Returns true iff a state transition happened.
     toggleCovering: ?*const fn (*model.Model, model.WindowId) bool = null,
-    /// True when `win` holds a covering record (regardless of model
-    /// presence — ghost state while minimized).
-    isCoveringMode: ?*const fn (*const model.Model, model.WindowId) bool = null,
-    /// The workspace `win` is covering, per its module record. Reports
-    /// the ws even while the model presence is parked (ghost).
-    coveringWsOf: ?*const fn (*const model.Model, model.WindowId) ?model.WSId = null,
-    /// True when `win` has a covering record targeting `ws` (does NOT
-    /// consult visibility).
-    isCoveringOnWs: ?*const fn (*const model.Model, model.WindowId, model.WSId) bool = null,
-    /// The first covering occupant on `ws`: rec.ws == ws AND
-    /// present-not-parked AND visibleOn. At most one module binds
+    // 12.4: `isCoveringMode`, `coveringWsOf` and `isCoveringOnWs` are GONE.
+    // Each body was a pure read of the model's `covering_ws` field, so the
+    // three hooks were three copies of a model query behind a dispatch that
+    // returns null when no covering module is bound -- meaning "is this window
+    // covering" answered FALSE in such a build while the model held the
+    // intent. The queries are now `model.coveringWsOf` / `model.isCovering` /
+    // `model.isCoveringOn`, which cannot be unbound.
+    /// The STRICT covering occupant on `ws`: covering AND anchored AND visible
+    /// (an AND of all three, where the model's `coveringOccupantOnWs` is an
+    /// anchor-or-visible OR). Both exist and both are used: the model scan
+    /// answers "who owns the screen", the strict one answers "which covering
+    /// window is actually usable here". Renamed from `coveringOccupantOnWs`
+    /// (12.5) because sharing a name with the model scan is what let the two
+    /// different semantics read as interchangeable. At most one module binds
     /// this.
-    coveringOccupantOnWs: ?*const fn (*const model.Model, model.WSId) ?model.WindowId = null,
+    visibleCoveringOnWs: ?*const fn (*const model.Model, model.WSId) ?model.WindowId = null,
+    /// One-way covering release: clear `win`'s covering intent and presence.
+    /// Unlike `toggleCovering` this never ENTERS covering mode, so a peer that
+    /// means "demote" cannot turn into "promote" (12.8).
+    releaseCovering: ?*const fn (*model.Model, model.WindowId) void = null,
     /// Retarget `win`'s covering intent to `ws` without dropping it (a
     /// covering window stays covering across a workspace move/tag change).
     /// Peer-service seam for the workspaces module; the binding module owns
@@ -260,41 +325,14 @@ pub const WindowModule = struct {
     cancelDragForWindow: ?*const fn (u32) void = null,
 };
 
-/// The `WindowModule` hooks whose contract is "at most one module binds
-/// this": dispatch is first-match (`providerOf`/`callFirst`/`callFirstBool`), so
-/// a second binder would be silently ignored. Every other hook is adopted
-/// by explicit registry loops (init/deinit, notifyConfigureIfPending,
-/// onWindowGone, the serialize/deserialize persistence seam,
-/// setEwmhFullscreenState, armPendingBarHide/Show) and may have many
-/// binders. The build-generated `window_modules` registry asserts at comptime
-/// that each field below has <= 1 binder.
-pub const single_binder_hooks = [_][]const u8{
-    "hideWindow",       "restoreWindow",         "restoreCandidateOn",
-    "restoreOnWs",      "latestHiddenOnWs",      "isWindowHidden",
-    "collectHiddenSet", "toggleCovering",        "isCoveringMode",
-    "coveringWsOf",     "isCoveringOnWs",        "coveringOccupantOnWs",
-    "moveCoveringTo",   "sendToWs",              "addToWs",
-    "removeFromWs",     "togglePin",             "toggleAllView",
-    "setFloatingRect",  "honorConfigureRequest", "startDrag",
-    "stopDrag",         "updateDrag",            "isDragging",
-    "isResizingWindow", "getDragLastRect",       "cancelDragForWindow",
-};
-
-/// The complementary half of the classification: `WindowModule` hooks whose
-/// dispatch is an explicit registry LOOP, so several modules may bind them
-/// and every one is adopted. Together with `single_binder_hooks` this is a
-/// PARTITION of the contract, asserted below -- which is the point. The
-/// at-most-one check for a newly added first-match hook only runs if the name
-/// is listed, so an unlisted new hook silently escaped it; naming both halves
-/// makes a new hook a compile error instead.
-pub const multi_binder_hooks = [_][]const u8{
-    "init",                     "deinit",
-    "notifyConfigureIfPending", "onWindowGone",
-    "serializeWindow",          "deserializeWindow",
-    "setEwmhFullscreenState",   "armPendingBarHide",
-    "armPendingBarShow",
-};
-
+/// The binder lists live ON the contract type (`WindowModule.single_binder_hooks`
+/// and `.multi_binder_hooks`) rather than as package-level lists, because the
+/// at-most-one assert is a per-CONTRACT claim: the build-generated registry
+/// finds it with `@hasDecl(T, "single_binder_hooks")` and enforces it on
+/// whichever element type declares it. As package-level lists keyed off
+/// `WindowModule` hook names, a `Segment` registry would have checked its own
+/// fields against another contract's names -- and found nothing, silently,
+/// leaving `Segment`'s at-most-one hooks unenforced.
 /// True when `name` appears in `list`; called at comptime by the partition
 /// check below.
 fn isListed(list: []const []const u8, name: []const u8) bool {
@@ -302,16 +340,39 @@ fn isListed(list: []const []const u8, name: []const u8) bool {
     return false;
 }
 
+/// Every name in a contract's binder list must be a real field of that
+/// contract, and must appear once. A renamed hook left behind in a list would
+/// otherwise turn into an `@hasField` that quietly skips -- the exact "unlisted
+/// new hook silently escaped" failure the lists exist to prevent, just pointing
+/// the other way.
+fn assertListedFields(comptime T: type, comptime list_name: []const u8, list: []const []const u8) void {
+    for (list) |hook| {
+        if (!@hasField(T, hook)) @compileError(
+            "T." ++ list_name ++ " lists '" ++ hook ++ "', which is not a " ++ @typeName(T) ++ " field",
+        );
+    }
+}
+
 comptime {
     // 36 fields x up to 27 names, twice over.
     @setEvalBranchQuota(20_000);
-    // Every `WindowModule` hook is classified exactly once across the two
-    // lists, and no list names a field that no longer exists. `s == m` fails
-    // for BOTH the "added a hook, forgot to classify it" case and the
-    // "classified it as both" case.
+    // Every `WindowModule` field is classified exactly once across the two
+    // cardinality lists plus the data list, and no list names a field that no
+    // longer exists. `s == m` fails for BOTH the "added a hook, forgot to
+    // classify it" case and the "classified it as both" case; a field in
+    // `non_hook_fields` skips the check and is instead held to the inverse
+    // assert below (a data list naming a removed field is also an error).
+    //
+    // This is a `WindowModule`-only property, unlike the at-most-one binder
+    // count: it holds because every `WindowModule` field is either a hook with
+    // a dispatch cardinality or one of the named data fields. `Segment` carries
+    // data fields too (name, props, dirty_sources, clickable) and is not
+    // partitioned at all -- it declares only the at-most-one hooks and the
+    // generated registry enforces the count.
     for (std.meta.fields(WindowModule)) |f| {
-        const s = isListed(&single_binder_hooks, f.name);
-        const m = isListed(&multi_binder_hooks, f.name);
+        if (isListed(&WindowModule.non_hook_fields, f.name)) continue;
+        const s = isListed(&WindowModule.single_binder_hooks, f.name);
+        const m = isListed(&WindowModule.multi_binder_hooks, f.name);
         if (s == m) @compileError(
             "WindowModule hook '" ++ f.name ++ "' must be listed in EXACTLY one of " ++
                 "single_binder_hooks / multi_binder_hooks (single=" ++
@@ -319,16 +380,10 @@ comptime {
                     "); it is the dispatch cardinality, not a detail",
         );
     }
-    for (single_binder_hooks) |hook| {
-        if (!@hasField(WindowModule, hook)) @compileError(
-            "single_binder_hooks lists '" ++ hook ++ "', which is not a WindowModule field",
-        );
-    }
-    for (multi_binder_hooks) |hook| {
-        if (!@hasField(WindowModule, hook)) @compileError(
-            "multi_binder_hooks lists '" ++ hook ++ "', which is not a WindowModule field",
-        );
-    }
+    assertListedFields(WindowModule, "single_binder_hooks", &WindowModule.single_binder_hooks);
+    assertListedFields(WindowModule, "multi_binder_hooks", &WindowModule.multi_binder_hooks);
+    assertListedFields(WindowModule, "non_hook_fields", &WindowModule.non_hook_fields);
+    assertListedFields(Segment, "single_binder_hooks", &Segment.single_binder_hooks);
 }
 
 /// Dispatch family for every generated registry element type (`WindowModule`,
@@ -347,12 +402,22 @@ comptime {
 /// this file's own re-export of the generated `tiling_modules` (:48-49):
 /// `tiling_mods` must shrink to an empty slice when no layout is compiled in,
 /// which needs the registry visible here rather than at each of its callers.
+/// Returns a POINTER into `registry`, not a copy of the element: a
+/// `WindowModule` is 36 function-pointer fields, and returning it by value made
+/// every single-binder dispatch copy the whole struct to reach one of them.
+/// The registry is build-generated static data (`&[_]WindowModule{...}`), so
+/// the pointer is as long-lived as the program; a caller that outlives the
+/// registry slice it passed would have been broken before this too, since the
+/// by-value return hid the aliasing rather than preventing it.
 pub fn providerOf(
     comptime T: type,
     registry: []const T,
     comptime field: std.meta.FieldEnum(T),
-) ?T {
-    for (registry) |m| if (@field(m, @tagName(field)) != null) return m;
+) ?*const T {
+    var i: usize = 0;
+    while (i < registry.len) : (i += 1) {
+        if (@field(registry[i], @tagName(field)) != null) return &registry[i];
+    }
     return null;
 }
 
@@ -389,6 +454,21 @@ pub fn callAll(
     args: anytype,
 ) void {
     for (registry) |m| if (@field(m, @tagName(field))) |f| @call(.auto, f, args);
+}
+
+/// Fan-out dispatch for a FALLIBLE hook: calls every module that binds `field`,
+/// in registry order, and propagates the first error -- so a module whose
+/// lifecycle init fails stops the fan-out, exactly as the hand-rolled
+/// `for ... try` loop it replaces did. The point is ONE dispatch family for
+/// lifecycle hooks, not a different failure policy; the lifecycle sites that
+/// are infallible (every `deinit` hook) use `callAll`.
+pub fn callAllTry(
+    comptime T: type,
+    registry: []const T,
+    comptime field: std.meta.FieldEnum(T),
+    args: anytype,
+) anyerror!void {
+    for (registry) |m| if (@field(m, @tagName(field))) |f| try @call(.auto, f, args);
 }
 
 /// Fan-out bool dispatch: true as soon as any module whose hook binds `field`
@@ -451,7 +531,108 @@ pub const BarOverlay = struct {
     needsRepaint: *const fn () bool,
 };
 
+/// The X key-press event a segment's `handleKeypress` hook receives, opaque.
+///
+/// The concrete struct lives in `contract_x11` (the X-aware half of the
+/// contract, which also holds `Surfaces`). Declaring it opaque here is what
+/// keeps this file importable by a non-X consumer -- a headless test, a
+/// config-only tool -- while still letting the one consumer that needs the
+/// fields (the prompt module) name the real type. An opaque type has no
+/// fields, so a hook that wants them must import `contract_x11` and cast,
+/// which is the correct place for that requirement to live.
+pub const KeyPressEvent = opaque {};
+
+/// Everything a segment's click hook needs, by name.
+///
+/// This was six positional parameters -- offset, two direction bools, the bar
+/// state, and two bar-provided fn pointers -- and every implementation had to
+/// restate the whole list to ignore most of it: the clock's hook discarded four
+/// of six, the tags hook three. Positionally, `offset: u16` and the two bools
+/// are indistinguishable at the call site, so a transposed pair type-checked.
+/// One named struct makes the ignored fields `_ = ctx.redraw` instead of six
+/// `_:` parameters, and leaves room to add a field (a timestamp, a modifier
+/// mask) without touching any implementation's signature.
+/// Live workspace facts every segment's hooks may read. Pure data, no bar
+/// types, so it lives HERE rather than in bar/segment.zig: the `naturalWidth`
+/// hook below takes it as a real `*const Frame`, and a hook signature cannot
+/// name a type the contract may not import. bar/segment.zig re-exports this
+/// (`pub const Frame = contract.Frame`), so every existing reader is
+/// unaffected -- and the hook no longer has to be documented as "the caller
+/// promises this is a Frame", which is a promise `*const anyopaque` cannot
+/// check.
+/// What a segment actually painted, returned rather than inferred.
+///
+/// `draw` used to return only the advanced `x`, and the bar decided whether a
+/// segment had drawn anything by comparing it against the `x` it passed in.
+/// That conflates "painted nothing" with "failed", and the two are not the
+/// same: a readout with nothing to show (no battery, unreadable file) is a
+/// SUCCESS that occupies zero width, while a failed draw is a success-shaped
+/// fallback the bar substitutes. Both happen to end up advancing the row by the
+/// reserved width, so the confusion was invisible -- but a segment that meant
+/// to paint an empty cell and keep its slot could not say so, and the bar had
+/// no way to tell that apart from an error it had just caught.
+pub const Painted = struct {
+    /// x just past the painted content.
+    end_x: u16,
+    /// The width really occupied, padding included. 0 means "nothing painted",
+    /// which is a valid outcome and NOT an error.
+    width: u16 = 0,
+
+    /// The common case: painted from `start_x` to `end_x`.
+    pub inline fn span(start_x: u16, end_x: u16) Painted {
+        return .{ .end_x = end_x, .width = end_x -| start_x };
+    }
+
+    /// Painted nothing -- a valid, successful outcome. The row still advances
+    /// by the reservation the layout made.
+    pub inline fn nothing(start_x: u16) Painted {
+        return .{ .end_x = start_x, .width = 0 };
+    }
+};
+
+pub const Frame = struct {
+    workspace_count: u32 = 0,
+    current_workspace: u8 = 0,
+    is_all_view_active: bool = false,
+    workspace_has_windows: []const bool = &.{},
+};
+
+pub const ClickCtx = struct {
+    /// Pixels from the segment's recorded left edge. Compare against the width
+    /// the row reserved (`naturalWidth`), not the last painted width.
+    offset: u16,
+    /// True for button 1. Modules that step a direction read this as the sign
+    /// (left = +1, right = -1).
+    is_left: bool,
+    /// True for button 3.
+    is_right: bool,
+    /// The bar's segment state, kept opaque so modules do not depend on
+    /// `bar.zig`. The title module re-passes it to `title_click`, which is
+    /// why the field is a pointer and not a copy.
+    state: *anyopaque,
+    /// Bar-provided: route a left-click at `offset` into the title segment.
+    /// Takes the same `state` pointer, so the two travel together.
+    title_click: *const fn (*anyopaque, u16) void,
+    /// Bar-provided full redraw, safe to call inside an input grab.
+    redraw: *const fn () void,
+};
+
 pub const Segment = struct {
+    /// The `Segment` hooks whose contract is "at most one segment binds this".
+    /// `measureString` supplies THE row's reserved-width probe and `overlay`
+    /// the single runtime overlay; both are reached by first-match lookup, so a
+    /// second binder would be silently ignored. Declared on the TYPE (not as a
+    /// package-level list of `WindowModule` names) so the generated
+    /// `bar_modules` registry finds it with `@hasDecl(T, "single_binder_hooks")`
+    /// and enforces the count on the fields that actually carry it.
+    ///
+    /// `naturalWidth` is deliberately NOT listed: every segment binds its own
+    /// (it is that segment's reserved width, not a shared facility), so
+    /// listing it would be false and the count assert would reject every
+    /// two-segment bar.
+    pub const single_binder_hooks = [_][]const u8{
+        "measureString", "overlay",
+    };
     /// Config identity ("workspaces", "title", "clock", "layout", "variants").
     /// Unique across the registry; config text resolves to the module by name.
     name: []const u8 = "",
@@ -485,7 +666,11 @@ pub const Segment = struct {
     // Lifecycle. `handlers` is a bar-provided service handle (function
     // pointers for chrome behaviors the segment must call back into); passed
     // once at init so segments never import the bar orchestrator.
-    init: ?*const fn (std.mem.Allocator, core.Connection, ?*const anyopaque) anyerror!void = null,
+    /// `conn` is the X connection, carried as `*const anyopaque` for the same
+    /// reason `KeyPressEvent` is: this file names no X type. The bar is the
+    /// only producer, and exactly one segment (the prompt, for
+    /// `xcb_key_symbols_alloc`) reads it.
+    init: ?*const fn (std.mem.Allocator, *const anyopaque, ?*const anyopaque) anyerror!void = null,
     deinit: ?*const fn (std.mem.Allocator) void = null,
     // Bar-frame services: uniform polls the orchestrator runs each loop,
     // regardless of whether the segment is configured.
@@ -497,23 +682,26 @@ pub const Segment = struct {
     /// Reserved row width probe (clock's measure string; bar measures the
     /// string at layout width). At most one module provides it.
     measureString: ?*const fn () []const u8 = null,
-    /// Reserved width in the row; `frame` is `*const segment.Frame`,
+    /// Reserved width in the row. `frame` is a real `*const Frame` (above) and
     /// `clock_width` the measured clock width for segments that need it.
-    ///
-    naturalWidth: ?*const fn (*const anyopaque, u16) u16 = null,
-    /// Draw at `x`, return advanced `x`. `ctx` is `*segment.DrawCtx`
+    naturalWidth: ?*const fn (*const Frame, u16) u16 = null,
+    /// Draw at `x`, return what it painted. `ctx` is `*segment.DrawCtx`
     /// (bar-built scratch shared by every segment draw).
-    draw: ?*const fn (*anyopaque, u16) anyerror!u16 = null,
+    draw: ?*const fn (*anyopaque, u16) anyerror!Painted = null,
+    /// The bar reports back the width the segment ACTUALLY painted, after
+    /// every draw, so the reservation can follow the content.
+    ///
+    /// The bar owns the row reservation, so a segment should not have to
+    /// remember to record its own drawn width -- forgetting to is silent and
+    /// shows up as a segment locked onto its startup width, its neighbours
+    /// overlapping it forever. The sink stays a hook because the width belongs
+    /// to the segment: a multi-slot module splits it across its slots, and a
+    /// module with no measured width (the clock, layout) leaves this null.
+    onPainted: ?*const fn (u16) void = null,
     /// Click dispatch for recorded bounds; mirrors the chrome-surface input
-    /// routing (state/title_click/redraw are bar-provided fn pointers).
-    onClick: ?*const fn (
-        u16,
-        bool,
-        bool,
-        *anyopaque,
-        *const fn (*anyopaque, u16) void,
-        *const fn () void,
-    ) bool = null,
+    /// routing (state/title_click/redraw are bar-provided fn pointers). All of
+    /// it arrives in one named `ClickCtx`.
+    onClick: ?*const fn (*const ClickCtx) bool = null,
     /// Scroll-wheel dispatch for recorded bounds (buttons 4/5, positive =
     /// wheel up; the bar maps button 4 -> +1, button 5 -> -1). Receives the
     /// scroll direction and the bar's redraw hook.
@@ -532,7 +720,12 @@ pub const Segment = struct {
     onDragEnd: ?*const fn (*const fn () void) void = null,
     // Chrome-overlay extras (bound into the chrome `Surfaces` hooks and polled
     // uniformly; the overlay segment is the only one that sets them).
-    handleKeypress: ?*const fn (*const xcb.xcb_key_press_event_t, ?*const types.Action) bool = null,
+    //
+    // `KeyPressEvent` is OPAQUE here and the X struct in `contract_x11`: this
+    // file is X-free, so the field cannot name an xcb type. The bar casts the
+    // real event into it and is the only producer, so the one `@ptrCast` in
+    // the system is at the seam that produces the value.
+    handleKeypress: ?*const fn (*const KeyPressEvent, ?*const types.Action) bool = null,
     consumeRedrawRequest: ?*const fn () bool = null,
     invalidateReloadCaches: ?*const fn () void = null,
     /// Fired by the bar on every show (map). Lets continuous-motion segments
@@ -606,7 +799,12 @@ pub const View = struct {
     order: []const model.WindowId,
     params: *const model.LayoutParams,
     workarea: model.Rect,
-    hints: *const HintsView,
+    /// BY VALUE (13.5), not a pointer to a caller's stack local. The pointer
+    /// form was the tree's only intra-frame dangling-pointer hazard: the
+    /// `HintsView` outlived the frame that owned it for as long as any layout
+    /// module kept the `View`, and nothing in the type said so. A value cannot
+    /// dangle, and every call site already had the struct in hand.
+    hints: HintsView,
     focused: ?model.WindowId,
     // Environment resolved by the CALLER from config.
     env: Env = .{},
@@ -635,7 +833,7 @@ pub const HintsView = struct {
     hints: []const model.SizeHints,
 
     /// Returns hints BY VALUE with a default fallback.
-    pub fn forWin(self: *const HintsView, win: model.WindowId) model.SizeHints {
+    pub fn forWin(self: HintsView, win: model.WindowId) model.SizeHints {
         std.debug.assert(self.order.len == self.hints.len);
         for (self.order, self.hints) |w, h| {
             if (w == win) return h;
@@ -647,9 +845,14 @@ pub const HintsView = struct {
 /// Caller-resolved environment, one bundled field per layout knob instead of
 /// per-layout booleans that each new layout would grow. Resolved from config
 /// by the reconciler's caller; the core carries no layout-feature booleans.
+/// The variant index is NOT a field here: it is config- and workspace-owned
+/// state that lives in `View.params.variant_idx`, and it used to be copied into
+/// this struct as well. Two homes for one fact, with the copy the layout
+/// modules actually read, so a params change that forgot to refresh the copy
+/// would have driven layout from a stale variant. Each layout module reads
+/// `v.params.variant_idx` and translates it to its own spelling.
 pub const Env = struct {
     margins: model.Margins = .{},
     min_dim: u16 = 0,
     primary_on_right: bool = false,
-    variant_idx: u8 = 0,
 };

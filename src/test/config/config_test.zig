@@ -14,14 +14,17 @@ const testing = std.testing;
 // src/core/pure/log.zig silences all std.log diagnostics in test binaries,
 // so this stays quiet on success.
 const config = @import("config");
+const constants = @import("constants");
+const paths = @import("paths");
+const scaling = @import("scaling");
 const scratch = @import("scratch");
+const log = @import("log");
 
 fn writeAndRead(alloc: std.mem.Allocator, name: []const u8, bytes: []const u8) ![]u8 {
-    const path = try scratch.scratchPath(alloc, "hana-cfgtest-", name);
-    defer alloc.free(path);
-    try scratch.writeScratchFile(path, bytes);
-    defer scratch.cleanupScratch(path);
-    return config.readFileAlloc(alloc, path);
+    var f = try scratch.TmpFile.init(name); // (28.5)
+    defer f.deinit();
+    try f.write(bytes);
+    return config.readFileAlloc(alloc, f.path());
 }
 
 test "readFileAlloc round-trips a >64KiB file exactly" {
@@ -82,11 +85,10 @@ test "readFileAlloc growth path handles stat-less files (/proc)" {
 const types = @import("types");
 
 fn loadToml(alloc: std.mem.Allocator, name: []const u8, content: []const u8) !types.Config {
-    const path = try scratch.scratchPath(alloc, "hana-cfgtest-", name);
-    defer alloc.free(path);
-    try scratch.writeScratchFile(path, content);
-    defer scratch.cleanupScratch(path);
-    return try config.loadConfig(alloc, path);
+    var f = try scratch.TmpFile.init(name); // (28.5)
+    defer f.deinit();
+    try f.write(content);
+    return try config.loadConfig(alloc, f.path());
 }
 
 test "plain {kill} bind substitutes before parseAction" {
@@ -405,22 +407,37 @@ const Sandbox = struct {
     /// Stands in for XDG_RUNTIME_DIR: refreshSnapshot creates `hana-config`
     /// inside it.
     runtime: []u8,
+    /// (28.5) Owns the temp tree `root`/`runtime` live in, so cleanup is a
+    /// single TmpDir drop instead of two recursive deletes that can each
+    /// half-succeed.
+    tmp: std.testing.TmpDir,
 
     fn init(alloc: std.mem.Allocator, name: []const u8) !Sandbox {
-        // Direct children of the shared per-process scratch dir (which already
-        // exists), so no intermediate level has to be created first.
-        const root = try scratch.scratchPath(alloc, "hana-snapsrc-", name);
+        // (28.5) A per-sandbox tmpDir rather than a child of a shared
+        // process-global scratch dir. Two consequences worth naming: the
+        // isolation no longer depends on a PRNG argument, and
+        // TmpDir.cleanup() removes the whole tree on drop, so there is no
+        // separate recursive delete that can half-succeed and leave the rest.
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const base_len = try tmp.dir.realPath(snapio, &buf);
+        const root = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ buf[0..base_len], name });
         errdefer alloc.free(root);
         const runtime = try std.fmt.allocPrint(alloc, "{s}-run", .{root});
         errdefer alloc.free(runtime);
         try std.Io.Dir.createDirAbsolute(snapio, root, .default_dir);
         try std.Io.Dir.createDirAbsolute(snapio, runtime, .default_dir);
-        return .{ .root = root, .runtime = runtime };
+        return .{ .root = root, .runtime = runtime, .tmp = tmp };
     }
 
     fn deinit(self: Sandbox, alloc: std.mem.Allocator) void {
-        deleteTreeAbs(self.root);
-        deleteTreeAbs(self.runtime);
+        // (28.5) tmp.cleanup() removes the whole tree, root and runtime
+        // included. The old deleteTreeAbs pair removed each independently and
+        // ignored failures, so a partially-failed delete silently left files
+        // behind with nothing left to retry with.
+        var tmp = self.tmp; // cleanup takes *TmpDir; deinit() is by-value
+        tmp.cleanup();
         alloc.free(self.root);
         alloc.free(self.runtime);
     }
@@ -691,4 +708,139 @@ test "a single-file config source still snapshots as config.toml" {
     defer freeTree(alloc, got);
     try testing.expectEqual(@as(usize, 1), got.len);
     try testing.expectEqualStrings("config.toml", got[0]);
+}
+
+// ---------------------------------------------------------------------------
+// 15.1 / 15.6 / 15.12: boot degradation, search policy, load ceilings
+// ---------------------------------------------------------------------------
+
+test "15.1: a config that parses but fails validate falls back at BOOT" {
+    const alloc = testing.allocator;
+    const box = try Sandbox.init(alloc, "invalid-boot");
+    defer box.deinit(alloc);
+    const env = try box.redirectEnv(alloc);
+    defer alloc.free(env[0]);
+    defer alloc.free(env[1]);
+    defer config.deinitGoodSource(alloc);
+
+    // Valid TOML, semantically impossible: 500% is far outside the
+    // [min_master_width, max_master_width] band. Before 15.1 this was the
+    // config that took the WM down at boot while a typo'd key did not.
+    // The `%` matters: a bare number parses as an ABSOLUTE pixel value, which
+    // validation accepts (the screen width is not known here), so `500` would
+    // be a perfectly good config and the test would prove nothing.
+    try box.write("hana/config.toml", "[tiling]\nmaster_width = 500%\n");
+
+    var source: config.DefaultSource = .fallback;
+    var loaded = try config.loadConfigDefault(alloc, &source, true);
+    defer loaded.deinit(alloc);
+    // The LOAD succeeds (validate runs later, at boot) ...
+    try testing.expectEqual(config.DefaultSource.user, source);
+    // ... and it is the load that reports the problem, as a load always does.
+    try testing.expectError(error.InvalidConfig, config.validate(&loaded));
+
+    // `load` is the boot entry point, and it must come back with a config
+    // rather than the error. Exercised for real, not simulated: the fallback
+    // is loaded, validated, and returned.
+    var booted = try config.load(alloc);
+    defer booted.deinit(alloc);
+    try config.validate(&booted);
+    // The fallback's own master width (55%), not the impossible 500%.
+    try testing.expect(booted.tiling.master_width.is_percentage);
+    try testing.expect(scaling.asRatio(booted.tiling.master_width) <= constants.max_master_width);
+}
+
+test "15.6: an EMPTY XDG_CONFIG_HOME is treated as unset, not as cwd-relative" {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+
+    // The regression: getenv returned a non-null empty string, so the old code
+    // used "" as the config home and `path.join("", "hana")` produced the
+    // RELATIVE path "hana" -- the config search silently became relative to the
+    // working directory, so the same config tree gave two different WMs
+    // depending on where hana was started.
+    const from_empty = try paths.configHome(&buf, "", "/home/u");
+    try testing.expectEqualStrings("/home/u/.config", from_empty);
+    try testing.expect(std.fs.path.isAbsolute(from_empty));
+
+    // Set and non-empty: wins over HOME, as the spec says.
+    const from_xdg = try paths.configHome(&buf, "/xdg/here", "/home/u");
+    try testing.expectEqualStrings("/xdg/here", from_xdg);
+
+    // Unset, and the HOME-unset case the loader now warns about (it passes "/"
+    // so the search stays absolute instead of collapsing to a bare "hana").
+    const from_home = try paths.configHome(&buf, null, "/");
+    try testing.expectEqualStrings("/.config", from_home);
+    try testing.expect(std.fs.path.isAbsolute(from_home));
+}
+
+test "15.12: a config tree over the file ceiling is refused, not partially loaded" {
+    const alloc = testing.allocator;
+    const box = try Sandbox.init(alloc, "toomany");
+    defer box.deinit(alloc);
+    const env = try box.redirectEnv(alloc);
+    defer alloc.free(env[0]);
+    defer alloc.free(env[1]);
+    defer config.deinitGoodSource(alloc);
+
+    // One file over the ceiling, each a valid, tiny, distinct config. A load
+    // that skipped the surplus would still "succeed" and quietly drop them.
+    var name_buf: [32]u8 = undefined;
+    for (0..config.max_config_files + 1) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "hana/c{d:0>3}.toml", .{i});
+        try box.write(name, "[binds]\n");
+    }
+
+    var source: config.DefaultSource = .fallback;
+    try testing.expectError(
+        error.TooManyConfigFiles,
+        config.loadConfigDefault(alloc, &source, false),
+    );
+}
+
+// The `--check-config` mode exists because a config rejection is a log line
+// nobody reads, and it only works if the loader's own warn/err sites are the
+// ones being counted. That is asserted here rather than assumed: each case
+// below names the SPECIFIC diagnostic it expects, so a bag that counted
+// unrelated noise, or counted nothing, fails here instead of passing CI.
+test "checkConfig collects the loader's own diagnostics" {
+    const alloc = testing.allocator;
+    var box = try Sandbox.init(alloc, "checkcfg");
+    defer box.deinit(alloc);
+    const env = try box.redirectEnv(alloc);
+    defer alloc.free(env[0]);
+    defer alloc.free(env[1]);
+
+    // A typo'd key inside a recognized section: the sweep warns, and this is
+    // the whole class of mistake the mode exists to catch.
+    try box.write("hana/config.toml", "[tiling]\ngap_wdth = 9\n");
+    var diag: log.Collector = .{ .allocator = alloc };
+    defer diag.deinit();
+    try config.checkConfig(alloc, &diag);
+    try testing.expect(diag.count() > 0);
+    try testing.expect(diag.contains("gap_wdth"));
+    // Every captured diagnostic must reconstruct into the same shape the
+    // stderr path would have written -- that is what the mode prints.
+    var buf: [256]u8 = undefined;
+    for (diag.items.items) |d| {
+        const line = try log.Collector.line(d, &buf);
+        try testing.expect(line.len > "[x] ".len);
+        try testing.expect(std.mem.startsWith(u8, line, "["));
+    }
+
+    // A config the loader cannot parse at all: still diagnostics, and still no
+    // error return -- a broken config is a reportable RESULT, not a crash.
+    try box.write("hana/config.toml", "this is not toml [[[\n");
+    var bad: log.Collector = .{ .allocator = alloc };
+    defer bad.deinit();
+    try config.checkConfig(alloc, &bad);
+    try testing.expect(bad.count() > 0);
+
+    // The collector is restored on every path, so an installed-then-removed
+    // bag cannot keep intercepting later diagnostics.
+    try testing.expect(log.collector == null);
+
+    // A load keeps the winning source alive past its own arena (the
+    // snapshot re-exec needs it after the parse arena is gone), so the load
+    // allocator is still the owner of those bytes until this releases them.
+    config.deinitGoodSource(alloc);
 }
