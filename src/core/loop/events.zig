@@ -121,6 +121,15 @@ fn handleMappingNotify(event: *anyopaque) void {
 }
 
 // O(1) dispatch via a comptime-built table indexed by XCB event type (low 7 bits).
+//
+// This and eventWindowFor's offset switch below have been proposed for merging
+// into one table. They answer different questions -- "is there a handler?" vs
+// "where in the struct is the window id?" -- and their code sets are NOT the
+// same, in both directions: MAPPING_NOTIFY has a handler and no window field at
+// all, while VISIBILITY_NOTIFY, FOCUS_IN/OUT, REPARENT/CREATE/GRAVITY/
+// CIRCULATE carry a window and have no handler. Merging them would trade two
+// flat lookups for one wider struct over a hot path, to save a handful of
+// lines, and would need a sentinel for the offset-less case.
 const dispatch_table = blk: {
     var table = [_]?EventHandler{null} ** event_dispatch_table;
 
@@ -152,18 +161,16 @@ const dispatch_table = blk: {
 /// output change notifications. Bar render pacing must track monitor
 /// re-configuration, so any of them triggers re-detection.
 ///
-/// The range test uses the RAW type byte, BEFORE the 0x7F mask (both callers
-/// strip send_event afterwards): the synthetic-event bit is only meaningful
-/// for core events, and an extension base can legitimately be >= 0x80 (the
-/// server allocates bases at/after 0x80 precisely to leave bit 7 free for
-/// True for the RandR extension-event window (base and base+1): screen/CRTC/
-/// output change notifications. Bar render pacing must track monitor
-/// re-configuration, so any of them triggers re-detection.
+/// Takes the event's code with the SendEvent bit ALREADY stripped, which
+/// routeFor does before calling. A RandR event that arrived via XSendEvent
+/// carries bit 7, so testing the raw byte here would miss exactly those and
+/// silently disable refresh re-detection.
 ///
-/// Takes the event's code with the SendEvent bit ALREADY stripped (see
-/// dispatch). A RandR event that arrived via XSendEvent carries bit 7, so
-/// comparing the raw byte here would miss exactly those and silently disable
-/// refresh re-detection.
+/// This comment once also claimed the opposite -- that the range test uses the
+/// RAW byte, before the mask -- in a paragraph that had been duplicated and
+/// truncated mid-sentence. It was wrong: the caller masks first, and the mask
+/// cannot alias an extension base onto a RandR code, because a client only
+/// receives the events it selected and hana selects its RandR range by name.
 fn isRandrEvent(code: u8) bool {
     // RandR is a bar feature (render pacing). With no bar compiled in,
     // `randrFirstEvent` is the no-op, which reports 0, and the `r != 0` test
@@ -781,74 +788,36 @@ fn handleXcbEvents() void {
     // spawn queue entry.
     spawn.drainPendingSpawns();
 
-    // The post-batch stages are ORDER-SENSITIVE, and the order used to be
-    // expressed only by the order these statements happened to be written in.
-    // As a table the sequence is one list: inserting a stage means inserting a
-    // line, and the reason each one sits where it does stays attached to it.
-    const post_batch_stages = .{
-        // Repaint the bar. Before the focus settle below, because that lift can
-        // generate the EnterNotify this repaint needs to reflect.
-        .{ .name = "bar update", .body = StageFn(postBatchBarUpdate){} },
-        // Must run after the event-draining loop above: any EnterNotify a
-        // tiling reflow generated has to have already been dispatched (and
-        // filtered, since suppression is still active) before this lifts
-        // suppression. See beginTilingOpSettle's doc comment in focus.zig.
-        .{ .name = "focus settle", .body = StageFn(focus.drainTilingOpSettle){} },
-        // The border sweep, only when a border-relevant fact actually changed
-        // this batch; a motion/expose-only batch skips the unconditional O(N)
-        // walk. Wire sends are unchanged either way (the sweep is
-        // CacheMap-dedup'd), so steady-state output is identical. Last, because
-        // it reads the model the two stages above may have moved.
-        .{ .name = "border sweep", .body = PostBatchBorderSweep{ .facts_before = facts_before } },
-    };
-    // inline for: a tuple has no runtime iterator, and each element is a
-    // distinct closure type, so the dispatch must be unrolled.
-    inline for (post_batch_stages) |stage| stage.body.run();
+    // The post-batch stages are ORDER-SENSITIVE. They read as an ordered list
+    // because they are three statements in order, and each one keeps its reason
+    // for sitting where it does. This used to be a tuple of closures plus a
+    // generic `run(self)` adapter, so the sequence was the tuple's element
+    // order and each stage was a type whose `run` dispatched to it. The order
+    // was never data -- nothing reordered or skipped entries, and the `.name`
+    // each entry carried was never read -- so the table only added a dispatch
+    // to express a sequence the statement order already expressed. The one
+    // stage that held state (the border sweep's snapshot) is now just the `if`
+    // it always was, with `facts_before` in scope where it is used.
+
+    // 1. Repaint the bar. Before the focus settle below, because that lift can
+    //    generate the EnterNotify this repaint needs to reflect.
+    surfaces.updateIfDirty();
+
+    // 2. Focus settle. Must run after the event-draining loop above: any
+    //    EnterNotify a tiling reflow generated has to have already been
+    //    dispatched (and filtered, since suppression is still active) before
+    //    this lifts suppression. See beginTilingOpSettle's doc comment in
+    //    focus.zig.
+    focus.drainTilingOpSettle();
+
+    // 3. Border sweep, only when a border-relevant fact actually changed during
+    //    the batch; a motion/expose-only batch skips the unconditional O(N)
+    //    walk. Wire sends are unchanged either way (the sweep is
+    //    CacheMap-dedup'd), so steady-state output is identical. Last, because
+    //    it reads the model the two stages above may have moved.
+    if (!std.meta.eql(facts_before, core.getState().facts)) window.updateWorkspaceBordersIfNeeded();
 
     _ = xcb.xcb_flush(conn);
-}
-
-/// Post-batch stages live in named functions so the table in handleXcbEvents
-/// reads as a list of stages rather than as bodies inline in a struct literal.
-/// Each entry is a value-capturing struct with a `run(self)` method -- the
-/// codebase's closure idiom, same shape as the reconcile bodies in
-/// pipeline.zig -- so a stage can hold THIS batch's state. The table is a
-/// TUPLE, not an array: the stages have different captured types, and an array
-/// would have to erase them behind one uniform `body: anytype` field (which is
-/// not a legal field type anyway).
-///
-/// This used to be a bare `*const fn () void` plus a file-scope
-/// `facts_before` global, which made a batch's snapshot reachable from anywhere
-/// in the file and impossible to hand to a second batch.
-/// The border-sweep stage: skips the unconditional O(N) window walk unless a
-/// border-relevant fact actually changed during the batch. `facts_before` is
-/// the snapshot taken at the top of THIS batch, carried in the stage value
-/// rather than read from a file global. Declared as a type (not a
-/// `-> type` factory) because the snapshot is a runtime value: a function
-/// returning a type is comptime-evaluated, so it cannot take one.
-const PostBatchBorderSweep = struct {
-    facts_before: core.Facts,
-
-    fn run(self: @This()) void {
-        if (std.meta.eql(self.facts_before, core.getState().facts)) return;
-        window.updateWorkspaceBordersIfNeeded();
-    }
-};
-
-/// Post-batch stages live in named functions so the table above reads as a
-/// list of stages rather than as bodies inline in a struct literal.
-fn postBatchBarUpdate() void {
-    surfaces.updateIfDirty();
-}
-
-/// Wraps a stateless `fn () void` in the closure shape the stage table holds.
-/// A no-op adapter rather than a second dispatch mechanism.
-fn StageFn(comptime f: *const fn () void) type {
-    return struct {
-        fn run(_: @This()) void {
-            f();
-        }
-    };
 }
 
 pub fn run() void {

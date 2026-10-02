@@ -283,31 +283,9 @@ fn isScalarLeaf(comptime t: type) bool {
 /// the fields a bespoke parser owns. Each entry is a contract, not an
 /// exemption -- the reason is why the schema table must not claim it.
 pub const bespoke_fields = [_][]const u8{
-    // Owned containers, filled by the bespoke parsers that own their grammar.
-    "tiling.layouts",
     "tiling.layout",
-    "tiling.variants",
-    "tiling.workspace_layout_overrides",
-    "tiling.workspace_master_count_overrides",
-    "workspaces.rules",
-    "workspaces.count",
-    "bar.layout",
-    "bar.workspace_icons",
-    "bar.fonts",
-    "bar.segment_fg",
-    "bar.segment_value_fg",
-    "bar.segment_props",
-    "bar.height",
-    // Opt-in strings the schema assigns only when the key is present; each
-    // carries its own default at read time (types.default_*).
-    "bar.clock_format",
-    "bar.run_prompt",
     "bar.indicator_focused",
     "bar.indicator_unfocused",
-    "bar.volume_format",
-    "bar.volume_muted_format",
-    "bar.brightness_format",
-    "bar.brightness_device",
 };
 
 comptime {
@@ -537,7 +515,7 @@ fn reject(
 
 /// Returns `default` when the key is absent, the wrong type, or out of range
 /// (values are warn-and-revert, not clamped).
-pub fn getInRange(
+fn getInRange(
     comptime T: type,
     section: *parser.Section,
     key: []const u8,
@@ -546,7 +524,6 @@ pub fn getInRange(
     comptime max: ?T,
 ) T {
     const val = switch (T) {
-        bool, []const u8 => section.getAsOrWarn(T, key) orelse return default,
         u8, u16 => blk: {
             const i = section.getAsOrWarn(i64, key) orelse return default;
             // A negative int would trap on the @intCast below; warn-and-default
@@ -835,17 +812,12 @@ fn applyBarProperties(
 /// Sets one style flag (`underline`/`bold`/`italic`) on `props`. Returns
 /// true when `name` was a recognized flag.
 fn setStyleFlag(props: *types.SegmentProps, name: []const u8, val: bool) bool {
-    if (std.mem.eql(u8, name, "underline")) {
-        props.underline = val;
-        return true;
-    }
-    if (std.mem.eql(u8, name, "bold")) {
-        props.bold = val;
-        return true;
-    }
-    if (std.mem.eql(u8, name, "italic")) {
-        props.italic = val;
-        return true;
+    inline for (std.meta.fields(types.SegmentProps)) |f| {
+        if (f.type != bool) continue;
+        if (std.mem.eql(u8, name, f.name)) {
+            @field(props, f.name) = val;
+            return true;
+        }
     }
     return false;
 }
