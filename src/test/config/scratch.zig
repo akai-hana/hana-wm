@@ -1,20 +1,9 @@
-//! Per-test temp files, built on `std.testing.tmpDir`. (28.5)
+//! Per-test temp files, built on `std.testing.tmpDir`.
 //!
-//! This replaces a hand-rolled scratch directory that had three separate
-//! problems, all of which the standard helper already handles:
-//!
-//!   - Uniqueness was argued from a PRNG seeded by the realtime clock and the
-//!     pid. `std.testing.tmpDir` is per-CALL and Zig guarantees each gets its
-//!     own directory, so the clock argument was load-bearing for no reason.
-//!   - Paths were formatted through `std.heap.page_allocator` while the test
-//!     ran on `std.testing.allocator`. Everything page-allocated is invisible to
-//!     the leak checker, so a genuine leak in the surrounding test could not be
-//!     reported -- the file under test was hiding the failure it was written to
-//!     catch.
-//!   - `cleanupScratch` set `scratch_dir = null` whether or not
-//!     `deleteDirAbsolute` succeeded. On failure the next call re-created a NEW
-//!     directory and the old one was orphaned on disk, still holding its files.
-//!     `TmpDir.cleanup` has no such branch to get wrong.
+//! One temp dir plus one file per `TmpFile`, owned by the test holding it:
+//! uniqueness comes from `tmpDir` itself (per call), every path buffer lives
+//! on the test's allocator so the leak checker sees it, and cleanup goes
+//! through `TmpDir.cleanup`, which cannot orphan a directory on failure.
 
 const std = @import("std");
 
@@ -76,3 +65,16 @@ pub const TmpFile = struct {
         self.tmp.cleanup();
     }
 };
+
+/// Loads a TOML string through the full production pipeline
+/// (parse -> buildConfigFromDoc), like a real config file would be. The one
+/// home of the scratch-config suffix policy: every file gets a `.toml`
+/// extension, so a test path reads like the config it stands in for.
+pub fn loadToml(alloc: std.mem.Allocator, name: []const u8, content: []const u8) !@import("types").Config {
+    var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const with_ext = std.fmt.bufPrint(&name_buf, "{s}.toml", .{name}) catch return error.NameTooLong;
+    var f = try TmpFile.init(with_ext);
+    defer f.deinit();
+    try f.write(content);
+    return try @import("config").loadConfig(alloc, f.path());
+}

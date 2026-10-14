@@ -11,7 +11,7 @@
 //! also moves the reserved slot width, so the bar re-lays the row for the new
 //! mode rather than ticking in place (see bar.updateClock).
 //! Single-threaded by construction -- all state lives on the main thread, so
-//! there are no locks, flags, or drain races (docs/clock-plan.md).
+//! there are no locks, flags, or drain races.
 
 const std = @import("std");
 const types = @import("types");
@@ -259,10 +259,7 @@ fn onClickHook(ctx: *const contract.ClickCtx) bool {
 /// store: the budget is re-derived at State.init, on the mode-aware staleness
 /// path (bar.updateClock -> adoptFreshClockWidth), and within one second of
 /// any config change on a surviving bar (the ordinary tick), always from the
-/// same live probe the draw measures. The clock-local store that used to
-/// mirror it (keyedWidthState) held the same value for the same inputs, so it
-/// needed this module's invalidate hooks purely to stay in sync on reload --
-/// store and hooks went away together.
+/// same live probe the draw measures.
 pub const module = scaffold.module(
     "clock",
     draw,
