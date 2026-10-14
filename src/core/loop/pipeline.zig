@@ -31,6 +31,17 @@ pub fn init() void {
     core.markModelReady();
     ledger.init();
 }
+
+/// Clear every workspace's focus MRU (index 0 = most recent; see
+/// model.setFocus's front-insert). Boot zeroing (init's `instance = .{}`)
+/// already clears it; this exists for the window layer's deinit/init reset
+/// discipline, which cycles WITHOUT a pipeline re-init — a harness restart
+/// must not inherit the previous cycle's MRU order. Gated so pre-model
+/// callers no-op.
+pub fn clearFocusMru() void {
+    if (!core.isModelReady()) return;
+    for (&instance.ws) |*s| s.focus_mru.clear();
+}
 /// READ-ONLY access to the WM model (single source of truth). The return type
 /// is `*const`, so any attempt to write through this handle is a compile
 /// error: the compiler is the mutation tripwire, and it is the ONLY real one
@@ -44,15 +55,10 @@ pub inline fn model() *const model_mod.Model {
 /// readers take `*const` from `model()`, writers explicitly opt into `mut()`.
 /// Zero-cost.
 ///
-/// Deliberately bumps NO fact revision ("rev bumps into mut()" was considered
-/// by the KISS audit and rejected): mut() cannot know WHICH fact a mutation
-/// changed -- `focus.setFocus(pipeline.mut(), ...)` is a focus_rev change, a
-/// params write is layout_rev, and an unconditional window_rev here would
-/// repaint every bar segment on every focus change (a real regression: window
-/// dirties drive the all-segments sweep, focus only the title). Fact bumps
-/// stay adjacent to the change that owns them; the ONE structural bump
-/// lives in reconcileGrab, which is the pattern for making a bump
-/// impossible-to-forget -- when a path has a single meaning, not generally.
+/// Deliberately bumps NO fact revision: the bump policy (why fact revs stay
+/// adjacent to their owning change, and why reconcileGrab's window bump is
+/// the one structural exception) is model-owner role documentation and lives
+/// with the role in ARCHITECTURE.md section 5.3.
 pub inline fn mut() *model_mod.Model {
     if (!core.isModelReady()) @panic("pipeline.mut() called before init()");
     return &instance;
