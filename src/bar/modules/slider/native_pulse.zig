@@ -293,6 +293,9 @@ fn issueSinkList(ctx: *anyopaque) ?*anyopaque {
 fn issueSetVolume(ctx: *anyopaque) ?*anyopaque {
     return g_oplib.?.set_sink_volume(ctx, g_op_index, @ptrCast(&g_op_vol), successCb, null);
 }
+fn issueSetMute(ctx: *anyopaque) ?*anyopaque {
+    return g_oplib.?.set_sink_mute(ctx, g_op_index, g_op_mute, successCb, null);
+}
 
 fn signalDone(done: *bool) void {
     done.* = true;
@@ -329,6 +332,12 @@ fn sinkInfoCb(_: ?*anyopaque, info: ?*const anyopaque, eol: c_int, _: ?*anyopaqu
                 g_sink.muted = snap.muted;
                 g_sink.pct = p;
                 g_sink.found = true;
+                // by-name/by-index deliver exactly one entry then end without
+                // an eol callback, so nothing else would ever signal `done`:
+                // signaling here is what keeps the single-info queries from
+                // waiting out their full timeout. The list query ends the same
+                // way on its first usable entry instead of scanning on.
+                signalDone(&g_sink.done);
             }
         }
     }
@@ -465,7 +474,24 @@ pub const Backend = struct {
         g_op_index = self.index;
         g_sink = .{};
         _ = runOp(issueSetVolume, &g_sink.done, 100);
-        return g_sink.done;
+        // Return `found` (the daemon's verdict), not just `done`: successCb
+        // fires done with found=false when the daemon rejects the op, so a
+        // rejected commit used to be reported as applied.
+        return g_sink.done and g_sink.found;
+    }
+
+    /// In-process mute commit: one native-protocol round trip, the
+    /// toggleMute path's native counterpart (the subprocess rungs
+    /// `toggle` blindly; the native protocol takes an absolute state,
+    /// so the segment passes the inverted observed state).
+    pub fn setMuted(self: *const Backend, muted: bool) bool {
+        g_op_index = self.index;
+        g_op_mute = @intFromBool(muted);
+        g_sink = .{};
+        _ = runOp(issueSetMute, &g_sink.done, 100);
+        // Return the daemon's verdict (`found`), not just completion: a
+        // rejected op fires done with found=false and must report failure.
+        return g_sink.done and g_sink.found;
     }
 
     /// Reads back the live sink state natively (volume + mute).
