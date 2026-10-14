@@ -12,13 +12,14 @@ const std = @import("std");
 const testing = std.testing;
 
 const model = @import("model");
-const constants = @import("constants");
 const helpers = @import("helpers");
+const types = @import("types");
 const build_options = @import("build_options");
+const window_state_ops = @import("window_state_ops");
 
 const workspaces = if (build_options.has_workspaces) @import("workspaces") else struct {};
 
-const max_ws = constants.max_workspaces;
+const max_ws = model.max_workspaces;
 
 test "moveWindowToWs relocates mask, home_ws, and tiled membership" {
     var m = helpers.makeModel();
@@ -44,7 +45,7 @@ test "moveWindowToWs: out-of-range workspace is a no-op (never indexes m.ws[ws])
     // indexing m.ws[ws] out of bounds; without it ReleaseFast would take the
     // adjacent memory silently.
     workspaces.moveWindowToWs(&m, 202, model.WSId.fromIndex(max_ws)); // == m.ws.len
-    workspaces.moveWindowToWs(&m, 202, model.WSId.fromIndex(constants.max_workspace_number_1based));
+    workspaces.moveWindowToWs(&m, 202, model.WSId.fromIndex(types.max_workspace_number_1based));
     workspaces.moveWindowToWs(&m, 202, model.WSId.fromIndex(std.math.maxInt(u8)));
 
     try testing.expectEqual(before_mask, m.store.get(202).?.mask);
@@ -68,7 +69,7 @@ test "moveWindowToWs: full destination list cancels the move before any mutation
     var m = helpers.makeModel();
     helpers.regCur(&m, 404); // stays on workspace 0; the destination stays full
     for (0..model.max_tiled_per_ws) |i| {
-        try model.register(&m, @as(model.WindowId, @intCast(500 + i)), model.WSId.fromIndex(1));
+        try window_state_ops.register(&m, @as(model.WindowId, @intCast(500 + i)), model.WSId.fromIndex(1));
     }
     try testing.expectEqual(@as(usize, model.max_tiled_per_ws), m.ws[1].tiled_order.len);
 

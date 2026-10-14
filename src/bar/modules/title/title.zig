@@ -17,13 +17,14 @@ const types = @import("types");
 const segmod = @import("segment");
 const geom = @import("geom");
 const vocab = @import("vocab");
-const contract = @import("contract");
+const contract = @import("bar_contract");
+const dispatch = @import("contract_dispatch");
 // The scrolling title addon (the carousel) binds its motion, cycle and
 // frame-pacing hooks to this contract; membership in the generated
 // `title_subs` registry is driven by file presence alone, so this module
 // never names it. Dropping carousel.zig just shortens `addons` and the title
 // falls back to its real built-in static (ellipsis) rendering -- no stub.
-const time = @import("time");
+const core = @import("core");
 /// The whole scroll decoration for one frame, as ONE value. Declared HERE, in
 /// the contract, not in the extensor: this contract's shape must not depend on
 /// whether carousel.zig is present, which is the whole point of the addon
@@ -80,7 +81,7 @@ const pivot: *const fn () void = if (scroller) |s| s.pivot else noPivot;
 // value (contract.BarOverlay) on its Segment, which this module finds through
 // the generated bar segment registry -- name-free, like every other registry
 // capability. Nothing in the closed core names the overlay module.
-const overlay: ?contract.BarOverlay = if (contract.providerOf(contract.Segment, segmod.all(), .overlay)) |m|
+const overlay: ?contract.BarOverlay = if (dispatch.providerOf(contract.Segment, segmod.all(), .overlay)) |m|
     m.overlay.?
 else
     null;
@@ -162,7 +163,7 @@ fn drawSingleWindow(
                 text_geom.avail_w,
                 false,
                 0,
-                time.monotonicMs(),
+                core.monotonicMs(),
             );
             scroll_active = false;
         }
@@ -207,7 +208,7 @@ fn drawFittedTitle(
     scroll_enabled: bool,
 ) void {
     const text_w = ctx.dc.measureTextWidth(title);
-    const now = time.monotonicMs();
+    const now = core.monotonicMs();
 
     // Unfocused cells never touch the carousel: it tracks exactly one cell per
     // frame, the focused one. For the focused cell the scroller is consulted on
@@ -379,7 +380,7 @@ fn pollTimeoutMsHook() i32 {
     // re-arms motion via offsetFor. The title owns this decision, so the
     // overlay never reaches into the scroller to pause it.
     if (overlayActive()) return -1;
-    if (scroller) |s| return s.pollDeadlineMs(time.monotonicMs(), hz.detectedHz());
+    if (scroller) |s| return s.pollDeadlineMs(core.monotonicMs(), hz.detectedHz());
     return -1;
 }
 
