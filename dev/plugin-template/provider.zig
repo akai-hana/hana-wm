@@ -27,9 +27,8 @@
 //! bind.
 
 const std = @import("std");
-const constants = @import("constants");
 const model = @import("model");
-const contract = @import("contract");
+const contract = @import("window_contract");
 
 const atoms = @import("atoms");
 const bounded = @import("bounded");
@@ -39,10 +38,11 @@ const bounded = @import("bounded");
 // lifetime. This is also why init()/deinit() must reset everything (test
 // fixtures rely on it; see "test discipline" below).
 
-/// Ceiling on concurrently flagged windows. Pick a constant from
-/// `constants` when possible (e.g. constants.max_minimized); a local const
-/// is fine when the feature defines its own budget.
-const MAX_FLAGGED = constants.max_minimized;
+/// Ceiling on concurrently flagged windows. A local const is fine when the
+/// feature defines its own budget; when the budget is shared with a core
+/// module, import that module's ceiling (e.g. `minimize.max_minimized`)
+/// instead of re-deriving the number.
+const MAX_FLAGGED = 32;
 
 /// One flagged window's record. `mask`/`seq` are just for illustration —
 /// your feature stores whatever it must survive a restart (or nothing).
@@ -231,7 +231,7 @@ pub fn visibleCoveringOnWs(m: *const model.Model, ws: model.WSId) ?model.WindowI
 //   // Protocol-side EWMH/deferred-bar hooks (fullscreen.zig).
 //   .setEwmhFullscreenState / .armPendingBarHide / .armPendingBarShow /
 //   .notifyConfigureIfPending
-pub const module: @import("contract").WindowModule = .{
+pub const module: @import("window_contract").WindowModule = .{
     .init = init,
     .deinit = deinit,
     .onWindowGone = onWindowGone,
