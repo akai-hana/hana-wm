@@ -166,9 +166,10 @@ pub const Region = struct {
 pub inline fn outerArea(wa: model.Rect, gap: u16) Region {
     return .{
         // Both edges take the work area's own origin plus the gap, not the gap
-        // alone: a work area that does not start at x=0 (a side claim) was
-        // silently placed back at the screen's left edge. The origins take
-        // the shared non-negative floors (waX for x, clampYToU16 for y).
+        // alone: without the origin, a work area that does not start at x=0 (a
+        // side claim) would be silently placed back at the screen's left edge.
+        // The origins take the shared non-negative floors (waX for x,
+        // clampYToU16 for y).
         .x = waX(wa) +| @as(i32, gap),
         .y = clampYToU16(wa.y) +| gap,
         .w = wa.width -| gap *| 2,
@@ -220,8 +221,8 @@ pub inline fn emitView(v: *const View, out: *List, win: model.WindowId, rect: mo
 }
 
 /// Emit a visible placement built from integer tiling coordinates, narrowing
-/// x/y through model.satI16. The shared row-emission shape every module used
-/// to hand-build as `model.Rect{ .x = model.satI16(...), ... }` + emitView.
+/// x/y through model.satI16. The shared row-emission shape used by the layout
+/// modules.
 pub inline fn emitRect(v: *const View, out: *List, win: model.WindowId, x: i32, y: i32, w: u16, h: u16) void {
     emitView(v, out, win, .{
         .x = model.satI16(x),
@@ -247,10 +248,9 @@ pub inline fn emitOverflowShare(ctx: LayoutCtx, windows: []const model.WindowId,
     if (windows.len == 0) return;
     const top = focusedElse(ctx.v, windows, windows[0]);
     emitView(ctx.v, ctx.out, top, insetRect(r.x, r.y, r.w, r.h, model.doubledBorder(ctx.m), ctx.min_dim));
-    // The "show one, hide the rest" fan-out, inline. It was a named helper, but
-    // this is its only caller and its doc claimed the monocle shape uses it --
-    // monocle cannot, because it must land emitView for its top window at that
-    // window's own position in v.order, while this appends unconditionally.
+    // The "show one, hide the rest" fan-out. It appends unconditionally, which
+    // the monocle shape cannot use: monocle must land emitView for its top
+    // window at that window's own position in v.order.
     for (windows) |w| {
         if (w != top) emitHidden(ctx.out, w);
     }
@@ -274,7 +274,7 @@ comptime {
 /// on module names), or null when unregistered.
 /// Returns the registry index as the `u8` kind it will actually be stored as,
 /// not a `usize` the caller has to cast. The kind IS a u8, so returning usize
-/// only created a truncation footgun at eight call sites.
+/// would hand every caller a truncation footgun.
 pub fn layoutByName(name: []const u8) ?u8 {
     for (tiling_mods, 0..) |m, i| if (std.ascii.eqlIgnoreCase(name, m.name)) return @intCast(i);
     return null;
@@ -357,14 +357,13 @@ pub fn compute(kind: u8, v: *const View, out: *List) void {
         // The layout writes into SCRATCH and the engine emits into `out` in
         // `v.order` position. The order is a property of the SINK
         // (it consumes `out` positionally against a per-slot table built from
-        // `order`), not something each layout can be trusted to reproduce:
-        // master's overflow grid is column-major, so it emitted `100 101 110
-        // 102..109` where the order said `100 101 102..110` -- a real screen
-        // bug (each window was given another window's rect) that no golden
-        // test could see, because every golden looked at windows it knew by
-        // name rather than at the position. Making it an engine invariant
-        // means a future layout cannot reintroduce it by choosing a tidier
-        // traversal than a row-major one.
+        // `order`), not something each layout can be trusted to reproduce: a
+        // column-major traversal that emitted `100 101 110 102..109` where the
+        // order said `100 101 102..110` hands each window another window's
+        // rect -- a real screen bug that no golden test can see, because every
+        // golden looks at windows it knows by name rather than at the position.
+        // Making it an engine invariant means a future layout cannot
+        // reintroduce it by choosing a tidier traversal than a row-major one.
         var scratch: List = .{};
         f(v, &scratch);
         emitInOrder(v, &scratch, out);
@@ -432,11 +431,9 @@ fn emitInOrder(v: *const View, scratch: *const List, out: *List) void {
 fn variantParse(comptime variants: []const Variant) fn ([]const u8) ?u8 {
     return struct {
         fn parse(str: []const u8) ?u8 {
-            // Reads the name column off the table itself rather than a
-            // pre-extracted []const []const u8: the extractor's only caller was
-            // this, and names[i] is defined as variants[i].name, so the
-            // candidate set and its order are the same either way -- including
-            // for an empty table, where both fall through to the same null.
+            // Reads the name column off the table itself: names[i] is defined
+            // as variants[i].name, so no separate names array has to be kept in
+            // sync with the variant rows; an empty table falls through to null.
             for (variants, 0..) |v, i| {
                 if (std.mem.eql(u8, str, v.name)) return @intCast(i);
             }
@@ -476,11 +473,11 @@ fn variantFifo(comptime variants: []const Variant) ?u8 {
     return null;
 }
 
-/// Ordinal of the named variant in a module's OWN table, at comptime.
-/// Replaces each module's hand-numbered constant (`const variant_gaps = 1`):
-/// inserting or reordering a row moved the constant out from under the code
-/// that compared against it, and nothing reported the shift -- the layout then
-/// computed the other variant's geometry under a test that still passed.
+/// Ordinal of the named variant in a module's OWN table, at comptime. A
+/// hand-numbered constant drifts when a row is inserted or reordered and
+/// nothing reports the shift -- the layout then computes the other variant's
+/// geometry under a test that still passes; a name lookup cannot drift, and a
+/// missing name is a compile error.
 pub fn variantIndex(comptime variants: []const Variant, comptime vname: []const u8) u8 {
     for (variants, 0..) |v, i| {
         if (comptime std.mem.eql(u8, v.name, vname)) return @intCast(i);
@@ -495,11 +492,11 @@ pub fn variantIndex(comptime variants: []const Variant, comptime vname: []const 
 ///
 /// The variant-derived contract fields (`variant_count`, `variant_parse`,
 /// `indicators`, `fifo_variant`) are NOT settable through `extra` and are
-/// computed from `variants` here. They were four hand-maintained parallel
-/// lists per module; they happened to agree, so nothing failed, and adding a
-/// variant row while forgetting `fifo_variant` would leave a layout whose
-/// cycle advertised a variant that the bar rendered as the empty-indicator
-/// sentinel. One table makes `indicators.len == variant_count` by construction.
+/// computed from `variants` here. As four hand-maintained parallel lists per
+/// module they would agree only by accident: adding a variant row while
+/// forgetting `fifo_variant` leaves a layout whose cycle advertises a variant
+/// that the bar renders as the empty-indicator sentinel. One table makes
+/// `indicators.len == variant_count` by construction.
 pub fn layoutModule(
     comptime name: []const u8,
     comptime icon: []const u8,
@@ -521,10 +518,10 @@ pub fn layoutModule(
     return m;
 }
 
-// Tiling-order transitions (moved from model.zig — Option A of the op
-// migration; the tiling engine owns layout-order mutations on the model).
-// Core/window call sites reach these through the build-generated `tiling_seam`
-// (which provides has_tiling-gated stubs), never by naming this module.
+// Tiling-order transitions: the tiling engine owns layout-order mutations on
+// the model. Core/window call sites reach these through the build-generated
+// `tiling_seam` (which provides has_tiling-gated stubs), never by naming this
+// module.
 
 /// Moves `win` within `list` from `from` to `to`. Shared by reorderTiled and
 /// stepTiled (who already resolved both indices) to keep the single mutation
