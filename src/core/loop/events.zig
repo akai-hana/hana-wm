@@ -14,6 +14,7 @@ const config = @import("config");
 const scale = @import("dpi");
 const hz = @import("hz");
 const input = @import("input");
+const grabs = @import("grabs");
 const window = @import("window");
 const ledger = @import("ledger");
 const focus = @import("focus");
@@ -21,14 +22,14 @@ const focus = @import("focus");
 const signals = @import("signals");
 const pipeline = @import("pipeline");
 const restart = @import("restart");
-const persist = @import("persist");
+const handoff = @import("handoff");
 const spawn = @import("spawn");
 const timers = @import("timers");
 const build_options = @import("build_options");
 // The bar's hook set lives in the `surfaces` composition root (comptime `null`
-const lifecycle = @import("lifecycle");
 // when absent), so every `if (build_options.has_bar)` call below compiles away.
 const surfaces = @import("surfaces").Surfaces;
+const lifecycle = @import("lifecycle");
 // Config reload (the SIGHUP / reload_config transition) lives in
 // reload.zig (review 05-input round 2): a lifecycle concern, not
 // per-event path work.
@@ -48,7 +49,7 @@ const max_queued_drain: usize = 256;
 /// Dispatch table size. Must index every XCB core event code hana dispatches;
 /// the highest is MappingNotify (34), so 36 leaves headroom. The table lookup
 /// is guarded by this bound (dispatch()).
-const event_dispatch_table = 36;
+const dispatch_table_len = 36;
 
 const EventHandler = *const fn (event: *anyopaque) void;
 
@@ -113,10 +114,15 @@ fn handleDestroyNotify(event: *anyopaque) void {
 
 // Adapts input.handleMappingNotify to the EventHandler shape. Only the
 // `request` field matters: it says WHICH mapping changed, and only a keyboard
-// mapping change invalidates the keycode->keysym table (19.2).
+// mapping change invalidates the keycode->keysym table (19.2). A keyboard
+// change also makes the installed key grabs stale, and the regrab runs HERE
+// rather than inside input because grabs reads input's resolved keybind list:
+// calling it from there closed an import cycle (the same reason mouse
+// dispatch lives in dispatch.zig).
 fn handleMappingNotify(event: *anyopaque) void {
     const e = core.eventCast(*xcb.xcb_mapping_notify_event_t, event);
-    input.handleMappingNotify(e.request == xcb.XCB_MAPPING_KEYBOARD);
+    if (input.handleMappingNotify(e.request == xcb.XCB_MAPPING_KEYBOARD))
+        grabs.grabKeybindings();
 }
 
 // O(1) dispatch via a comptime-built table indexed by XCB event type (low 7 bits).
@@ -130,7 +136,7 @@ fn handleMappingNotify(event: *anyopaque) void {
 // flat lookups for one wider struct over a hot path, to save a handful of
 // lines, and would need a sentinel for the offset-less case.
 const dispatch_table = blk: {
-    var table = [_]?EventHandler{null} ** event_dispatch_table;
+    var table = [_]?EventHandler{null} ** dispatch_table_len;
 
     table[xcb.XCB_ENTER_NOTIFY] = asHandler(window.handleEnterNotify);
     table[xcb.XCB_LEAVE_NOTIFY] = asHandler(window.handleLeaveNotify);
@@ -164,12 +170,6 @@ const dispatch_table = blk: {
 /// routeFor does before calling. A RandR event that arrived via XSendEvent
 /// carries bit 7, so testing the raw byte here would miss exactly those and
 /// silently disable refresh re-detection.
-///
-/// This comment once also claimed the opposite -- that the range test uses the
-/// RAW byte, before the mask -- in a paragraph that had been duplicated and
-/// truncated mid-sentence. It was wrong: the caller masks first, and the mask
-/// cannot alias an extension base onto a RandR code, because a client only
-/// receives the events it selected and hana selects its RandR range by name.
 fn isRandrEvent(code: u8) bool {
     // RandR detection is a display feature, compiled into every tree
     // and armed once at boot; `randrFirstEvent` reports 0 until then,
@@ -265,37 +265,19 @@ fn dispatchOwned(event: *anyopaque) void {
     // WM cannot recover. One branch when disabled, and `watches` is the only
     // thing consulted before anything is formatted.
     const t = eventType(event);
-    if (xtrace.enabled() and xtrace.watches(eventWindow(event))) xtrace.inbound(t, eventWindow(event));
+    if (xtrace.enabled()) {
+        const win = eventWindowFor(t, event);
+        if (xtrace.watches(win)) xtrace.inbound(t, win);
+    }
     dispatch(t, event);
 }
 
-/// The window an event is about, for the trace's watch filter.
-///
-/// There is deliberately NO shared offset. This function used to read bytes
-/// 4..7 unconditionally, on the claim that every window-carrying event puts
-/// `window` at the same place. Compiling against xcb/xcb.h shows two groups:
-///
-///     window@4  ClientMessage, PropertyNotify, Expose, VisibilityNotify
-///     window@8  ConfigureNotify, ConfigureRequest, MapRequest, UnmapNotify,
-///               DestroyNotify, ReparentNotify, CreateNotify, GravityNotify,
-///               CirculateNotify
-///
-/// so the old read was right only for the first group, and silently returned a
-/// misread id for the second. Input events are a third shape again: they carry
-/// `event`, not `window`, at offset 12 (offset 4 for FocusIn/FocusOut).
-///
-/// That misread was not a cosmetic trace bug. The stale-pixel and fullscreen
-/// investigations both hinge on watching a real browser window, and the events
-/// that carry its geometry -- ConfigureNotify at offset 8 -- were the ones
-/// being filtered out, which is why a trace aimed at exactly those events
-/// recorded nothing. Hence the per-type table. Offsets are asserted against
-/// xcb/xcb.h in test "eventWindow: offsets match the real xcb structs".
-fn eventWindow(event: *anyopaque) u32 {
-    return eventWindowFor(eventType(event), event);
-}
-
-/// The pure half of `eventWindow`: event type + raw bytes in, window id out.
-/// Split out so the offset table is testable without a live X connection.
+/// The window an event is about, for the trace's watch filter: event type +
+/// raw bytes in, window id out, so the offset table is testable without a
+/// live X connection. There is deliberately NO shared offset across event
+/// shapes (the switch below spells each group out). Offsets are asserted
+/// against xcb/xcb.h in test "eventWindow: offsets match the real xcb
+/// structs".
 pub fn eventWindowFor(t: u8, event: *anyopaque) u32 {
     const raw: [*]const u8 = @ptrCast(event);
     // Strip the SendEvent bit first: an EWMH _NET_WM_STATE request arrives as
@@ -367,40 +349,40 @@ fn handleReexec() !void {
     const cs = core.getState();
     log.info("Re-executing new binary", .{});
 
-    const path = try persist.defaultStatePath(cs.alloc);
+    const path = try handoff.defaultStatePath(cs.alloc);
     // The path is allocator-owned; execNext never returns so this only
     // ever runs on the error/abort exits below, where the leak would else
     // live for the rest of the process lifetime.
     defer cs.alloc.free(path);
-    try persist.save(cs.alloc, pipeline.model(), path);
+    try handoff.save(cs.alloc, pipeline.model(), path);
 
     // One record for the whole hand-off. The snapshot is the frozen last-good
     // config, so this re-exec swaps ONLY the binary; a re-exec boot that finds
     // no snapshot (no user config was ever loaded) falls back to the normal
     // search, which reproduces today's fallback-only behavior.
-    const handoff = restart.currentHandoff(path, config.reexecSnapshotPathZ()) orelse {
+    const exec_handoff = restart.currentHandoff(path, config.reexecSnapshotPathZ()) orelse {
         log.err("Re-exec aborted: executable path unknown", .{});
         return error.ExecutablePathUnknown;
     };
 
     xcb.xcb_disconnect(cs.conn);
-    restart.execNext(handoff);
+    restart.execNext(exec_handoff);
 }
 
 /// One comptime-parameterized drain shared by the batch poll loop and the
-/// post-batch queued drain (they differ only in pull function, cap, and
-/// with_tail policy). Each iteration pulls from the caller's `pending`
-/// slot first when `with_tail` is false, so a coalesced non-motion stashed
-/// there is re-pulled (and charged) on the following iteration, preserving
-/// order across batches. With `with_tail` true the terminating non-motion
-/// is already charged by the collapse and is dispatched in place.
+/// post-batch queued drain (they differ only in pull function and cap).
+/// Each iteration pulls from the caller's `pending` slot first, so a
+/// coalesced non-motion stashed there is re-pulled (and charged) on the
+/// following iteration, preserving order across batches. The terminating
+/// non-motion of a motion run is stashed the same way; when the drain stops
+/// on it (cap hit), the caller dispatches the leftover `pending` itself.
+/// One stash policy everywhere: both call sites read identically.
 fn drainEvents(
     pending: *?*xcb.xcb_generic_event_t,
     conn: core.Connection,
     budget: *usize,
     comptime cap: usize,
     comptime pull: anytype,
-    comptime with_tail: bool,
 ) void {
     while (budget.* < cap) {
         const event = blk: {
@@ -417,15 +399,9 @@ fn drainEvents(
         }
         var newest = event;
         var pause: ?*xcb.xcb_generic_event_t = null;
-        collapseMotionRun(&newest, &pause, conn, budget, cap, pull, with_tail);
+        collapseMotionRun(&newest, &pause, conn, budget, cap, pull);
         dispatchOwned(newest);
-        if (pause) |p| {
-            if (with_tail) {
-                dispatchOwned(p);
-            } else {
-                pending.* = p;
-            }
-        }
+        if (pause) |p| pending.* = p;
     }
 }
 
@@ -441,12 +417,10 @@ fn isMotion(e: *xcb.xcb_generic_event_t) bool {
 /// superseding motion frees it). Reads ahead with `pull` while `budget.*`
 /// stays below `cap`, charging each drained motion into `budget` the same way
 /// the caller's outer loop charges. The first non-motion ends the run and is
-/// stashed to `pause` UNDELIVERED, so the caller emits `newest` before
-/// `pause`, preserving order. `with_tail` mirrors the two budget
-/// policies: the drain loop charges every pull (its terminating non-motion
-/// counts against the per-iteration budget), while the batch loop charges
-/// only drained motions -- its terminating non-motion is re-pulled and
-/// charged by the outer loop later.
+/// stashed to `pause` UNDELIVERED and UNCHARGED -- the drain loop re-pulls it
+/// from `pending` and charges it there (or, at the cap, the caller dispatches
+/// it as the leftover tail), so `newest`-before-`pause` ordering holds
+/// either way. Exactly one charge policy: pull-when-re-pulled.
 fn collapseMotionRun(
     newest: anytype,
     pause: *?*xcb.xcb_generic_event_t,
@@ -454,12 +428,10 @@ fn collapseMotionRun(
     budget: *usize,
     comptime cap: usize,
     comptime pull: anytype,
-    comptime with_tail: bool,
 ) void {
     while (budget.* < cap) {
         const next = pull(conn) orelse break;
         if (!isMotion(next)) {
-            if (with_tail) budget.* += 1;
             pause.* = next;
             break;
         }
@@ -503,7 +475,6 @@ fn handleXcbEvents() void {
         &dispatched,
         max_events_per_batch,
         xcb.xcb_poll_for_event,
-        false,
     );
 
     // A cap exit can leave a non-motion event held in `pending` (stashed
@@ -522,8 +493,9 @@ fn handleXcbEvents() void {
     // events immediately. Motion runs collapse here too (a motion-heavy
     // read-ahead buffer — the very stream that cap-exited the batch above —
     // collapses to its newest member instead of dispatching up to 256
-    // individual reconciles); with_tail=true charges the terminating
-    // non-motion and delivers it in place.
+    // individual reconciles); its terminating non-motion is stashed to
+    // `queued_pending` like the batch drain's -- one stash policy, no
+    // with_tail variant.
     var queued_pending: ?*xcb.xcb_generic_event_t = null;
     var extra: usize = 0;
     drainEvents(
@@ -532,8 +504,12 @@ fn handleXcbEvents() void {
         &extra,
         max_queued_drain,
         xcb.xcb_poll_for_queued_event,
-        true,
     );
+
+    // Leftover tail of the queued drain: a terminating non-motion stashed
+    // against its cap is delivered here, before post-batch housekeeping --
+    // the same tail rule as the batch drain's `pending` dispatch above.
+    if (queued_pending) |p| dispatchOwned(p);
 
     // Drain any spawn pipes that became readable during this event batch.
     // This catches the common case where SIGCHLD and the MapRequest arrive in
@@ -544,14 +520,7 @@ fn handleXcbEvents() void {
 
     // The post-batch stages are ORDER-SENSITIVE. They read as an ordered list
     // because they are three statements in order, and each one keeps its reason
-    // for sitting where it does. This used to be a tuple of closures plus a
-    // generic `run(self)` adapter, so the sequence was the tuple's element
-    // order and each stage was a type whose `run` dispatched to it. The order
-    // was never data -- nothing reordered or skipped entries, and the `.name`
-    // each entry carried was never read -- so the table only added a dispatch
-    // to express a sequence the statement order already expressed. The one
-    // stage that held state (the border sweep's snapshot) is now just the `if`
-    // it always was, with `facts_before` in scope where it is used.
+    // for sitting where it does.
 
     // 1. Repaint the bar. Before the focus settle below, because that lift can
     //    generate the EnterNotify this repaint needs to reflect.
@@ -567,7 +536,7 @@ fn handleXcbEvents() void {
     // 3. Border sweep, only when a border-relevant fact actually changed during
     //    the batch; a motion/expose-only batch skips the unconditional O(N)
     //    walk. Wire sends are unchanged either way (the sweep is
-    //    CacheMap-dedup'd), so steady-state output is identical. Last, because
+    //    ledger-dedup'd), so steady-state output is identical. Last, because
     //    it reads the model the two stages above may have moved.
     if (!std.meta.eql(facts_before, core.getState().facts)) window.updateWorkspaceBordersIfNeeded();
 
