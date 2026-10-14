@@ -31,6 +31,15 @@ pub const Color = u32;
 /// in-range-integer color checks in the parser's single color decoder.
 pub const max_color: u32 = 0xFF_FF_FF;
 
+/// True when the 1-based workspace number lies inside 1..max (the caller's
+/// workspace count or the `max_workspaces` ceiling). The absolute 1..255
+/// syntax bound is folded in — no caller passes a `max` above it.
+pub fn workspaceInRange(ws_1based: usize, max: usize) bool {
+    return ws_1based >= 1 and
+        ws_1based <= constants.max_workspace_number_1based and
+        ws_1based <= max;
+}
+
 /// Per-segment text style flags, settable in `[bar.properties].<segment>`
 /// alongside (or without) a color override. Painted via Pango text attributes
 /// (underline / bold weight / italic style); all default to false.
@@ -252,7 +261,7 @@ pub const MouseBind = struct {
 
 /// Maximum bytes any lowered config name (layout names, string_map keys) may
 /// occupy. Single home for the 32-byte buffers that config lookups lower into;
-/// config.zig's layout-name parser derives from this so the two can't drift.
+/// grammar/layout_names.zig derives its bound from this so the two can't drift.
 pub const max_config_name = 32;
 
 /// Lowercases `str` into a `max_len`-byte stack buffer if it fits; returns
@@ -286,12 +295,6 @@ pub const MasterSide = enum {
     });
 };
 
-/// Window placement policy for the master-stack layout is now expressed as
-/// VALUE-STRINGS in the registry-driven `variants` map (see TilingConfig).
-/// Each layout module binds its own `variant_parse` to interpret those
-/// strings; there are no closed per-layout variant enums here anymore (the
-/// former MasterVariant/MonocleVariant/GridVariant and the
-/// LayoutVariantOverride union were deleted in Stage 3).
 /// Per-workspace startup layout assignment, overriding the global default.
 /// variant is null -> use the per-layout map default ([tiling].variants).
 pub const WorkspaceLayoutOverride = struct {
@@ -312,11 +315,6 @@ pub const canon_master_layout = "master";
 
 pub const TilingConfig = struct {
     enabled: bool = true,
-    /// Canonical default layout name (resolved at seed time against the
-    /// `tiling_modules` registry). The "master-stack"/"master_stack" alias
-    /// spellings in config are canonicalized onto the canonical name by the
-    /// config boundary, so the stored value is always canonical.
-    layout: []const u8 = canon_master_layout,
     layouts: std.ArrayList([]const u8) = .empty, // Available layouts in cycle order
     master_side: MasterSide = .left,
     master_width: ScalableValue = ScalableValue.percentage(50.0),
@@ -329,8 +327,10 @@ pub const TilingConfig = struct {
     /// resize) is allowed to reach, in pixels.
     min_window_dim: u16 = constants.min_window_dim,
 
-    // Per-layout variant preferences, stored generically as a canonical
-    // layout-name -> VALUE-STRING map. Both the key and the value-string are
+    // Per-layout variant preferences: window placement policy expressed as
+    // value-strings in this canonical layout-name -> VALUE-STRING map (no
+    // closed per-layout variant enums; each module interprets its strings via
+    // its `variant_parse` hook). Both the key and the value-string are
     // heap-duped at parse time (setTilingVariant) so they outlive the parsed
     // document; deinit frees every key and value via freeStringMap.
     variants: std.StringHashMapUnmanaged([]const u8) = .empty,
@@ -360,6 +360,12 @@ pub const TilingConfig = struct {
                 lookup[o.workspace_idx.index] = o.count;
         }
         return lookup;
+    }
+
+    /// The default layout name: the first entry of the layout cycle, or
+    /// `canon_master_layout` when the cycle is empty. Derived, never stored.
+    pub fn defaultLayout(self: *const TilingConfig) []const u8 {
+        return if (self.layouts.items.len > 0) self.layouts.items[0] else canon_master_layout;
     }
 
     /// Resolves the per-workspace layout overrides into a fixed-size,
@@ -527,21 +533,11 @@ pub fn freeSegmentMap(comptime V: type, map: *std.StringHashMapUnmanaged(V), all
     map.* = .empty;
 }
 
-/// Frees every `?[]const u8` field of `BarConfig`.
-///
-/// This used to be a hand-written list of the eight field NAMES plus a comptime
-/// block that checked the list against the struct in both directions, because
-/// the list had once been an inline tuple of field POINTERS with no check at
-/// all -- the silent-drift shape the sibling `bar_cmp` table in config.zig
-/// also had before it got the same treatment. Adding an optional-string field
-/// compiled, parsed, reloaded, and then leaked once per config load, forever,
-/// with nothing in the build to say so.
-///
-/// Both halves of that are now unnecessary: the TYPE is the whole ownership
-/// rule, so there is no list to fall out of sync with the struct. A new
-/// `?[]const u8` field is freed with no edit here, and a renamed or removed
-/// one cannot produce a confusing "not a field of BarConfig" error, because
-/// no name is written down at all.
+/// Frees every `?[]const u8` field of `BarConfig`. The TYPE is the whole
+/// ownership rule: there is no list to fall out of sync with the struct. A
+/// new `?[]const u8` field is freed with no edit here, and a renamed or
+/// removed one cannot produce a confusing "not a field of BarConfig" error,
+/// because no name is written down at all.
 inline fn freeOwnedStrings(self: *BarConfig, allocator: std.mem.Allocator) void {
     inline for (std.meta.fields(BarConfig)) |f| {
         if (f.type != ?[]const u8) continue;
@@ -571,10 +567,9 @@ pub const BarConfig = struct {
     selected_bg: Color = default_bar_selected_bg,
     selected_fg: Color = default_bar_selected_fg,
 
-    // Palette canon (the former `accent_color` renamed primary). Declared in
-    // the theme's palette section; the other three exist so the palette is
-    // first-class config even though rendering consumes them through the
-    // title/run chains below.
+    // Palette canon, declared in the theme's palette section; the other three
+    // exist so the palette is first-class config even though rendering
+    // consumes them through the title/run chains below.
     primary_color: Color = default_accent,
     secondary_color: Color = default_accent,
     alternative_color: Color = default_accent,

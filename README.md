@@ -14,10 +14,9 @@
 > You may see statements on this README that are still a WiP. Once I do finish though, you'll see this message disappear.
 
 > [!TIP]  
-> hana contains three layers of documentation:
+> hana contains two layers of documentation:
 > 1. [#introduction](#introduction) for a users' surface overview
 > 2. [#body](#body) for a curious users' more in-depth view of any particular topic
-> 3. Individual markdown files for developers, highlighting technical/implementation details, one for each sub-system's directory.
 > 
 > The code itself is also extensibly commented. And there's also templates to create new modules/plugins for every particular sub-system, also for the sake of the QoL of developers' who want to extend hana.
 
@@ -160,7 +159,7 @@ Finally, I wanted foundational source code **cleanness** and **flexibility**, bo
 - **On cleanness**, sub-systems and modules should not only be handled properly as detachables, but hana's source code should also NOT reference the removed module in any way. \
 
   This means that modules interact with closed cores that introduce their own contract-based interfaces. \
-  Concretely: hana's core never imports an optional sub-system by name: it only knows the open contracts declared in `src/core/architecture/contract.zig` (`Surfaces`, `WindowModule`, `Segment`, `Layout`), and iterates the modules that are actually compiled in through build-GENERATED registries (`window_modules`, `tiling_modules`, `bar_modules`), populated from the files found on the codebase.
+  Concretely: hana's core never imports an optional sub-system by name: it only knows the open contracts declared in `src/core/architecture/` (`Surfaces` in `seams.zig`; `WindowModule`, `Segment`, `Layout` in `contract.zig`), and iterates the modules that are actually compiled in through build-GENERATED registries (`window_modules`, `tiling_modules`, `bar_modules`), populated from the files found on the codebase.
   
 - **On flexibility**, the ability for users to extend hana by their own modules should be the bestest possible. \
   The general interfaces that keep cores closed to modules _also_ allow new modules to be created under those same interfaces.
@@ -182,7 +181,7 @@ Don't want hana's bar? Simply remove the bar subsystem and recompile. Don't want
 
 By default, hana's codebase is categorized into directories and sub-directories, although these are purely decorative; the user is free to re-organize the files in any way and hierarchy they prefer.
 
-The main subsystems are `core`, `window`, `config`, `model`, `tiling`, `input` and `bar`, with unit tests organized under `src/test/` by area. `core`, `window` and `config` are hana's mandatory heart. `bar` contains the code for hana's bar, which is optional to compilation, so it can be removed if the user wants to use another bar, or none at all. `tiling` and `input` hold the tiling engine and key input handling respectively, and `model` is the single source of truth for window state, kept deliberately free of X11 code.
+The main subsystems are `core`, `window`, `config`, `model`, `tiling`, `input` and `bar`, with unit tests organized under `src/test/` by area. `core`, `window` and `config` are hana's mandatory heart. `bar` contains the code for hana's bar, which is optional to compilation, so it can be removed if the user wants to use another bar, or none at all. `tiling` and `input` hold the tiling engine and key input handling respectively, and `model` — the single source of truth for window state, kept deliberately free of X11 code — lives at `src/core/architecture/model.zig`.
 
 By default, hana's codebase is organized so that any optional code which extends a particular sub-system lives beside its peers (e.g. bar modules beside the bar, window modules beside the window layer), modularly coded so that each individual addition has its own file, or set of files if needed (e.g. a title segment with its carousel helper). This is to make a clear hierarchy, as to which files are mandatory and which ones are optional, and what does every module add onto.
 
@@ -261,7 +260,7 @@ dev/scripts/xtest.sh zig build test   # THE test command: Xvfb-backed
 - **Always run the suite through `dev/scripts/xtest.sh`.** It starts its own
   isolated Xvfb, points `DISPLAY` at it, and sets `HANA_REQUIRE_X=1`. A bare
   `zig build test` is headless, so every X-gated test becomes a `SkipZigTest`
-  that still counts green — a passing summary covering ~33 fewer tests than it
+  that still counts green — a passing summary covering ~44 fewer tests than it
   looks like. On a machine with a live hana session, going bare is also how
   those tests end up on the real `:0`, grabbing focus from your session.
 
@@ -269,17 +268,19 @@ dev/scripts/xtest.sh zig build test   # THE test command: Xvfb-backed
   subsystem layering described under [Architecture](#architecture).
 - `zig build check-all` additionally runs the modularity matrix
   (`dev/scripts/check-modularity.sh`: builds each module in isolation) — kept
-  separate from `check` because it cold-builds ~25 configurations.
-- Latency benchmarks are opt-in: `zig build test -Dbench` runs the
-  `focus_latency_test`/`tiling_latency_test` full loops and prints timings
-  (off by default, so the normal suite stays fast and silent). `zig build
+  separate from `check` because it cold-builds ~31 configurations.
+- Latency benchmarks are opt-in: `zig build test -Dbench` (or the
+  `zig build bench` step) runs the `perf_test`/`focus_latency_test`/
+  `tiling_latency_test` full loops and appends the timings to
+  `.zig-cache/bench/timings.txt` (off by default, so the normal suite stays
+  fast and silent). `zig build
   -Dprofile-key` instruments the key-dispatch path (receive → action latency).
 - End-to-end X scenarios live in `dev/harness/`. `dev/harness/run-scenario.sh
   --golden S01-spawn-tiled …` records a baseline, and `--compare` diffs a run
   against `dev/harness/golden/` (normalized tree/property/state-log snapshots);
   `--compare-raw` is a byte-exact variant and `--keep` leaves the isolated
   Xvfb + hana up for inspection.
-- Unit tests live in `src/test/` alongside the code they cover. X-gated window
+- Unit tests live in `src/test/`. X-gated window
   tests self-pass when no display is available, printing `SKIP:`/`WARN:` to a
   TTY only (interactive runs); set `HANA_REQUIRE_X=1` to turn any skip into a
   hard failure. `dev/scripts/xtest.sh` already sets it, so that path can never
