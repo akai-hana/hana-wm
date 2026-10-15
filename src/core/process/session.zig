@@ -6,7 +6,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const config_mod = @import("config");
 const core = @import("core");
-const log = @import("log");
+const log = std.log.scoped(.session);
 const model = @import("model");
 const snapshot = @import("snapshot");
 /// Layout registry (build-generated); the active layout is a `u8` index into
@@ -30,7 +30,7 @@ const MAX_WS = model.max_workspaces;
 /// files are accepted. The header's own format is versioned SEPARATELY
 /// (`ext_format_version`), because changing it does not change the durable
 /// record shape: a v5 file stamped with a v1 (ordinal) blob header is still a
-/// v5 file and is still read, so this constant did NOT move.
+/// v5 file and is still read.
 const handoff_version: u32 = 5;
 
 /// The per-window feature blob header format. Every blob this module stores is
