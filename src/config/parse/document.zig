@@ -11,7 +11,7 @@
 //! nothing and have no deinit.
 
 const std = @import("std");
-const log = @import("log");
+const log = std.log.scoped(.document);
 const types = @import("types");
 
 /// Error set shared by the dialect reader, the duplicate-key policy, and
@@ -332,9 +332,11 @@ pub const Document = struct {
 
     pub fn init(allocator: std.mem.Allocator) Document {
         var sections = std.StringHashMap(Section).init(allocator);
-        sections.ensureTotalCapacity(document_sections_reserve) catch |err| log.warnOnErr(err, "document section map reserve");
+        sections.ensureTotalCapacity(document_sections_reserve) catch |err|
+            log.warn("Best-effort op failed (document section map reserve): {}", .{err});
         var palette = std.StringHashMap(u32).init(allocator);
-        palette.ensureTotalCapacity(palette_var_names.len) catch |err| log.warnOnErr(err, "document palette reserve");
+        palette.ensureTotalCapacity(palette_var_names.len) catch |err|
+            log.warn("Best-effort op failed (document palette reserve): {}", .{err});
         return .{ .sections = sections, .root = .{}, .palette = palette };
     }
 
@@ -346,7 +348,7 @@ pub const Document = struct {
 /// The named color-palette slots a theme declares once and any color-valued
 /// knob may reference by full name (`border_focused = primary_color`,
 /// `title = secondary_color`, ...). `primary_color` doubles as the bar's
-/// default accent knob (the former `accent_color`); the other three are pure
+/// default accent knob; the other three are pure
 /// palette declarations currently consumed by the fallback chain and the
 /// theme's `[bar.properties]` entries. `pub` because the palette
 /// collection lives in color.zig (the color sub-language's home).

@@ -1,8 +1,7 @@
 //! Config reload: load, validate, and atomically swap in a new
 //! config, then rebuild the subsystems that read it. Keybindings
 //! regrab only when the key PAIR layout changed; bar and tiling
-//! rebuild unconditionally (see config.detectChanges). Split out of
-//! events.zig (review 05-input round 2). A transition concern --
+//! rebuild unconditionally (see config.detectChanges). A transition concern --
 //! driven by the reload flag the event loop consumes -- not
 //! per-event path work.
 //!
@@ -13,8 +12,9 @@
 //! separate concern owned by process/session.zig (persist) + process/process.zig
 //! (re-exec coordination); neither reaches through here.
 
+const std = @import("std");
 const core = @import("core");
-const log = @import("log");
+const log = std.log.scoped(.reload);
 const config = @import("config");
 const keybinds = @import("keybinds");
 const window = @import("window");

@@ -23,7 +23,7 @@ const std = @import("std");
 const core = @import("core");
 const xcb = core.xcb;
 const usable_area = @import("usable_area");
-const log = @import("log");
+const log = std.log.scoped(.bar);
 
 const types = @import("types");
 
@@ -54,9 +54,9 @@ const contract = @import("bar_contract");
 const dispatch = @import("contract_dispatch");
 
 const state = @import("state");
-// The state itself now lives in state.zig (a leaf, so the render /
-// input_events satellites can read it without importing this file back
-// that import was the cycle). Aliased here
+// The state itself lives in state.zig (a leaf, so the render /
+// input_events satellites can read it without importing this file back --
+// that import would be a cycle). Aliased here
 // so this file's own call sites keep their vocabulary; `gBar` is a
 // POINTER to the shared handle, because a struct-by-value alias would
 // silently copy it.
@@ -78,6 +78,11 @@ pub fn onPollWakeup() void {
     // the cadence here is what would put a dead-module background wake up at
     // the frame rate.
     const s = gBar.state orelse return;
+    // This wake is the one owed frame's landing (pollTimeoutMs's 0-deadline
+    // report). Clear the debt before folding: one-shot, so a module that
+    // keeps re-requesting gets the ordinary timer cadence from here rather
+    // than a self-wake that never lets the poll sleep.
+    s.owed_redraw = false;
     runVoidHook(.onPollWakeup);
     // A module's poll hook (e.g. the prompt's caret-blink toggle) must reach
     // the draw's repaint gate: fold any queued module redraw request into the
@@ -115,6 +120,12 @@ pub fn pollTimeoutMs() ?i32 {
             if (t >= 0 and (nearest == null or t < nearest.?)) nearest = t;
         }
     }
+    // ...and the bar's own debt outranks them all: a frame a capped batch
+    // still owes must land NOW, not at the nearest module deadline (idle:
+    // the clock's second boundary -- the "the bar only settles when the
+    // clock ticks" symptom). After the hidden-bar gate above, because a
+    // bar that paints nothing owes no wake.
+    if (s.owed_redraw) return 0;
     return nearest;
 }
 
@@ -200,6 +211,15 @@ pub fn init() !void {
     // blank until first damage).
     _ = xcb.xcb_map_window(cs.conn, bar.setup.win_id);
     render.performDraw();
+    // That first paint reserved row slots from the startup probes; every
+    // segment it painted whose measured width differs owes one re-layout
+    // redraw (the first-paint settle). Fold and draw them HERE, before the
+    // flush, so both copy_areas ship in this one batch and the compositor's
+    // first presented frame is the settled row -- not the probe layout that
+    // a later event batch or timer tick has to correct. Without this the
+    // settle rode the cap (`max_batched_redraws`) and, on an idle bar, the
+    // leftover frame waited for the clock's next whole-second wakeup.
+    if (render.foldModuleRedraw(bar.state)) render.performDraw();
     _ = xcb.xcb_flush(cs.conn);
     // Uniform lifecycle: every registered mechanism segment (incl. the prompt,
     // whose init owns the vim addon lifecycle) is initialised with the
@@ -275,11 +295,10 @@ fn applyReload(old: *State, m: Metrics) !void {
     const cs = core.getState();
     // The reload tears down and rebuilds the bar window, so the whole swap has
     // to be atomic: without a grab the old bar can be destroyed and the new one
-    // not yet mapped, which shows as a blank shelf. This path used to call
-    // ungrabAndFlush() at the end while NOTHING here took a grab -- an unpaired
-    // xcb_ungrab_server. grabOnly (not grabScoped) because the reload runs no
-    // geometry pass: building a ctx here would run the pre-reconcile duties,
-    // and with no reconcile to follow they would mutate the model for nothing.
+    // not yet mapped, which shows as a blank shelf. grabOnly (not grabScoped)
+    // because the reload runs no geometry pass: building a ctx here would run
+    // the pre-reconcile duties, and with no reconcile to follow they would
+    // mutate the model for nothing.
     const grab = pipeline.grabOnly();
     defer grab.deinit();
     // Module caches (font widths, caret geometry) are built against the old
@@ -294,9 +313,8 @@ fn applyReload(old: *State, m: Metrics) !void {
     const new_bar = createBar(m, barwin.calcBarYPos(cs.config.bar.bar_position, cs.screen.height_in_pixels, height)) catch |err| {
         // The caller has already swapped cs.config to the new config and frees
         // the OLD config when this returns. The old bar survives this failed
-        // reload; it used to need its cached config copy re-pointed here or the
-        // next draw would read freed memory. It reads the live config now
-        // (renderBar), so there is nothing to repair.
+        // reload; it reads the live config (renderBar), so there is nothing to
+        // repair.
         return err;
     };
     const new_state = new_bar.state;
@@ -307,7 +325,7 @@ fn applyReload(old: *State, m: Metrics) !void {
     syncScreenClaim();
     render.submitDrawBlockingFull();
     if (new_state.vis.shown) _ = xcb.xcb_map_window(cs.conn, new_bar.setup.win_id);
-    // No explicit destroy: `deinit` now owns the window and its colormap.
+    // No explicit destroy: `deinit` owns the window and its colormap.
     old.render.dc.deinit();
     old.deinit();
 }
@@ -316,10 +334,9 @@ fn applyReload(old: *State, m: Metrics) !void {
 //
 // The apply* family plus the prompt's present/dismiss pair: these turn the
 // policy's decisions (visibility.zig) into X11 map/unmap + screen-claim
-// writes, and the reconcile that reacts to a claim change. Moved here from
-// `wire/visibility.zig` in Phase 3 of the bar refactor: they are bar
-// self-management, bar.zig was already the Rule-1 allowlisted home for it,
-// and the policy half stays pure in `visibility.zig`.
+// writes, and the reconcile that reacts to a claim change. They are bar
+// self-management -- bar.zig is the Rule-1 allowlisted home for it -- and the
+// policy half stays pure in `visibility.zig`.
 
 /// Pushes the bar's current screen-space claim to core.screen. Called
 /// at each point where the bar's occupancy of the screen changes
@@ -398,30 +415,34 @@ fn dismissAfterPrompt() void {
 /// shown, maps/unmaps, and re-derives the screen claim. `do_reconcile`
 /// additionally grabs the server, reconciles (the usable area changed with
 /// the claim) and flushes -- used by the fullscreen-fact reaction path, not
-/// by the workspace-switch path whose caller runs its own reconcile. The
-/// reconcile-show path also re-raises the bar LAST (inside the same flush,
-/// after the reconcile's geometry sends), so a moved winner that got raised
-/// above it (sync raises a placing winner on motion even without
+/// by the workspace-switch path whose caller runs its own reconcile. When it
+/// reconciles, `resize_parked` is passed through to the reconciler: true only
+/// for the user toggle, which pre-resizes every OTHER workspace's parked
+/// windows to the new workarea so a later switch is a pure position change
+/// (the fullscreen reaction must NOT do that -- its workarea change is
+/// local to the fullscreen workspace and is recomputed at every switch).
+/// The reconcile-show path also re-raises the bar LAST (inside the same
+/// flush, after the reconcile's geometry sends), so a moved winner that got
+/// raised above it (sync raises a placing winner on motion even without
 /// force_restack) cannot leave a freshly shown bar buried under the window
 /// it just stopped covering.
-fn applyVisibility(s: *State, should_be_visible: bool, do_reconcile: bool) void {
+fn applyVisibility(s: *State, should_be_visible: bool, do_reconcile: bool, resize_parked: bool) void {
     s.vis.shown = should_be_visible;
     const conn = core.getState().conn;
     // Optional token: the workspace-switch path (do_reconcile false) must NOT
-    // grab, and the conditional used to be two hand-matched sites (grab here,
-    // ungrabAndFlush at the bottom) that a new early return could unpair.
+    // grab; the grab and its ungrabAndFlush are one token, so no early return
+    // can unpair them.
     // Publish the claim BEFORE the grab, because `grabScoped` snapshots the
     // reconcile ctx and the ctx carries `usable_area.workArea`. Claiming after
-    // the snapshot meant the reconcile that reacted to the claim change
-    // re-derived geometry from the workarea it was about to invalidate: on
-    // fullscreen exit the bar came back and took its pixels while the windows
-    // were re-tiled against the FULL screen -- "the bar is back but the layout
-    // still ignores it" -- and the next workspace switch, which rebuilds the
-    // ctx from scratch, was what finally corrected the geometry.
+    // the snapshot would make the reconcile that reacts to the claim change
+    // re-derive geometry from the workarea it just invalidated: on fullscreen
+    // exit the bar would come back and take its pixels while the windows are
+    // re-tiled against the FULL screen -- "the bar is back but the layout
+    // still ignores it".
     //
-    // `syncScreenClaim` is a pure in-memory write (no wire traffic), so moving
-    // it above the grab costs nothing and does not reorder any X request: the
-    // map/unmap below is still queued before the geometry sends.
+    // `syncScreenClaim` is a pure in-memory write (no wire traffic), so
+    // publishing it above the grab costs nothing and does not reorder any X
+    // request: the map/unmap below is still queued before the geometry sends.
     syncScreenClaim();
     var grab: ?pipeline.ScopedGrab = null;
     if (do_reconcile) grab = pipeline.grabScoped();
@@ -430,10 +451,10 @@ fn applyVisibility(s: *State, should_be_visible: bool, do_reconcile: bool) void 
     // Draw AFTER the map request so the blit lands in an already-mapped
     // window. A copy queued to an unmapped window is discarded by the server
     // (and, under a compositor, the view of a freshly remapped window starts
-    // blank until the first damage), which is what left the bar invisible --
-    // a bare gap in the shelf -- until an unrelated later redraw happened to
-    // repaint it. Ordering the map before the draw in this same flush closes
-    // that gap on every show (boot, workspace switch, fullscreen exit, Mod+B).
+    // blank until the first damage), leaving the bar invisible -- a bare gap
+    // in the shelf -- until some unrelated redraw repaints it. Ordering the
+    // map before the draw in this same flush closes that gap on every show
+    // (boot, workspace switch, fullscreen exit, Mod+B).
     if (should_be_visible) {
         // Tell continuous-motion segments the bar is (re)appearing, so the
         // title marquee resumes from its last shown offset instead of
@@ -455,7 +476,7 @@ fn applyVisibility(s: *State, should_be_visible: bool, do_reconcile: bool) void 
         }
     }
     if (grab) |g| {
-        g.reconcileNow(.{});
+        g.reconcileNow(.{ .resize_parked = resize_parked });
         if (should_be_visible) raiseBar();
     }
 }
@@ -468,7 +489,7 @@ fn applyVisibility(s: *State, should_be_visible: bool, do_reconcile: bool) void 
 /// visibility update. The reconcile comes from the caller's own switch
 /// reconcile; the bar merely updates its occupancy state here.
 fn updateBarVisibilityForWorkspace(ws: u8) void {
-    applyVisibilityDecision(ws, false);
+    applyVisibilityDecision(ws, false, false);
 }
 
 /// Immediately unmaps the bar and updates the screen claim, without a
@@ -483,7 +504,7 @@ fn hideBarForFullscreen() void {
     // since the user is typing into a chrome state that expects the overlay.
     // dismissAfterPrompt recomputes the natural decision at exit.
     if (gBar.prompt_forced_visible) return;
-    applyVisibility(s, false, false);
+    applyVisibility(s, false, false, false);
 }
 
 /// Reacts to a change in core's fullscreen-occupancy fact: recomputes whether
@@ -492,16 +513,19 @@ fn hideBarForFullscreen() void {
 /// the fact revision; the bar merely reads the model & screen facts it already
 /// consumes. Calls `reconcileNow` after a visibility claim change because the
 /// usable area geometry changed (a write-path side effect from a rendering
-/// module: documented in the check-layers.sh allowlist).
-fn applyFullscreenVisibility() void {
-    applyVisibilityDecision(query.getCurrentWorkspace() orelse 0, true);
+/// module: documented in the check-layers.sh allowlist). `resize_parked`
+/// selects whether that reconcile also pre-resizes other workspaces'
+/// parked windows (true only for the user toggle -- see applyVisibility).
+fn applyFullscreenVisibility(resize_parked: bool) void {
+    applyVisibilityDecision(query.getCurrentWorkspace() orelse 0, true, resize_parked);
 }
 
 /// Computes the desired visibility for `ws` via the shared visibility policy
 /// and, when it differs from current state, applies the change. `do_reconcile`
 /// selects the workspace-switch flavor (no reconcile; the caller reconciles)
 /// vs the fullscreen-fact reaction (reconciles inside the claim).
-fn applyVisibilityDecision(ws: u8, do_reconcile: bool) void {
+/// `resize_parked` is passed through to that reconcile (see applyVisibility).
+fn applyVisibilityDecision(ws: u8, do_reconcile: bool, resize_parked: bool) void {
     const s = gBar.state orelse return;
     // While the inline prompt has forced the bar above everything, any
     // natural-visibility recompute (workspace switch, fullscreen fact tick)
@@ -513,7 +537,7 @@ fn applyVisibilityDecision(ws: u8, do_reconcile: bool) void {
     // the policy's: the policy returns the target and why, and deciding whether
     // to touch the wire stays here.
     if (decision.should_be_visible == s.vis.shown) return;
-    applyVisibility(s, decision.should_be_visible, do_reconcile);
+    applyVisibility(s, decision.should_be_visible, do_reconcile, resize_parked);
     log.info(
         "Bar {s} for workspace {d} ({s})",
         .{ if (decision.should_be_visible) "shown" else "hidden", ws, @tagName(decision.reason) },
@@ -528,7 +552,7 @@ fn applyVisibilityDecision(ws: u8, do_reconcile: bool) void {
 /// Strictly the renderer's half of a position change: it moves its own window
 /// and reports its new occupancy. It does NOT decide which edge that is (core
 /// owns that flip), and it does NOT reconcile -- reconciling takes the X grab,
-/// and doing that from a rendering module was the layering violation this
+/// and doing that from a rendering module is the layering violation this
 /// split exists to remove. The caller reconciles, after this has
 /// published the claim, so window placement is re-derived from the new usable
 /// area.
@@ -583,10 +607,19 @@ pub fn isBarWindow(win: u32) bool {
 /// arrives here (keybind / config action). Fullscreen-driven hide/show is NOT
 /// a named call: the bar derives it reactively from the core fullscreen fact
 /// revision in `applyFullscreenVisibility`, so no subsystem pokes the bar.
+///
+/// The toggle is the ONE path that passes `resize_parked = true`: its
+/// workarea change persists across workspace switches (the preferred flag is
+/// global), so every other workspace's parked windows must be pre-resized now
+/// or they re-size visibly at their next show. The fullscreen reaction
+/// (updateIfDirty) passes false: that change is local to the fullscreen
+/// workspace and is recomputed at every switch, so pre-sizing parked windows
+/// to the full screen there would only make the switch size them back on show
+/// -- the flicker the toggle's pass exists to remove.
 pub fn setBarState(action: types.Action) void {
     const s = gBar.state orelse return;
     if (action == .toggle_bar_visibility) s.vis.preferred = !s.vis.preferred;
-    applyFullscreenVisibility();
+    applyFullscreenVisibility(true);
 }
 
 pub fn updateIfDirty() void {
@@ -599,7 +632,10 @@ pub fn updateIfDirty() void {
     const fullscreen_rev = core.fullscreen.rev();
     if (s.facts.fullscreen_rev != fullscreen_rev) {
         s.facts.fullscreen_rev = fullscreen_rev;
-        applyFullscreenVisibility();
+        // resize_parked false: the fullscreen reaction's workarea change is
+        // local to this workspace and recomputed at every switch; only the
+        // user toggle pre-resizes parked workspaces (see setBarState).
+        applyFullscreenVisibility(false);
     }
     if (!s.vis.shown) return;
 
@@ -613,10 +649,9 @@ pub fn updateIfDirty() void {
     const window_rev = core.window.rev();
     const layout_rev = core.layout.rev();
     if (s.facts.focus_rev != focus_rev) render.markDirtySource(s, .focus);
-    // window_rev previously skipped through blanket `markDirty()` even though
-    // title and tags declare they want `.frame` dirtying; using the frame
-    // source keeps the non-frame segments (clock, carousel, systatus) from
-    // being swept along on every window churn fact bump.
+    // window_rev marks the `.frame` source (title and tags declare they want
+    // it), which keeps the non-frame segments (clock, carousel, systatus)
+    // from being swept along on every window churn fact bump.
     if (s.facts.window_rev != window_rev) render.markDirtySource(s, .frame);
     if (s.facts.layout_rev != layout_rev) {
         render.requestFullRedraw();
@@ -640,8 +675,16 @@ pub fn updateIfDirty() void {
         if (!s.dirty.flag) break;
         render.performDraw();
     }
-    if (redraw_iter == max_batched_redraws)
-        log.info("bar: updateIfDirty redraw loop hit its iteration cap, stalling re-request", .{});
+    if (redraw_iter == max_batched_redraws) {
+        // The cap protects one batch from a runaway re-request loop; it must
+        // not strand the frame it stopped mid-settle. Consume the overflow
+        // into the dirty state and owe the WAKE that lands it, so the
+        // redraw completes immediately instead of at the next module
+        // deadline -- on an idle bar that is the clock tick, which is what
+        // made a capped boot settle "when the clock fires".
+        if (render.foldModuleRedraw(s)) s.owed_redraw = true;
+        log.info("bar: updateIfDirty redraw loop hit its iteration cap; owed frame deferred to self-wake", .{});
+    }
 }
 
 /// Redraws just the clock segment when its on-screen content is stale
@@ -666,10 +709,10 @@ pub fn updateClock() void {
         // Re-lay and repaint the row in this same call, then ship it. updateClock
         // is the last statement of the event loop body, i.e. it runs AFTER the
         // end-of-batch flush and after the batch's own updateIfDirty, so merely
-        // flagging the redraw left the reflow to the next loop iteration --
-        // up to a whole second on an idle bar, which is exactly the stale-length
-        // window this path exists to close. performDraw queues its blit, so the
-        // flush is ours to make.
+        // flagging the redraw would leave the reflow to the next loop iteration
+        // -- up to a whole second on an idle bar, which is exactly the
+        // stale-length window this path exists to close. performDraw queues its
+        // blit, so the flush is ours to make.
         render.requestFullRedraw();
         render.performDraw();
         _ = xcb.xcb_flush(core.getState().conn);
