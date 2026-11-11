@@ -104,5 +104,5 @@ Mod+Y       = "thunar"
 Mod+Alt+Y   = "{kill} thunar"
 
 # -- Wallpaper --
-Mod+G       = "~/eudaimonia/shader-wallpaper/shadow/scripts/shader-switch.sh"
-Mod+Shift+G = "~/eudaimonia/shader-wallpaper/shadow/scripts/shader-stop.sh"
+Mod+G       = "doas chrysanth"
+Mod+Shift+G = "doas pkill -9 chrysanth; doas pkill -9 picom"
