@@ -40,7 +40,6 @@ profile         opt-in latency instrumentation; compiled out unless -Dprofile-ke
 reconcile_tails window-layer sync tails; reached via reconcile/borders tests through the window seam and e2e
 shell           slider shell segment; reached via the bar module registry and e2e bar scenarios
 snapshot        re-exported through config; its API is driven by the config snapshot tests via config.*
-surface         bar render surface (cairo); covered by e2e S25 pixel goldens
 tags            bar tags segment; reached via the bar module registry and e2e bar scenarios
 trace           debug tracing instrumentation; compiled out by default
 variants        bar layout-variants segment; reached via the bar module registry

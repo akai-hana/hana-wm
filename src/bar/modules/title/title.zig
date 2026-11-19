@@ -9,6 +9,7 @@
 const hz = @import("hz");
 
 const bar_config = @import("bar_config");
+const types = @import("types");
 
 const segmod = @import("segment");
 const geom = @import("geom");
@@ -102,7 +103,6 @@ fn drawInner(
     const window_count = snapshot.entries.len;
     if (window_count == 0) {
         retireScroller(ctx.config);
-        ctx.dc.fillRect(ctx.start_x, 0, ctx.width, ctx.height, ctx.config.bg);
     } else if (window_count == 1) {
         drawSingleWindow(ctx, snapshot);
     } else {
@@ -120,7 +120,7 @@ fn drawSingleWindow(
     const workspace_has_focus = snapshot.focused_window != null;
 
     const accent = accentFor(ctx.config, workspace_has_focus, is_minimized, ctx.config.title_unfocused_accent);
-    ctx.dc.fillRect(ctx.start_x, 0, ctx.width, ctx.height, accent);
+    ctx.dc.paintSegmentBg(ctx.config, ctx.start_x, 0, ctx.width, ctx.height, accent);
 
     const baseline_y = ctx.dc.baselineY(ctx.height);
     const text_geom = titleTextGeom(ctx, ctx.start_x, ctx.width);
@@ -171,7 +171,7 @@ fn drawFittedTitle(
     sg: SegmentGeometry,
     window: u32,
     title: []const u8,
-    text_fg: u32,
+    text_fg: types.Color,
     scroll_enabled: bool,
 ) void {
     const text_w = ctx.dc.measureTextWidth(title);
@@ -225,8 +225,8 @@ inline fn accentFor(
     config: *const bar_config.Config,
     is_focused: bool,
     is_minimized: bool,
-    unfocused_fallback: u32,
-) u32 {
+    unfocused_fallback: types.Color,
+) types.Color {
     return if (is_focused)
         config.title_accent_color
     else if (is_minimized)
@@ -276,7 +276,7 @@ fn drawSegmentedTitles(
             info.minimized,
             ctx.config.title_unfocused_accent,
         );
-        ctx.dc.fillRect(segment_x, 0, bounds.w, ctx.height, accent);
+        ctx.dc.paintSegmentBg(ctx.config, segment_x, 0, bounds.w, ctx.height, accent);
 
         if (info.title.len == 0 or bounds.w <= min_cell_w) {
             if (is_focused_win) {
