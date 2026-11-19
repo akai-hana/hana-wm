@@ -78,7 +78,7 @@ pub const Kind = union(enum) {
     scalable_free,
     /// Optional ScalableValue; absent means "auto", a negative warns back to auto.
     auto_scalable,
-    /// Color accepting #RRGGBB / 0xRRGGBB / integer.
+    /// Color accepting #RRGGBB / #RRGGBBAA / 0xRRGGBB / 0xRRGGBBAA / integer.
     color,
     /// Color defaulting to the CURRENT value of a named sibling field of the
     /// SAME fragment root (e.g. run_bg->bg); `copy_when_absent` also assigns
@@ -471,7 +471,7 @@ pub fn applyAll(
     cfg: *CfgT,
     comptime knobs: []const Knob,
 ) !void {
-    const palette: *const std.StringHashMap(u32) = &doc.palette;
+    const palette: *const std.StringHashMap(types.Color) = &doc.palette;
     inline for (knobs) |k| knob: {
         if (comptime k.requires.len > 0) {
             if (doc.getSection(k.requires) == null) break :knob;
@@ -715,7 +715,7 @@ fn valueLabels(comptime kind: Kind) []const []const u8 {
 
 /// One default as a JSON token: strings quoted+escaped, null/bool/numbers
 /// bare, enums by tag, ScalableValue in its TOML spelling ("24" / "50%"),
-/// colors as "0xRRGGBB" (the spelling the knob itself accepts).
+/// colors as "0xAARRGGBB" (packed alpha + RGB).
 fn fmtDefault(comptime kind: Kind, comptime T: type, comptime v: T) []const u8 {
     comptime {
         const is_color = switch (kind) {
@@ -737,6 +737,8 @@ fn fmtDefault(comptime kind: Kind, comptime T: type, comptime v: T) []const u8 {
                     std.fmt.comptimePrint("{d}%", .{v.value})
                 else
                     std.fmt.comptimePrint("{d}", .{v.value}))
+            else if (T == types.Color)
+                jsonString(std.fmt.comptimePrint("0x{x:0>8}", .{v.raw()}))
             else
                 @compileError("knob schema: unsupported default type " ++ @typeName(T)),
             else => @compileError("knob schema: unsupported default type " ++ @typeName(T)),

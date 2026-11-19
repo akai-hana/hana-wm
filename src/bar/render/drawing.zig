@@ -113,7 +113,7 @@ pub fn renderLineValue(format: []const u8, pct: u8, state: ?[]const u8, buf: []u
 /// text. Pango interprets offsets in BYTES and attributes by glyph run, so a
 /// range splitting a multi-byte char degrades (callers pass ASCII numerals).
 fn foregroundAttr(list: *bindings.PangoAttrList, start: usize, len: usize, rgb: u32) void {
-    // hana stores 0xRRGGBB; Pango wants each channel scaled to 0..65535.
+    // hana stores 0xAARRGGBB; Pango wants each RGB channel scaled to 0..65535.
     const scale8to16 = struct {
         fn f(c: u32) u16 {
             return @intCast((c * 0xFFFF) / 0xFF);
@@ -185,7 +185,7 @@ pub const DrawContext = struct {
     }
 
     /// Colors the context and paints `run` at (x, baseline). Empty run paints nothing.
-    inline fn paintRun(self: *DrawContext, run: *fonts.TextRun, x: u16, y: u16, color: u32) void {
+    inline fn paintRun(self: *DrawContext, run: *fonts.TextRun, x: u16, y: u16, color: types.Color) void {
         const l = run.layout orelse return;
         self.surface.setColor(color);
         showLayoutAtBaseline(self.surface.ctx, l, @floatFromInt(x), y);
@@ -200,7 +200,7 @@ pub const DrawContext = struct {
         y_top: u16,
         text: []const u8,
         size_px: u16,
-        color: u32,
+        color: types.Color,
     ) !void {
         // The one genuinely fallible text path: resolving the size-suffixed
         // description can fail with no base description to copy.
@@ -223,7 +223,7 @@ pub const DrawContext = struct {
     /// Draws `text` with its left edge at `x` and baseline at `y`. Infallible:
     /// a run that cannot be built degrades to an empty run (0, paints nothing).
     /// The one fallible text path is `drawTextSized` (`error.NoFont`).
-    pub fn drawText(self: *DrawContext, x: u16, y: u16, text: []const u8, color: u32) void {
+    pub fn drawText(self: *DrawContext, x: u16, y: u16, text: []const u8, color: types.Color) void {
         self.drawTextImpl(x, y, text, null, color, .{});
     }
 
@@ -237,7 +237,7 @@ pub const DrawContext = struct {
         y: u16,
         x_positions: [2]f64,
         text: []const u8,
-        color: u32,
+        color: types.Color,
     ) void {
         // One run, painted at both positions: the two copies must be the same
         // text in the same state, which one shared run guarantees.
@@ -266,7 +266,7 @@ pub const DrawContext = struct {
         y: u16,
         text: []const u8,
         max_width: u16,
-        color: u32,
+        color: types.Color,
     ) void {
         self.drawTextImpl(x, y, text, max_width, color, .{});
     }
@@ -280,7 +280,7 @@ pub const DrawContext = struct {
         y: u16,
         text: []const u8,
         max_width: ?u16,
-        color: u32,
+        color: types.Color,
         props: bar_config.SegmentProps,
     ) void {
         var run = self.fonts.beginRun(text, props, props.size);
@@ -300,7 +300,7 @@ pub const DrawContext = struct {
         x: u16,
         y: u16,
         text: []const u8,
-        color: u32,
+        color: types.Color,
         props: bar_config.SegmentProps,
     ) void {
         self.drawTextImpl(x, y, text, null, color, props);
@@ -322,8 +322,7 @@ pub const DrawContext = struct {
         height: u16,
         text: []const u8,
         padding: u16,
-        bg: u32,
-        fg: u32,
+        fg: types.Color,
         min_w: ?u16,
         props: bar_config.SegmentProps,
     ) !u16 {
@@ -334,14 +333,52 @@ pub const DrawContext = struct {
         defer run.deinit();
         const text_w = run.measure();
         const width: u16 = (if (min_w) |m| @max(text_w, m) else text_w) + padding * 2;
-        self.fillRect(x, 0, width, height, bg);
         self.paintRun(&run, x + padding, self.baselineY(height), fg);
         return x + width;
     }
 
     /// Facade forwarder; the paint-order rule lives on `Surface.fillRect`.
-    pub fn fillRect(self: *DrawContext, x: u16, y: u16, width: u16, height: u16, color: u32) void {
+    pub fn fillRect(self: *DrawContext, x: u16, y: u16, width: u16, height: u16, color: types.Color) void {
         self.surface.fillRect(x, y, width, height, color);
+    }
+
+    /// Facade forwarder: true when the compositor presence changed and the
+    /// whole frame must be repainted with the new fill encoding.
+    pub fn refreshCompositor(self: *DrawContext) bool {
+        return self.surface.refreshCompositor();
+    }
+
+    /// Facade forwarder: loop deadline for the next compositor re-probe.
+    pub fn compositorProbeTimeoutMs(self: *const DrawContext) ?i32 {
+        return self.surface.compositorProbeTimeoutMs();
+    }
+
+    /// Facade forwarder: probes when due; true when a compositor appeared.
+    pub fn maybeRefreshCompositor(self: *DrawContext) bool {
+        return self.surface.maybeRefreshCompositor();
+    }
+
+    /// Facade forwarder for the dev-only color-formula override.
+    pub fn refreshColorMode(self: *DrawContext) bool {
+        return self.surface.refreshColorMode();
+    }
+
+    /// Paints a segment's background only when it differs from the bar-wide
+    /// default. The frame's region clear already painted `config.bg`;
+    /// repainting that same pixel would be redundant. A state color (selected
+    /// tag, focused or minimized title, run prompt) replaces the default in
+    /// place, so every region is painted exactly once either way.
+    pub fn paintSegmentBg(
+        self: *DrawContext,
+        config: *const bar_config.Config,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        bg: types.Color,
+    ) void {
+        if (bg.eql(config.bg)) return;
+        self.fillRect(x, y, width, height, bg);
     }
 
     /// Facade forwarder to `FontBook.measureTextWidth`.
@@ -399,7 +436,6 @@ pub fn drawPaddedSegment(
         height,
         text,
         padding,
-        config.bg,
         config.segmentFg(segment_name),
         if (cover_text) |ct| dc.measureTextWidthStyled(ct, props) else null,
         props,
@@ -429,7 +465,7 @@ pub fn drawPaddedSegmentValue(
     const fg = config.segmentFg(segment_name);
     const value_fg = config.segmentValueFg(segment_name);
     if (range == null)
-        return dc.paintedSegment(x, height, text, padding, config.bg, fg, null, props);
+        return dc.paintedSegment(x, height, text, padding, fg, null, props);
 
     // ONE Pango pass: measure the whole string, then paint once with a
     // foreground attribute over the value's byte range.
@@ -449,18 +485,17 @@ pub fn drawPaddedSegmentValue(
     if (run.layout) |l| {
         if (run.attrs) |a| {
             const r = range.?;
-            foregroundAttr(a, r.start, r.len, value_fg);
+            foregroundAttr(a, r.start, r.len, value_fg.raw());
         } else {
             // Default props built no list; make one so the range has a home.
             const fresh = bindings.pango_attr_list_new() orelse return x;
-            foregroundAttr(fresh, range.?.start, range.?.len, value_fg);
+            foregroundAttr(fresh, range.?.start, range.?.len, value_fg.raw());
             bindings.pango_layout_set_attributes(l, fresh);
             run.attrs = fresh;
         }
     }
 
     const width: u16 = run.measure() + padding * 2;
-    dc.fillRect(x, 0, width, height, config.bg);
     // No ellipsize: an ellipsized layout would CUT the value range, and the
     // reserved width was measured from the untruncated string.
     dc.paintRun(&run, x + padding, dc.baselineY(height), fg);
