@@ -10,7 +10,7 @@
 // build-gate: seg_systatus
 
 const std = @import("std");
-const systatus = @import("systatus");
+const systatus = @import("bar.systatus");
 
 test "segmentFor promotes every readout to a distinct, non-interactive segment" {
     // One segment per readout, named after it, in the same order as `subs`
@@ -52,9 +52,9 @@ test "segmentFor wires the readout lifecycle and lean draw hooks" {
 // ordinary module is never compiled. Importing the concrete readouts here is
 // safe against the deletion matrix because that matrix runs `zig build` (exe
 // only) and never the test step; `zig build test` only runs in the full tree.
-const cpu = @import("cpu");
-const ram = @import("ram");
-const batt = @import("batt");
+const cpu = @import("bar.cpu");
+const ram = @import("bar.ram");
+const batt = @import("bar.batt");
 
 test "parseCpuLine sums the fields and pairs idle with iowait" {
     const sample = cpu.parseCpuLine("cpu  100 20 30 400 50 0 0 0 0 0\ncpu0 1 1 1\n").?;

@@ -9,7 +9,7 @@
 //! card (see the module doc) and cannot run in unit tests.
 
 const std = @import("std");
-const native_alsa = @import("native_alsa");
+const native_alsa = @import("bar.native_alsa");
 
 test "UAPI element struct sizes are the pinned ABI" {
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(native_alsa.ElemId));

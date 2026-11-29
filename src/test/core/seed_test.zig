@@ -18,9 +18,9 @@ const testing = std.testing;
 const seed = @import("model_config");
 const model = @import("model");
 const helpers = @import("helpers");
-const tiling_config = @import("tiling_config");
+const tiling_config = @import("tiling.config");
 const tiling = @import("tiling");
-const contract = @import("tiling_contract");
+const contract = @import("tiling.contract");
 
 const alloc = testing.allocator;
 

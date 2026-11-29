@@ -41,11 +41,11 @@ const render = @import("render");
 const drawing = @import("drawing");
 const segmod = @import("segment");
 const center_row = @import("center_row");
-const bar_config = @import("bar_config");
+const bar_config = @import("bar.config");
 const input_events = @import("input_events");
 const masks = @import("masks");
-const clock = @import("clock");
-const title_geom = @import("geom");
+const clock = @import("bar.clock");
+const title_geom = @import("bar.geom");
 const xcb = core.xcb;
 
 const bar_w: u16 = 480;

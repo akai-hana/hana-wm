@@ -33,15 +33,15 @@
 //! core addresses it through hooks -- `read`/`pct`/`preview`/`commit`/`apply`.
 
 const std = @import("std");
-const bar_config = @import("bar_config");
+const bar_config = @import("bar.config");
 const drawing = @import("drawing");
-const contract = @import("bar_contract");
+const contract = @import("bar.contract");
 const level = @import("level");
 const shell = @import("shell");
 
 /// Public for the unit tests: the registry is build-generated, and a test that
 /// hardcoded a control name would break whenever one is added or removed.
-pub const subs = @import("slider_subs").subs;
+pub const subs = @import("bar.slider_subs").subs;
 
 /// The single pct↔range linear map shared by every control backend: maps a
 /// raw level on the control's [min..max] scale onto 0-100 percent (and back),

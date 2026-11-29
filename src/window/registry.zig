@@ -15,7 +15,7 @@
 
 const std = @import("std");
 
-const contract = @import("window_contract");
+const contract = @import("window.contract");
 const dispatch = @import("contract_dispatch");
 const model = @import("model");
 const window_mods = @import("window_modules").modules;
@@ -130,7 +130,7 @@ fn Family(comptime family_field: []const u8, comptime F: type) type {
 }
 
 /// The seven single-binder families, one namespace each (see the family
-/// structs in `window_contract.zig`). Dispatch is first-match, so each
+/// structs in `src/window/core/contract.zig`). Dispatch is first-match, so each
 /// family hook is bound by at most one module (asserted at comptime).
 pub const hide = Family("hide", contract.HideHooks);
 pub const covering = Family("covering", contract.CoveringHooks);

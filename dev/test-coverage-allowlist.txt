@@ -19,29 +19,29 @@
 bar             bar composition/draw root; reached via the bar module registry tests and e2e S25 pixel goldens
 bindings        bar render column bindings; needs the cairo surface, covered by e2e bar pixels
 client_events   ConfigureRequest/ClientMessage/Crossing handlers; X-event paths covered by e2e S11/S18/S24
-completion      prompt completion; needs the chrome overlay fixture (e2e bar scenarios)
+bar.completion      prompt completion; needs the chrome overlay fixture (e2e bar scenarios)
 contract_dispatch  comptime providerOf/callAll over module contracts; exercised via the registries (tiling sweep, window/bar modules)
 cursor          one startup X call (root cursor theme); the pure mouse-bind report is mouse's (mouse_test)
 diagnostic      dumpState over live core state; covered by the e2e STATE DUMP log assertions
 dispatch        action execution against live model/X; covered by e2e and the X-gated action tests through seams
 document        parse document tree; its vocabulary is parser's public surface (parser_test imports parser)
-editor          prompt line editor; needs the chrome overlay fixture
-fibonacci       layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
-grid            layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
+bar.editor          prompt line editor; needs the chrome overlay fixture
+tiling.fibonacci       layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
+tiling.grid            layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
 hz              display refresh-rate probe (X RandR); needs a display, covered by e2e boot
 icccm           ICCCM protocol helpers; X-wire, covered by e2e close/fullscreen scenarios
-layout          bar layout segment; reached via the bar module registry and e2e bar pixels
+bar.layout          bar layout segment; reached via the bar module registry and e2e bar pixels
 main            process entry (X connect, config load, event loop); covered by e2e boot scenarios and the --check-config CI step
-leaf            layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
-master          layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
-monocle         layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
-overlay         prompt overlay chrome; needs the bar surface fixture
+tiling.leaf            layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
+tiling.master          layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
+tiling.monocle         layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
+bar.overlay         prompt overlay chrome; needs the bar surface fixture
 profile         opt-in latency instrumentation; compiled out unless -Dprofile-key/-Dbench
 reconcile_tails window-layer sync tails; reached via reconcile/borders tests through the window seam and e2e
-shell           slider shell segment; reached via the bar module registry and e2e bar scenarios
+bar.shell           slider shell segment; reached via the bar module registry and e2e bar scenarios
 snapshot        re-exported through config; its API is driven by the config snapshot tests via config.*
-tags            bar tags segment; reached via the bar module registry and e2e bar scenarios
+bar.workspaces    bar workspaces segment; reached via the bar module registry and e2e bar scenarios
 trace           debug tracing instrumentation; compiled out by default
-variants        bar layout-variants segment; reached via the bar module registry
+bar.variants        bar layout-variants segment; reached via the bar module registry
 win             bar wire window list; reached via the bar module registry and e2e
-window_contract window-module contract vocabulary; reached via the window module tests and registries
+window.contract window-module contract vocabulary; reached via the window module tests and registries

@@ -25,9 +25,9 @@ const core = @import("core");
 // Bench marks only run (full iterations + timing output) under `-Dbench`.
 const reconcile = @import("reconcile");
 const bench = build_options.bench; // Timings -> file
-const minimize = if (build_options.has_minimize) @import("minimize") else struct {};
-const fullscreen = if (build_options.has_fullscreen) @import("fullscreen") else struct {};
-const workspaces = if (build_options.has_workspaces) @import("workspaces") else struct {};
+const minimize = if (build_options.has_minimize) @import("window.minimize") else struct {};
+const fullscreen = if (build_options.has_fullscreen) @import("window.fullscreen") else struct {};
+const workspaces = if (build_options.has_workspaces) @import("window.workspaces") else struct {};
 const tiling = @import("tiling");
 
 const Model = model.Model;

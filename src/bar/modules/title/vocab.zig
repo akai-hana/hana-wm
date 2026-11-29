@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const drawing = @import("drawing");
-const bar_config = @import("bar_config");
+const bar_config = @import("bar.config");
 const model = @import("model");
 
 /// Stable per-call rendering context: geometry and draw state. Carries no X
@@ -27,7 +27,7 @@ pub const TitleRenderContext = struct {
 /// another's contents.
 pub const TitleEntry = struct {
     window: u32,
-    /// Borrowed from the WM-owned title cache (window_facts.peekTitle); the
+    /// Borrowed from the WM-owned title cache (title_cache.peekTitle); the
     /// bar refreshes every entry each frame before the draw.
     title: []const u8,
     geom: ?model.Rect,

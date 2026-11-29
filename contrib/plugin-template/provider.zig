@@ -28,7 +28,7 @@
 
 const std = @import("std");
 const model = @import("model");
-const contract = @import("window_contract");
+const contract = @import("window.contract");
 
 const atoms = @import("atoms");
 const bounded = @import("bounded");
@@ -203,7 +203,7 @@ pub fn deserializeWindow(win: u32, bytes: []const u8, m: *model.Model) bool {
 //   // Protocol-side EWMH/deferred-bar hooks stay TOP-LEVEL and multi-
 //   // binder (fullscreen.zig): .setEwmhFullscreenState /
 //   // .armPendingBarHide / .armPendingBarShow / .notifyConfigureIfPending
-pub const module: @import("window_contract").WindowModule = .{
+pub const module: @import("window.contract").WindowModule = .{
     .init = init,
     .deinit = deinit,
     .onWindowGone = onWindowGone,

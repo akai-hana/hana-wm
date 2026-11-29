@@ -19,19 +19,19 @@ pub const std_wa: model.Rect = .{ .x = 0, .y = 0, .width = 800, .height = 600 };
 /// No-ops for modules absent from this build.
 fn testReset() void {
     if (build_options.has_minimize) {
-        @import("minimize").deinit();
-        @import("minimize").init() catch unreachable;
+        @import("window.minimize").deinit();
+        @import("window.minimize").init() catch unreachable;
     }
     if (build_options.has_fullscreen) {
-        @import("fullscreen").deinit();
-        @import("fullscreen").init() catch unreachable;
+        @import("window.fullscreen").deinit();
+        @import("window.fullscreen").init() catch unreachable;
     }
     // Floating's drag state gets the same re-arm. It is a process-global
     // like the other two, and a left-active drag is not a cosmetic leak:
     // `startDrag` early-returns while `g_state.drag.active`, so one test that
     // did not end its drag silently disables dragging for every test after it.
     if (build_options.has_floating) {
-        @import("floating").resetState();
+        @import("window.floating").resetState();
     }
 }
 

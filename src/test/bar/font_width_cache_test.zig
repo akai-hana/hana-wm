@@ -17,7 +17,7 @@ const testing = std.testing;
 
 const drawing = @import("drawing");
 const fonts = @import("fonts");
-const bar_config = @import("bar_config");
+const bar_config = @import("bar.config");
 
 test "P2-60: repeated measure of one label is one Pango measure" {
     const dc = try drawing.DrawContext.initImage(testing.allocator, 64, 16, 96.0);

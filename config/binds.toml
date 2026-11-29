@@ -89,7 +89,8 @@ Mod+I       = "xeyes"
 
 # -- Games --
 Mod+Z       = "prismlauncher"
-Mod+Shift+Z = "distrobox enter aur -- ~/Games/factorio-vanilla"
+Mod+Shift+Z = "osu!"
+# Mod+Shift+Z = "distrobox enter aur -- ~/Games/factorio-vanilla"
 Mod+X       = "TaterClient-DDNet"
 Mod+Shift+X = "etterna"
 Mod+C       = "steam steam://rungameid/1229490"

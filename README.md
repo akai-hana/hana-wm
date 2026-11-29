@@ -1,38 +1,39 @@
 <div align="center">
 
 # hana【花】
-###### A comfy X11 Window Manager written in Zig.
+###### A modular X11 Window Manager written in Zig.
 
 ![](https://github.com/akai-hana/assets/blob/d1593f11eafa6a76944396aae454130d3071923b/demos/hana.gif)
 
 </div>
 
-> [!WARNING]
-> hana is still in development.
->
-> I'm almost done with hana's first stable release, but I'm still working on polishing everything. \
-> You may see statements on this README that are still a WiP.
-
 ---
 
-### Quick anchors
+# Contents
 
 - [Introduction](#introduction)
     - [About 花](#about-花)
     - [Motivations](#motivations)
-- [Installation](#installation)
-    - [Permissions](#permissions)
-- [Showcase](#showcase)
-- [Body](#body)
-    - [Architecture](#architecture)
-    - [Configuration](#configuration)
-        - [Config discovery](#config-discovery)
-        - [Checking config](#checking-config)
-    - [Current limitations](#current-limitations)
+    - [Overview](#overview)
+        - [Core](#core)
+        - [Systems](#systems)
+        - [Modules](#modules)
+        - [Build](#build)
+    - [Config](#config)
+        - [Discovery](#discovery)
+        - [Checking](#checking)
+- [**Installation**](#installation)
+    - [Extras](#extras)
+- [Features](#features)
+    - [Limitations](#limitations)
+- [Architecture](#architecture)
+    - [Layers](#layers)
+    - [State](#state)
+    - [Workspaces](#workspaces)
 - [Development](#development)
     - [Dev loop](#dev-loop)
-    - [Harness](#harness-end-to-end-scenarios)
-    - [Testing](#testing)
+    - [Tests](#tests)
+        - [Harness](#harness)
     - [Extending hana](#extending-hana)
 
 ---
@@ -41,213 +42,251 @@
 
 ## About 花
 
-**hana** is a dynamic X window manager written in Zig, focused in **modularity**, **flexibility**, and **user-friendliness**. \
-It includes both tiling and floating window management sub-systems, as well as an integrated status bar.
+**hana** is a dynamic X window manager written in Zig, focused on **comfort** and **flexibility**. \
+It includes tiling and floating window management, an integrated status bar, TOML configuration, and binary/config hot-reloading.
 
-All of hana's systems and extensions are modular; if one isn't mandatory for hana to boot, it can be removed at will, deleting their source code and re-compiling the binary.
-
----
-
-The highest priority of this WM is to be as **modular** as possible. It achieves this by isolating the source code of all of hana's different systems, as well as developing hana's core systems to make any logic that isn't mandatory **optional** instead. Then, it becomes a matter of eliminating its associated codefile/directory, making hana's core automatically **adapt** to the presence/absence of sub-systems/modules on the next recompile and reload/hot reload.
-
-Basically, sub-systems (e.g. tiling, floating, the status bar...), as well as their extensions (e.g. tiling layouts, status bar segments...), act as modules to hana. They can be removed, or moved out of hana's `src/` directory, and a new hana binary is produced on recompilation, stemming from the new codebase.
-
-Thanks to this, the user achieves two things:
-
-**1.** Sub-systems are added/removed by moving their source code in/out and re-compiling.
-   > The new binary won't include logic that isn't used, and the logic of optional sub-systems is self-contained: no module will mangle the rest of the codebase, not creeping back into hana's core, and instead sitting on top of it.
-   >
-   > Any community "patches" become self-contained, auto-organized (organized by design), and easily manageable.
-
-**2.** Features _within_ each sub-system can be added/removed in order to extend _that_ particular sub-system _(e.g. `src/tiling/modules/master.zig` extends the tiling system with a master-stack tiling layout)_.
-   > This is what makes hana organized by design: thanks to the dir/file structure it is clear what does what, which belongs to where, and who sits on top/below of whoever else.
-   >
-   > Removing a parent sub-system's directory (e.g. `src/tiling/`) also removes all of the child modules contained within it.
-
-> [!TIP]
-> For a more thorough explanation on hana's design, and how it achieves its modularity, see [#architecture](#architecture).
+**This WM is fully modular.** All the different components are divided into systems and modules, and organized in a hierarchical dir structure, with the build system wiring them up on comptime. Any system or module that isn't strictly necessary can be removed from the dir structure, and the binary will exclude them on recompilation (This is also how you disable some features).
 
 ---
-
-Beyond modularity, extendability and organization benefits introduced, hana also focuses on the user's **comfort** in usage and configurability, as well as comfort of the developer/advanced user in the **flexibility** to extend its source code in the cleanest and most seamless possible way.
-
-This point leads to my motivations for creating hana to begin with.
 
 ## Motivations
 
-**hana** was initially born by my love of [dwm](https://dwm.suckless.org/), and discontent of its patch **extendability** system, particularly due to its lack of **flexibility**.
+- **Extensions as codefiles.** hana started from my love of [dwm](https://dwm.suckless.org/) and my dislike of how its patches extend it. I wanted extensions to be self-contained as codefiles: no patching over existing code, and every extension detachable on its own.
+- **Comfort.** Recompiling the whole WM for every config change felt tedious. hana's config is TOML-like and hot-reloadable.
+- **Hot-reloading.** Both the config and the binary hot-reload: add or remove a system or module, recompile, and reload the new binary in place.
+- **Open to new modules.** The same interfaces that keep systems independent also let anyone write new modules. Templates are available in [`contrib/plugin-template/`](contrib/plugin-template/).
 
-I wanted a window manager that wasn't mostly a single codefile, and instead one that was sub-divided on different sections: one for the core logic, another for the optional sub-systems, and then a place for extension-modules to exist; the latter would act as the "patch"-modules that extend each of hana's particular sub-systems.
+---
 
-This way, these module-extensions can be managed as codefiles, with no module requiring itself to meld on hana's core code, no patching utilities being required, and all modules always readily available to be moved in/out of hana, them being self-contained.
+## Overview
 
-That aside, I also wanted a more... **Comfortable** usage experience.
+hana seeks to be as flexible a window manager as possible.
 
-For example, having to recompile the entire WM on each change, even if it was a config change, felt tedious. \
-I understand the design philosophy behind dwm, but I just wanted my WM's config to suck more. \
-That's why hana uses a user-comfy **TOML config\*** _\*(not true TOML, but a custom parser similar to TOML, adapted to hana's needs)_, and introduces **config hot-reload**.
+One way it achieves this is through **modularity**:
 
-On that note, **hana's entire BINARY can be hot-reloaded** btw; if one decides on adding/removing any sub-system or module _on-the-fly_, they won't have to restart their X session and lose all of their running processes; instead, hana can be recompiled and its binary, config, or both, hot-reloaded (crazy, right...).
+```
+$ tree src -L 1
+src
+├── bar
+├── config
+├── core
+├── main.zig
+├── test
+├── tiling
+└── window
+```
 
-Finally, I wanted foundational source code **cleanness** and **flexibility**, both of which are tied to hana's modular architecture. \
-- **On cleanness**, sub-systems and modules should not only be treated as detachables, but hana's source code should also NOT reference the detached modules in any way. \
+### Core
 
-  This means that modules interact with closed cores that introduce their own contract-based interfaces. \
-  Concretely: hana's core never imports an optional sub-system by name: it only knows the contract interfaces declared beside each sub-system (the window, bar and tiling contract files under `src/window/`, `src/bar/` and `src/core/architecture/`), and it iterates only the modules that are actually compiled in, through registries generated at build time from the files found in the tree.
+hana's core is the loop that turns X events and input into changes to the window/workspace model, then updates X11 to match, sending only what differs.
 
-- **On flexibility**, the ability for users to extend hana by their own modules should be the bestest possible. \
-  The general interfaces that keep cores closed to modules _also_ allow new modules to be created under them.
+Core never imports an optional system by name. It reaches them through generated registries and the contracts in `core/architecture/`, so with all of them removed, hana still builds and runs as a floating-only window manager. Only `core/`, `window/` and `config/` are mandatory.
 
-  This means that community extendability is first-class: drop-in module templates live in [`contrib/plugin-template/`](contrib/plugin-template/) ([`layout.zig`](contrib/plugin-template/layout.zig) for a new tiling layout, [`provider.zig`](contrib/plugin-template/provider.zig) for a new window sub-system, and [`segment.zig`](contrib/plugin-template/segment.zig) for a new bar segment), and `zig build check` compiles them against the current contracts, so the templates can't drift from the tree silently.
+### Systems
+
+Systems are segmented into sub-directories, e.g. the bar:
+
+```
+$ tree bar -L 1
+bar
+├── bar.zig
+├── core
+├── engine
+└── modules
+```
+
+A system can have:
+
+- `<system>/<system>.zig` acts as a central coordinator for its system.
+- `core/` contains internal system infrastructure (e.g. contract, config fragment, ...).
+- `engine/` contains the main logic for the system.
+- `modules/` contains all pluggable extensions of the system, optional to it (aka. removable).
+
+### Modules
+
+Modules interact with the system's engine through its contract, so removing one leaves no trace in the code. Every tiling layout, bar segment, and windowing feature is its own codefile(s). Deleting a system's directory also deletes all of its modules.
+
+### Build
+
+On comptime, `build.zig` connects every codefile, so that any one can import any other by name.
+
+Files in a system's `core/` and `modules/` are scoped to that system: `src/bar/core/config.zig` becomes `bar.config`, and `src/bar/modules/workspaces.zig` becomes `bar.workspaces`. The same natural filename can therefore repeat across systems (`window/modules/workspaces.zig` is `window.workspaces`), while a collision inside one system still stops the build. Files under `engine/` keep their bare names.
+
+So that systems can reach what they can't name, the build also generates:
+
+- `<system>_modules`, the sorted list of every file in that system's `modules/` that declares `pub const module`. Engines loop over it and never name a module.
+- `composed`, the config struct: the core config plus every config fragment (`bar.config`, `tiling.config`, and module fragments such as `window.workspaces_config`).
+- `layout_provider`, the tiling adapter, or an inert one when `tiling/` is gone, which leaves hana floating-only.
+- `has_*` flags (`has_bar`, `has_tiling`, ...), which tell the code what exists. They come from the same walk, so they never disagree with the files.
+
+The only thing the build won't let you delete is the last windowing paradigm: at least one of `tiling/` or `window/modules/floating.zig` must stay.
+
+A removal takes effect on the next compile, and in a running hana on the next binary hot-reload.
+
+---
+
+## Config
+
+hana's config is TOML-like, read by hana's own parser. On top of TOML it adds `include`, `{...}` glob expansion in bindings, and placeholder substitution.
+
+Only `config.toml` loads on its own, and it pulls in the rest with `include`:
+
+```
+$ tree config -I README.md
+config
+├── binds.toml
+├── config.toml
+├── fallback.toml
+└── themes
+    └── akai.toml
+```
+
+- `config.toml` is the entry file: behavior, bar, window rules, and the `include` list.
+- `binds.toml` holds keybindings.
+- `themes/` holds palettes. Switching theme means changing one `include`.
+- `fallback.toml` is the built-in default, compiled into the binary and used when no config is found.
+
+How the files are split is up to you. Any `.toml` that `config.toml` doesn't include is ignored.
+
+Config follows the build, like the code does. Each optional system ships its own config fragment in its `core/`, and the binary only parses the sections of the systems compiled into it. A `[tiling]` section in a build without tiling is warned about and ignored, so deleting a system never breaks a config that still mentions it.
+
+On reload, hana swaps the new config in all at once and rebuilds what reads it. If loading fails, the old config stays.
+
+### Discovery
+
+hana looks for its config in this order, and uses the first one that loads:
+
+1. `$XDG_CONFIG_HOME/hana/` (`~/.config/hana/` by default)
+2. `./config/`
+3. `$XDG_CONFIG_HOME/hana/config.toml`
+4. `./config.toml`
+5. the embedded fallback
+
+A directory loads its `config.toml` plus that file's `include`s. A single-file location loads that file plus its `include`s.
+
+### Checking
+
+`hana --check-config` loads a config the way hana does (entry file, includes, merge) and exits non-zero on any diagnostic. It needs no display.
+
+It needs a Debug build, or a release built with `-Dconfig-warn`. A plain `zig build` compiles the diagnostics out, so there it exits with 2 instead of reporting a clean config.
+
+`hana --dump-config-schema` prints every config knob as JSON. It needs no config or display, and works in every build, which makes it useful for docs and editor tooling.
+
+> For every section and value format (percent vs pixels, color spellings), see [`config/README.md`](config/README.md).
 
 ---
 
 # Installation
+
 ```sh
 zig build
 zig build run   # or launch zig-out/bin/hana from your X startup file
-# yeah... that's pretty much it
 ```
-
----
 
 <details>
 <summary><i>Dependencies</i></summary>
 <br>
 
-- Linux (hana targets Linux only)
-- Zig 0.16.0 (`build.zig.zon` pins `minimum_zig_version = "0.16.0"`)
+- Linux
+- Zig 0.16.0
 - An X11 server (e.g. Xorg)
-- libxcb, with its randr/XKB extensions _(for, well, everything)_
-- xcb-util-cursor (custom cursor support)
-- xcb-util-keysyms (keycode ↔ keysym conversion)
-- xkbcommon + xkbcommon-x11 (keyboard input handling)
+- libxcb, with its randr and XKB extensions
+- xcb-util-cursor (custom cursor)
+- xcb-util-keysyms (keycode to keysym conversion)
+- xkbcommon + xkbcommon-x11 (keyboard input)
 - cairo + pango/pangocairo (bar rendering)
-> _i think this is everything, but LMK if i'm missing something ^\_^'_
 
-All of the libraries above are linked unconditionally, so their development headers are required even if you remove a consuming sub-system (the bar, for example). `build.zig.zon`'s `.links` table names the direct entries (`xcb-keysyms`, `xkbcommon-x11`, `xcb-xkb`, `xcb-cursor`, `xcb-randr`, `pangocairo-1.0`), while libxcb, xkbcommon, cairo and pango arrive transitively through them. (TO-DO: handle conditional dependency linkage)
+Every library is linked unconditionally, so their development headers are required even if you remove the system that uses them (the bar, for example). Conditional linking is still a TO-DO.
 </details>
 
-## Permissions
+## Extras
 
-Brightness writes go straight to the sysfs node. If that node is root-only, hana falls back to a throttled `brightnessctl` spawn; install [`contrib/udev/90-hana-backlight.rules`](contrib/udev/90-hana-backlight.rules) and add your user to the `video` group to make every commit a native write.
+Some optional features:
 
-The volume slider tries `pactl` (PulseAudio/PipeWire), then `amixer` (alsa-utils), then a dependency-free native ALSA ioctl backend. A mixer frontend or `alsa-utils` is optional; without either, the native ALSA backend still works on pure-ALSA machines.
+- **Brightness** writes go straight to the sysfs node. If it's root-only, hana falls back to a throttled `brightnessctl`. To make every write native, install [`contrib/udev/90-hana-backlight.rules`](contrib/udev/90-hana-backlight.rules) and add your user to the `video` group.
+- **Volume** tries `pactl` (PulseAudio/PipeWire), then `amixer` (alsa-utils), then a native ALSA backend with no dependencies. Neither frontend is required: the native backend works on pure-ALSA machines.
 
 ---
 
-# Showcase
+# Features
 
 <details>
-<summary><i>Click here for the full feature list (optionally o_o).</i></summary>
+<summary><i>Click here for the full feature list.</i></summary>
 <br>
 
-**On window management:**
+**Window management**
 
-- Tiling/floating paradigms are optional and removable _(at least one of them must stay for hana to compile)_
-- Various tiling layouts: master-stack, monocle, grid, fibonacci, scroll, and leaf \
-> (Some layouts include variants: alternatives that tweak behavior while keeping the same layout.)
-- Per-window tiling/floating _(toggleable AND configurable via float window rules)_
+- Tiling and floating are both optional; at least one must stay
+- Tiling layouts: master-stack, monocle, grid, fibonacci, scroll, leaf (some have variants)
+- Per-window tiling/floating, toggleable and set by window rules
 - Fullscreen and minimize, with LIFO/FIFO restore order
-- Workspaces _(window tags, multi-workspace tagging, pinning, all-view mode)_
-- Per-workspace layouts, or one global layout across every workspace
-- Per-program window rules _(send a class to a workspace, or admit it as floating)_
-- Per-workspace configurations & window rules _(numbered `[workspace.rules.N]` sub-tables on the config)_
-- Master-stack controls: count, side, width, swap, and stack growth
-- Hover focus _(focus follows the pointer)_
-- Drag-and-drop floating window placement with refresh-paced smooth dragging and screen edge snapping
+- Workspaces: window tags, multi-workspace tagging, pinning, all-view mode
+- Per-workspace layouts, or one global layout
+- Per-program window rules: send a class to a workspace, or admit it as floating
+- Per-workspace config and rules (`[workspace.rules.N]` tables)
+- Master-stack controls: count, side, width, swap, stack growth
+- Hover focus (focus follows the pointer)
+- Drag-and-drop floating placement, with smooth refresh-paced dragging and edge snapping
 
-**On customizability:**
+**Customization**
 
-- TOML-like config file splitting & auto-joining _(split config across different files instead of one mono-file)_
-- Config + binary hot-reloading _(in-place; no X-session restart)_
-- Swappable themes _(by default, split config palette files under `config/themes/`)_
-- Advanced bindings: `{...}` glob expansion, ranged-keys, multi-action arrays, mouse bindings, placeholder substitution...
-- Optional key auto-repeat (`[core] key_repeat`) when you want held keys to re-fire
-- WM scaling across different display resolutions _(DPI & resolution detection)_
-- Drop-in module templates for community extensions _(see [`contrib/plugin-template/`](contrib/plugin-template/))_
+- Config split across files, joined automatically
+- Config and binary hot-reload, in place: no X session restart
+- Swappable themes (palette files in `config/themes/`)
+- Advanced bindings: `{...}` glob expansion, key ranges, multi-action arrays, mouse bindings, placeholder substitution
+- Optional key auto-repeat (`[core] key_repeat`)
+- Scaling across resolutions (DPI and resolution detection)
+- Drop-in module templates
 
-**On hana's bar:**
+**Bar**
 
-- Modular bar _(optional, replaceable, or removable)_
+- Optional, replaceable, removable
 - Top/bottom position and visibility toggles
-- Useful bar widgets out of the box _(workspaces, title, layout/variants indicators, clock, system-status readouts, volume/brightness drag-sliders...)_
-- Title carousel _(scrolls overflowing titles, paced to your monitor's refresh rate)_
-- Inline bar command prompt with completion, history, and optional vim-modal motions
+- Widgets: workspaces, title, layout/variant indicators, clock, system status, volume and brightness drag-sliders
+- Title carousel: scrolls long titles, paced to the monitor's refresh rate
+- Inline command prompt with completion, history, and optional vim-modal motions
 
-**On session & system integration:**
+**Session and system**
 
-- EWMH/ICCCM standards _(window class, `_NET_WM_PID`, fullscreen hints...)_
-- EWMH struts/work area, so foreign docks and panels can reserve screen edges
-- Window persistence across a clean re-exec (`reload_hana` hot-reloading); a normal restart starts fresh
-- Signals: SIGUSR1 re-execs the binary; SIGUSR2 dumps an alternate-stack backtrace
-- Monitor refresh-rate detection via RandR _(for carousel timing; available to new modules too)_
+- EWMH/ICCCM (window class, `_NET_WM_PID`, fullscreen hints)
+- EWMH struts/work area, so docks and panels can reserve screen edges
+- Windows persist across a clean re-exec (`reload_hana`); a normal restart starts fresh
+- Signals: SIGUSR1 re-execs the binary, SIGUSR2 dumps a backtrace (alternate stack)
+- Refresh-rate detection via RandR (for carousel timing; available to modules)
 </details>
+
+## Limitations
+
+- One screen for now. Multi-monitor is a struts-only interim: hana doesn't lay windows out across outputs yet.
+- Drag pacing follows the detected refresh rate and a timer. There's no vsync/vblank integration.
 
 ---
 
-# Body
-> Venturing deeper into the nitty-gritty
-
-## Architecture
+# Architecture
 
 <img alt="hana's architecture; onion 3-layer diagram" src="https://github.com/user-attachments/assets/54937208-8dd1-4525-b8f1-1cc00996fde0" />
 
-hana's codebase is an onion, at least in dependency terms. At the very center sits a small, pure description of the world: what windows exist, where they are, which workspace they're on, how each workspace is arranged. It knows nothing about X11. Around that center sit the layers that decide things (window admission, focus policy, workspaces, tiling, rendering), and at the outer edge sits the wire layer, where those decisions become actual X11 traffic.
+## Layers
 
-Now, the tree itself isn't a strict import stack: core and window import each other around a shared hub, and wire traffic is spread across several modules rather than parked in one tidy directory. So the boundary is enforced by policy instead: wire mutations belong behind the reconcile boundary, and the pure layers (`model`, `tiling`, `config`) stay xcb-free. Whatever wire traffic remains outside that boundary is allowlisted in `dev/scripts/check-layers.sh`, with a review date on every entry.
+hana has three layers, from the inside out:
 
-What's mandatory is small: `src/core/`, `src/window/` and `src/config/`. Everything else is a layer you can delete outright.
+1. **Model:** the window/workspace state (which windows exist, where they are, which workspace they're on, how it's arranged). It has no X11 code.
+2. **Logic:** window admission, focus, workspaces, tiling and rendering. They decide what should change.
+3. **Wire:** sends those decisions to X11 as requests.
 
-Don't want hana's bar? Remove the bar sub-system and recompile. Don't want tiling? Remove it (or, if tiling is the point and floating isn't, delete the floating module instead); at least one of the two paradigms has to stay. Want the bar's inline prompt but not its vim motions? Keep the prompt, delete the motions engine. The next compile (or, for runtime features, the next config reload or binary hot-reload) yields a hana without those features.
+The tree isn't a strict import stack (core and window import each other), so the layers are enforced by policy:
 
-The directory tree is load-bearing, too. Optional extensions live beside their peers (layouts beside the tiling engine, widgets beside the bar, window addons beside the window layer), and discovery is path-prefixed: layouts are only picked up under `src/tiling/modules/`, bar segments under `src/bar/modules/`, and window addons under `src/window/modules/`. Within those homes, file names become registry stems. A `foo.zig` in the right `modules/` directory that declares the owner's module binding joins that owner's registry; move it somewhere else and it stops being discovered. That's what gives the tree a clear reading order (what is mandatory, what is optional, what each addition hangs onto), and it means deleting a sub-system's directory takes its whole family of extensions with it.
+- X11 changes go through `reconcile`.
+- `model`, `tiling` and `config` never import xcb.
+- Any wire traffic left outside `reconcile` is allowlisted in `dev/scripts/check-layers.sh`, with a review date on every entry.
 
-Two habits keep the whole thing honest:
+## State
 
-1. **The core never names the optional.** It speaks only through small contract interfaces (one family for window extensions, one for the bar, one shared by every tiling layout), and at build time a registry is generated from whatever files are actually in the tree. Deleting a file removes the only reference to it: no feature flag, no dead branch, no commented-out wiring left to clean up.
-2. **State has exactly one home.** All managed window state sits in a single model layer (`src/core/model.zig`, deliberately free of X11). Membership writes (the `tiled_order` lists that keep each tiled window on exactly one workspace) go through a reviewed single-writer set: the model's write API plus the few callers that genuinely re-home a window. That's what keeps state consistent no matter how many plugins are plugged in. Keyboard and mouse handling lives under `src/core/input/`, and the unit tests are grouped by area under `src/test/`.
+All window state lives in `src/core/model.zig`. Writes to `tiled_order` (which keeps each tiled window on exactly one workspace) go through its write API, plus the few callers that move a window between workspaces. That keeps state consistent however many modules are plugged in.
 
-Workspaces are hana's own tags: a window can live on several, be pinned to all of them, and move around without geometry drama. EWMH pagers can still switch workspaces and move windows between them, but the tag model is richer than EWMH's single-desktop view, so EWMH's all-desktops request is deliberately ignored. Per-program plus per-workspace rules shape how new windows arrive, and all of it is configurable and hot-reloadable; see [#configuration](#configuration).
+## Workspaces
 
-## Configuration
-
-hana's config lives in dedicated, hot-reloadable files written in hana's own **TOML-like dialect**: close enough to TOML to feel familiar, custom enough to fit hana's needs.
-
-> See [`config/README.md`](config/README.md) for the section reference and value format details (percent vs pixel sizes, color spellings, file joining).
-
-### Config discovery
-
-hana looks for its config in this order:
-
-1. `$XDG_CONFIG_HOME/hana/` (defaults to `~/.config/hana/`)
-2. `./config/`
-3. `$XDG_CONFIG_HOME/hana/config.toml` (defaults to `~/.config/hana/config.toml`)
-4. `./config.toml`
-5. the embedded fallback config
-
-A directory contributes its `config.toml` plus that file's includes; a single-file location loads that file plus its includes. The first source that loads wins.
-
-`config/config.toml` is the entry file: the only one hana reads on its own. Every other top-level `.toml` under `config/` (except the embedded `fallback.toml`) sits inert (and gets a warning) until the entry file names it in its `include` list. Sub-directories are never read on their own, so a file in one loads only when `include` reaches it (and that's one level deep: an included file's own `include` is ignored). That's where the joining happens: selecting a file merges its contents with the entry file.
-
-The default organization splits **functional** from **visual**: behavior lives in `config/config.toml`, while palettes and look-and-feel live under `config/themes/` and are selected by name from the config (hana ships a red one, `config/themes/akai.toml`). Selecting a theme layers it over the base, so functional preferences (window rules, tiling behavior, keybinds, workspace layouts) stay put while the appearance changes.
-
-None of that split is enforced; it's a convention. Keep one mono-config, or divide things however you like (a keybinds vocab file here, a palette there, tiling knobs somewhere else) as long as `config.toml` includes what you want loaded. `include` is basically the config's own module system.
-
-And yes: everything in it hot-reloads while hana runs. A keybind, a color, a window rule: no restart, no recompile.
-
-### Checking config
-
-`hana --check-config` validates a config through the real load path (entry file, includes, merge) and exits non-zero on any diagnostic. It needs no display.
-
-It does need a Debug build, or a release built with `-Dconfig-warn`: a plain `zig build` compiles the warn diagnostics out, and in that binary the mode refuses with exit 2 rather than claiming a clean config.
-
-`hana --dump-config-schema` prints the composed knob inventory as JSON. It reads no config, needs no display, and works in every build mode, which makes it useful for docs and editor tooling.
-
-## Current limitations
-
-- One screen for now. Multi-monitor is a struts-only interim: hana does not lay windows out across outputs yet.
-- Drag pacing follows the detected refresh rate and a timer; there is no vsync/vblank integration.
+Workspaces are tags: a window can be on several, or pinned to all. EWMH pagers can switch workspaces and move windows, but EWMH's all-desktops request is ignored, since tags don't map to it. Per-program and per-workspace rules decide how new windows arrive (see [Config](#config)).
 
 ---
 
@@ -256,66 +295,76 @@ It does need a Debug build, or a release built with `-Dconfig-warn`: a plain `zi
 ## Dev loop
 
 ```sh
-# format check, then type-check + layer guards, then the test suite
+# format
 zig fmt --check .
-zig build check -Doptimize=Debug      # no-emit: full Sema, no codegen
-dev/scripts/xtest.sh zig build test -Doptimize=Debug   # THE test command: Xvfb-backed
-zig build                             # bare = ReleaseFast binary (codegen/link proof)
-zig build -Dconfig-warn               # release that keeps config warn diagnostics (~+145 KB)
+# type-check + layer guards, no codegen
+zig build check -Doptimize=Debug
+# tests, on an isolated Xvfb
+dev/scripts/xtest.sh zig build test -Doptimize=Debug
+# release binary (ReleaseFast)
+zig build
+# release that keeps config warnings (~+145 KB)
+zig build -Dconfig-warn
 
-# fmt + doc paths + check + tests + feature-deletion matrix; bare `zig build` stays separate
+# fmt, doc paths, check, tests, deletion matrix
 dev/scripts/check-before-commit.sh --all
-dev/scripts/check-doc-paths.sh        # every path-like token in the docs still exists (also a CI step)
+# every path in the docs still exists (also CI)
+dev/scripts/check-doc-paths.sh
 ```
 
-Common build options:
+Build options:
 
-- `-Doptimize=Debug|ReleaseSafe|ReleaseFast|ReleaseSmall` (bare `zig build` is `ReleaseFast`)
-- `-Dconfig-warn` keeps config warn diagnostics in a release build
+- `-Doptimize=Debug|ReleaseSafe|ReleaseFast|ReleaseSmall` (default: `ReleaseFast`)
+- `-Dconfig-warn` keeps config warnings in a release build
 - `-Dbench` runs the benchmark loops at full count
 - `-Dprofile-key` logs key-dispatch latency
-- `-Dstrict-grabs=false` elides grab-depth invariant checks
+- `-Dstrict-grabs=false` skips grab-depth invariant checks
 - `-Dtest-filter=<stem>` runs a single `*_test` file
 
-## Harness (end-to-end scenarios)
+## Tests
+
+Unit tests are grouped by area under `src/test/`. Run them through `dev/scripts/xtest.sh`, which starts an isolated Xvfb and sets `HANA_REQUIRE_X=1` so display-gated tests run. Benchmarks run with `zig build bench -Dbench=true`, and the fuzz target is in `src/test/fuzz/`.
+
+`zig build check-modularity` builds the feature-deletion matrix: copies of the tree with each optional part deleted, each of which must still build.
+
+### Harness
+
+End-to-end scenarios drive a real hana on a throwaway X server, so your session is never touched:
 
 ```sh
 cd dev/harness
-BUILD_DEBUG=1 ./run-scenario.sh --compare S01-spawn-tiled   # run a scenario against its recorded golden
-BUILD_DEBUG=1 ./run-scenario.sh --golden  S01-spawn-tiled    # re-record after an intended change
+# run a scenario against its recorded golden
+BUILD_DEBUG=1 ./run-scenario.sh --compare S01-spawn-tiled
+# re-record after an intended change
+BUILD_DEBUG=1 ./run-scenario.sh --golden S01-spawn-tiled
 ```
 
-Scenarios drive a real window manager on its own throwaway X server, so your session is never touched. `--compare` is a semantic diff (geometry, EWMH properties, state-dump assertions), `--compare-raw` diffs the normalized artifacts byte-for-byte, `--keep` leaves the server up for interactive debugging, and naming several scenarios runs them in sequence. The scenario scripts live under `dev/harness/scenarios/`.
+- `--compare` is a semantic diff (geometry, EWMH properties, state-dump assertions).
+- `--compare-raw` diffs the normalized artifacts byte for byte.
+- `--keep` leaves the server up for debugging.
+- Naming several scenarios runs them in sequence.
 
-The log-based assertions read info/debug log lines that release builds elide, hence `BUILD_DEBUG=1`, which builds a Debug binary first.
-
-## Testing
-
-The unit suite is grouped by area under `src/test/`. Run it through `dev/scripts/xtest.sh`, which starts an isolated Xvfb and sets `HANA_REQUIRE_X=1` so display-gated tests actually run:
-
-```sh
-dev/scripts/xtest.sh zig build test -Doptimize=Debug
-```
-
-Benchmarks run their full loops with `-Dbench=true`:
-
-```sh
-zig build bench -Dbench=true
-```
-
-The fuzz target lives in `src/test/fuzz/`. End-to-end scenarios live under `dev/harness/`; see [Harness](#harness-end-to-end-scenarios).
+Scenarios live in `dev/harness/scenarios/`. Log-based assertions read info/debug lines that release builds drop, hence `BUILD_DEBUG=1`, which builds a Debug binary first.
 
 ## Extending hana
 
-Drop-in templates live in [`contrib/plugin-template/`](contrib/plugin-template/): `layout.zig` for a tiling layout, `provider.zig` for a window sub-system, `segment.zig` for a bar segment, `readout.zig` and `control.zig` for systatus/slider segments, `config-fragment.zig` for a module config, and `title-addon.zig` / `prompt-addon.zig` for bar extensions. Copy one into the matching `src/**/modules/` directory and edit the TODOs.
+Drop-in templates live in [`contrib/plugin-template/`](contrib/plugin-template/):
 
-`zig build check-plugin-template` type-checks every template against the current contracts, so they cannot drift silently. `zig build check-modularity` builds the feature-deletion matrix, and `dev/scripts/check-layers.sh` enforces the wire/pure-layer policy. For subsystem analysis notes, see [`src/system-wide-analysis/`](src/system-wide-analysis/).
+- `layout.zig`: a tiling layout
+- `provider.zig`: a window module
+- `segment.zig`: a bar segment
+- `readout.zig`, `control.zig`: systatus and slider segments
+- `config-fragment.zig`: a module's config
+- `title-addon.zig`, `prompt-addon.zig`: bar extensions
+
+Copy one into the matching `src/**/modules/` directory and edit the TODOs. `zig build check-plugin-template` type-checks every template against the current contracts.
+
+For notes on the bar's internals, see [`src/system-wide-analysis/`](src/system-wide-analysis/).
 
 ---
 
 <div align="center">
 
-</> with <3 @ [akai_hana](https://github.com/akai-hana)
+</> w/ <3 @ [akai_hana](https://github.com/akai-hana)
 
 </div>
-

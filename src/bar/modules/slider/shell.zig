@@ -23,12 +23,12 @@ const core = @import("core");
 const level = @import("level");
 const drawing = @import("drawing");
 const segmod = @import("segment");
-const contract = @import("bar_contract");
+const contract = @import("bar.contract");
 
 /// The generated registry, imported directly: this file never imports the
 /// package core (see header), so the contract is reached as the registry
 /// ELEMENT type.
-const subs = @import("slider_subs").subs;
+const subs = @import("bar.slider_subs").subs;
 
 /// The `Sub` contract type, named through the registry so the shell ->
 /// core edge stays out of the graph.

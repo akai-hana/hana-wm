@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const core = @import("core");
-const slider = @import("slider");
+const slider = @import("bar.slider");
 const testing = std.testing;
 
 var g_calls: usize = 0;

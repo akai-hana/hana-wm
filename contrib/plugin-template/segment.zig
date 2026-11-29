@@ -21,7 +21,7 @@
 //! build.zig), so contract drift self-fails.
 //!
 //! The shared bar vocabulary (Frame, Env, DrawCtx, BarHandlers, title
-//! snapshot types) lives in src/bar/segment.zig — import it with
+//! snapshot types) lives in src/bar/engine/segment.zig — import it with
 //! `@import("segment")`. Note the names collide on purpose: the template
 //! also binds the NAME "segment" in the registry samples below. Mirror the
 //! shipped segments (clock.zig is the reference) rather than this template
@@ -34,7 +34,7 @@ const segment = @import("segment");
 // Contract vocabulary, imported the way every shipped segment imports it
 // (clock.zig is the reference). `segment` re-exports only `Frame`; `Painted`
 // and `ClickCtx` are read off the contract directly.
-const contract = @import("bar_contract");
+const contract = @import("bar.contract");
 
 // Segment-owned state. Same discipline as every addon: file-scope statics,
 // allocation-free, reset by init/deinit (tests init/deinit per fixture).
@@ -52,7 +52,7 @@ var g_polls: u32 = 0;
 /// prompt (`*const segment.BarHandlers` — presentForPrompt/dismissAfterPrompt/
 /// isBarWindow). Cast it on this side; leave null-ignored when your
 /// segment needs no bar services.
-/// `conn` is `*const anyopaque`, not `core.Connection`: `bar_contract.zig` is
+/// `conn` is `*const anyopaque`, not `core.Connection`: `src/bar/core/contract.zig` is
 /// xcb-free so the segment hook can name no X type. Cast it back with
 /// `@ptrCast(@constCast(conn))` if you actually need the connection.
 pub fn init(allocator: std.mem.Allocator, conn: *const anyopaque, handlers: ?*const anyopaque) anyerror!void {
@@ -195,7 +195,7 @@ pub fn onPainted(width: u16) void {
 //   .dirty_sources = .{ .focus = true, .frame = true }, // repaint on fact-revs
 //   .clickable = false,            // skip click-hit bounds (clock)
 //   .needsRepaint = needsRepaint,  // "repaint me every draw while active"
-pub const module: @import("bar_contract").Segment = .{
+pub const module: @import("bar.contract").Segment = .{
     .name = "template", // TODO: unique config identity, e.g. "clock"
     .init = init,
     .deinit = deinit,

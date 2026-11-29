@@ -17,10 +17,10 @@ const focus = @import("focus");
 const focus_select = @import("focus_select");
 const window_state_ops = @import("window_state_ops");
 const seed = @import("model_config");
-const minimize = if (build_options.has_minimize) @import("minimize") else struct {};
-const fullscreen = if (build_options.has_fullscreen) @import("fullscreen") else struct {};
-const floating = if (build_options.has_floating) @import("floating") else struct {};
-const workspaces = if (build_options.has_workspaces) @import("workspaces") else struct {};
+const minimize = if (build_options.has_minimize) @import("window.minimize") else struct {};
+const fullscreen = if (build_options.has_fullscreen) @import("window.fullscreen") else struct {};
+const floating = if (build_options.has_floating) @import("window.floating") else struct {};
+const workspaces = if (build_options.has_workspaces) @import("window.workspaces") else struct {};
 // The model's kind is an opaque u8 stepped through a representative config
 // name list (no-op when the tiling subsystem is absent).
 const tiling = if (build_options.has_tiling) @import("tiling") else struct {};

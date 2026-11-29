@@ -7,7 +7,7 @@
 // build-gate: seg_clock
 
 const std = @import("std");
-const clock = @import("clock");
+const clock = @import("bar.clock");
 
 test "deadlineFromMs returns ms to next whole-second boundary" {
     // Exactly on a boundary: a full second to the next one.

@@ -18,11 +18,11 @@ const window_state_ops = @import("window_state_ops");
 
 const build_options = @import("build_options");
 const tiling = @import("tiling");
-const contract = @import("tiling_contract");
+const contract = @import("tiling.contract");
 const config = @import("config");
 // Scroll-only tests runtime-skip below, but the stub must still expose the
 // two members their bodies reference so a scroll-less tree compiles.
-const scroll_algo = if (build_options.has_layout_scroll) @import("scroll") else struct {
+const scroll_algo = if (build_options.has_layout_scroll) @import("tiling.scroll") else struct {
     fn slotWidth(_: i32) i32 {
         return 0;
     }

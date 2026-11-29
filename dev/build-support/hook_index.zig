@@ -14,10 +14,10 @@
 //!     family container); listed so the table is a total field index.
 
 const std = @import("std");
-const window_contract = @import("window_contract");
-const bar_contract = @import("bar_contract");
+const window_contract = @import("window.contract");
+const bar_contract = @import("bar.contract");
 
-/// Family field name by index, kept in sync with window_contract's private
+/// Family field name by index, kept in sync with window.contract's private
 /// `families` tuple by the hookFamily index it returns (same source of
 /// truth the registry namespaces instantiate).
 fn familyName(comptime fi: usize) []const u8 {

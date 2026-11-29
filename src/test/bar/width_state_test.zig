@@ -9,7 +9,7 @@
 //! tests pin the single definition all three share.
 
 const std = @import("std");
-const contract = @import("bar_contract");
+const contract = @import("bar.contract");
 const segmod = @import("segment");
 
 /// A mutable cell a module-level `onPainted` can write, so the test can watch
@@ -117,7 +117,7 @@ test "the bar's post-draw step hands the width back and reports a paint" {
 // stay out of it, opaque the way `KeyPressEvent` is opaque.
 test "DrawEnv carries the X-free frame environment" {
     const alloc = std.testing.allocator;
-    var cfg: @import("bar_config").Config = .{};
+    var cfg: @import("bar.config").Config = .{};
     const frame: contract.Frame = .{
         .workspace_count = 3,
         .current_workspace = 1,

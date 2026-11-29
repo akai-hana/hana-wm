@@ -10,10 +10,10 @@
 const std = @import("std");
 const testing = std.testing;
 
-const carousel = @import("carousel");
+const carousel = @import("bar.carousel");
 // `Scroll` lives in the title CONTRACT, not in this extensor -- the contract's
 // shape must not depend on carousel.zig being present.
-const Scroll = @import("title").Scroll;
+const Scroll = @import("bar.title").Scroll;
 
 const short_title = "Short";
 const long_title = "A window title long enough to overflow any reasonable bar slot";

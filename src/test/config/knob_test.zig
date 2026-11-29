@@ -30,10 +30,10 @@ const knob = @import("knob");
 const types = @import("types");
 const composed = @import("composed");
 const core_config = @import("core_config");
-const tiling_config = @import("tiling_config");
-const bar_config = @import("bar_config");
-const workspaces_config = @import("workspaces_config");
-const floating_config = @import("floating_config");
+const tiling_config = @import("tiling.config");
+const bar_config = @import("bar.config");
+const workspaces_config = @import("window.workspaces_config");
+const floating_config = @import("window.floating_config");
 const scratch = @import("scratch");
 
 const loadToml = scratch.loadToml;
@@ -234,6 +234,24 @@ test "[bar.modules.workspaces] and [workspaces] agree on count" {
     defer nested.deinit(testing.allocator);
     try expectConfigsEqual(&flat_ws, &nested);
     try testing.expectEqual(@as(u8, 5), nested.workspaces.count);
+}
+
+test "[workspaces] pinning defaults on and parses false" {
+    var default_on = try loadToml(testing.allocator, "ws-pin-default",
+        \\[workspaces]
+        \\count = 3
+        \\
+    );
+    defer default_on.deinit(testing.allocator);
+    try testing.expect(default_on.workspaces.pinning);
+
+    var disabled = try loadToml(testing.allocator, "ws-pin-off",
+        \\[workspaces]
+        \\pinning = false
+        \\
+    );
+    defer disabled.deinit(testing.allocator);
+    try testing.expect(!disabled.workspaces.pinning);
 }
 
 test "per_segment_padding feeds BarConfig.spacing; workspaces count pads icons" {

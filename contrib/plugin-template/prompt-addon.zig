@@ -38,7 +38,7 @@
 //! prompt module, so contract drift self-fails on `zig build check`.
 
 const std = @import("std");
-const prompt = @import("prompt");
+const prompt = @import("bar.prompt");
 
 /// Per-activation state setup. Called once per prompt activation
 /// with the bar's allocator and the editor's input cap; return an

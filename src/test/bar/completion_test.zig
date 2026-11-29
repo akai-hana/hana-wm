@@ -17,7 +17,7 @@
 const std = @import("std");
 const testing = std.testing;
 
-const prompt = @import("prompt");
+const prompt = @import("bar.prompt");
 const wordAtCursor = prompt.wordAtCursor;
 
 test "a single-word buffer is one token at offset 0" {

@@ -11,9 +11,9 @@
 // build-gate: volume
 
 const std = @import("std");
-const volume = @import("volume");
+const volume = @import("bar.volume");
 const drawing = @import("drawing");
-const bar_config = @import("bar_config");
+const bar_config = @import("bar.config");
 
 const Probe = volume.Probe;
 const reprobe_interval_ms = volume.reprobe_interval_ms;

@@ -1,4 +1,4 @@
-//! Facade-vs-ledger parity tests (src/window/state/query.zig vs
+//! Facade-vs-ledger parity tests (src/window/engine/state/query.zig vs
 //! src/core/x11/reconcile.zig). The query facade is a read-through of the
 //! model; the sent ledger is the "what's on the wire" authority. After a
 //! reconcile the two must agree window-for-window on the managed set, on
@@ -26,9 +26,9 @@ const test_sink = @import("test_sink");
 const build_options = @import("build_options");
 const focus = @import("focus");
 const window_state_ops = @import("window_state_ops");
-const minimize = if (build_options.has_minimize) @import("minimize") else struct {};
+const minimize = if (build_options.has_minimize) @import("window.minimize") else struct {};
 const recon = @import("reconcile");
-const fullscreen = if (build_options.has_fullscreen) @import("fullscreen") else struct {};
+const fullscreen = if (build_options.has_fullscreen) @import("window.fullscreen") else struct {};
 
 const cfg_bw = helpers.cfg_bw;
 const testColor = helpers.testColor;

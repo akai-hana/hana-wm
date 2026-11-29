@@ -28,8 +28,8 @@
 //! slider module, so contract drift self-fails on `zig build check`.
 
 const types = @import("types");
-const bar_config = @import("bar_config");
-const slider = @import("slider");
+const bar_config = @import("bar.config");
+const slider = @import("bar.slider");
 const drawing = @import("drawing");
 
 /// Default display format. `{pct}` is the value region (the core

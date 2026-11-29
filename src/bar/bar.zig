@@ -36,7 +36,7 @@ const visibility = @import("visibility");
 const input_events = @import("input_events");
 const render = @import("render");
 
-const contract = @import("bar_contract");
+const contract = @import("bar.contract");
 const dispatch = @import("contract_dispatch");
 
 const state = @import("state");

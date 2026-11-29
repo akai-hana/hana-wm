@@ -6,7 +6,7 @@
 //! routing.
 
 const types = @import("types");
-const bar_config = @import("bar_config");
+const bar_config = @import("bar.config");
 const drawing = @import("drawing");
 const editor = @import("editor");
 const completion = @import("completion");

@@ -17,7 +17,7 @@
 const std = @import("std");
 const drawing = @import("drawing");
 const segmod = @import("segment");
-const contract = @import("bar_contract");
+const contract = @import("bar.contract");
 
 const core = @import("core");
 
@@ -65,7 +65,7 @@ pub fn percentSample(buf: []u8, value: u8) Sample {
 }
 
 /// The readout registry, generated from file presence (build.zig).
-pub const subs = @import("systatus_subs").subs;
+pub const subs = @import("bar.systatus_subs").subs;
 
 /// One file read, with truncation reported rather than hidden.
 const FileRead = struct {

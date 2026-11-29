@@ -23,7 +23,7 @@
 
 const std = @import("std");
 const core = @import("core");
-const bar_config = @import("bar_config");
+const bar_config = @import("bar.config");
 const slider = @import("slider");
 const drawing = @import("drawing");
 const spawn_capture = @import("spawn_capture");
