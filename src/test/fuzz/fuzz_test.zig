@@ -18,7 +18,7 @@ const Smith = testing.Smith;
 
 const model = @import("model");
 const tiling = @import("tiling");
-const contract = @import("tiling_contract");
+const contract = @import("tiling.contract");
 const parser = @import("parser");
 const composed = @import("composed");
 

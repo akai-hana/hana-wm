@@ -8,7 +8,7 @@ const xcb = core.xcb;
 const log = std.log.scoped(.prompt);
 
 const types = @import("types");
-const contract = @import("bar_contract");
+const contract = @import("bar.contract");
 
 const masks = @import("masks");
 const segmod = @import("segment");
@@ -27,7 +27,7 @@ pub const Addon = struct {
 /// The registry-facing spelling of this contract: build.zig types the
 /// generated `prompt_subs` array through it, so no module names the struct.
 pub const Binding = Addon;
-pub const addons = @import("prompt_subs").addons;
+pub const addons = @import("bar.prompt_subs").addons;
 
 // Editor contract re-exports: the vim extensor and the tests import these
 // through the package core (`prompt`), never the private `editor` sibling.

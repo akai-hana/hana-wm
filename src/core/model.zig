@@ -314,7 +314,7 @@ pub const Store = bounded.Store;
 
 /// Store and MRU capacities: 128 bounds the sorted-key store (stack-allocated), 16 keeps
 /// the per-workspace focus MRU small; defined capacities mean state transitions never
-/// allocate. tiling_contract's hintsFor scan is O(n) in max_tiled_windows, not this
+/// allocate. layout_port's hintsFor scan is O(n) in max_tiled_windows, not this
 /// store cap.
 pub const store_capacity = 128;
 
@@ -490,6 +490,13 @@ pub inline fn visibleEntry(m: *const Model, e: *const Entry, ws: WSId) bool {
 /// edits. Feature modules test this instead of `mask == ALL_MASK`.
 pub inline fn isPinned(e: Entry) bool {
     return e.mask == ALL_MASK;
+}
+
+/// Whether `e` is a floating window pinned to every workspace: the one shape
+/// that stays on screen above a fullscreen covering winner (the reconciler
+/// keeps it mapped and re-asserts it above the cover).
+pub inline fn isPinnedFloat(e: Entry) bool {
+    return e.anchor == .floating and isPinned(e);
 }
 
 /// Whether `e` is tagged on `ws`: the tag-membership test behind the

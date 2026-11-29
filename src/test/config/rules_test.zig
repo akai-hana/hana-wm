@@ -9,7 +9,7 @@ const std = @import("std");
 const testing = std.testing;
 
 const parser = @import("parser");
-const workspaces_config = @import("workspaces_config");
+const workspaces_config = @import("window.workspaces_config");
 const types = @import("types");
 
 fn load(a: std.mem.Allocator, cfg: *workspaces_config.Config, src: []const u8) !void {

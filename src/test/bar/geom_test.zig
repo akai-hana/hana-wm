@@ -12,8 +12,8 @@
 const std = @import("std");
 const testing = std.testing;
 
-const geom = @import("geom");
-const vocab = @import("vocab");
+const geom = @import("bar.geom");
+const vocab = @import("bar.vocab");
 
 const TitleEntry = vocab.TitleEntry;
 const TitleSnapshot = vocab.TitleSnapshot;

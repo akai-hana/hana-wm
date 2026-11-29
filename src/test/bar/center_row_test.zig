@@ -13,7 +13,7 @@ const testing = std.testing;
 
 const center_row = @import("center_row");
 const segmod = @import("segment");
-const bar_config = @import("bar_config");
+const bar_config = @import("bar.config");
 
 /// The registry's self-ticking set, resolved at comptime exactly as
 /// the bar resolves its role sets (the capability query is

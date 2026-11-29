@@ -19,7 +19,7 @@ const fixture = @import("fixture");
 const xcb = core.xcb;
 const usable_area = @import("usable_area");
 const reconcile = @import("reconcile");
-const fullscreen = if (@import("build_options").has_fullscreen) @import("fullscreen") else struct {};
+const fullscreen = if (@import("build_options").has_fullscreen) @import("window.fullscreen") else struct {};
 
 /// Two mapped windows, the arrangement most pipeline tests seed.
 fn seedTwo(fx: *fixture.Fx) struct { u32, u32 } {

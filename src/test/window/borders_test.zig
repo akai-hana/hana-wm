@@ -18,7 +18,7 @@ const testing = std.testing;
 
 const core = @import("core");
 const pipeline = @import("pipeline");
-const borders = @import("borders");
+const borders = @import("window.borders");
 const fixture = @import("fixture");
 const model = @import("model");
 const focus = @import("focus");

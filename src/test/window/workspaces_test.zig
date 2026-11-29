@@ -17,7 +17,7 @@ const types = @import("types");
 const build_options = @import("build_options");
 const window_state_ops = @import("window_state_ops");
 
-const workspaces = if (build_options.has_workspaces) @import("workspaces") else struct {};
+const workspaces = if (build_options.has_workspaces) @import("window.workspaces") else struct {};
 
 const max_ws = model.max_workspaces;
 

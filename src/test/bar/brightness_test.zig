@@ -8,9 +8,9 @@
 // build-gate: seg_brightness
 
 const std = @import("std");
-const brightness = @import("brightness");
+const brightness = @import("bar.brightness");
 const drawing = @import("drawing");
-const bar_config = @import("bar_config");
+const bar_config = @import("bar.config");
 
 const io = std.testing.io;
 

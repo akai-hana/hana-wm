@@ -4,8 +4,8 @@
 //! (resize capped to the client repaint budget; moves at display rate).
 //! Tiled windows: a CENTER press detaches to floating on first motion; an
 //! EDGE/CORNER press under master adjusts the adjacent split in place and
-//! stays tiled (grabEdge/planTiledSplit classify; the split rides the
-//! keybind actions' ledger-diffed retile).
+//! stays tiled (grabEdge classifies; the split plan comes from the layout
+//! provider and the split rides the keybind actions' ledger-diffed retile).
 //!
 //! DELETION: the whole file is the OPTIONAL floating module — deleting it
 //! drops DragHooks to the contract's no-op default, so Super+drag does
@@ -33,7 +33,8 @@ const reconcile_tails = @import("reconcile_tails");
 const model = @import("model");
 const scaling = @import("scaling");
 const reconcile = @import("reconcile");
-const contract = @import("tiling_contract");
+const port = @import("layout_port");
+const layout = @import("layout_provider").provider;
 
 const DragMode = enum { move, resize, tiled_split };
 
@@ -43,27 +44,17 @@ const DragMode = enum { move, resize, tiled_split };
 pub const ResizeCorner = enum { top_left, top_right, bottom_left, bottom_right };
 
 /// Which window edge a drag-start grab sits on.
-pub const GrabEdge = enum { left, right, top, bottom };
+pub const GrabEdge = port.SplitEdge;
 
 /// The split knob an edge-drag adjusts: the master/stack boundary is
 /// `primary_width`, an interior stack divider is `secondary_balance`.
-pub const SplitKnob = enum { primary, balance };
+pub const SplitKnob = port.SplitKnob;
 
 /// Plan for one tiled edge-drag, resolved once at drag start. The snapshot
 /// plus the pixel->ratio denominators let each commit apply
 /// (start + mapped-delta) - current, which self-corrects at the knob's
 /// clamp instead of drifting when a target lands outside the bounds.
-pub const TiledSplit = struct {
-    knob: SplitKnob = .primary,
-    /// dx->primary sign: -1 when the master sits on the right (dragging the
-    /// boundary right narrows the master, matching its geometry).
-    sign: f32 = 1,
-    /// The knob's value when the drag started.
-    start: f32 = 0,
-    /// Pixel->ratio denominators, resolved from the work area at drag start.
-    wa_w: f32 = 1,
-    wa_h: f32 = 1,
-};
+pub const TiledSplit = port.SplitPlan;
 
 /// Pixel band where a grab classifies as an edge (split) rather than a
 /// center (float) grab. Small enough that center drags keep working; wide
@@ -99,64 +90,6 @@ pub fn grabEdge(x: i16, y: i16, rect: model.Rect) ?GrabEdge {
         }
     }
     return best;
-}
-
-/// Resolves an edge grab into the split a tiled edge-drag adjusts, or null
-/// when no split backs the grab (null falls back to float-detach):
-///
-///   - left/right -> `primary_width`, signed by master side.
-///   - top/bottom, window in the STACK, interior divider -> `balance`. The
-///     workarea-outer test doubles as the partner test: an edge pinned to the
-///     workarea border has no divider beside it and a lone stack window's
-///     edges are all outer, so balance only ever moves a real divider.
-///   - top/bottom of a MASTER-column window -> null (no knob backs row
-///     dividers; balance is scoped to the stack).
-///
-/// `layout` is the caller-resolved registry module; anything but master maps
-/// to null. The primary_count slot test is the obvious index rule; the
-/// engine's row-fit cap can shorten the effective master column on small
-/// workareas, and that approximation only misroutes the rare geometry to a
-/// knob with no visible effect, never to wrong layout behavior.
-pub fn planTiledSplit(
-    m: *const model.Model,
-    win: model.WindowId,
-    edge: GrabEdge,
-    rect: model.Rect,
-    wa: model.Rect,
-    primary_on_right: bool,
-    layout: ?*const contract.Layout,
-) ?TiledSplit {
-    const lm = layout orelse return null;
-    if (!std.mem.eql(u8, lm.name, "master")) return null;
-    const ws = &m.ws[m.current.index];
-    const p = ws.params;
-    const base: TiledSplit = .{
-        .sign = if (primary_on_right) -1 else 1,
-        .start = 0,
-        .wa_w = @floatFromInt(wa.width),
-        .wa_h = @floatFromInt(wa.height),
-    };
-    switch (edge) {
-        .left, .right => {
-            var s = base;
-            s.knob = .primary;
-            s.start = p.primary_width;
-            return s;
-        },
-        .top, .bottom => {
-            const idx = ws.tiled_order.indexOfScalar(win) orelse return null;
-            if (idx < p.primary_count) return null; // master rows: no knob
-            const outer = if (edge == .top)
-                rect.y <= wa.y
-            else
-                @as(i32, rect.y) + @as(i32, rect.height) >= wa.y + @as(i32, wa.height);
-            if (outer) return null;
-            var s = base;
-            s.knob = .balance;
-            s.start = p.secondary_balance;
-            return s;
-        },
-    }
 }
 
 /// The pixel->ratio delta mapping: total displacement since drag start, in
@@ -331,14 +264,14 @@ pub fn startDrag(win: u32, button: u8, x: i16, y: i16) void {
     const split_plan: ?TiledSplit = if (query.isTiledMode(win)) blk: {
         const m = pipeline.state();
         const edge = grabEdge(x, y, cur) orelse break :blk null;
-        break :blk planTiledSplit(
+        break :blk layout.splitPlan(
             m,
             win,
             edge,
             cur,
             usable_area.workArea(core.getState().screen),
             primaryOnRight(),
-            contract.moduleOf(m.ws[m.current.index].params.kind),
+            m.ws[m.current.index].params.kind,
         );
     } else null;
 
@@ -454,6 +387,11 @@ fn sizeEnvelope(hints: model.SizeHints, bw2: i32, min_dim: i32) HintLimits {
     };
 }
 
+/// Outer (border-inclusive) size clamp shared by the configure-request path.
+fn clampOuter(v: u16, min: i32, max: i32) u16 {
+    return @intCast(std.math.clamp(@as(i32, v), min, @max(min, max)));
+}
+
 /// `sizeEnvelope` for the live-core drag path (border width and global
 /// minimum always available there).
 fn sizeHintLimits(win: u32) HintLimits {
@@ -463,13 +401,7 @@ fn sizeHintLimits(win: u32) HintLimits {
     else
         types.default_min_window_dim;
     // Window may withdraw mid-drag; treat it as hint-less (no constraint).
-    const hints = (pipeline.state().store.get(win) orelse return .{
-        .min_w = min_dim,
-        .min_h = min_dim,
-        .max_w = @as(i32, std.math.maxInt(u16)),
-        .max_h = @as(i32, std.math.maxInt(u16)),
-        .hints = .{},
-    }).size_hints;
+    const hints: model.SizeHints = if (pipeline.state().store.get(win)) |e| e.size_hints else .{};
     return sizeEnvelope(hints, bw2, min_dim);
 }
 
@@ -573,6 +505,14 @@ fn commitPeriodNs(rate: f64) u64 {
     return @max(@as(u64, @intFromFloat(@ceil(p))), min_period_ns);
 }
 
+/// True when `r` differs from the last rect pushed to X this drag; an equal
+/// pending rect is a sub-pixel jiggle and is dropped (a re-send only costs a
+/// pointless client repaint).
+fn rectChanged(drag: *const DragState, r: model.Rect) bool {
+    const last = drag.last_committed orelse return true;
+    return !std.meta.eql(last, r);
+}
+
 /// One throttled commit of a tiled edge-drag: map total pixel displacement
 /// to knob units, then apply the gap between the DESIRED value (snapshot +
 /// mapped delta) and the LIVE model value. Re-reading the live value every
@@ -584,7 +524,7 @@ fn commitPeriodNs(rate: f64) u64 {
 /// whose clients repaint on every geometry we send. Delta mapping and the
 /// per-commit reconcile both ride the existing keybind actions (`adjust*`),
 /// so the ledger-diffed retile path is the proven one. Unreachable in
-/// no-tiling builds (planTiledSplit is null there).
+/// no-layout builds (the provider's splitPlan is null there).
 fn commitTiledSplit(drag: *DragState, dx: i32, dy: i32) void {
     const s = drag.split;
     const rate: f64 = @min(hz.detectedHz(), max_resize_commit_hz);
@@ -656,16 +596,12 @@ pub fn updateDrag(x: i16, y: i16, break_aspect: bool) void {
     const now = core.monotonicNs();
     const period_ns: u64 = commitPeriodNs(rate);
     if (now - drag.last_commit_ns >= period_ns) {
-        if (drag.pending_rect) |r| {
-            // Drop same-size commits (sub-pixel jiggle = pointless repaint).
-            const same = if (drag.last_committed) |last| std.meta.eql(last, r) else false;
-            if (!same) {
-                drag.last_commit_ns = now;
-                drag.last_committed = r;
-                dragRect(drag.window, r);
-            }
-            drag.pending_rect = null;
+        if (rectChanged(drag, rect)) {
+            drag.last_commit_ns = now;
+            drag.last_committed = rect;
+            dragRect(drag.window, rect);
         }
+        drag.pending_rect = null;
     }
 }
 
@@ -675,8 +611,7 @@ pub fn stopDrag() void {
     if (g_state.drag.active) {
         const drag = &g_state.drag;
         if (drag.pending_rect) |r| {
-            const same = if (drag.last_committed) |last| std.meta.eql(last, r) else false;
-            if (!same) dragRect(drag.window, r);
+            if (rectChanged(drag, r)) dragRect(drag.window, r);
             drag.pending_rect = null;
         }
     }
@@ -733,10 +668,8 @@ pub fn honorConfigureRequest(
                     types.default_min_window_dim;
             }
             const limits = sizeEnvelope(e.size_hints, bw2, min_dim);
-            if (req.width) |v|
-                r.width = @intCast(std.math.clamp(@as(i32, v), limits.min_w, @max(limits.min_w, limits.max_w)));
-            if (req.height) |v|
-                r.height = @intCast(std.math.clamp(@as(i32, v), limits.min_h, @max(limits.min_h, limits.max_h)));
+            if (req.width) |v| r.width = clampOuter(v, limits.min_w, limits.max_w);
+            if (req.height) |v| r.height = clampOuter(v, limits.min_h, limits.max_h);
             // Aspect band (same shared fit as the drag path): only when the
             // request carries a size -- a position-only configure must NOT
             // re-lock a rect the user freed with Shift.
@@ -793,7 +726,7 @@ fn repairStrandedHome(m: *model.Model, e: *model.Entry, win: model.WindowId) boo
     return true;
 }
 
-pub const module: @import("window_contract").WindowModule = .{
+pub const module: @import("window.contract").WindowModule = .{
     .name = "floating",
     .init = init,
     .deinit = deinit,

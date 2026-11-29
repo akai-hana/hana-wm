@@ -14,7 +14,7 @@
 
 const std = @import("std");
 const core = @import("core");
-const spawn_capture = @import("spawn_capture");
+const spawn_capture = @import("bar.spawn_capture");
 
 test "runOut captures stdout and trims trailing whitespace" {
     var buf: [256]u8 = undefined;

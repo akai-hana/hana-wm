@@ -8,9 +8,9 @@
 // build-gate: seg_slider, level
 
 const std = @import("std");
-const slider = @import("slider");
-const level = @import("level");
-const bar_config = @import("bar_config");
+const slider = @import("bar.slider");
+const level = @import("bar.level");
+const bar_config = @import("bar.config");
 const drawing = @import("drawing");
 const testing = std.testing;
 

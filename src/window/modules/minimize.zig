@@ -409,7 +409,7 @@ fn restoreAndFocus(m: *model.Model, win: model.WindowId) void {
 
 /// This module's window contribution: lifecycle + persistence hooks + record
 /// cleanup for torn-down windows.
-pub const module: @import("window_contract").WindowModule = .{
+pub const module: @import("window.contract").WindowModule = .{
     .name = "minimize",
     .init = init,
     .deinit = deinit,

@@ -18,8 +18,8 @@ const testing = std.testing;
 
 const core = @import("core");
 const xcb = core.xcb;
-const prompt = @import("prompt");
-const vim = @import("vim");
+const prompt = @import("bar.prompt");
+const vim = @import("bar.vim");
 
 const Mode = prompt.Mode;
 const Action = prompt.Action;

@@ -8,13 +8,13 @@
 // hz memo). A DRAW must not detect it, because detection writes that memo.
 const hz = @import("hz");
 
-const bar_config = @import("bar_config");
+const bar_config = @import("bar.config");
 const types = @import("types");
 
 const segmod = @import("segment");
 const geom = @import("geom");
 const vocab = @import("vocab");
-const contract = @import("bar_contract");
+const contract = @import("bar.contract");
 const dispatch = @import("contract_dispatch");
 // The scrolling title addon binds its hooks to this contract; membership in
 // the generated `title_subs` registry is file-presence driven, so this module
@@ -49,7 +49,7 @@ pub const Binding = Scroller;
 // The scroller is a SINGLETON slot, and taking `addons[0]` says nothing
 // about that: a second `Scroller` addon would be silently dropped while the
 // registry still looks like a registry. One decorator composes.
-const subs = @import("title_subs").addons;
+const subs = @import("bar.title_subs").addons;
 comptime {
     if (subs.len > 1) @compileError("title: at most one Scroller addon");
 }

@@ -35,7 +35,7 @@
 //! `check-plugin-template` compiles this file against the real title
 //! module, so contract drift self-fails on `zig build check`.
 
-const title = @import("title");
+const title = @import("bar.title");
 
 /// The whole scroll decoration for one frame. `off` is the
 /// sub-pixel x offset of the title head (0 = resting position);

@@ -14,7 +14,7 @@ const testing = std.testing;
 const color = @import("color");
 const parser = @import("parser");
 const types = @import("types");
-const bar_config = @import("bar_config");
+const bar_config = @import("bar.config");
 
 fn load(a: std.mem.Allocator, cfg: *bar_config.Config, src: []const u8) !void {
     var doc = try parser.parse(a, src, "<bar-props-test>");

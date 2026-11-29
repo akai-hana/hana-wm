@@ -23,7 +23,7 @@
 //! `check-plugin-template` compiles this file against the real
 //! systatus module, so contract drift self-fails on `zig build check`.
 
-const systatus = @import("systatus");
+const systatus = @import("bar.systatus");
 
 /// Scratch for the formatted reading. The core COPIES the sample's
 /// text into its render buffer, so the storage only has to outlive

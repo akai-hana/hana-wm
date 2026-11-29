@@ -10,10 +10,10 @@
 //! the main thread, so there are no locks, flags, or drain races.
 
 const std = @import("std");
-const bar_config = @import("bar_config");
+const bar_config = @import("bar.config");
 const drawing = @import("drawing");
 const segmod = @import("segment");
-const contract = @import("bar_contract");
+const contract = @import("bar.contract");
 
 const core = @import("core");
 const c = @cImport(@cInclude("time.h"));

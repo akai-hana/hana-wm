@@ -33,6 +33,9 @@ fn lessStrings(_: void, a: []const u8, b_: []const u8) bool {
 // "src/config/" prefix tests.
 const source_root = "src";
 const entry_point_path = source_root ++ "/main.zig";
+// Directories directly under `source_root` that are not deletable systems, so
+// the system scoping rules must not prefix their module names.
+const non_system_dirs = [_][]const u8{ "core", "test", "config" };
 const fallback_toml_path = "config/fallback.toml";
 // Cap on the fallback-config read; it is configuration, not data.
 const max_fallback_toml_bytes = 1024 * 1024;
@@ -199,10 +202,10 @@ pub fn build(b: *std.Build) !void {
                     const rest = rel["src/bar/modules/".len..];
                     const slash = std.mem.indexOfScalar(u8, rest, '/');
                     if (slash != null) dir = std.fs.path.dirname(rel).?;
-                } else if (std.mem.startsWith(u8, rel, "src/bar/render/")) {
-                    dir = "src/bar/render";
-                } else if (std.mem.startsWith(u8, rel, "src/bar/wire/")) {
-                    dir = "src/bar/wire";
+                } else if (std.mem.startsWith(u8, rel, "src/bar/engine/render/")) {
+                    dir = "src/bar/engine/render";
+                } else if (std.mem.startsWith(u8, rel, "src/bar/engine/wire/")) {
+                    dir = "src/bar/engine/wire";
                 }
                 if (dir) |d| {
                     const gop = try dir_seen.getOrPut(b.allocator, d);
@@ -295,7 +298,7 @@ fn layoutModuleRels(
 
 /// Bar-segment files the modularity matrix may delete individually. A bar
 /// `modules/` file is a segment when it self-declares the bar contract
-/// (`pub const module: @import("bar_contract").Segment`) -- that covers both
+/// (`pub const module: @import("bar.contract").Segment`) -- that covers both
 /// whole-surface modules sitting alone in their own directory (clock.zig) and
 /// a package core (systatus.zig). Sub-addon siblings are promoted to segments
 /// only through their package core's `segmentFor(i)` hook, which indexes the
@@ -417,7 +420,7 @@ const FeatureSet = struct {
 /// (which reports that `src/tiling/` was discovered): deleting every layout
 /// file drops `src/tiling/modules/`, so the owner never registers and
 /// `buildOwnerRegistries` emits no `tiling_modules` module at all -- while
-/// the engine source and `has_tiling` stay true. `tiling_contract` imports
+/// the engine source and `has_tiling` stay true. `tiling.contract` imports
 /// the registry behind this flag, so keying it on `has_tiling` would make
 /// the import unresolvable in exactly the "all layouts removed" tree.
 ///
@@ -449,16 +452,16 @@ fn probeFeatures(discovery: *const Module.DiscoveryContext, build_opts: *std.Bui
     // Separate from `has_tiling`: the registry exists only while a layout
     // module does (see hasTilingRegistry).
     build_opts.addOption(bool, "has_tiling_registry", hasTilingRegistry(discovery));
-    const has_floating = discovery.modules.contains("floating");
+    const has_floating = discovery.modules.contains("window.floating");
     build_opts.addOption(bool, "has_floating", has_floating);
     if (!has_tiling and !has_floating) {
         @panic("hana requires at least one windowing paradigm: src/tiling/ or src/window/modules/floating.zig");
     }
-    const has_minimize = discovery.modules.contains("minimize");
+    const has_minimize = discovery.modules.contains("window.minimize");
     build_opts.addOption(bool, "has_minimize", has_minimize);
-    const has_fullscreen = discovery.modules.contains("fullscreen");
+    const has_fullscreen = discovery.modules.contains("window.fullscreen");
     build_opts.addOption(bool, "has_fullscreen", has_fullscreen);
-    const has_workspaces = discovery.modules.contains("workspaces");
+    const has_workspaces = discovery.modules.contains("window.workspaces");
     build_opts.addOption(bool, "has_workspaces", has_workspaces);
 
     // The borders module (border policy: color/width sweeps + reconcile
@@ -466,7 +469,7 @@ fn probeFeatures(discovery: *const Module.DiscoveryContext, build_opts: *std.Bui
     // test gate table and the modularity matrix needs to ask; the window
     // layer reaches it only through the `borders` contract family, whose
     // hooks are simply unbound when the module is absent.
-    const has_borders = discovery.modules.contains("borders");
+    const has_borders = discovery.modules.contains("window.borders");
 
     // The bar exists only if all four internals are discovered; missing any
     // one forfeits the whole bar.
@@ -479,25 +482,25 @@ fn probeFeatures(discovery: *const Module.DiscoveryContext, build_opts: *std.Bui
 
     // Consumed only by the test gate table and the plugin-template specs
     // below, so these are never published as build options.
-    const has_seg_clock = discovery.modules.contains("clock");
-    const has_seg_carousel = discovery.modules.contains("carousel");
-    const has_seg_prompt = discovery.modules.contains("prompt");
-    const has_seg_systatus = discovery.modules.contains("systatus");
-    const has_seg_brightness = discovery.modules.contains("brightness");
-    const has_seg_slider = discovery.modules.contains("slider");
-    const has_seg_title = discovery.modules.contains("title");
+    const has_seg_clock = discovery.modules.contains("bar.clock");
+    const has_seg_carousel = discovery.modules.contains("bar.carousel");
+    const has_seg_prompt = discovery.modules.contains("bar.prompt");
+    const has_seg_systatus = discovery.modules.contains("bar.systatus");
+    const has_seg_brightness = discovery.modules.contains("bar.brightness");
+    const has_seg_slider = discovery.modules.contains("bar.slider");
+    const has_seg_title = discovery.modules.contains("bar.title");
     // Level and volume are module-published too: tests vary which segment is
     // present, so their presence cannot be inferred from a seg_* flag.
-    const has_level = discovery.modules.contains("level");
-    const has_volume = discovery.modules.contains("volume");
+    const has_level = discovery.modules.contains("bar.level");
+    const has_volume = discovery.modules.contains("bar.volume");
 
     // The vim-modal prompt engine: its presence gates the engine test; the
     // engine is a prompt addon, so its tests also require the host package.
-    const has_vim = discovery.modules.contains("vim");
+    const has_vim = discovery.modules.contains("bar.vim");
 
     // Remaining has_* options: derived from the discovered module set.
     const optional_features = [_]struct { option: []const u8, stem: []const u8 }{
-        .{ .option = "has_layout_scroll", .stem = "scroll" },
+        .{ .option = "has_layout_scroll", .stem = "tiling.scroll" },
     };
     for (optional_features) |feature| {
         build_opts.addOption(bool, feature.option, discovery.modules.contains(feature.stem));
@@ -525,7 +528,7 @@ fn probeFeatures(discovery: *const Module.DiscoveryContext, build_opts: *std.Bui
 
 /// Generated registration modules: the /usr probe memo, the chrome-surface
 /// module, the per-owner registries (plus their package sub-addon registries)
-/// and the tiling seam, all finalized with the shared system paths.
+/// and the generic layout provider, all finalized with the shared system paths.
 const GeneratedModules = struct {
     build_opts_mod: *std.Build.Module,
     surfaces_mod: *std.Build.Module,
@@ -606,13 +609,14 @@ fn buildGeneratedModules(
             subs.items,
         ));
     }
-    // Tiling-engine seam: core and input import this generated module instead
-    // of naming src/tiling/, so deleting the tiling subsystem leaves no
-    // dangling import. See buildTilingSeamModule for the absent case.
+    // Generic layout provider: core, window, bar, and config import this
+    // generated module instead of naming src/tiling/, so deleting the tiling
+    // subsystem leaves no dangling import. See buildLayoutProviderModule for
+    // the absent case.
     try owner_modules.put(
         b.allocator,
-        "tiling_seam",
-        buildTilingSeamModule(b, &discovery.modules, build_opts_mod, target, optimize),
+        "layout_provider",
+        buildLayoutProviderModule(b, &discovery.modules, build_opts_mod, target, optimize),
     );
     // Config facade: the composed top-level Config assembled from the
     // discovered `*_config` fragments. Injected into every module through
@@ -1181,15 +1185,15 @@ fn buildSurfacesModule(
     return mod;
 }
 
-/// Generates the build-owned `tiling_seam` module alongside its source file,
-/// and returns the module to register under that name.
+/// Generates the build-owned `layout_provider` module alongside its source
+/// file, and returns the module to register under that name.
 ///
-/// The seam names the tiling subsystem (or an inert empty struct when the
-/// tiling directory is gone). Core and input layers import the seam, never
-/// src/tiling/ by name; removing the tiling subsystem therefore can't leave
-/// a named import dangling in sync/pipeline/actions/input, because the
-/// absent case is an empty type reached only behind `has_tiling` gates.
-fn buildTilingSeamModule(
+/// The provider is the ONE name core, window, bar, and config use to reach
+/// layout behavior. With `src/tiling/` present it binds the subsystem's
+/// adapter (`tiling.provider`); with the subsystem absent it binds core's
+/// inert `null_provider`, so every caller degrades to floating-only behavior
+/// without naming a tiling type or carrying a generated stub vocabulary.
+fn buildLayoutProviderModule(
     b: *std.Build,
     discovered: *std.StringHashMap(*std.Build.Module),
     build_opts: *std.Build.Module,
@@ -1198,38 +1202,20 @@ fn buildTilingSeamModule(
 ) *std.Build.Module {
     const source =
         \\const build_options = @import("build_options");
-        \\const model = @import("model");
+        \\const port = @import("layout_port");
         \\
-        \\/// The tiling subsystem behind a build-time seam: core and input layers
-        \\/// import this module, never src/tiling/ by name. When the tiling
-        \\/// subsystem is absent the binding is an inert empty type (every member
-        \\/// reference sits behind a build_options.has_tiling gate).
-        \\/// Generated by build.zig; never committed.
-        \\pub const tiling = if (build_options.has_tiling) @import("tiling") else struct {};
+        \\/// The active layout provider: the tiling subsystem's adapter when
+        \\/// present, core's inert null provider otherwise. Generated by
+        \\/// build.zig; never committed.
+        \\pub const provider: port.Provider = if (build_options.has_tiling)
+        \\    @import("tiling").provider
+        \\else
+        \\    port.null_provider;
         \\
-        \\/// Tiling-order operations, forwarded to the engine when present and
-        \\/// inert no-ops when the tiling subsystem is absent. Hub call sites
-        \\/// (window admission/sync, tests) reach the ops through the seam so
-        \\/// they need no per-call `has_tiling` guard of their own.
-        \\pub fn reorderTiled(m: *model.Model, win: model.WindowId, idx: usize) void {
-        \\    if (build_options.has_tiling) tiling.reorderTiled(m, win, idx);
-        \\}
-        \\pub fn stepTiled(m: *model.Model, win: model.WindowId, dir: i32) void {
-        \\    if (build_options.has_tiling) tiling.stepTiled(m, win, dir);
-        \\}
-        \\pub fn swapPrimary(m: *model.Model) void {
-        \\    if (build_options.has_tiling) tiling.swapPrimary(m);
-        \\}
-        \\pub fn swapFocusedWithPrevious(m: *model.Model) void {
-        \\    if (build_options.has_tiling) tiling.swapFocusedWithPrevious(m);
-        \\}
-        \\pub fn adjustPrimaryWidth(m: *model.Model, delta: f32) void {
-        \\    if (build_options.has_tiling) tiling.adjustPrimaryWidth(m, delta);
-        \\}
     ;
-    const mod = makeGeneratedModule(b, target, optimize, "tiling_seam.zig", source, &[_]Import{
+    const mod = makeGeneratedModule(b, target, optimize, "layout_provider.zig", source, &[_]Import{
         .{ .name = "build_options", .module = build_opts },
-        .{ .name = "model", .module = discovered.get("model").? },
+        .{ .name = "layout_port", .module = discovered.get("layout_port").? },
     });
     if (discovered.get("tiling")) |m| mod.addImport("tiling", m);
     return mod;
@@ -1238,16 +1224,31 @@ fn buildTilingSeamModule(
 /// One discovered config fragment: the `<owner>_config` stem and its owner
 /// module name (the `composed.Config` field name).
 const ConfigFragment = struct {
+    /// The composed Config field name: the fragment's local name sans suffix
+    /// (`bar.config` -> `bar`, `window.workspaces_config` -> `workspaces`).
     owner: []const u8,
+    /// The discovered module name the generated facade imports
+    /// (`bar.config`, `window.workspaces_config`).
     stem: []const u8,
+    /// The module that OWNS the fragment (`bar`, `window.workspaces`), used
+    /// for presence checks such as fallback-section gating.
+    module: []const u8,
+    /// A Zig identifier for the generated facade's local import alias.
+    local: []const u8,
 };
 
-/// Discovers every `*_config` fragment on the src/ walk (skipping the
+fn isConfigFragmentStem(stem: []const u8) bool {
+    return std.mem.endsWith(u8, stem, "_config") or
+        std.mem.endsWith(u8, stem, ".config");
+}
+
+/// Discovers every config fragment on the src/ walk: system core fragments
+/// named `<system>.config` and module fragments named `*_config` (skipping the
 /// reserved `composed` name and the always-present `core_config`, which the
 /// composed module dispatches by name rather than field). Each fragment's
-/// owner (the stem minus `_config`) must be a discovered module -- a fragment
-/// without its subsystem is a build error, not a silent drop. Sorted by owner
-/// so the generated parse/deinit order is deterministic.
+/// owning module must be discovered -- a fragment without its subsystem is a
+/// build error, not a silent drop. Sorted by field name so the generated
+/// parse/deinit order is deterministic.
 fn discoverConfigFragments(
     b: *std.Build,
     discovery: *const Module.DiscoveryContext,
@@ -1256,7 +1257,7 @@ fn discoverConfigFragments(
     var it = discovery.source_paths.iterator();
     while (it.next()) |entry| {
         const stem = entry.key_ptr.*;
-        if (!std.mem.endsWith(u8, stem, "_config")) continue;
+        if (!isConfigFragmentStem(stem)) continue;
         if (std.mem.eql(u8, stem, "composed")) continue;
         // Not a config fragment despite the stem: `core_config` is the
         // always-present core fragment the facade dispatches by name, and
@@ -1264,18 +1265,43 @@ fn discoverConfigFragments(
         // stamping), which owns no Config struct at all.
         if (std.mem.eql(u8, stem, "core_config")) continue;
         if (std.mem.eql(u8, stem, "model_config")) continue;
-        const owner = stem[0 .. stem.len - "_config".len];
-        if (owner.len == 0) continue;
-        if (!discovery.modules.contains(owner)) {
+        const base = if (std.mem.endsWith(u8, stem, ".config"))
+            stem[0 .. stem.len - ".config".len]
+        else
+            stem[0 .. stem.len - "_config".len];
+        if (base.len == 0) continue;
+        if (!discovery.modules.contains(base)) {
             std.debug.print(
                 "Error: config fragment '{s}' ({s}) has no owning module '{s}'. Rename or delete the file.\n",
-                .{ stem, entry.value_ptr.*, owner },
+                .{ stem, entry.value_ptr.*, base },
             );
             return error.OrphanConfigFragment;
+        }
+        // The field is the fragment's local name, so `bar.config` and
+        // `window.workspaces_config` stay `bar` and `workspaces` in the
+        // composed struct. A duplicate local name is a deterministic build
+        // error rather than a collision-triggered rename.
+        const dot = std.mem.lastIndexOfScalar(u8, base, '.');
+        const owner = if (dot) |d| base[d + 1 ..] else base;
+        if (owner.len == 0) continue;
+        for (list.items) |other| {
+            if (std.mem.eql(u8, other.owner, owner)) {
+                std.debug.print(
+                    "Error: config fragments '{s}' and '{s}' both map to composed field '{s}'. Rename one.\n",
+                    .{ other.stem, stem, owner },
+                );
+                return error.DuplicateConfigOwner;
+            }
+        }
+        const local = try b.allocator.dupe(u8, stem);
+        for (local) |*c| {
+            if (c.* == '.' or c.* == '-') c.* = '_';
         }
         try list.append(b.allocator, .{
             .owner = try b.allocator.dupe(u8, owner),
             .stem = try b.allocator.dupe(u8, stem),
+            .module = try b.allocator.dupe(u8, base),
+            .local = local,
         });
     }
     std.mem.sort(ConfigFragment, list.items, {}, struct {
@@ -1327,9 +1353,9 @@ fn checkKnobReaders(
     var it = discovery.source_paths.iterator();
     while (it.next()) |entry| {
         const stem = entry.key_ptr.*;
-        if (!std.mem.endsWith(u8, stem, "_config")) continue;
+        if (!isConfigFragmentStem(stem)) continue;
         if (std.mem.eql(u8, stem, "composed")) continue;
-        if (!has_bar and std.mem.eql(u8, stem, "bar_config")) continue;
+        if (!has_bar and std.mem.eql(u8, stem, "bar.config")) continue;
         try checkFragmentKnobReaders(b, discovery, entry.value_ptr.*);
     }
 }
@@ -1632,7 +1658,7 @@ fn buildComposedModule(
         \\//! field, parse/validate calls and deinit call simply vanish, leaving
         \\//! zero config trace of the removed module.
         \\//!
-        \\//! Fragment contract (every `<owner>_config` module must export):
+        \\//! Fragment contract (every discovered config fragment must export):
         \\//!   `Config`   -- the subsystem config struct (field defaults seed)
         \\//!   `parse`    -- `fn (std.mem.Allocator, *parser.Document) !Config`
         \\//!   `validate` -- `fn (*const Config) !void` (error.InvalidConfig
@@ -1652,7 +1678,7 @@ fn buildComposedModule(
         \\
     ) catch unreachable;
     for (fragments) |f| {
-        src.print(b.allocator, "const {s} = @import(\"{s}\");\n", .{ f.stem, f.stem }) catch unreachable;
+        src.print(b.allocator, "const {s} = @import(\"{s}\");\n", .{ f.local, f.stem }) catch unreachable;
     }
 
     src.appendSlice(b.allocator,
@@ -1662,7 +1688,7 @@ fn buildComposedModule(
         \\
     ) catch unreachable;
     for (fragments) |f| {
-        src.print(b.allocator, "    {s}: {s}.Config = .{{}},\n", .{ f.owner, f.stem }) catch unreachable;
+        src.print(b.allocator, "    {s}: {s}.Config = .{{}},\n", .{ f.owner, f.local }) catch unreachable;
     }
 
     src.appendSlice(b.allocator,
@@ -1701,7 +1727,7 @@ fn buildComposedModule(
             b.allocator,
             "    cfg.{0s} = try {1s}.parse(allocator, doc);\n" ++
                 "    try {1s}.validate(&cfg.{0s});\n\n",
-            .{ f.owner, f.stem },
+            .{ f.owner, f.local },
         ) catch unreachable;
     }
     src.appendSlice(b.allocator,
@@ -1724,7 +1750,7 @@ fn buildComposedModule(
         src.print(
             b.allocator,
             "    .{{ .root = {0s}.Config, .knobs = if (@hasDecl({0s}, \"knobs\")) &{0s}.knobs else &[_]knob.Knob{{}} }},\n",
-            .{f.stem},
+            .{f.local},
         ) catch unreachable;
     }
     src.appendSlice(b.allocator,
@@ -1746,7 +1772,7 @@ fn buildComposedModule(
     src.print(b.allocator, "    for (.{{", .{}) catch unreachable;
     for (fragments, 0..) |f, i| {
         if (i != 0) src.appendSlice(b.allocator, ", ") catch unreachable;
-        src.print(b.allocator, "{s}", .{f.stem}) catch unreachable;
+        src.print(b.allocator, "{s}", .{f.local}) catch unreachable;
     }
     // core_config is unconditional (always present, never discovered).
     src.appendSlice(b.allocator,
@@ -1764,7 +1790,7 @@ fn buildComposedModule(
     src.print(b.allocator, "    for (.{{", .{}) catch unreachable;
     for (fragments, 0..) |f, i| {
         if (i != 0) src.appendSlice(b.allocator, ", ") catch unreachable;
-        src.print(b.allocator, "{s}", .{f.stem}) catch unreachable;
+        src.print(b.allocator, "{s}", .{f.local}) catch unreachable;
     }
     src.appendSlice(b.allocator,
         \\, core_config }) |frag| {
@@ -1781,7 +1807,7 @@ fn buildComposedModule(
     src.print(b.allocator, "    for (.{{", .{}) catch unreachable;
     for (fragments, 0..) |f, i| {
         if (i != 0) src.appendSlice(b.allocator, ", ") catch unreachable;
-        src.print(b.allocator, "{s}", .{f.stem}) catch unreachable;
+        src.print(b.allocator, "{s}", .{f.local}) catch unreachable;
     }
     src.appendSlice(b.allocator,
         \\, core_config }) |frag| {
@@ -1798,7 +1824,7 @@ fn buildComposedModule(
     src.print(b.allocator, "    for (.{{", .{}) catch unreachable;
     for (fragments, 0..) |f, i| {
         if (i != 0) src.appendSlice(b.allocator, ", ") catch unreachable;
-        src.print(b.allocator, "{s}", .{f.stem}) catch unreachable;
+        src.print(b.allocator, "{s}", .{f.local}) catch unreachable;
     }
     src.appendSlice(b.allocator,
         \\, core_config }) |frag| {
@@ -1893,14 +1919,14 @@ fn harvestFallbackHeads(
             _ = tok_it.next() orelse break; // text between this close and the next open
             if (head.len == 0) continue;
             const gop = try map.getOrPut(try b.allocator.dupe(u8, head));
-            if (gop.found_existing and !std.mem.eql(u8, gop.value_ptr.*, f.owner)) {
+            if (gop.found_existing and !std.mem.eql(u8, gop.value_ptr.*, f.module)) {
                 std.debug.print(
                     "Error: fallback section head '{s}' is claimed by both '{s}' and '{s}' config fragments; give each head one owner.\n",
-                    .{ head, gop.value_ptr.*, f.owner },
+                    .{ head, gop.value_ptr.*, f.module },
                 );
                 return error.DuplicateFallbackHead;
             }
-            gop.value_ptr.* = try b.allocator.dupe(u8, f.owner);
+            gop.value_ptr.* = try b.allocator.dupe(u8, f.module);
         }
     }
     return map;
@@ -1995,10 +2021,10 @@ fn validateRegistryNames(
             return error.ReservedModuleName;
         }
     }
-    if (discovered.contains("tiling_seam")) {
+    if (discovered.contains("layout_provider")) {
         std.debug.print(
-            "Error: module name 'tiling_seam' collides with the build-generated " ++
-                "tiling seam import. Rename or delete the file.\n",
+            "Error: module name 'layout_provider' collides with the build-generated " ++
+                "layout provider import. Rename or delete the file.\n",
             .{},
         );
         return error.ReservedModuleName;
@@ -2101,8 +2127,8 @@ const LineIterator = struct {
 ///      typed form used by the window sub-systems (floating, fullscreen,
 ///      minimize, workspaces) and the plugin-template provider; the bar
 ///      segments and tiling layouts use the shim forms below. The import is
-///      the per-engine contract module: `window_contract`, `bar_contract`, or
-///      `tiling_contract`.
+///      the per-engine contract module: `window.contract`, `bar.contract`, or
+///      `tiling.contract`.
 ///   2. `pub const module = <alias>.module(...)` — the segment-binding
 ///      builder shim (clock, layout, variants); `<alias>.module` returns
 ///      `contract.Segment` by construction, so the contract is the same
@@ -2120,9 +2146,9 @@ fn classifyFile(b: *std.Build, rel_path: []const u8) !Module.FileClass {
     defer scan.close();
 
     const typed_needles = [_][]const u8{
-        "pub const module: @import(\"window_contract\").",
-        "pub const module: @import(\"bar_contract\").",
-        "pub const module: @import(\"tiling_contract\").",
+        "pub const module: @import(\"window.contract\").",
+        "pub const module: @import(\"bar.contract\").",
+        "pub const module: @import(\"tiling.contract\").",
     };
     const shim_prefix = "pub const module = ";
     // Any `pub const module` declaration in an unrecognized spelling.
@@ -2182,7 +2208,7 @@ fn classifyFile(b: *std.Build, rel_path: []const u8) !Module.FileClass {
     }
     if (saw_unrecognized) {
         std.debug.print(
-            "Error: module '{s}' declares `pub const module` in an unrecognized shape; bind one of the typed forms (`pub const module: @import(\"window_contract\").WindowModule = ...`, `pub const module: @import(\"bar_contract\").Segment = ...`, `pub const module: @import(\"tiling_contract\").Layout = ...`, `pub const module = <alias>.module(...)`, or `pub const module = <alias>.layoutModule(...)`).\n",
+            "Error: module '{s}' declares `pub const module` in an unrecognized shape; bind one of the typed forms (`pub const module: @import(\"window.contract\").WindowModule = ...`, `pub const module: @import(\"bar.contract\").Segment = ...`, `pub const module: @import(\"tiling.contract\").Layout = ...`, `pub const module = <alias>.module(...)`, or `pub const module = <alias>.layoutModule(...)`).\n",
             .{rel_path},
         );
         return error.UnrecognizedModuleSpelling;
@@ -2305,10 +2331,12 @@ const SubRegistrySpec = struct {
     /// the self-declaring role marker a bound sibling exposes (see
     /// `declaresBinding`).
     binding: []const u8,
-    /// `<package>.Binding` -- every package core exports that alias for its
-    /// contract struct, so the generated array's element type follows the core
-    /// even where the concrete name differs (`Sub`, `Addon`, `Scroller`) or a
-    /// sibling imports it under a local alias (`title_mod.Scroller`).
+    /// The package core's binding alias name (`Binding`): every package core
+    /// exports it for its contract struct, so the generated array's element
+    /// type follows the core even where the concrete name differs (`Sub`,
+    /// `Addon`, `Scroller`) or a sibling imports it under a local alias
+    /// (`title_mod.Scroller`). The generator reaches it through its local
+    /// `package` import because scoped package names contain a dot.
     contract: []const u8,
     /// Packages whose bound subs are promoted to standalone BAR segments: one
     /// `@import("<package>").segmentFor(i)` entry per bound sub is appended to
@@ -2358,48 +2386,57 @@ fn discoverSubRegistrySpecs(
             }
         }
         for (consumers.items) |c| {
-            const gop = try seen.getOrPut(b.allocator, c.package);
-            if (gop.found_existing) {
-                const prev = specs.items[gop.value_ptr.index];
-                if (!std.mem.eql(u8, prev.array, c.array)) {
-                    std.debug.print(
-                        "Error: {s} reads '{s}_subs' as '.{s}', but {s} reads it as '.{s}'; one package has one generated array.\n",
-                        .{ rel_path, c.package, c.array, gop.value_ptr.consumer, prev.array },
-                    );
-                    return error.ConflictingSubsArray;
+            // The import literal is short (`slider_subs`); the package core
+            // is scoped (`bar.slider`), so resolve through the consumer's
+            // system before the membership and registry checks. A literal
+            // that is already qualified passes through unchanged.
+            const package = blk: {
+                if (discovery.modules.contains(c.package)) break :blk c.package;
+                if (Module.systemOfPath(rel_path)) |system| {
+                    const scoped = try std.fmt.allocPrint(b.allocator, "{s}.{s}", .{ system, c.package });
+                    if (discovery.modules.contains(scoped)) break :blk scoped;
                 }
-                continue;
-            }
-            if (!discovery.modules.contains(c.package)) {
                 std.debug.print(
                     "Error: {s} imports '{s}_subs', but no module named '{s}' is discovered; the generated registry would import a module that does not exist.\n",
                     .{ rel_path, c.package, c.package },
                 );
                 return error.UnknownSubsPackage;
+            };
+            const gop = try seen.getOrPut(b.allocator, package);
+            if (gop.found_existing) {
+                const prev = specs.items[gop.value_ptr.index];
+                if (!std.mem.eql(u8, prev.array, c.array)) {
+                    std.debug.print(
+                        "Error: {s} reads '{s}_subs' as '.{s}', but {s} reads it as '.{s}'; one package has one generated array.\n",
+                        .{ rel_path, package, c.array, gop.value_ptr.consumer, prev.array },
+                    );
+                    return error.ConflictingSubsArray;
+                }
+                continue;
             }
             if (c.array.len < 2 or c.array[c.array.len - 1] != 's') {
                 std.debug.print(
                     "Error: {s} reads '{s}_subs' as '.{s}'; the array name must be the plural of the sibling binding ('subs'/'addons' -> 'sub'/'addon').\n",
-                    .{ rel_path, c.package, c.array },
+                    .{ rel_path, package, c.array },
                 );
                 return error.NonPluralSubsArray;
             }
-            const core_rel = discovery.source_paths.get(c.package).?;
+            const core_rel = discovery.source_paths.get(package).?;
             if (!try declaresBinding(b, core_rel, "Binding")) {
                 std.debug.print(
                     "Error: package core {s} does not declare `pub const Binding`; the generated '{s}_subs' array types its elements through that alias.\n",
-                    .{ core_rel, c.package },
+                    .{ core_rel, package },
                 );
                 return error.MissingSubsBindingAlias;
             }
             try specs.append(b.allocator, .{
-                .package = c.package,
+                .package = package,
                 .array = c.array,
                 .binding = c.array[0 .. c.array.len - 1],
-                .contract = try std.fmt.allocPrint(b.allocator, "{s}.Binding", .{c.package}),
+                .contract = "Binding",
                 .bar_segments = try declaresSegmentFor(b, core_rel),
             });
-            try seen.put(b.allocator, c.package, .{ .index = specs.items.len - 1, .consumer = rel_path });
+            try seen.put(b.allocator, package, .{ .index = specs.items.len - 1, .consumer = rel_path });
         }
     }
     std.mem.sort(SubRegistrySpec, specs.items, {}, struct {
@@ -2649,9 +2686,9 @@ fn buildOwnerRegistryModule(
     // source imports. The source always reaches it through the local alias
     // `contract` (and `contract.<T>`), so only this wiring varies per owner.
     const contract_stem: []const u8 = blk: {
-        if (std.mem.eql(u8, contract, "WindowModule")) break :blk "window_contract";
-        if (std.mem.eql(u8, contract, "Segment")) break :blk "bar_contract";
-        if (std.mem.eql(u8, contract, "Layout")) break :blk "tiling_contract";
+        if (std.mem.eql(u8, contract, "WindowModule")) break :blk "window.contract";
+        if (std.mem.eql(u8, contract, "Segment")) break :blk "bar.contract";
+        if (std.mem.eql(u8, contract, "Layout")) break :blk "tiling.contract";
         std.debug.print(
             "Error: registry '{s}' derived unknown element contract '{s}' (expected WindowModule, Segment, or Layout).\n",
             .{ name, contract },
@@ -2795,14 +2832,14 @@ fn buildSubsRegistryModule(
     // feeds both this registry and segmentFor); no re-sort here, so the two
     // orderings can never diverge.
     var src = std.ArrayList(u8).empty;
-    try src.print(b.allocator, "const {s} = @import(\"{s}\");\n\n", .{ package, package });
+    try src.print(b.allocator, "const package = @import(\"{s}\");\n\n", .{package});
     try src.print(b.allocator, "/// The auto-discovered {s} sibling add-ons, in\n", .{package});
     try src.appendSlice(b.allocator, "/// deterministic alphabetical order. Generated by build.zig;\n");
-    try src.print(b.allocator, "/// never committed. A sibling must export `pub const {s}: {s}` to be\n", .{ binding, contract });
+    try src.print(b.allocator, "/// never committed. A sibling must export `pub const {s}: package.{s}` to be\n", .{ binding, contract });
     try src.appendSlice(b.allocator, "/// listed; a sibling without the binding is a private implementation\n");
     try src.appendSlice(b.allocator, "/// file and is left out of the registry. Membership is driven entirely\n");
     try src.appendSlice(b.allocator, "/// by file presence plus self-declared role.\n");
-    try src.print(b.allocator, "pub const {s} = [_]{s}{{\n", .{ array_name, contract });
+    try src.print(b.allocator, "pub const {s} = [_]package.{s}{{\n", .{ array_name, contract });
     for (sub_stems) |stem| {
         try src.print(b.allocator, "    @import(\"{s}\").{s},\n", .{ stem, binding });
     }
@@ -3172,6 +3209,7 @@ const Module = struct {
                         try ctx.registerModule(try b.allocator.dupe(u8, rel_path));
 
                         if (owner) |o| {
+                            const module_name = try ctx.moduleNameFor(rel_path);
                             const is_core = in_modules_root or
                                 std.mem.eql(u8, std.fs.path.stem(entry.name), std.fs.path.basename(dir_path));
                             // Classify ONCE per file (reservation + contract,
@@ -3180,19 +3218,25 @@ const Module = struct {
                             try ctx.ensureClassified(rel_path);
                             const fc = ctx.classified.get(rel_path).?;
                             if (is_core or fc.pub_module) {
-                                try ctx.addOwnerStem(o, std.fs.path.stem(entry.name));
+                                try ctx.addOwnerStem(o, module_name);
                             } else {
                                 // A private sibling of a dir-named package
                                 // (systatus/{cpu,ram,...}.zig beside
-                                // systatus.zig): parked under the package stem
-                                // for its generated `<package>_subs` registry
-                                // rather than becoming an owner stem. A sibling
-                                // that SELF-DECLARES the owner's module binding
-                                // is an owner stem instead (layout/variants
+                                // systatus.zig): parked under the package's
+                                // scoped module name for its generated
+                                // `<package>_subs` registry rather than
+                                // becoming an owner stem. A sibling that
+                                // SELF-DECLARES the owner's module binding is
+                                // an owner stem instead (layout/variants
                                 // grouped under src/bar/modules/layout/): the
                                 // content check keeps grouping from orphaning a
                                 // full segment into a sub registry nothing reads.
-                                try ctx.addSubStem(std.fs.path.basename(dir_path), std.fs.path.stem(entry.name));
+                                const package_name = try std.fmt.allocPrint(
+                                    b.allocator,
+                                    "{s}.{s}",
+                                    .{ o, std.fs.path.basename(dir_path) },
+                                );
+                                try ctx.addSubStem(package_name, module_name);
                             }
                         }
                     },
@@ -3202,13 +3246,72 @@ const Module = struct {
             }
         }
 
+        /// The module name a discovered file is registered under.
+        ///
+        /// `src/<system>/core/<name>.zig` and `src/<system>/modules/**/
+        /// <name>.zig` are SYSTEM SCOPES: the on-disk file omits the system
+        /// prefix, and the build re-materializes it for the flat module
+        /// namespace (`src/bar/core/config.zig` -> `bar.config`,
+        /// `src/window/modules/workspaces.zig` -> `window.workspaces`). The
+        /// same natural filename can therefore repeat across systems. A
+        /// `core/` file must not repeat the old `<system>_` prefix;
+        /// `<name> == <system>` maps to the bare system name.
+        ///
+        /// Namespace scoping only. The separate access policy ("only
+        /// `engine/` may reach another system") is deliberately deferred to a
+        /// follow-up; modules still cross systems directly.
+        fn moduleNameFor(ctx: *DiscoveryContext, rel_path: []const u8) ![]const u8 {
+            const b = ctx.b;
+            const stem = std.fs.path.stem(std.fs.path.basename(rel_path));
+            const dir = std.fs.path.dirname(rel_path) orelse return stem;
+
+            if (std.mem.eql(u8, std.fs.path.basename(dir), "core")) {
+                const system_dir = std.fs.path.dirname(dir) orelse return stem;
+                if (!std.mem.eql(u8, std.fs.path.dirname(system_dir) orelse "", source_root)) return stem;
+                const system = std.fs.path.basename(system_dir);
+                if (system.len == 0) return stem;
+                // Not systems: `src/core/` is the mandatory layer itself,
+                // `src/test/` mirrors it, and `src/config/` is the mandatory
+                // config layer.
+                for (non_system_dirs) |dir_name| {
+                    if (std.mem.eql(u8, system, dir_name)) return stem;
+                }
+                if (std.mem.eql(u8, stem, system)) return stem;
+                const prefix = try std.fmt.allocPrint(b.allocator, "{s}_", .{system});
+                if (std.mem.startsWith(u8, stem, prefix)) {
+                    std.debug.print(
+                        "Error: core/ file '{s}' repeats its system prefix ('{s}'); name it '{s}.zig' instead.\n",
+                        .{ rel_path, prefix, stem[prefix.len..] },
+                    );
+                    return error.RedundantCorePrefix;
+                }
+                return std.fmt.allocPrint(b.allocator, "{s}.{s}", .{ system, stem });
+            }
+
+            // `src/<system>/modules/...`: the owner is the directory directly
+            // above `modules/`, so nested package files scope to that system
+            // too (`src/bar/modules/title/title.zig` -> `bar.title`).
+            if (std.mem.indexOf(u8, rel_path, "/modules/")) |at| {
+                const system_dir = rel_path[0..at];
+                if (!std.mem.eql(u8, std.fs.path.dirname(system_dir) orelse "", source_root)) return stem;
+                const system = std.fs.path.basename(system_dir);
+                if (system.len == 0) return stem;
+                for (non_system_dirs) |dir_name| {
+                    if (std.mem.eql(u8, system, dir_name)) return stem;
+                }
+                return std.fmt.allocPrint(b.allocator, "{s}.{s}", .{ system, stem });
+            }
+
+            return stem;
+        }
+
         /// Registers a new module.
         ///
         /// Rejects reserved names (see `reserved_module_names`) and handles
         /// collisions between discovered modules if found.
         fn registerModule(ctx: *DiscoveryContext, rel_path: []const u8) !void {
             const b = ctx.b;
-            const stem = std.fs.path.stem(std.fs.path.basename(rel_path));
+            const stem = try ctx.moduleNameFor(rel_path);
 
             for (reserved_module_names) |reserved| {
                 if (std.mem.eql(u8, stem, reserved)) {
@@ -3299,6 +3402,7 @@ const Module = struct {
         b: *std.Build,
         rel_path: []const u8,
         modules: *std.StringHashMap(*std.Build.Module),
+        mod: *std.Build.Module,
         out: *std.ArrayListUnmanaged([]const u8),
     ) !void {
         var scan = try SourceScanner.open(b, rel_path);
@@ -3310,13 +3414,55 @@ const Module = struct {
         var imports: source_scan.ImportIterator = .{ .rest = scan.src };
         while (imports.next()) |m| {
             const name = m.name;
-            if (!std.mem.eql(u8, name, "std") and
-                !std.mem.eql(u8, name, "builtin") and
-                modules.contains(name))
-            {
+            if (std.mem.eql(u8, name, "std") or std.mem.eql(u8, name, "builtin")) continue;
+            if (modules.contains(name)) {
                 try out.append(b.allocator, try b.allocator.dupe(u8, name));
+                continue;
+            }
+            // Same-system short alias: a bar file may write
+            // `@import("workspaces")` for `bar.workspaces`. The alias is only
+            // injected when no bare module already owns the short name, so a
+            // global (`config`) is never shadowed. The scoped name is the
+            // real edge, so the pure-layer guard still sees it.
+            if (try sameSystemAlias(b, rel_path, name, modules)) |scoped| {
+                if (modules.get(scoped)) |dep_mod| {
+                    if (!mod.import_table.contains(name)) mod.addImport(name, dep_mod);
+                    try out.append(b.allocator, scoped);
+                }
             }
         }
+    }
+
+    /// Resolves `<short>` to `<system>.<short>` for a file owned by a system
+    /// directory (`src/bar/`, `src/window/`, `src/tiling/`). Returns null for
+    /// files outside a system, when a bare module already claims the short
+    /// name, or when the scoped module does not exist. This is the optional
+    /// same-system alias the issue describes: intra-system imports stay short,
+    /// cross-system imports spell the qualified name.
+    fn sameSystemAlias(
+        b: *std.Build,
+        rel_path: []const u8,
+        name: []const u8,
+        modules: *std.StringHashMap(*std.Build.Module),
+    ) !?[]const u8 {
+        const system = systemOfPath(rel_path) orelse return null;
+        if (modules.contains(name)) return null;
+        const scoped = try std.fmt.allocPrint(b.allocator, "{s}.{s}", .{ system, name });
+        if (!modules.contains(scoped)) return null;
+        return scoped;
+    }
+
+    /// The `src/<system>/` owner of `rel_path`, or null for the mandatory
+    /// layers (`core`, `config`, `test`) and files directly under `src/`.
+    fn systemOfPath(rel_path: []const u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, rel_path, "src/")) return null;
+        const start = "src/".len;
+        const end = std.mem.indexOfScalarPos(u8, rel_path, start, '/') orelse return null;
+        const system = rel_path[start..end];
+        for (non_system_dirs) |dir_name| {
+            if (std.mem.eql(u8, system, dir_name)) return null;
+        }
+        return system;
     }
 
     /// Layer-purity assertion for the pure layers (model, tiling, config),
@@ -3354,8 +3500,8 @@ const Module = struct {
         // pure tiling layer, which is why the coordinate helpers cannot live
         // on the x11 side. The src/core/pure/ shelf
         // (bounded, idmap) and src/core/display/ (scaling) are xcb-free by
-        // construction. The architecture/ contract vocabulary
-        // (contract_dispatch.zig, tiling_contract.zig) keeps xcb out as well
+        // construction. The architecture/ vocabulary
+        // (contract_dispatch.zig, layout_port.zig) keeps xcb out as well
         // -- the concrete key-press struct and the Surfaces hook set live
         // with their binding site in hub-wired bar.zig -- so those files are
         // pure vocabulary and pass this scan like any other pure module.
@@ -3368,9 +3514,10 @@ const Module = struct {
         // none: the rebuild reaches the wire only through other modules' APIs).
         if (std.mem.endsWith(u8, rel_path, "src/config/reload.zig")) return;
         // Same carve-out for `src/config/model_config.zig`, the reload/boot
-        // SEEDING root: it stamps config into the model through the pipeline +
-        // tiling-seam APIs, so its core imports are the orchestration design,
-        // not layer leakage. Rule 3 still sweeps it for xcb tokens (none).
+        // SEEDING root: it stamps config into the model through the pipeline
+        // and the generic layout provider, so its core imports are the
+        // orchestration design, not layer leakage. Rule 3 still sweeps it for
+        // xcb tokens (none).
         if (std.mem.endsWith(u8, rel_path, "src/config/model_config.zig")) return;
         const layer = if (std.mem.endsWith(u8, rel_path, "src/core/model.zig"))
             "model"
@@ -3400,11 +3547,11 @@ const Module = struct {
     /// siblings are derived from the discovery walk (`source_paths`) rather
     /// than hand-listed, so the guard cannot go stale as a layer gains or
     /// loses files. The per-layer extras are the pure neighborhoods each
-    /// layer legitimately reaches outside its own directory: tiling's
-    /// cross-engine vocabulary in `tiling_contract`; config's pure `keymap`
-    /// bridge into input (keysym-name parsing; the module is connection-free,
-    /// so config never learns a live-device input module). Anything else is
-    /// hub wiring and belongs behind an interface, not an import.
+    /// layer legitimately reaches outside its own directory: tiling's own
+    /// contract under `src/tiling/`; config's pure `keymap` bridge into input
+    /// (keysym-name parsing; the module is connection-free, so config never
+    /// learns a live-device input module). Anything else is hub wiring and
+    /// belongs behind an interface, not an import.
     fn pureLayerAllows(
         layer: []const u8,
         dep: []const u8,
@@ -3413,13 +3560,17 @@ const Module = struct {
         const shelf = [_][]const u8{
             // "log" removed with src/core/debug/log.zig; the capture leaf
             // that replaced it is pure std, so it joins the shelf.
-            "diagnostics", "masks",    "bounded", "idmap", "scaling",
+            "diagnostics", "masks", "bounded",  "idmap",  "scaling",
+            // The generic layout port: core-owned, xcb-free vocabulary that
+            // both the pure layers and the tiling adapter speak.
+            "layout_port",
             // The config-parse vocabulary every `*_config` fragment needs to
             // read TOML: the shared types, the parser/document, the knob
             // engine, and the color decoder. All xcb-free by construction, so
             // a pure fragment in src/tiling/ may reach them without touching
             // hub wiring.
-            "types",       "document", "parser",  "knob",  "color",
+            "types", "document", "parser", "knob",
+            "color",
         };
         for (shelf) |m| if (std.mem.eql(u8, m, dep)) return true;
         // The generated config facade: injected into every module like the
@@ -3434,9 +3585,9 @@ const Module = struct {
         if (source_paths.get(dep)) |dep_path| {
             if (std.mem.eql(u8, layer, "tiling")) {
                 if (std.mem.startsWith(u8, dep_path, "src/tiling/")) return true;
-                if (std.mem.eql(u8, dep, "tiling_contract")) return true;
-                // tiling_sections canonicalizes layout names through the
-                // config-layer vocab module (which itself stays pure).
+                if (std.mem.eql(u8, dep, "tiling.contract")) return true;
+                // the tiling config fragment canonicalizes layout names through
+                // the config-layer vocab module (which itself stays pure).
                 if (std.mem.eql(u8, dep, "layout_names")) return true;
             }
             if (std.mem.eql(u8, layer, "config")) {
@@ -3496,7 +3647,7 @@ const Module = struct {
             var edges = std.ArrayListUnmanaged([]const u8).empty;
             defer edges.deinit(b.allocator);
             if (source_paths.get(name)) |rel_path| {
-                importEdgesOf(b, rel_path, all, &edges) catch |err| {
+                importEdgesOf(b, rel_path, all, mod, &edges) catch |err| {
                     std.debug.print(
                         "Error: could not scan {s} for import edges: {s}\n",
                         .{ rel_path, @errorName(err) },

@@ -8,7 +8,7 @@
 // build-gate: level
 
 const std = @import("std");
-const level = @import("level");
+const level = @import("bar.level");
 
 test "snapHalf steps the 2.5 % detent grid" {
     // From a clean level, one wheel step is 2.5 % (five half-percent units).
