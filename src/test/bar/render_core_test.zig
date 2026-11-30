@@ -465,6 +465,35 @@ test "P2-59 width-stable fast path: one dirty segment blits only its slot; fact 
     try testing.expect(!s.dirty.flag);
 }
 
+test "a width-changing fact bump reflows the row with a full redraw" {
+    var fx = try Fixture.setup();
+    defer fx.teardown();
+    const s = fx.s;
+
+    // Baseline: every segment has a recorded bound and a solved position.
+    renderFull(fx);
+    const ws_id = segmod.segId("workspaces").?;
+    const ws_before = render.recordedBound(s, ws_id).?;
+
+    // Mod+5 shape: the all-view flag flips and the window module bumps the
+    // window fact, which only marks the `.frame` segments (workspaces, title)
+    // dirty. The collapse shrinks the workspaces slot, so every slot after it
+    // shifts and the vacated tag pixels must be cleared.
+    pipeline.mut().all_view_active = true;
+    render.markDirtySource(s, .frame);
+    try testing.expect(!render.isFullDirty(s));
+
+    render.performDraw();
+
+    const ws_after = render.recordedBound(s, ws_id).?;
+    try testing.expect(ws_after.w < ws_before.w);
+    // The draw must escalate to a whole-row repaint; a partial draw would leave
+    // the old tags and the shifted layout/variants pixels on screen until an
+    // unrelated full redraw lands (the reported couple-second lag).
+    try testing.expectEqual(@as(u16, 0), s.dirty.span_x);
+    try testing.expectEqual(bar_w, s.dirty.span_w);
+}
+
 test "P2-62 draw-failure log is rate-limited per segment id: first logs, repeats bounded" {
     var fx = try Fixture.setup();
     defer fx.teardown();

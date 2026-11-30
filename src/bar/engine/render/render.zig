@@ -280,6 +280,16 @@ pub fn recordedBound(self: *const State, id: usize) ?SegBound {
     return null;
 }
 
+/// True when `id`'s newly solved width differs from the bound it held on the
+/// previous frame. Bounds are recorded during paint, so solve still reads the
+/// previous layout's widths. A null/unrecorded slot (never laid out, or
+/// non-clickable) cannot prove a reflow, so it does not raise one.
+fn widthChanged(self: *const State, id: ?usize, w: u16) bool {
+    const i = id orelse return false;
+    const b = recordedBound(self, i) orelse return false;
+    return b.w != w;
+}
+
 /// Measures a segment's natural (reserved) width via its uniform
 /// naturalWidth hook, or 0 for an unknown/removed segment name (null id).
 pub fn measureSegmentWidth(self: *State, frame: *const segmod.Frame, id: ?usize) u16 {
@@ -571,6 +581,12 @@ pub const RowPlan = struct {
     right_x: u16 = 0,
     cluster: RightCluster = .{},
     overflowed: bool = false,
+    /// A slot's solved width differs from the bound it held on the previous
+    /// frame. Every later slot shifted, and the pixels the old width occupied
+    /// must be cleared, so the draw escalates to a full redraw (see
+    /// drawAllInner). Width-changing fact bumps (the all-view tag collapse)
+    /// reach solve without marking those downstream slots dirty.
+    reflow: bool = false,
 
     /// Appends a solved slot. On overflow the slot is DROPPED and `len` is left
     /// alone, so `slots[0..len]` can never index past the array; the drop loses
@@ -658,7 +674,7 @@ fn drawRowSegment(
 /// measures/pins every slot, paint walks it. Nothing in solve draws; no measuring in paint.
 fn drawAllInner(s: *State, ctx: *segmod.DrawCtx) void {
     const r = &s.render;
-    const is_full_redraw = isFullDirty(s);
+    var is_full_redraw = isFullDirty(s);
     s.dirty.span_x = 0;
     s.dirty.span_w = 0;
 
@@ -668,6 +684,19 @@ fn drawAllInner(s: *State, ctx: *segmod.DrawCtx) void {
 
     var plan: RowPlan = .{ .right_x = r.width };
     solveRowPlan(s, ctx, &plan);
+    // A fact change can alter a segment's reserved width without marking the
+    // downstream slots dirty (the all-view tag collapse shrinks the workspaces
+    // slot while only `.frame` segments repaint). Every later slot shifted and
+    // the pixels the old width occupied must be cleared, so escalate to a full
+    // redraw and re-solve with every segment repaintable -- otherwise the stale
+    // tags and shifted neighbors survive until an unrelated full redraw.
+    if (!is_full_redraw and plan.reflow) {
+        markDirty(s);
+        is_full_redraw = true;
+        clearRegion(s, 0, r.width);
+        plan = .{ .right_x = r.width };
+        solveRowPlan(s, ctx, &plan);
+    }
     paintRowPlan(s, ctx, &plan, is_full_redraw);
 }
 
@@ -725,6 +754,7 @@ pub fn solveRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *RowPlan) void {
                         center_row.centerShare(remaining, center_count, center_idx)
                     else
                         measureSegmentWidth(s, fr, id);
+                    if (widthChanged(s, id, w)) plan.reflow = true;
                     claimed = claimed +% w +% (if (is_center) 0 else scaled_spacing);
                     plan.push(.{
                         .id = id,
@@ -754,6 +784,7 @@ pub fn solveRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *RowPlan) void {
                     i -= 1;
                     const id = segmod.segId(lay.segments.items[i]);
                     const seg_w = if (widths) |ws| ws[i] else measureSegmentWidth(s, fr, id);
+                    if (widthChanged(s, id, seg_w)) plan.reflow = true;
                     // Saturating: a pathological width sum clamps at 0.
                     cur_x = cur_x -| seg_w;
                     if (pending_gap) cur_x = cur_x -| scaled_spacing;
