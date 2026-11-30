@@ -118,7 +118,7 @@ segments = ["title"]
 segments = ["cpu", "ram", "volume", "brightness", "clock"]
 
 # Workspace rules
-# Maps window class names to workspaces. Two formats:
+# Maps window class names to workspaces, or excludes them from tiling.
 #
 # Numbered arrays (workspace -> list of classes):
 #   1 = ["firefox", "Navigator"]
@@ -126,11 +126,17 @@ segments = ["cpu", "ram", "volume", "brightness", "clock"]
 # Class-keyed integers (class -> workspace):
 #   firefox = 1
 #
+# Class-keyed floats (admit floating instead of tiling):
+#   spectacle = "float"
+#
 # Per-workspace sub-tables:
 #   [workspace.rules.1]
 #   firefox = true
 
 [workspace.rules]
+# Screenshot utility: keep its own geometry, or tiling crops the capture
+spectacle = "float"
+Spectacle = "float"
 # Browser
 1 = ["firefox", "Navigator"]
 # Socials
