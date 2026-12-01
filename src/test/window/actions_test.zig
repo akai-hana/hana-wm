@@ -145,6 +145,61 @@ test "actions: tag/detag, pin, and all-workspaces view transitions" {
     try std.testing.expect(!m.all_view_active);
 }
 
+// The bar hides for a fullscreen window by reacting to the fullscreen fact, so
+// entering all-view must bump that fact when a covering window on ANOTHER
+// workspace now shares this screen -- and bump again when leaving the view
+// stops sharing it. A toggle that leaves the current workspace's occupancy
+// unchanged must not churn the fact.
+test "actions: all-workspaces bumps the fullscreen fact when a foreign cover becomes visible" {
+    var fx = try fixture.setUp("actions_test");
+    defer fx.deinit();
+    const m = pipeline.mut();
+    const home: u8 = @intCast(m.current.index);
+    const other: u8 = if (home == 0) 1 else 0;
+
+    // An ordinary tiled window on the home workspace: no screen cover.
+    const w1 = fx.createWindow();
+    window.mapRequest(w1, 0, true, null, null);
+    fx.flush();
+
+    // Nothing fullscreen anywhere, so both directions of the toggle leave the
+    // fact alone (no bar churn on a plain all-view round-trip).
+    const quiet = core.fullscreen.rev();
+    workspaces.allWorkspaces();
+    fx.flush();
+    try std.testing.expect(m.all_view_active);
+    try std.testing.expectEqual(quiet, core.fullscreen.rev());
+    workspaces.allWorkspaces();
+    fx.flush();
+    try std.testing.expect(!m.all_view_active);
+    try std.testing.expectEqual(quiet, core.fullscreen.rev());
+
+    // w2 lives on a neighbor workspace and is fullscreen there. Setting the
+    // capture directly keeps this independent of the fullscreen toggle path;
+    // `covering_ws` is the single authority on the target.
+    const w2 = fx.createWindow();
+    window.mapRequest(w2, 0, true, null, null);
+    workspaces.moveToWorkspace(w2, other);
+    fx.flush();
+    const e2 = m.store.getPtr(w2) orelse return error.UnknownWindow;
+    e2.presence = .covering;
+    e2.covering_ws = model.WSId.fromIndex(other);
+
+    // Entering all-view makes the foreign cover visible here: the fact bumps
+    // so the bar hides. Leaving the view parks it: the fact bumps back.
+    const before_enter = core.fullscreen.rev();
+    workspaces.allWorkspaces();
+    fx.flush();
+    try std.testing.expect(m.all_view_active);
+    try std.testing.expectEqual(before_enter +% 1, core.fullscreen.rev());
+
+    const before_exit = core.fullscreen.rev();
+    workspaces.allWorkspaces();
+    fx.flush();
+    try std.testing.expect(!m.all_view_active);
+    try std.testing.expectEqual(before_exit +% 1, core.fullscreen.rev());
+}
+
 test "actions: pin_window is a no-op when [workspaces] pinning is disabled" {
     var fx = try fixture.setUp("actions_pinning_off");
     defer fx.deinit();

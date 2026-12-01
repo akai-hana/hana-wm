@@ -91,4 +91,16 @@ test "F03: fullscreen occupancy forces the bar hidden" {
     const both = visibility.desiredVisibility(m, 0, true);
     try testing.expect(both.should_be_visible);
     try testing.expectEqual(.user_and_workspace, both.reason);
+
+    // All-view makes a covering window anchored on ANOTHER workspace visible
+    // here, so the same coercion fires without the window moving. Leaving the
+    // view restores the natural decision.
+    try window_state_ops.register(m, 2, model.WSId.fromIndex(1));
+    const other = m.store.getPtr(2).?;
+    other.presence = .covering;
+    other.covering_ws = model.WSId.fromIndex(1);
+    m.all_view_active = true;
+    try testing.expect(visibility.barForcedHiddenByFullscreen(m, 0));
+    m.all_view_active = false;
+    try testing.expect(!visibility.barForcedHiddenByFullscreen(m, 0));
 }

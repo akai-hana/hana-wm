@@ -110,18 +110,21 @@ pub fn collectCyclePool(m: *const model_mod.Model, ws: model_mod.WSId, buf: []mo
         return 1;
     }
     var seen: [model_mod.store_capacity]bool = [_]bool{false} ** model_mod.store_capacity;
-    var n: usize = 0;
-    // Pass 1: the shown workspace's tiled order == screen order. indexOf
-    // locates the store row, at() reads it -- one search per window.
-    for (m.ws[ws.index].tiled_order.constSlice()) |w| {
-        if (n == buf.len) break;
+    // Pass 1: the shown workspace's tiled order (local members, then pinned
+    // windows homed elsewhere) == screen order. Compact in place, dropping
+    // entries that are not visible here (a parked window keeps its slot until
+    // the minimize path relists it).
+    var n = model_mod.tiledOrderOnWs(m, ws, buf);
+    var kept: usize = 0;
+    for (buf[0..n]) |w| {
         const slot = m.store.indexOf(w) orelse continue;
         const e = m.store.at(slot).val;
         if (!model_mod.visibleEntry(m, e, ws)) continue;
         seen[slot] = true;
-        buf[n] = w;
-        n += 1;
+        buf[kept] = w;
+        kept += 1;
     }
+    n = kept;
     // Pass 2: the untiled tail, after the tiled run. Store order, so floating
     // windows keep a stable order among themselves.
     for (0..m.store.count()) |slot| {

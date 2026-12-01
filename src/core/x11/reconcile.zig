@@ -355,26 +355,23 @@ fn computeLayoutForWs(m: *const model.Model, ctx: *Ctx, plan: *Plan, ws: model.W
 
     plan.fs_win = model.coveringOccupantOn(m, ws, .anchored_or_visible);
 
-    var order_buf: [model.store_capacity]model.WindowId = undefined;
-    var hints_buf: [model.store_capacity]model.SizeHints = undefined;
     // ONE activation gate, and it also SUPPLIES the geometry: gating on the
     // resolved kind keeps geometry in step with what the bar reports as the
     // active layout (enabled AND registered).
     const params = &m.ws[ws.index].params;
     if (plan.fs_win == null) {
-        var n: usize = 0;
-        const tiled = &m.ws[ws.index].tiled_order;
-        for (tiled.constSlice()) |w| {
-            const slot = m.store.indexOf(w) orelse continue;
-            const e = m.store.at(slot).val;
-            if (!model.taggedOn(e.*, ws)) continue;
-            // First write wins; the store holds each id once (defensive).
-            if (plan.pl_of_slot[slot] == null) plan.pl_of_slot[slot] = n;
-            order_buf[n] = w;
-            hints_buf[n] = e.size_hints;
-            n += 1;
-        }
+        var order_buf: [model.store_capacity]model.WindowId = undefined;
+        // Local tiled members plus pinned tiled windows homed elsewhere, so a
+        // pinned window is laid out against THIS workspace's window set.
+        const n = model.tiledOrderOnWs(m, ws, &order_buf);
         if (n > 0) {
+            var hints_buf: [model.store_capacity]model.SizeHints = undefined;
+            for (order_buf[0..n], 0..) |w, i| {
+                const slot = m.store.indexOf(w) orelse continue;
+                // First write wins; the store holds each id once (defensive).
+                if (plan.pl_of_slot[slot] == null) plan.pl_of_slot[slot] = i;
+                hints_buf[i] = m.store.at(slot).val.size_hints;
+            }
             // The provider's `count` is zero exactly when no layout subsystem
             // is present; combined with the caller-resolved activation gate,
             // that is the ONE condition under which every window floats.
@@ -414,8 +411,9 @@ fn resizeParkedForWorkspaces(m: *const model.Model, ctx: *Ctx) void {
     for (0..model.max_workspaces) |i| {
         const ws = model.WSId.fromIndex(i);
         if (ws.eql(m.current)) continue;
-        // Cheap guard: tiled_order is the membership the compute iterates.
-        if (m.ws[i].tiled_order.len == 0) continue;
+        // Cheap guard: some tiled membership (local or a pinned window homed
+        // elsewhere) is what the compute iterates.
+        if (model.tiledCountOnWs(m, ws) == 0) continue;
         // Covered workspaces compute no placements; skip the compute outright.
         if (model.coveringOccupantOn(m, ws, .anchored_or_visible) != null) continue;
         plan.placements = .{};
