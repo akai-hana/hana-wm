@@ -274,11 +274,23 @@ pub fn allWorkspaces() void {
         return;
     };
     const m = pipeline.mut();
+    // All-view changes which covering windows are visible on the current
+    // workspace: a fullscreen window elsewhere now shares this screen. The
+    // bar's screen claim must follow the same fact as a workspace switch.
+    const had_cover = model.coveringOccupantOn(m, m.current, .anchored_or_visible) != null;
     const entering = wm.workspaces.toggleAllView.?(m);
+    const has_cover = model.coveringOccupantOn(m, m.current, .anchored_or_visible) != null;
     var ft: focus.FocusTransition = .none;
     if (!entering and m.focused != null and !model.visibleOn(m, m.focused.?, m.current)) {
         ft = focus.focusFallback(m, .tiling_operation);
     }
+    // Apply the new claim NOW (before the reconcile snapshots the workarea),
+    // exactly like switchWorkspace, so the first pass already uses the
+    // bar-less area when a fullscreen window now owns the screen and the bar
+    // hides (or returns on exit). Bump the fact only when the answer actually
+    // changed, so a no-cover toggle does not churn a bar visibility pass.
+    surfaces.updateBarVisibilityForWorkspace(m.current.index);
+    if (had_cover != has_cover) core.fullscreen.bump();
     reconcile_tails.retile(.{ .mode = .focus_restack }, ft);
 }
 

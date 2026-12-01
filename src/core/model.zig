@@ -507,13 +507,41 @@ pub inline fn taggedOn(e: Entry, ws: WSId) bool {
 }
 
 /// Number of windows placed in tiled slots of `ws`: entries of `ws`'s
-/// tiled_order whose tag mask includes `ws`. Viewport slot math and
-/// diagnostics share this read.
+/// tiled_order whose tag mask includes `ws`, plus pinned tiled windows homed
+/// elsewhere (see `tiledOrderOnWs`). Viewport slot math and diagnostics share
+/// this read.
 pub fn tiledCountOnWs(m: *const Model, ws: WSId) usize {
+    var buf: [store_capacity]WindowId = undefined;
+    return tiledOrderOnWs(m, ws, &buf);
+}
+
+/// Fills `buf` with the tiled windows laid out on `ws`, in slot order, and
+/// returns the count. Only the first `buf.len` entries are written.
+///
+/// `ws.tiled_order` is the LOCAL membership (single-home invariant): windows
+/// homed here that still carry the tag. Pinned tiled windows are visible on
+/// every workspace but live in their home's list, so they are appended (store
+/// order) when this workspace does not already hold them. Each workspace's
+/// layout therefore adapts a pinned window to its own window set instead of
+/// leaving it parked at its home geometry.
+pub fn tiledOrderOnWs(m: *const Model, ws: WSId, buf: []WindowId) usize {
     var n: usize = 0;
     for (m.ws[ws.index].tiled_order.constSlice()) |w| {
+        if (n == buf.len) break;
         const e = m.store.get(w) orelse continue;
-        if (taggedOn(e, ws)) n += 1;
+        if (!taggedOn(e, ws)) continue;
+        buf[n] = w;
+        n += 1;
+    }
+    var it = m.store.iterator();
+    while (it.next()) |row| {
+        if (n == buf.len) break;
+        const e = row.val;
+        if (e.anchor != .tiled or e.presence != .present) continue;
+        if (!isPinned(e.*)) continue;
+        if (m.ws[ws.index].tiled_order.indexOfScalar(row.key) != null) continue;
+        buf[n] = row.key;
+        n += 1;
     }
     return n;
 }

@@ -190,6 +190,40 @@ test "fullscreen enter: winner fullscreened (rect=screen, bw=0), others parked; 
     try fx.rec.expectGeomRect(3, 302, golden.stack, null);
 }
 
+test "pinned tiled window adopts a foreign workspace's layout instead of keeping its home geometry" {
+    var fx: Fixture = undefined;
+    fx.init();
+    defer fx.deinit();
+
+    // A two-window workspace gives the future pinned window a master half-split
+    // as its home geometry.
+    const ws2 = model.WSId.fromIndex(2);
+    try window_state_ops.register(&fx.m, 801, ws2);
+    try window_state_ops.register(&fx.m, 802, ws2);
+    fx.m.current = ws2;
+    focus.setFocus(&fx.m, 801);
+    fx.reconcile(.{}); // baseline: 801 master, 802 stack
+
+    // Mod+Shift+5 on the tiled window: pin it to every workspace.
+    fx.m.store.getPtr(801).?.mask = model.ALL_MASK;
+
+    // Switch to an EMPTY workspace. The pinned window is now the only tiled
+    // window here, so it must fill the single slot -- not stay at the master
+    // half-width it held on its home workspace.
+    fx.m.current = model.WSId.fromIndex(1);
+    fx.rec.clear();
+    fx.reconcile(.{});
+
+    var pinned_rect: ?model.Rect = null;
+    for (fx.rec.ops.items) |op| {
+        if (op != .configure) continue;
+        if (op.configure.win != 801) continue;
+        pinned_rect = op.configure.rect;
+    }
+    try testing.expect(pinned_rect != null);
+    try testing.expectEqual(golden.single, pinned_rect.?);
+}
+
 test "fullscreen enter keeps sibling geometry, only repositions it off-screen" {
     var fx: Fixture = undefined;
     fx.init();
