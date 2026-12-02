@@ -1,0 +1,3887 @@
+<!DOCTYPE html>
+<html lang="ca" class="js-focus-visible js" data-platform="Linux x86_64" data-js-focus-visible=""><head>
+<meta http-equiv="content-type" content="text/html; charset=UTF-8">
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Documentació i apunts">
+      
+      
+      
+        
+      
+      
+      
+      
+        
+      
+      
+        
+      
+      
+        
+      
+      
+      <link rel="icon" href="https://materials.pages.inf.edt.cat/react/assets/images/favicon.png">
+      <meta name="generator" content="zensical-0.1.4">
+    
+    
+      
+        
+      
+    
+    
+      
+        
+      
+      <link rel="stylesheet" href="12.%20Crear%20objectes%20on%20prem%20l'usuari%20-%20React_files/main.5cb9f1ba.min_EXWC.css">
+      
+        
+          
+        
+        <link rel="stylesheet" href="12.%20Crear%20objectes%20on%20prem%20l'usuari%20-%20React_files/palette.b60ce83d.min_EXWC.css">
+      
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com/" crossorigin="">
+        <link rel="stylesheet" href="12.%20Crear%20objectes%20on%20prem%20l'usuari%20-%20React_files/css_EXWC.css">
+        <style>:root{--md-text-font:"Inter";--md-code-font:"JetBrains Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce(((e,t)=>(e<<5)-e+t.charCodeAt(0)),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    
+      
+
+    
+    
+  <meta name="theme-color" content="#0b0c0f0036"><meta name="color-scheme" content="dark"><link rel="canonical" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/"><link rel="prev" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/11.%20Carregar%20models%20i%20animacions/"><link rel="next" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/13.%20Nivells%20autom%C3%A0tics%20amb%20un%20mapa/"><title>12. Crear objectes on prem l'usuari - React</title></head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo" data-md-color-media="(prefers-color-scheme)">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer" aria-hidden="true"></label>
+    <div data-md-component="skip">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#__skip" class="md-skip">
+        Salta el contingut
+      </a>
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--lifted md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Capçalera">
+    <a href="https://materials.pages.inf.edt.cat/react/" title="React" class="md-header__button md-logo" aria-label="React" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"></path></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-menu" viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h16"></path></svg>
+      <span class="md-visually-hidden">Navegació</span>
+    </label>
+    <div class="md-header__title md-header__title--active" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            React
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              12. Crear objectes on prem l'usuari
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo" aria-label="Switch to light mode" type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_1">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m14.3 16-.7-2h-3.2l-.7 2H7.8L11 7h2l3.2 9zM20 8.69V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12zm-9.15 3.96h2.3L12 9z"></path></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo" aria-label="Switch to dark mode" type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_2" hidden="">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"></path></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo" aria-label="Switch to system preference" type="radio" name="__palette" id="__palette_2">
+    
+      <label class="md-header__button md-icon" title="Switch to system preference" for="__palette_0" hidden="">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"></path></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"></path><circle cx="11" cy="11" r="8"></circle></svg>
+          <span class="md-visually-hidden">Cerca</span>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog" aria-label="Cerca">
+  <button type="button" class="md-search__button">
+    Cerca
+  </button>
+</div>
+      
+    
+    <div class="md-header__source">
+      
+        <a href="https://gitlab.inf.edt.cat/materials/react" title="Ves al repositori" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"></path></svg>
+  </div>
+  <div class="md-source__repository">
+    materials/react
+  </div>
+</a>
+      
+    </div>
+  </nav>
+  
+    
+      
+<nav class="md-tabs" aria-label="Pestanyes" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list" style="--md-tabs-start-opacity: 1; --md-tabs-end-opacity: 1;">
+      
+        
+  
+  
+  
+  
+    
+      
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item">
+        <a href="https://materials.pages.inf.edt.cat/react/React/01_primera_app/" class="md-tabs__link">
+          
+  
+  React
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item">
+        <a href="https://materials.pages.inf.edt.cat/react/React%20Native/" class="md-tabs__link">
+          
+  
+  React Native
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/" class="md-tabs__link">
+          
+  
+  React Native with babylonjs
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation">
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navegació" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="https://materials.pages.inf.edt.cat/react/" title="React" class="md-nav__button md-logo" aria-label="React" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"></path></svg>
+
+    </a>
+    React
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://gitlab.inf.edt.cat/materials/react" title="Ves al repositori" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"></path></svg>
+  </div>
+  <div class="md-source__repository">
+    materials/react
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list">
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_1">
+        
+          
+          <label class="md-nav__link" for="__nav_1" id="__nav_1_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  React
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_1_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_1">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  React
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React/01_primera_app/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Primers passos
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React/03_JSX/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  JSX
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React/04_Rutas/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Rutas
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React/05_Fetch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Peticions de dades (Fetch)
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React/06_practica/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Practiques React
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React/10_exercicis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exercicis React.
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React/11_ejemplos/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exemples
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  React Native
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2" id="__nav_2_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  React Native
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_2">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/01.%20Inicialitzar%20Aplicaci%C3%B3/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  01. Inicialitzar Aplicació
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2_2" id="__nav_2_2_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_2_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_2">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  01. Inicialitzar Aplicació
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/01.%20Inicialitzar%20Aplicaci%C3%B3/exercicis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exercicis
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_3">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/02.%20Components/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  02. Components
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2_3" id="__nav_2_3_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_3_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_3">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  02. Components
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/02.%20Components/01.%20exemples/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exemples Practics
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/02.%20Components/02.%20exercicis-advance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exercicis avançats
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/02.%20Components/03.%20exercicis-basics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exercicis Basics
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_4">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/03.%20Esdeveniments/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  03. Esdeveniments
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_5">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/04.%20StyleSheet/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  04. StyleSheet
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2_5" id="__nav_2_5_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_5_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_5">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  04. StyleSheet
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/04.%20StyleSheet/exercicis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exercicis StyleSheet
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_6">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/05.%20Typescript/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  05. Typescript
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2_6" id="__nav_2_6_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_6_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_6">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  05. Typescript
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/05.%20Typescript/exercicis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exercicis Type script
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_7">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/06.%20States/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  06. States
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2_7" id="__nav_2_7_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_7_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_7">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  06. States
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/06.%20States/exercicis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exercicis
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_8">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/07.%20Navigation/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  07. Navigation
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2_8" id="__nav_2_8_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_8_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_8">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  07. Navigation
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/07.%20Navigation/exercicis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exercicis
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_9">
+        
+          
+          <label class="md-nav__link" for="__nav_2_9" id="__nav_2_9_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  08. Lifecicle
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_9_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_9">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  08. Lifecicle
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/08.%20Lifecicle/idnex/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Ciclo de vida
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_10">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/09.%20Storage/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  09. Storage
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_11">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/10.%20Desplegament/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  10. Desplegament
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_12">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/11.%20Heat%20map/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  11. Heat map
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2_12" id="__nav_2_12_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_12_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_12">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  11. Heat map
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_12_2">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/11.%20Heat%20map/exemple/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exemple
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_13">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/12.%20Formularios/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  12. Formularios
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_14">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Practiques/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Practiques
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_15">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Tutorial/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Tutorial
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2_15" id="__nav_2_15_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_15_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_15">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Tutorial
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Tutorial/01-instalacio-configuracio/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  1. Instal·lació i configuració
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Tutorial/02-pantalla-components/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  2. Primera pantalla interactiva
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Tutorial/03-components-reutilitzables/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  3. Crear components reutilitzables
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Tutorial/04-estat-esdeveniments/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  4. Preparar l'estat de la calculadora
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Tutorial/05-estils-accessibilitat/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  5. Millorar l'aspecte de la calculadora
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Tutorial/06-operacions-validacions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  6. Afegir les operacions, pas a pas
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Tutorial/07-codi-complet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  7. Codi complet
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Tutorial/08-proves-mobil/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  8. Proves i execució al mòbil
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+        
+        
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" checked="checked">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  React Native with babylonjs
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_3" id="__nav_3_label" tabindex="">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="true">
+            <label class="md-nav__title" for="__nav_3">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  React Native with babylonjs
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_2">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/01.%20Configuraci%C3%B3%20inicial/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  01. Configuració inicial
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_3">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/02.%20Teoria%20b%C3%A0sica%20de%20videojocs/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  02. Teoria bàsica de videojocs
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_4">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/03.%20C%C3%A0mera,%20jugador%20i%20entrada/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  03. Càmera, jugador i entrada
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_5">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/04.%20Colliders%20i%20triggers/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  04. Colliders i triggers
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_6">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/05.%20NPC%20-%20Patrulla/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  05. NPC   Patrulla
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_7">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/06.%20Barra%20de%20vida/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  06. Barra de vida
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_8">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/07.%20Disparar/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  07. Disparar
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_9">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/08.%20NPC%20-%20Visi%C3%B3%20i%20atac/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  08. NPC   Visió i atac
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_10">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/09.%20C%C3%A0rrega%20de%20nivells/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  09. Càrrega de nivells
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_11">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  10. Rotacions
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_12">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/11.%20Carregar%20models%20i%20animacions/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  11. Carregar models i animacions
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+    
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_13" checked="checked">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/" class="md-nav__link md-nav__link--active">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  12. Crear objectes amb un clic
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_14">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/13.%20Nivells%20autom%C3%A0tics%20amb%20un%20mapa/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  13. Nivells automàtics amb un mapa
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc">
+                <div class="md-sidebar__scrollwrap">
+                  
+                    
+                    
+                    
+                      
+                    
+                    
+                      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+                      <div class="md-sidebar-button__wrapper">
+                        <label class="md-sidebar-button" for="__toc"></label>
+                      </div>
+                    
+                  
+                  <div class="md-sidebar__inner">
+                    
+
+
+<nav class="md-nav md-nav--secondary" aria-label="Taula de continguts">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Taula de continguts
+    </label>
+    <ul class="md-nav__list" data-md-component="toc">
+      
+        <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#1-que-es-el-picking" class="md-nav__link md-nav__link--passed">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        1. Què és el picking
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#2-escoltar-el-ratoli-i-els-tocs" class="md-nav__link md-nav__link--passed md-nav__link--active">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        2. Escoltar el ratolí i els tocs
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="2. Escoltar el ratolí i els tocs">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#prova-rapida-una-esfera-on-prems" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Prova ràpida: una esfera on prems
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#3-la-graella" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        3. La graella
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="3. La graella">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#del-punt-a-la-cella-i-de-la-cella-al-centre" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Del punt a la cel·la i de la cel·la al centre
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#recordar-quines-celles-estan-ocupades" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Recordar quines cel·les estan ocupades
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#4-la-classe-graella" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        4. La classe Graella
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="4. La classe Graella">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#detalls-importants" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Detalls importants
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#5-afegir-la-graella-al-joc" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        5. Afegir la graella al joc
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="5. Afegir la graella al joc">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#per-que-la-regla-on-es-pot-construir-es-del-joc" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Per què la regla "on es pot construir" és del Joc?
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#tot-el-que-ja-funcionava-funciona-amb-les-caixes-noves" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Tot el que ja funcionava, funciona amb les caixes noves
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#comprovacio" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Comprovació
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#todo" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        TODO
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#referencies" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Referències
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                <a id="__skip" tabindex="-1"></a>
+                
+                  
+
+  
+    <a href="https://gitlab.inf.edt.cat/-/ide/project/materials/react/edit/main/-/docs/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/index.md" title="Edita aquesta pàgina" class="md-content__button md-icon" rel="edit">
+      
+      <span aria-hidden="true">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20.71 7.04c.39-.39.39-1.04 0-1.41l-2.34-2.34c-.37-.39-1.02-.39-1.41 0l-1.84 1.83 3.75 3.75M3 17.25V21h3.75L17.81 9.93l-3.75-3.75z"></path></svg>
+      </span>
+      <span class="md-visually-hidden">Edita aquesta pàgina</span>
+    </a>
+  
+  
+
+
+<h1 id="12-crear-objectes-on-prem-lusuari">12. Crear objectes on prem l'usuari<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#12-crear-objectes-on-prem-lusuari" title="Permanent link">¶</a></h1>
+<p>Molts jocs permeten <strong>col·locar coses al món</strong> amb un clic o un toc: torres en un <em>tower defense</em>, edificis en un joc d'estratègia, blocs en un joc de construcció... En aquest apartat aprendrem:</p>
+<ul>
+<li>Què és el <strong><em>picking</em></strong>: saber quin objecte 3D i quin punt hi ha sota el ratolí o el dit.</li>
+<li>Escoltar el ratolí i els tocs amb <code>onPointerObservable</code>.</li>
+<li>Crear un objecte al punt exacte on s'ha premut.</li>
+<li>Dibuixar una <strong>graella</strong> (<em>grid</em>) al terra i <strong>ajustar</strong> el punt a la cel·la més propera.</li>
+<li>Crear una <strong>caixa</strong> a la cel·la premuda (i treure-la si es torna a prémer), amb un cursor que mostra on es construirà.</li>
+<li>Fer que les caixes construïdes siguin <strong>colliders</strong>: bloquegen el jugador, els projectils i la visió dels NPC. Pots construir-te parapets!</li>
+</ul>
+<p><strong>Punt de partida:</strong> el joc dels apartats anteriors (funciona igual a partir de l'apartat 9).</p>
+<h2 id="1-que-es-el-picking">1. Què és el picking<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#1-que-es-el-picking" title="Permanent link">¶</a></h2>
+<p>La pantalla és 2D, però el món és 3D. Quan l'usuari prem un punt de la pantalla, Babylon llança un <strong>raig</strong> des de la càmera que passa per aquell píxel i mira quina és la <strong>primera malla</strong> que travessa:</p>
+<div class="highlight"><pre id="__code_37"><span></span><nav class="md-code__nav"><button class="md-code__button" title="Còpia al porta-retalls" data-clipboard-target="#__code_37 &gt; code" data-md-type="copy"></button></nav><code>     càmera
+       ●
+        ╲  raig que passa pel píxel premut
+         ╲
+   ───────╲──────── pantalla
+           ╲
+            ╲        ┌─────┐
+             ╲       │caixa│   ← si el raig la toca primer, pickedMesh = caixa
+              ╲      └─────┘
+   ────────────●────────────── terra
+          pickedPoint (punt exacte on el raig toca el terra)
+</code></pre></div>
+<p>El resultat és un objecte <code>PickingInfo</code>:</p>
+<div class="md-typeset__scrollwrap"><div class="md-typeset__table"><table>
+<thead>
+<tr>
+<th>Propietat</th>
+<th>Què conté</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>hit</code></td>
+<td><code>true</code> si el raig ha tocat alguna malla</td>
+</tr>
+<tr>
+<td><code>pickedMesh</code></td>
+<td>La malla tocada</td>
+</tr>
+<tr>
+<td><code>pickedPoint</code></td>
+<td>El punt 3D exacte (en coordenades del món) on l'ha tocat</td>
+</tr>
+<tr>
+<td><code>distance</code></td>
+<td>Distància des de la càmera</td>
+</tr>
+<tr>
+<td><code>getNormal()</code></td>
+<td>La direcció cap on "mira" la cara tocada (útil per apilar blocs)</td>
+</tr>
+</tbody>
+</table></div></div>
+<p>Dues eines per controlar què es pot "picar":</p>
+<ul>
+<li><strong><code>malla.isPickable = false</code></strong>: el raig ignora aquesta malla (ja ho fem amb les barres de vida, el trigger, la fletxa...).</li>
+<li><strong>Predicat</strong>: una funció que rep cada malla i diu si s'ha de tenir en compte. Així podem dir "només el terra i les caixes construïdes", encara que el jugador o un NPC es posin pel mig.</li>
+</ul>
+<h2 id="2-escoltar-el-ratoli-i-els-tocs">2. Escoltar el ratolí i els tocs<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#2-escoltar-el-ratoli-i-els-tocs" title="Permanent link">¶</a></h2>
+<p>Babylon unifica ratolí, tàctil i llapis en els <strong>pointer events</strong>. L'escena té un observable, <code>onPointerObservable</code>, que ens avisa de tot el que passa:</p>
+<div class="md-typeset__scrollwrap"><div class="md-typeset__table"><table>
+<thead>
+<tr>
+<th>Tipus (<code>PointerEventTypes</code>)</th>
+<th>Quan passa</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>POINTERDOWN</code></td>
+<td>Es prem el botó o es recolza el dit</td>
+</tr>
+<tr>
+<td><code>POINTERUP</code></td>
+<td>Es deixa anar</td>
+</tr>
+<tr>
+<td><code>POINTERMOVE</code></td>
+<td>El punter es mou (al mòbil, només mentre el dit és a la pantalla)</td>
+</tr>
+<tr>
+<td><code>POINTERTAP</code></td>
+<td>Clic o toc <strong>curt i sense arrossegar</strong></td>
+</tr>
+<tr>
+<td><code>POINTERDOUBLETAP</code></td>
+<td>Doble clic o doble toc</td>
+</tr>
+<tr>
+<td><code>POINTERWHEEL</code></td>
+<td>Roda del ratolí</td>
+</tr>
+</tbody>
+</table></div></div>
+<div class="admonition tip">
+<p class="admonition-title">Per què POINTERTAP i no POINTERDOWN?</p>
+<p>Arrossegant sobre el canvas girem la càmera. Si construíssim a <code>POINTERDOWN</code>, cada vegada que volguéssim girar la càmera crearíem una caixa. <code>POINTERTAP</code> només salta si el punter <strong>no s'ha mogut</strong> (gairebé) entre prémer i deixar anar: és un clic "de veritat", no un arrossegament.</p>
+</div>
+<h3 id="prova-rapida-una-esfera-on-prems">Prova ràpida: una esfera on prems<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#prova-rapida-una-esfera-on-prems" title="Permanent link">¶</a></h3>
+<p>Abans de fer la graella, provem la idea bàsica. Afegeix <strong>temporalment</strong> aquest codi al final de <code>carregarNivell</code> (recorda importar <code>MeshBuilder</code> i <code>PointerEventTypes</code> de <code>@babylonjs/core</code>):</p>
+<div class="highlight"><span class="filename">app/src/joc/Joc.ts (fragment temporal)</span><pre id="__code_38"><span></span><nav class="md-code__nav"><button class="md-code__button" data-clipboard-target="#__code_38 &gt; code" data-md-type="copy" title="Còpia al porta-retalls"></button></nav><code tabindex="0" class=""><span class="w">    </span><span class="c1">// PROVA: crear una esfera allà on es prem.</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">mon</span><span class="p">.</span><span class="nx">escena</span><span class="p">.</span><span class="nx">onPointerObservable</span><span class="p">.</span><span class="nx">add</span><span class="p">((</span><span class="nx">info</span><span class="p">)</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">info</span><span class="p">.</span><span class="kr">type</span><span class="w"> </span><span class="o">!==</span><span class="w"> </span><span class="nx">PointerEventTypes</span><span class="p">.</span><span class="nx">POINTERTAP</span><span class="p">)</span><span class="w"> </span><span class="k">return</span><span class="p">;</span>
+
+<span class="w">      </span><span class="kd">const</span><span class="w"> </span><span class="nx">pick</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">info</span><span class="p">.</span><span class="nx">pickInfo</span><span class="p">;</span>
+<span class="w">      </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="nx">pick</span><span class="o">?</span><span class="p">.</span><span class="nx">hit</span><span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="o">!</span><span class="nx">pick</span><span class="p">.</span><span class="nx">pickedPoint</span><span class="p">)</span><span class="w"> </span><span class="k">return</span><span class="p">;</span><span class="w"> </span><span class="c1">// no s'ha tocat res</span>
+
+<span class="w">      </span><span class="kd">const</span><span class="w"> </span><span class="nx">esfera</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">MeshBuilder</span><span class="p">.</span><span class="nx">CreateSphere</span><span class="p">(</span><span class="s1">'esfera'</span><span class="p">,</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">diameter</span><span class="o">:</span><span class="w"> </span><span class="kt">0.5</span><span class="w"> </span><span class="p">},</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">mon</span><span class="p">.</span><span class="nx">escena</span><span class="p">);</span>
+<span class="w">      </span><span class="nx">esfera</span><span class="p">.</span><span class="nx">position</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">pick</span><span class="p">.</span><span class="nx">pickedPoint</span><span class="p">.</span><span class="nx">clone</span><span class="p">();</span>
+<span class="w">      </span><span class="nx">esfera</span><span class="p">.</span><span class="nx">position</span><span class="p">.</span><span class="nx">y</span><span class="w"> </span><span class="o">+=</span><span class="w"> </span><span class="mf">0.25</span><span class="p">;</span><span class="w"> </span><span class="c1">// que recolzi a sobre, no a mitges</span>
+<span class="w">    </span><span class="p">});</span>
+</code></pre></div>
+<p>Fes clic al terra: apareix una esfera exactament on has premut. Fes clic sobre una caixa: l'esfera apareix a sobre o al costat de la caixa, perquè el raig toca la caixa abans que el terra. Arrossega per girar la càmera: no apareix res.</p>
+<p>Quan ho hagis provat, <strong>esborra aquest codi</strong>: el substituirem per la graella.</p>
+<h2 id="3-la-graella">3. La graella<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#3-la-graella" title="Permanent link">¶</a></h2>
+<p>Volem que el terra estigui dividit en <strong>cel·les</strong> quadrades i que, en prémer, la caixa aparegui <strong>centrada a la cel·la</strong>, no al punt exacte. Això és el que s'anomena <strong><em>snap to grid</em></strong>.</p>
+<div class="highlight"><pre id="__code_39"><span></span><nav class="md-code__nav"><button class="md-code__button" title="Còpia al porta-retalls" data-clipboard-target="#__code_39 &gt; code" data-md-type="copy"></button></nav><code>   -limit                                   +limit
+     ┌──────┬──────┬──────┬──────┬──────┐
+     │ 0,4  │ 1,4  │ 2,4  │ 3,4  │ 4,4  │
+     ├──────┼──────┼──────┼──────┼──────┤
+     │ 0,3  │ 1,3  │ 2,3  │ 3,3  │ 4,3  │
+     ├──────┼──────┼──────┼──────┼──────┤
+     │ 0,2  │ 1,2  │  ●   │ 3,2  │ 4,2  │   ● punt premut (x, z)
+     ├──────┼──────┼──────┼──────┼──────┤      → cel·la (2, 2)
+     │ 0,1  │ 1,1  │ 2,1  │ 3,1  │ 4,1  │      → la caixa va al centre de (2, 2)
+     ├──────┼──────┼──────┼──────┼──────┤
+     │ 0,0  │ 1,0  │ 2,0  │ 3,0  │ 4,0  │
+     └──────┴──────┴──────┴──────┴──────┘
+   col →        fila ↑
+</code></pre></div>
+<h3 id="del-punt-a-la-cella-i-de-la-cella-al-centre">Del punt a la cel·la i de la cel·la al centre<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#del-punt-a-la-cella-i-de-la-cella-al-centre" title="Permanent link">¶</a></h3>
+<p>El terra va de <code>-limit</code> a <code>+limit</code>. Si desplacem el punt perquè comenci a 0 (<code>x + limit</code>) i el dividim per la mida de la cel·la, la part entera és la columna:</p>
+<div class="highlight"><pre id="__code_40"><span></span><nav class="md-code__nav"><button class="md-code__button" title="Còpia al porta-retalls" data-clipboard-target="#__code_40 &gt; code" data-md-type="copy"></button></nav><code>columna = floor((x + limit) / midaCella)
+fila    = floor((z + limit) / midaCella)
+</code></pre></div>
+<p>I el camí invers, del número de cel·la al seu <strong>centre</strong>:</p>
+<div class="highlight"><pre id="__code_41"><span></span><nav class="md-code__nav"><button class="md-code__button" title="Còpia al porta-retalls" data-clipboard-target="#__code_41 &gt; code" data-md-type="copy"></button></nav><code>centreX = -limit + columna × midaCella + midaCella / 2
+centreZ = -limit + fila    × midaCella + midaCella / 2
+</code></pre></div>
+<p>Exemple amb <code>limit = 20</code> i <code>midaCella = 2</code>: el punt <code>x = 3.3</code> → <code>floor(23.3 / 2) = 11</code> → centre <code>-20 + 22 + 1 = 3</code>. Qualsevol <code>x</code> entre 2 i 4 acaba a la mateixa columna, amb centre a 3.</p>
+<p><img alt="El raig passa pel píxel premut i toca el terra. El punt d'impacte es converteix en una cel·la. A l'exemple, x igual a 3,3 cau a la columna 11, amb centre x igual a 3." src="12.%20Crear%20objectes%20on%20prem%20l'usuari%20-%20React_files/picking-i-cella_EXWC.png"></p>
+<h3 id="recordar-quines-celles-estan-ocupades">Recordar quines cel·les estan ocupades<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#recordar-quines-celles-estan-ocupades" title="Permanent link">¶</a></h3>
+<p>Guardem les caixes en un <code>Map</code> amb una <strong>clau de text</strong> feta amb la columna i la fila: <code>"11,7"</code>. Així saber si una cel·la està ocupada és tan ràpid com <code>construides.has("11,7")</code>.</p>
+<div class="admonition note">
+<p class="admonition-title">Per què no un array de 2 dimensions?</p>
+<p>També es podria fer amb <code>celles[columna][fila]</code>. Amb un <code>Map</code> només guardem les cel·les <strong>ocupades</strong> i no cal saber per endavant quantes n'hi ha. Per a graelles petites, qualsevol de les dues opcions va bé.</p>
+</div>
+<h2 id="4-la-classe-graella">4. La classe Graella<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#4-la-classe-graella" title="Permanent link">¶</a></h2>
+<div class="highlight"><span class="filename">app/src/joc/Graella.ts</span><pre id="__code_42"><span></span><nav class="md-code__nav"><button class="md-code__button" title="Còpia al porta-retalls" data-clipboard-target="#__code_42 &gt; code" data-md-type="copy"></button></nav><code tabindex="0"><span class="k">import</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="nx">Animation</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">Color3</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">Mesh</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">MeshBuilder</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">Observer</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">PickingInfo</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">PointerEventTypes</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">PointerInfo</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">Scene</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">StandardMaterial</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">Vector3</span><span class="p">,</span>
+<span class="w">  </span><span class="kr">type</span><span class="w"> </span><span class="nx">AbstractMesh</span><span class="p">,</span>
+<span class="w">  </span><span class="kr">type</span><span class="w"> </span><span class="nx">Nullable</span><span class="p">,</span>
+<span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'@babylonjs/core'</span><span class="p">;</span>
+<span class="k">import</span><span class="w"> </span><span class="kr">type</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">Caixa</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'./colisions'</span><span class="p">;</span>
+<span class="k">import</span><span class="w"> </span><span class="kr">type</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">Mon</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'./escena'</span><span class="p">;</span>
+
+<span class="kd">const</span><span class="w"> </span><span class="nx">ALCADA_CAIXA</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">1</span><span class="p">;</span>
+
+<span class="kr">type</span><span class="w"> </span><span class="nx">CaixaConstruida</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">malla</span><span class="o">:</span><span class="w"> </span><span class="kt">Mesh</span><span class="p">;</span><span class="w"> </span><span class="nx">collider</span><span class="o">:</span><span class="w"> </span><span class="kt">Caixa</span><span class="w"> </span><span class="p">};</span>
+<span class="kr">type</span><span class="w"> </span><span class="nx">Cella</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">col</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">;</span><span class="w"> </span><span class="nx">fila</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="w"> </span><span class="p">};</span>
+
+<span class="cm">/** Material pla i semitransparent per al cursor. */</span>
+<span class="kd">function</span><span class="w"> </span><span class="nx">materialCursor</span><span class="p">(</span><span class="nx">escena</span><span class="o">:</span><span class="w"> </span><span class="kt">Scene</span><span class="p">,</span><span class="w"> </span><span class="nx">nom</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">,</span><span class="w"> </span><span class="nx">color</span><span class="o">:</span><span class="w"> </span><span class="kt">Color3</span><span class="p">)</span><span class="o">:</span><span class="w"> </span><span class="nx">StandardMaterial</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="kd">const</span><span class="w"> </span><span class="nx">material</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">StandardMaterial</span><span class="p">(</span><span class="nx">nom</span><span class="p">,</span><span class="w"> </span><span class="nx">escena</span><span class="p">);</span>
+<span class="w">  </span><span class="nx">material</span><span class="p">.</span><span class="nx">emissiveColor</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">color</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">material</span><span class="p">.</span><span class="nx">disableLighting</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">material</span><span class="p">.</span><span class="nx">alpha</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">0.45</span><span class="p">;</span>
+<span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="nx">material</span><span class="p">;</span>
+<span class="p">}</span>
+
+<span class="cm">/**</span>
+<span class="cm"> * Graella de construcció sobre el terra.</span>
+<span class="cm"> * Un clic/toc en una cel·la buida hi crea una caixa; en una caixa construïda, la treu.</span>
+<span class="cm"> */</span>
+<span class="k">export</span><span class="w"> </span><span class="kd">class</span><span class="w"> </span><span class="nx">Graella</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">escena</span><span class="o">:</span><span class="w"> </span><span class="kt">Scene</span><span class="p">;</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">limit</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">;</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">cellesPerCostat</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">;</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">construides</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nb">Map</span><span class="o">&lt;</span><span class="kt">string</span><span class="p">,</span><span class="w"> </span><span class="nx">CaixaConstruida</span><span class="o">&gt;</span><span class="p">();</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">cursor</span><span class="o">:</span><span class="w"> </span><span class="kt">Mesh</span><span class="p">;</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">materialLliure</span><span class="o">:</span><span class="w"> </span><span class="kt">StandardMaterial</span><span class="p">;</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">materialOcupat</span><span class="o">:</span><span class="w"> </span><span class="kt">StandardMaterial</span><span class="p">;</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">materialCaixa</span><span class="o">:</span><span class="w"> </span><span class="kt">StandardMaterial</span><span class="p">;</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">observador</span><span class="o">:</span><span class="w"> </span><span class="kt">Nullable</span><span class="o">&lt;</span><span class="nx">Observer</span><span class="o">&lt;</span><span class="nx">PointerInfo</span><span class="o">&gt;&gt;</span><span class="p">;</span>
+
+<span class="w">  </span><span class="cm">/**</span>
+<span class="cm">   * @param mon el món: hi afegirem els colliders de les caixes</span>
+<span class="cm">   * @param midaCella costat de cada cel·la (la mida del terra n'ha de ser múltiple)</span>
+<span class="cm">   * @param potConstruir el Joc decideix si una cel·la es pot ocupar (per exemple, si no hi ha el jugador)</span>
+<span class="cm">   */</span>
+<span class="w">  </span><span class="kr">constructor</span><span class="p">(</span>
+<span class="w">    </span><span class="k">private</span><span class="w"> </span><span class="nx">mon</span><span class="o">:</span><span class="w"> </span><span class="kt">Mon</span><span class="p">,</span>
+<span class="w">    </span><span class="k">private</span><span class="w"> </span><span class="nx">midaCella</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">,</span>
+<span class="w">    </span><span class="k">private</span><span class="w"> </span><span class="nx">potConstruir</span><span class="o">:</span><span class="w"> </span><span class="p">(</span><span class="nx">caixa</span><span class="o">:</span><span class="w"> </span><span class="kt">Caixa</span><span class="p">)</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="kt">boolean</span><span class="p">,</span>
+<span class="w">  </span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">escena</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">mon</span><span class="p">.</span><span class="nx">escena</span><span class="p">;</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">limit</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">mon</span><span class="p">.</span><span class="nx">limit</span><span class="p">;</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">cellesPerCostat</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">Math</span><span class="p">.</span><span class="nx">round</span><span class="p">((</span><span class="k">this</span><span class="p">.</span><span class="nx">limit</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mf">2</span><span class="p">)</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="nx">midaCella</span><span class="p">);</span>
+
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">crearLinies</span><span class="p">();</span>
+
+<span class="w">    </span><span class="c1">// Cursor: un quadrat al terra que marca la cel·la sota el punter.</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">cursor</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">MeshBuilder</span><span class="p">.</span><span class="nx">CreateGround</span><span class="p">(</span>
+<span class="w">      </span><span class="s1">'cursor'</span><span class="p">,</span>
+<span class="w">      </span><span class="p">{</span><span class="w"> </span><span class="nx">width</span><span class="o">:</span><span class="w"> </span><span class="kt">midaCella</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mf">0.95</span><span class="p">,</span><span class="w"> </span><span class="nx">height</span><span class="o">:</span><span class="w"> </span><span class="kt">midaCella</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mf">0.95</span><span class="w"> </span><span class="p">},</span>
+<span class="w">      </span><span class="k">this</span><span class="p">.</span><span class="nx">escena</span><span class="p">,</span>
+<span class="w">    </span><span class="p">);</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">cursor</span><span class="p">.</span><span class="nx">position</span><span class="p">.</span><span class="nx">y</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">0.02</span><span class="p">;</span><span class="w"> </span><span class="c1">// una mica per sobre del terra</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">cursor</span><span class="p">.</span><span class="nx">isPickable</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">false</span><span class="p">;</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">cursor</span><span class="p">.</span><span class="nx">setEnabled</span><span class="p">(</span><span class="kc">false</span><span class="p">);</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">materialLliure</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">materialCursor</span><span class="p">(</span><span class="k">this</span><span class="p">.</span><span class="nx">escena</span><span class="p">,</span><span class="w"> </span><span class="s1">'cursorLliure'</span><span class="p">,</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">Color3</span><span class="p">(</span><span class="mf">0.2</span><span class="p">,</span><span class="w"> </span><span class="mf">0.9</span><span class="p">,</span><span class="w"> </span><span class="mf">0.4</span><span class="p">));</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">materialOcupat</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">materialCursor</span><span class="p">(</span><span class="k">this</span><span class="p">.</span><span class="nx">escena</span><span class="p">,</span><span class="w"> </span><span class="s1">'cursorOcupat'</span><span class="p">,</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">Color3</span><span class="p">(</span><span class="mf">0.95</span><span class="p">,</span><span class="w"> </span><span class="mf">0.25</span><span class="p">,</span><span class="w"> </span><span class="mf">0.25</span><span class="p">));</span>
+
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">materialCaixa</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">StandardMaterial</span><span class="p">(</span><span class="s1">'materialCaixaConstruida'</span><span class="p">,</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">escena</span><span class="p">);</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">materialCaixa</span><span class="p">.</span><span class="nx">diffuseColor</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">Color3</span><span class="p">(</span><span class="mf">0.35</span><span class="p">,</span><span class="w"> </span><span class="mf">0.55</span><span class="p">,</span><span class="w"> </span><span class="mf">0.85</span><span class="p">);</span>
+
+<span class="w">    </span><span class="c1">// Escoltar el ratolí i els tocs.</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">observador</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">escena</span><span class="p">.</span><span class="nx">onPointerObservable</span><span class="p">.</span><span class="nx">add</span><span class="p">((</span><span class="nx">info</span><span class="p">)</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">info</span><span class="p">.</span><span class="kr">type</span><span class="w"> </span><span class="o">===</span><span class="w"> </span><span class="nx">PointerEventTypes</span><span class="p">.</span><span class="nx">POINTERMOVE</span><span class="p">)</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">enMoure</span><span class="p">();</span>
+<span class="w">      </span><span class="k">else</span><span class="w"> </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">info</span><span class="p">.</span><span class="kr">type</span><span class="w"> </span><span class="o">===</span><span class="w"> </span><span class="nx">PointerEventTypes</span><span class="p">.</span><span class="nx">POINTERTAP</span><span class="p">)</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">enTocar</span><span class="p">();</span>
+<span class="w">    </span><span class="p">});</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="c1">// ───────────── Dibuix de la graella ─────────────</span>
+
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">crearLinies</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">l</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">limit</span><span class="p">;</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">linies</span><span class="o">:</span><span class="w"> </span><span class="kt">Vector3</span><span class="p">[][]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[];</span>
+<span class="w">    </span><span class="k">for</span><span class="w"> </span><span class="p">(</span><span class="kd">let</span><span class="w"> </span><span class="nx">i</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">0</span><span class="p">;</span><span class="w"> </span><span class="nx">i</span><span class="w"> </span><span class="o">&lt;=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">cellesPerCostat</span><span class="p">;</span><span class="w"> </span><span class="nx">i</span><span class="o">++</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="kd">const</span><span class="w"> </span><span class="nx">v</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">-</span><span class="nx">l</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="nx">i</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">midaCella</span><span class="p">;</span>
+<span class="w">      </span><span class="nx">linies</span><span class="p">.</span><span class="nx">push</span><span class="p">([</span><span class="ow">new</span><span class="w"> </span><span class="nx">Vector3</span><span class="p">(</span><span class="nx">v</span><span class="p">,</span><span class="w"> </span><span class="mf">0.01</span><span class="p">,</span><span class="w"> </span><span class="o">-</span><span class="nx">l</span><span class="p">),</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">Vector3</span><span class="p">(</span><span class="nx">v</span><span class="p">,</span><span class="w"> </span><span class="mf">0.01</span><span class="p">,</span><span class="w"> </span><span class="nx">l</span><span class="p">)]);</span><span class="w"> </span><span class="c1">// línia paral·lela a Z</span>
+<span class="w">      </span><span class="nx">linies</span><span class="p">.</span><span class="nx">push</span><span class="p">([</span><span class="ow">new</span><span class="w"> </span><span class="nx">Vector3</span><span class="p">(</span><span class="o">-</span><span class="nx">l</span><span class="p">,</span><span class="w"> </span><span class="mf">0.01</span><span class="p">,</span><span class="w"> </span><span class="nx">v</span><span class="p">),</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">Vector3</span><span class="p">(</span><span class="nx">l</span><span class="p">,</span><span class="w"> </span><span class="mf">0.01</span><span class="p">,</span><span class="w"> </span><span class="nx">v</span><span class="p">)]);</span><span class="w"> </span><span class="c1">// línia paral·lela a X</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">graella</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">MeshBuilder</span><span class="p">.</span><span class="nx">CreateLineSystem</span><span class="p">(</span><span class="s1">'graella'</span><span class="p">,</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">lines</span><span class="o">:</span><span class="w"> </span><span class="kt">linies</span><span class="w"> </span><span class="p">},</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">escena</span><span class="p">);</span>
+<span class="w">    </span><span class="nx">graella</span><span class="p">.</span><span class="nx">color</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">Color3</span><span class="p">(</span><span class="mf">1</span><span class="p">,</span><span class="w"> </span><span class="mf">1</span><span class="p">,</span><span class="w"> </span><span class="mf">1</span><span class="p">);</span>
+<span class="w">    </span><span class="nx">graella</span><span class="p">.</span><span class="nx">alpha</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">0.25</span><span class="p">;</span>
+<span class="w">    </span><span class="nx">graella</span><span class="p">.</span><span class="nx">isPickable</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">false</span><span class="p">;</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="c1">// ───────────── Càlculs de cel·les ─────────────</span>
+
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">cellaDe</span><span class="p">(</span><span class="nx">x</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">,</span><span class="w"> </span><span class="nx">z</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">)</span><span class="o">:</span><span class="w"> </span><span class="nx">Cella</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">maxim</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">cellesPerCostat</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="mf">1</span><span class="p">;</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">col</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">Math</span><span class="p">.</span><span class="nx">floor</span><span class="p">((</span><span class="nx">x</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">limit</span><span class="p">)</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">midaCella</span><span class="p">);</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">fila</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">Math</span><span class="p">.</span><span class="nx">floor</span><span class="p">((</span><span class="nx">z</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">limit</span><span class="p">)</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">midaCella</span><span class="p">);</span>
+<span class="w">    </span><span class="c1">// Retallar: un punt just a la vora (x = limit) donaria una cel·la de més.</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">col</span><span class="o">:</span><span class="w"> </span><span class="kt">Math.max</span><span class="p">(</span><span class="mf">0</span><span class="p">,</span><span class="w"> </span><span class="nb">Math</span><span class="p">.</span><span class="nx">min</span><span class="p">(</span><span class="nx">col</span><span class="p">,</span><span class="w"> </span><span class="nx">maxim</span><span class="p">)),</span><span class="w"> </span><span class="nx">fila</span><span class="o">:</span><span class="w"> </span><span class="kt">Math.max</span><span class="p">(</span><span class="mf">0</span><span class="p">,</span><span class="w"> </span><span class="nb">Math</span><span class="p">.</span><span class="nx">min</span><span class="p">(</span><span class="nx">fila</span><span class="p">,</span><span class="w"> </span><span class="nx">maxim</span><span class="p">))</span><span class="w"> </span><span class="p">};</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">centreDe</span><span class="p">({</span><span class="w"> </span><span class="nx">col</span><span class="p">,</span><span class="w"> </span><span class="nx">fila</span><span class="w"> </span><span class="p">}</span><span class="o">:</span><span class="w"> </span><span class="nx">Cella</span><span class="p">)</span><span class="o">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">x</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">;</span><span class="w"> </span><span class="nx">z</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="nx">x</span><span class="o">:</span><span class="w"> </span><span class="o">-</span><span class="k">this</span><span class="p">.</span><span class="nx">limit</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="nx">col</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">midaCella</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">midaCella</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="mf">2</span><span class="p">,</span>
+<span class="w">      </span><span class="nx">z</span><span class="o">:</span><span class="w"> </span><span class="o">-</span><span class="k">this</span><span class="p">.</span><span class="nx">limit</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="nx">fila</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">midaCella</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">midaCella</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="mf">2</span><span class="p">,</span>
+<span class="w">    </span><span class="p">};</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">colliderDe</span><span class="p">(</span><span class="nx">cella</span><span class="o">:</span><span class="w"> </span><span class="kt">Cella</span><span class="p">)</span><span class="o">:</span><span class="w"> </span><span class="nx">Caixa</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">x</span><span class="p">,</span><span class="w"> </span><span class="nx">z</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">centreDe</span><span class="p">(</span><span class="nx">cella</span><span class="p">);</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">meitat</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">midaCella</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="mf">2</span><span class="p">;</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">minX</span><span class="o">:</span><span class="w"> </span><span class="kt">x</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="nx">meitat</span><span class="p">,</span><span class="w"> </span><span class="nx">maxX</span><span class="o">:</span><span class="w"> </span><span class="kt">x</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="nx">meitat</span><span class="p">,</span><span class="w"> </span><span class="nx">minZ</span><span class="o">:</span><span class="w"> </span><span class="kt">z</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="nx">meitat</span><span class="p">,</span><span class="w"> </span><span class="nx">maxZ</span><span class="o">:</span><span class="w"> </span><span class="kt">z</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="nx">meitat</span><span class="w"> </span><span class="p">};</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">clau</span><span class="p">({</span><span class="w"> </span><span class="nx">col</span><span class="p">,</span><span class="w"> </span><span class="nx">fila</span><span class="w"> </span><span class="p">}</span><span class="o">:</span><span class="w"> </span><span class="nx">Cella</span><span class="p">)</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="sb">`</span><span class="si">${</span><span class="nx">col</span><span class="si">}</span><span class="sb">,</span><span class="si">${</span><span class="nx">fila</span><span class="si">}</span><span class="sb">`</span><span class="p">;</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="c1">// ───────────── Picking ─────────────</span>
+
+<span class="w">  </span><span class="cm">/** Només ens interessen el terra i les caixes que hem construït. */</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">predicat</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">(</span><span class="nx">malla</span><span class="o">:</span><span class="w"> </span><span class="kt">AbstractMesh</span><span class="p">)</span><span class="w"> </span><span class="p">=&gt;</span>
+<span class="w">    </span><span class="nx">malla</span><span class="p">.</span><span class="nx">name</span><span class="w"> </span><span class="o">===</span><span class="w"> </span><span class="s1">'terra'</span><span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="nx">malla</span><span class="p">.</span><span class="nx">metadata</span><span class="o">?</span><span class="p">.</span><span class="nx">construida</span><span class="w"> </span><span class="o">===</span><span class="w"> </span><span class="kc">true</span><span class="p">;</span>
+
+<span class="w">  </span><span class="cm">/** Què hi ha sota el punter ara mateix? (null si res) */</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">picar</span><span class="p">()</span><span class="o">:</span><span class="w"> </span><span class="nx">PickingInfo</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="kc">null</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">pick</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">escena</span><span class="p">.</span><span class="nx">pick</span><span class="p">(</span><span class="k">this</span><span class="p">.</span><span class="nx">escena</span><span class="p">.</span><span class="nx">pointerX</span><span class="p">,</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">escena</span><span class="p">.</span><span class="nx">pointerY</span><span class="p">,</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">predicat</span><span class="p">);</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="nx">pick</span><span class="o">?</span><span class="p">.</span><span class="nx">hit</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="nx">pick</span><span class="p">.</span><span class="nx">pickedPoint</span><span class="w"> </span><span class="o">?</span><span class="w"> </span><span class="nx">pick</span><span class="w"> </span><span class="o">:</span><span class="w"> </span><span class="kt">null</span><span class="p">;</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="cm">/** Cel·la corresponent al que s'ha picat. */</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">cellaDelPick</span><span class="p">(</span><span class="nx">pick</span><span class="o">:</span><span class="w"> </span><span class="kt">PickingInfo</span><span class="p">)</span><span class="o">:</span><span class="w"> </span><span class="nx">Cella</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="c1">// Si és una caixa construïda, la seva cel·la la tenim guardada a metadata.</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">meta</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">pick</span><span class="p">.</span><span class="nx">pickedMesh</span><span class="o">?</span><span class="p">.</span><span class="nx">metadata</span><span class="p">;</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">meta</span><span class="o">?</span><span class="p">.</span><span class="nx">construida</span><span class="p">)</span><span class="w"> </span><span class="k">return</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">col</span><span class="o">:</span><span class="w"> </span><span class="kt">meta.col</span><span class="p">,</span><span class="w"> </span><span class="nx">fila</span><span class="o">:</span><span class="w"> </span><span class="kt">meta.fila</span><span class="w"> </span><span class="p">};</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">cellaDe</span><span class="p">(</span><span class="nx">pick</span><span class="p">.</span><span class="nx">pickedPoint</span><span class="o">!</span><span class="p">.</span><span class="nx">x</span><span class="p">,</span><span class="w"> </span><span class="nx">pick</span><span class="p">.</span><span class="nx">pickedPoint</span><span class="o">!</span><span class="p">.</span><span class="nx">z</span><span class="p">);</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="c1">// ───────────── Esdeveniments ─────────────</span>
+
+<span class="w">  </span><span class="cm">/** El punter es mou: col·locar el cursor i pintar-lo verd o vermell. */</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">enMoure</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">pick</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">picar</span><span class="p">();</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="nx">pick</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="k">this</span><span class="p">.</span><span class="nx">cursor</span><span class="p">.</span><span class="nx">setEnabled</span><span class="p">(</span><span class="kc">false</span><span class="p">);</span>
+<span class="w">      </span><span class="k">return</span><span class="p">;</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">cella</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">cellaDelPick</span><span class="p">(</span><span class="nx">pick</span><span class="p">);</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">x</span><span class="p">,</span><span class="w"> </span><span class="nx">z</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">centreDe</span><span class="p">(</span><span class="nx">cella</span><span class="p">);</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">cursor</span><span class="p">.</span><span class="nx">position</span><span class="p">.</span><span class="nx">x</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">x</span><span class="p">;</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">cursor</span><span class="p">.</span><span class="nx">position</span><span class="p">.</span><span class="nx">z</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">z</span><span class="p">;</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">cursor</span><span class="p">.</span><span class="nx">setEnabled</span><span class="p">(</span><span class="kc">true</span><span class="p">);</span>
+
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">ocupada</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">construides</span><span class="p">.</span><span class="nx">has</span><span class="p">(</span><span class="k">this</span><span class="p">.</span><span class="nx">clau</span><span class="p">(</span><span class="nx">cella</span><span class="p">));</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">esPot</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">!</span><span class="nx">ocupada</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">potConstruir</span><span class="p">(</span><span class="k">this</span><span class="p">.</span><span class="nx">colliderDe</span><span class="p">(</span><span class="nx">cella</span><span class="p">));</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">cursor</span><span class="p">.</span><span class="nx">material</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">esPot</span><span class="w"> </span><span class="o">?</span><span class="w"> </span><span class="nx">this.materialLliure</span><span class="w"> </span><span class="o">:</span><span class="w"> </span><span class="kt">this.materialOcupat</span><span class="p">;</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="cm">/** Clic o toc: construir o treure. */</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">enTocar</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">pick</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">picar</span><span class="p">();</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="nx">pick</span><span class="p">)</span><span class="w"> </span><span class="k">return</span><span class="p">;</span>
+
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">cella</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">cellaDelPick</span><span class="p">(</span><span class="nx">pick</span><span class="p">);</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="k">this</span><span class="p">.</span><span class="nx">construides</span><span class="p">.</span><span class="nx">has</span><span class="p">(</span><span class="k">this</span><span class="p">.</span><span class="nx">clau</span><span class="p">(</span><span class="nx">cella</span><span class="p">)))</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">treure</span><span class="p">(</span><span class="nx">cella</span><span class="p">);</span>
+<span class="w">    </span><span class="k">else</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">posar</span><span class="p">(</span><span class="nx">cella</span><span class="p">);</span>
+
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">enMoure</span><span class="p">();</span><span class="w"> </span><span class="c1">// actualitzar el color del cursor</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="c1">// ───────────── Construir i treure ─────────────</span>
+
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">posar</span><span class="p">(</span><span class="nx">cella</span><span class="o">:</span><span class="w"> </span><span class="kt">Cella</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">collider</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">colliderDe</span><span class="p">(</span><span class="nx">cella</span><span class="p">);</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="k">this</span><span class="p">.</span><span class="nx">potConstruir</span><span class="p">(</span><span class="nx">collider</span><span class="p">))</span><span class="w"> </span><span class="k">return</span><span class="p">;</span>
+
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">x</span><span class="p">,</span><span class="w"> </span><span class="nx">z</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">centreDe</span><span class="p">(</span><span class="nx">cella</span><span class="p">);</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">caixa</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">MeshBuilder</span><span class="p">.</span><span class="nx">CreateBox</span><span class="p">(</span>
+<span class="w">      </span><span class="sb">`construida_</span><span class="si">${</span><span class="nx">cella</span><span class="p">.</span><span class="nx">col</span><span class="si">}</span><span class="sb">_</span><span class="si">${</span><span class="nx">cella</span><span class="p">.</span><span class="nx">fila</span><span class="si">}</span><span class="sb">`</span><span class="p">,</span>
+<span class="w">      </span><span class="p">{</span><span class="w"> </span><span class="nx">width</span><span class="o">:</span><span class="w"> </span><span class="kt">this.midaCella</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mf">0.98</span><span class="p">,</span><span class="w"> </span><span class="nx">height</span><span class="o">:</span><span class="w"> </span><span class="kt">ALCADA_CAIXA</span><span class="p">,</span><span class="w"> </span><span class="nx">depth</span><span class="o">:</span><span class="w"> </span><span class="kt">this.midaCella</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mf">0.98</span><span class="w"> </span><span class="p">},</span>
+<span class="w">      </span><span class="k">this</span><span class="p">.</span><span class="nx">escena</span><span class="p">,</span>
+<span class="w">    </span><span class="p">);</span>
+<span class="w">    </span><span class="nx">caixa</span><span class="p">.</span><span class="nx">position</span><span class="p">.</span><span class="nx">set</span><span class="p">(</span><span class="nx">x</span><span class="p">,</span><span class="w"> </span><span class="nx">ALCADA_CAIXA</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="mf">2</span><span class="p">,</span><span class="w"> </span><span class="nx">z</span><span class="p">);</span>
+<span class="w">    </span><span class="nx">caixa</span><span class="p">.</span><span class="nx">material</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">materialCaixa</span><span class="p">;</span>
+<span class="w">    </span><span class="nx">caixa</span><span class="p">.</span><span class="nx">receiveShadows</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span><span class="p">;</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">mon</span><span class="p">.</span><span class="nx">ombres</span><span class="p">.</span><span class="nx">addShadowCaster</span><span class="p">(</span><span class="nx">caixa</span><span class="p">);</span>
+
+<span class="w">    </span><span class="c1">// metadata: un lloc on guardar dades nostres dins de la malla.</span>
+<span class="w">    </span><span class="nx">caixa</span><span class="p">.</span><span class="nx">metadata</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">construida</span><span class="o">:</span><span class="w"> </span><span class="kt">true</span><span class="p">,</span><span class="w"> </span><span class="nx">col</span><span class="o">:</span><span class="w"> </span><span class="kt">cella.col</span><span class="p">,</span><span class="w"> </span><span class="nx">fila</span><span class="o">:</span><span class="w"> </span><span class="kt">cella.fila</span><span class="w"> </span><span class="p">};</span>
+
+<span class="w">    </span><span class="c1">// Petita animació: la caixa "creix" en 10 fotogrames.</span>
+<span class="w">    </span><span class="nx">Animation</span><span class="p">.</span><span class="nx">CreateAndStartAnimation</span><span class="p">(</span>
+<span class="w">      </span><span class="s1">'apareixer'</span><span class="p">,</span>
+<span class="w">      </span><span class="nx">caixa</span><span class="p">,</span>
+<span class="w">      </span><span class="s1">'scaling'</span><span class="p">,</span>
+<span class="w">      </span><span class="mf">60</span><span class="p">,</span><span class="w"> </span><span class="c1">// fotogrames per segon de l'animació</span>
+<span class="w">      </span><span class="mf">10</span><span class="p">,</span><span class="w"> </span><span class="c1">// fotogrames totals</span>
+<span class="w">      </span><span class="ow">new</span><span class="w"> </span><span class="nx">Vector3</span><span class="p">(</span><span class="mf">0.1</span><span class="p">,</span><span class="w"> </span><span class="mf">0.1</span><span class="p">,</span><span class="w"> </span><span class="mf">0.1</span><span class="p">),</span>
+<span class="w">      </span><span class="nx">Vector3</span><span class="p">.</span><span class="nx">One</span><span class="p">(),</span>
+<span class="w">      </span><span class="nx">Animation</span><span class="p">.</span><span class="nx">ANIMATIONLOOPMODE_CONSTANT</span><span class="p">,</span>
+<span class="w">    </span><span class="p">);</span>
+
+<span class="w">    </span><span class="c1">// És un collider: el jugador, els projectils i la visió dels NPC el tindran en compte.</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">mon</span><span class="p">.</span><span class="nx">colliders</span><span class="p">.</span><span class="nx">push</span><span class="p">(</span><span class="nx">collider</span><span class="p">);</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">construides</span><span class="p">.</span><span class="nx">set</span><span class="p">(</span><span class="k">this</span><span class="p">.</span><span class="nx">clau</span><span class="p">(</span><span class="nx">cella</span><span class="p">),</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">malla</span><span class="o">:</span><span class="w"> </span><span class="kt">caixa</span><span class="p">,</span><span class="w"> </span><span class="nx">collider</span><span class="w"> </span><span class="p">});</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">treure</span><span class="p">(</span><span class="nx">cella</span><span class="o">:</span><span class="w"> </span><span class="kt">Cella</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">clau</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">clau</span><span class="p">(</span><span class="nx">cella</span><span class="p">);</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">construida</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">construides</span><span class="p">.</span><span class="nx">get</span><span class="p">(</span><span class="nx">clau</span><span class="p">);</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="nx">construida</span><span class="p">)</span><span class="w"> </span><span class="k">return</span><span class="p">;</span>
+
+<span class="w">    </span><span class="c1">// Treure el collider de la llista del món (busquem el mateix objecte).</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">index</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">mon</span><span class="p">.</span><span class="nx">colliders</span><span class="p">.</span><span class="nx">indexOf</span><span class="p">(</span><span class="nx">construida</span><span class="p">.</span><span class="nx">collider</span><span class="p">);</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">index</span><span class="w"> </span><span class="o">&gt;=</span><span class="w"> </span><span class="mf">0</span><span class="p">)</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">mon</span><span class="p">.</span><span class="nx">colliders</span><span class="p">.</span><span class="nx">splice</span><span class="p">(</span><span class="nx">index</span><span class="p">,</span><span class="w"> </span><span class="mf">1</span><span class="p">);</span>
+
+<span class="w">    </span><span class="nx">construida</span><span class="p">.</span><span class="nx">malla</span><span class="p">.</span><span class="nx">dispose</span><span class="p">();</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">construides</span><span class="p">.</span><span class="ow">delete</span><span class="p">(</span><span class="nx">clau</span><span class="p">);</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="nx">destruir</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">escena</span><span class="p">.</span><span class="nx">onPointerObservable</span><span class="p">.</span><span class="nx">remove</span><span class="p">(</span><span class="k">this</span><span class="p">.</span><span class="nx">observador</span><span class="p">);</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></div>
+<h3 id="detalls-importants">Detalls importants<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#detalls-importants" title="Permanent link">¶</a></h3>
+<ul>
+<li><strong><code>escena.pick(pointerX, pointerY, predicat)</code></strong>: fem el picking nosaltres en lloc de fer servir <code>info.pickInfo</code>. Per als moviments del punter (<code>POINTERMOVE</code>), Babylon no calcula el picking per defecte (seria car fer-ho a cada moviment), així que el demanem explícitament.</li>
+<li><strong><code>metadata</code></strong>: tota malla té una propietat <code>metadata</code> on podem guardar el que vulguem. La fem servir per marcar les caixes construïdes i recordar a quina cel·la són. El predicat la consulta per saber què es pot picar, i <code>cellaDelPick</code> per saber quina cel·la cal treure.</li>
+<li><strong>Per què la cel·la d'una caixa es llegeix de <code>metadata</code> i no del punt?</strong> Si toques la <strong>cara lateral</strong> d'una caixa, el punt tocat és just a la vora i podria caure a la cel·la del costat. Amb <code>metadata</code> no hi ha dubte.</li>
+<li><strong><code>indexOf</code> + <code>splice</code></strong>: per treure un collider de la llista, busquem <strong>el mateix objecte</strong> que vam afegir (per referència) i l'esborrem.</li>
+<li><strong><code>CreateLineSystem</code></strong> crea moltes línies en una sola malla. És molt més eficient que crear una malla per línia.</li>
+<li><strong><code>Animation.CreateAndStartAnimation</code></strong> anima qualsevol propietat (aquí <code>scaling</code>) d'un valor a un altre en uns quants fotogrames. És la manera més ràpida de fer petites animacions sense escriure codi al bucle de joc.</li>
+<li><strong><code>destruir</code></strong> treu l'observador. <code>escena.dispose()</code> també els esborraria, però és un bon hàbit: un observador que no es treu continua executant-se (i retenint memòria) mentre l'escena existeixi.</li>
+</ul>
+<h2 id="5-afegir-la-graella-al-joc">5. Afegir la graella al joc<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#5-afegir-la-graella-al-joc" title="Permanent link">¶</a></h2>
+<p>A <code>Joc.ts</code>:</p>
+<div class="highlight"><span class="filename">app/src/joc/Joc.ts (fragment)</span><pre id="__code_43"><span></span><nav class="md-code__nav"><button class="md-code__button" title="Còpia al porta-retalls" data-clipboard-target="#__code_43 &gt; code" data-md-type="copy"></button></nav><code tabindex="0"><span class="c1">// 1. Imports:</span>
+<span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">cercleTocaCaixa</span><span class="p">,</span><span class="w"> </span><span class="nx">cercleTocaCercle</span><span class="p">,</span><span class="w"> </span><span class="nx">posicioLliure</span><span class="p">,</span><span class="w"> </span><span class="kr">type</span><span class="w"> </span><span class="nx">Caixa</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'./colisions'</span><span class="p">;</span><span class="w"> </span><span class="c1">// NOU: cercleTocaCaixa i Caixa</span>
+<span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">Graella</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'./Graella'</span><span class="p">;</span><span class="w"> </span><span class="c1">// NOU</span>
+
+<span class="c1">// 2. Constant:</span>
+<span class="kd">const</span><span class="w"> </span><span class="nx">MIDA_CELLA</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">2</span><span class="p">;</span><span class="w"> </span><span class="c1">// NOU: ha de dividir exactament la mida del terra de tots els nivells</span>
+
+<span class="c1">// 3. Propietat:</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">graella</span><span class="o">:</span><span class="w"> </span><span class="kt">Graella</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="kc">null</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">null</span><span class="p">;</span><span class="w"> </span><span class="c1">// NOU</span>
+
+<span class="c1">// 4. A carregarNivell(), després de crear els NPC:</span>
+<span class="w">    </span><span class="c1">// NOU: graella de construcció.</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">graella</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">Graella</span><span class="p">(</span><span class="k">this</span><span class="p">.</span><span class="nx">mon</span><span class="p">,</span><span class="w"> </span><span class="nx">MIDA_CELLA</span><span class="p">,</span><span class="w"> </span><span class="p">(</span><span class="nx">caixa</span><span class="p">)</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">esPotConstruir</span><span class="p">(</span><span class="nx">caixa</span><span class="p">));</span>
+
+<span class="c1">// 5. A descarregarNivell(), abans de this.mon.escena.dispose():</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">graella</span><span class="o">?</span><span class="p">.</span><span class="nx">destruir</span><span class="p">();</span><span class="w"> </span><span class="c1">// NOU</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">graella</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">null</span><span class="p">;</span>
+
+<span class="c1">// 6. Mètode nou:</span>
+<span class="w">  </span><span class="cm">/** NOU: no es pot construir a sobre del jugador ni d'un NPC. */</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">esPotConstruir</span><span class="p">(</span><span class="nx">caixa</span><span class="o">:</span><span class="w"> </span><span class="kt">Caixa</span><span class="p">)</span><span class="o">:</span><span class="w"> </span><span class="kt">boolean</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">p</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">jugador</span><span class="p">.</span><span class="nx">posicio</span><span class="p">;</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">cercleTocaCaixa</span><span class="p">(</span><span class="nx">p</span><span class="p">.</span><span class="nx">x</span><span class="p">,</span><span class="w"> </span><span class="nx">p</span><span class="p">.</span><span class="nx">z</span><span class="p">,</span><span class="w"> </span><span class="nx">RADI_JUGADOR</span><span class="p">,</span><span class="w"> </span><span class="nx">caixa</span><span class="p">))</span><span class="w"> </span><span class="k">return</span><span class="w"> </span><span class="kc">false</span><span class="p">;</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="o">!</span><span class="k">this</span><span class="p">.</span><span class="nx">npcs</span><span class="p">.</span><span class="nx">some</span><span class="p">((</span><span class="nx">npc</span><span class="p">)</span><span class="w"> </span><span class="p">=&gt;</span>
+<span class="w">      </span><span class="nx">cercleTocaCaixa</span><span class="p">(</span><span class="nx">npc</span><span class="p">.</span><span class="nx">posicio</span><span class="p">.</span><span class="nx">x</span><span class="p">,</span><span class="w"> </span><span class="nx">npc</span><span class="p">.</span><span class="nx">posicio</span><span class="p">.</span><span class="nx">z</span><span class="p">,</span><span class="w"> </span><span class="nx">RADI_NPC</span><span class="p">,</span><span class="w"> </span><span class="nx">caixa</span><span class="p">),</span>
+<span class="w">    </span><span class="p">);</span>
+<span class="w">  </span><span class="p">}</span>
+</code></pre></div>
+<h3 id="per-que-la-regla-on-es-pot-construir-es-del-joc">Per què la regla "on es pot construir" és del Joc?<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#per-que-la-regla-on-es-pot-construir-es-del-joc" title="Permanent link">¶</a></h3>
+<p>La <code>Graella</code> sap dibuixar cel·les i crear caixes, però <strong>no coneix</strong> el jugador ni els NPC. En lloc de passar-li tota aquesta informació, li passem una <strong>funció</strong> que respon "sí" o "no". És el mateix patró que <code>estaLliure</code> (apartat 4): qui té la informació és qui pren la decisió. Si demà vols prohibir construir a la zona de sortida, només cal canviar <code>esPotConstruir</code>.</p>
+<p><img alt="Un clic en una cel·la vàlida crea una caixa. Si ja hi ha una caixa construïda, el clic la treu. Si la cel·la està bloquejada per un collider o pel jugador, el clic no hi afegeix cap caixa." src="12.%20Crear%20objectes%20on%20prem%20l'usuari%20-%20React_files/construir-o-treure_EXWC.png"></p>
+<h3 id="tot-el-que-ja-funcionava-funciona-amb-les-caixes-noves">Tot el que ja funcionava, funciona amb les caixes noves<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#tot-el-que-ja-funcionava-funciona-amb-les-caixes-noves" title="Permanent link">¶</a></h3>
+<p>Com que les caixes construïdes s'afegeixen a <code>mon.colliders</code>, i tot el joc consulta aquesta llista:</p>
+<div class="md-typeset__scrollwrap"><div class="md-typeset__table"><table>
+<thead>
+<tr>
+<th>Sistema</th>
+<th>Què passa amb una caixa construïda</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Moviment del jugador (<code>estaLliure</code>)</td>
+<td>No la pot travessar i hi llisca</td>
+</tr>
+<tr>
+<td>Projectils (<code>posicioLliure</code>)</td>
+<td>Hi xoquen i desapareixen</td>
+</tr>
+<tr>
+<td>Visió dels NPC (<code>liniaLliure</code>)</td>
+<td>Si és entre l'NPC i el jugador, l'NPC <strong>no el veu</strong></td>
+</tr>
+</tbody>
+</table></div></div>
+<p>En canvi, els <strong>NPC la travessen</strong> en patrullar, perquè la seva ruta no consulta els colliders (apartat 5).</p>
+<h2 id="comprovacio">Comprovació<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#comprovacio" title="Permanent link">¶</a></h2>
+<ul>
+<li>Al terra es veu una graella blanca semitransparent amb cel·les de 2×2.</li>
+<li>En moure el ratolí pel terra, un quadrat verd segueix el punter <strong>saltant de cel·la en cel·la</strong>.</li>
+<li>Fes clic en una cel·la: hi apareix una caixa blava que "creix", centrada a la cel·la. El cursor es torna vermell (ocupada).</li>
+<li>Fes clic sobre una caixa construïda: desapareix.</li>
+<li>Arrossega per girar la càmera: <strong>no</strong> es crea cap caixa.</li>
+<li>Passa el cursor per sota del jugador o d'un NPC: es torna vermell i no s'hi pot construir.</li>
+<li>Camina contra una caixa construïda: no la travesses. Dispara-hi: el projectil desapareix.</li>
+<li>Amaga't darrere d'una caixa construïda quan un NPC t'ataca: et perd de vista.</li>
+<li>Al mòbil, un toc curt construeix i arrossegar el dit gira la càmera.</li>
+<li>En canviar de nivell, la graella s'adapta a la mida del nou terra i les caixes del nivell anterior han desaparegut.</li>
+</ul>
+<div class="admonition example">
+<p class="admonition-title">Si alguna cosa no funciona</p>
+<div class="md-typeset__scrollwrap"><div class="md-typeset__table"><table>
+<thead>
+<tr>
+<th>Símptoma</th>
+<th>Causa probable</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>No passa res en fer clic</td>
+<td>El terra no es diu <code>'terra'</code> (revisa <code>crearEscena</code>) o té <code>isPickable = false</code>.</td>
+</tr>
+<tr>
+<td>Es crea una caixa cada vegada que giro la càmera</td>
+<td>Fas servir <code>POINTERDOWN</code> en lloc de <code>POINTERTAP</code>.</td>
+</tr>
+<tr>
+<td>La caixa no queda centrada a la cel·la</td>
+<td>Revisa les fórmules de <code>cellaDe</code> i <code>centreDe</code>.</td>
+</tr>
+<tr>
+<td>Les línies de la graella no coincideixen amb la vora del terra</td>
+<td>La mida del terra no és múltiple de <code>MIDA_CELLA</code>.</td>
+</tr>
+<tr>
+<td>El cursor no apareix al mòbil</td>
+<td>És normal: al mòbil no hi ha <code>POINTERMOVE</code> sense tocar la pantalla.</td>
+</tr>
+<tr>
+<td>Clicar sobre el jugador construeix a l'altra banda</td>
+<td>Al predicat s'han inclòs malles que no són el terra ni caixes construïdes.</td>
+</tr>
+<tr>
+<td>El jugador travessa les caixes construïdes</td>
+<td>No s'ha fet <code>this.mon.colliders.push(collider)</code>.</td>
+</tr>
+</tbody>
+</table></div></div>
+</div>
+<h2 id="todo">TODO<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#todo" title="Permanent link">¶</a></h2>
+<ul>
+<li>Limita el nombre de caixes a 10 i mostra al HUD quantes en queden.</li>
+<li>No permetis construir a la zona de sortida ni a les cel·les on hi ha caixes del nivell (pista: a <code>esPotConstruir</code>, comprova si <code>caixa</code> se solapa amb algun collider existent; dos rectangles se solapen si se solapen en X <strong>i</strong> en Z).</li>
+<li><strong>Apilar blocs:</strong> si es toca la <strong>cara superior</strong> d'una caixa construïda (<code>pick.getNormal()</code> apunta cap amunt), crea una caixa nova a sobre en lloc de treure-la. Fes servir el botó dret o una tecla per treure.</li>
+<li>Afegeix un <strong>mode construcció</strong> que s'activi amb un botó del HUD de React Native. Fora d'aquest mode, la graella i el cursor estan amagats i els clics no fan res. Pista: una prop <code>modeConstruccio</code> com la de <code>disparant</code>.</li>
+<li>Canvia les caixes per models de Quaternius (per exemple, torres del pack <em>Ultimate Fantasy RTS</em>) fent servir <code>instantiateModelsToScene</code> (apartat 11).</li>
+<li>Fes que els NPC esquivin les caixes construïdes. Investiga l'algorisme <strong>A*</strong> sobre la mateixa graella: cada cel·la lliure és un node del camí.</li>
+</ul>
+<h2 id="referencies">Referències<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/#referencies" title="Permanent link">¶</a></h2>
+<p><a href="https://doc.babylonjs.com/features/featuresDeepDive/mesh/interactions/picking_collisions">Picking</a> · <a href="https://doc.babylonjs.com/features/featuresDeepDive/scene/interactWithScenes">Pointer events (onPointerObservable)</a> · <a href="https://doc.babylonjs.com/features/featuresDeepDive/mesh/creation/param/line_system">Línies (CreateLineSystem)</a> · <a href="https://doc.babylonjs.com/features/featuresDeepDive/animation/animation_method#helper-function">Animacions ràpides</a> · <a href="https://www.redblobgames.com/pathfinding/a-star/introduction.html">A* (Red Blob Games)</a></p>
+
+
+
+
+
+
+
+
+
+  
+    
+  
+  
+    
+  
+
+
+  <aside class="md-source-file">
+    
+      
+  <span class="md-source-file__fact">
+    <span class="md-icon" title="Darrera actualització">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"></path></svg>
+    </span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="1 de desembre del 2026 18:08:35 UTC">1 de desembre del 2026</span>
+  </span>
+
+    
+    
+      
+  <span class="md-source-file__fact">
+    <span class="md-icon" title="Creada">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M14.47 15.08 11 13V7h1.5v5.25l3.08 1.83c-.41.28-.79.62-1.11 1m-1.39 4.84c-.36.05-.71.08-1.08.08-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8c0 .37-.03.72-.08 1.08.69.1 1.33.32 1.92.64.1-.56.16-1.13.16-1.72 0-5.5-4.5-10-10-10S2 6.5 2 12s4.47 10 10 10c.59 0 1.16-.06 1.72-.16-.32-.59-.54-1.23-.64-1.92M18 15v3h-3v2h3v3h2v-3h3v-2h-3v-3z"></path></svg>
+    </span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="1 de desembre del 2026 18:08:35 UTC">1 de desembre del 2026</span>
+  </span>
+
+    
+    
+    
+  </aside>
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" style="top: 121px;">
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-circle-arrow-up" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="m16 12-4-4-4 4M12 16V8"></path></svg>
+  Torna a l'inici
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://zensical.org/" target="_blank" rel="noopener">
+      Zensical
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog" role="status" aria-atomic="true">
+      <div class="md-dialog__inner md-typeset">Copiat al porta-retalls</div>
+    </div>
+    
+    
+    
+      
+      
+      
+      
+        
+        
+      <script id="__config" type="application/json">{"annotate":null,"base":"../..","features":["navigation.instant","navigation.indexes","header.autohide","search.highlight","search.suggest","navigation.tabs","navigation.tabs.sticky","navigation.top","content.code.copy","content.action.edit","content.tooltips"],"redirect":null,"search":"../../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copiat al porta-retalls","clipboard.copy":"Còpia al porta-retalls","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 més en aquesta pàgina","search.result.more.other":"# més en aquesta pàgina","search.result.none":"Cap document coincideix","search.result.one":"1 document coincident","search.result.other":"# documents coincidents","search.result.placeholder":"Escriu per a començar a cercar","search.result.term.missing":"Desaparegut","select.version":"Selecciona la versió"},"version":null}</script>
+    
+    
+      <script src="12.%20Crear%20objectes%20on%20prem%20l'usuari%20-%20React_files/bundle.ef37db6d.min_EXWC.js"></script><div style="position: fixed; height: 100%; top: 0px; z-index: 4;"></div>
+      
+      
+    
+  
+</body></html>

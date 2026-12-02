@@ -1,0 +1,3932 @@
+<!DOCTYPE html>
+<html lang="ca" class="js-focus-visible js" data-platform="Linux x86_64" data-js-focus-visible=""><head>
+<meta http-equiv="content-type" content="text/html; charset=UTF-8">
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Documentació i apunts">
+      
+      
+      
+        
+      
+      
+      
+      
+        
+      
+      
+        
+      
+      
+        
+      
+      
+      <link rel="icon" href="https://materials.pages.inf.edt.cat/react/assets/images/favicon.png">
+      <meta name="generator" content="zensical-0.1.4">
+    
+    
+      
+        
+      
+    
+    
+      
+        
+      
+      <link rel="stylesheet" href="10.%20Rotacions%20-%20React_files/main.5cb9f1ba.min_CS7c.css">
+      
+        
+          
+        
+        <link rel="stylesheet" href="10.%20Rotacions%20-%20React_files/palette.b60ce83d.min_CS7c.css">
+      
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com/" crossorigin="">
+        <link rel="stylesheet" href="10.%20Rotacions%20-%20React_files/css_CS7c.css">
+        <style>:root{--md-text-font:"Inter";--md-code-font:"JetBrains Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce(((e,t)=>(e<<5)-e+t.charCodeAt(0)),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    
+      
+
+    
+    
+  <meta name="theme-color" content="#0b0c0f0036"><meta name="color-scheme" content="dark"><link rel="canonical" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/"><link rel="prev" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/09.%20C%C3%A0rrega%20de%20nivells/"><link rel="next" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/11.%20Carregar%20models%20i%20animacions/"><title>10. Rotacions - React</title><style id="VMsttu0rJAgS+8tF3a4I">
+#mpiv-bar {
+  position: fixed;
+  z-index: 2147483647;
+  top: 0;
+  left: 0;
+  right: 0;
+  text-align: center;
+  font-family: sans-serif;
+  font-size: 15px;
+  font-weight: bold;
+  background: #0005;
+  color: white;
+  padding: 4px 10px;
+  text-shadow: .5px .5px 2px #000;
+  transition: opacity 1s ease .25s;
+  opacity: 0;
+}
+#mpiv-bar[data-force] {
+  transition: none;
+}
+#mpiv-bar.mpiv-show {
+  opacity: 1;
+}
+#mpiv-bar[data-zoom][data-prefix]::before {
+  content: "[" attr(data-prefix) "] ";
+  color: gold;
+}
+#mpiv-bar[data-zoom]:not(:empty)::after {
+  content: " (" attr(data-zoom) ")";
+  opacity: .8;
+}
+#mpiv-bar[data-zoom]:empty::after {
+  content: attr(data-zoom);
+}
+#mpiv-popup.mpiv-show {
+  display: inline;
+}
+#mpiv-popup {
+  display: none;
+  cursor: none;
+  box-shadow: none;
+
+  animation: .2s mpiv-fadein both;
+  transition: box-shadow .25s, background-color .25s;
+  
+
+  border: none;
+  box-sizing: border-box;
+  background-size: cover;
+  position: fixed;
+  z-index: 2147483647;
+  padding: 0;
+  margin: 0;
+  top: 0;
+  left: 0;
+  width: auto;
+  height: auto;
+  transform-origin: center;
+  max-width: none;
+  max-height: none;
+
+}
+#mpiv-popup.mpiv-show {
+  
+  
+  
+}
+#mpiv-popup.mpiv-show[loaded] {
+  background-color: #ffffffff;
+  box-shadow: 2px 4px 20px 4px #000000cc;
+}
+#mpiv-popup[data-gallery-flip] {
+  animation: none;
+  transition: none;
+}
+#mpiv-popup[data-no-aa],
+#mpiv-popup.mpiv-zoom-max {
+  image-rendering: pixelated;
+}
+#mpiv-popup.mpiv-night:not(#\\0) {
+  box-shadow: 0 0 0 1621px #000;
+}
+body:has(#mpiv-popup.mpiv-night)::-webkit-scrollbar {
+  background: #000;
+}
+#mpiv-setup {
+}
+@keyframes mpiv-fadein {
+  from {
+    opacity: 0;
+    border-color: transparent;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+[mpiv-status~="loading"]:not([mpiv-status~="preloading"]):hover {
+  cursor: progress;
+}
+[mpiv-status~="edge"]:hover {
+  cursor: default;
+}
+[mpiv-status~="error"]:hover {
+  cursor: not-allowed;
+}
+[mpiv-status~="ready"]:hover,
+[mpiv-status~="large"]:hover {
+  cursor: zoom-in;
+}
+[mpiv-status~="shift"]:hover {
+  cursor: default;
+}
+#mpiv--popup {}</style></head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo" data-md-color-media="(prefers-color-scheme)">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer" aria-hidden="true"></label>
+    <div data-md-component="skip">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#__skip" class="md-skip">
+        Salta el contingut
+      </a>
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--lifted" data-md-component="header" hidden="">
+  <nav class="md-header__inner md-grid" aria-label="Capçalera">
+    <a href="https://materials.pages.inf.edt.cat/react/" title="React" class="md-header__button md-logo" aria-label="React" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"></path></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-menu" viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h16"></path></svg>
+      <span class="md-visually-hidden">Navegació</span>
+    </label>
+    <div class="md-header__title md-header__title--active" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            React
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              10. Rotacions
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo" aria-label="Switch to light mode" type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_1">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m14.3 16-.7-2h-3.2l-.7 2H7.8L11 7h2l3.2 9zM20 8.69V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12zm-9.15 3.96h2.3L12 9z"></path></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo" aria-label="Switch to dark mode" type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_2" hidden="">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"></path></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo" aria-label="Switch to system preference" type="radio" name="__palette" id="__palette_2">
+    
+      <label class="md-header__button md-icon" title="Switch to system preference" for="__palette_0" hidden="">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"></path></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"></path><circle cx="11" cy="11" r="8"></circle></svg>
+          <span class="md-visually-hidden">Cerca</span>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog" aria-label="Cerca">
+  <button type="button" class="md-search__button">
+    Cerca
+  </button>
+</div>
+      
+    
+    <div class="md-header__source">
+      
+        <a href="https://gitlab.inf.edt.cat/materials/react" title="Ves al repositori" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"></path></svg>
+  </div>
+  <div class="md-source__repository">
+    materials/react
+  </div>
+</a>
+      
+    </div>
+  </nav>
+  
+    
+      
+<nav class="md-tabs" aria-label="Pestanyes" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list" style="--md-tabs-start-opacity: 1; --md-tabs-end-opacity: 1;">
+      
+        
+  
+  
+  
+  
+    
+      
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item">
+        <a href="https://materials.pages.inf.edt.cat/react/React/01_primera_app/" class="md-tabs__link">
+          
+  
+  React
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item">
+        <a href="https://materials.pages.inf.edt.cat/react/React%20Native/" class="md-tabs__link">
+          
+  
+  React Native
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/" class="md-tabs__link">
+          
+  
+  React Native with babylonjs
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation">
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navegació" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="https://materials.pages.inf.edt.cat/react/" title="React" class="md-nav__button md-logo" aria-label="React" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"></path></svg>
+
+    </a>
+    React
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://gitlab.inf.edt.cat/materials/react" title="Ves al repositori" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"></path></svg>
+  </div>
+  <div class="md-source__repository">
+    materials/react
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list">
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_1">
+        
+          
+          <label class="md-nav__link" for="__nav_1" id="__nav_1_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  React
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_1_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_1">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  React
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React/01_primera_app/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Primers passos
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React/03_JSX/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  JSX
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React/04_Rutas/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Rutas
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React/05_Fetch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Peticions de dades (Fetch)
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React/06_practica/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Practiques React
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React/10_exercicis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exercicis React.
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React/11_ejemplos/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exemples
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  React Native
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2" id="__nav_2_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  React Native
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_2">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/01.%20Inicialitzar%20Aplicaci%C3%B3/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  01. Inicialitzar Aplicació
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2_2" id="__nav_2_2_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_2_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_2">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  01. Inicialitzar Aplicació
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/01.%20Inicialitzar%20Aplicaci%C3%B3/exercicis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exercicis
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_3">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/02.%20Components/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  02. Components
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2_3" id="__nav_2_3_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_3_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_3">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  02. Components
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/02.%20Components/01.%20exemples/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exemples Practics
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/02.%20Components/02.%20exercicis-advance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exercicis avançats
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/02.%20Components/03.%20exercicis-basics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exercicis Basics
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_4">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/03.%20Esdeveniments/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  03. Esdeveniments
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_5">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/04.%20StyleSheet/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  04. StyleSheet
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2_5" id="__nav_2_5_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_5_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_5">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  04. StyleSheet
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/04.%20StyleSheet/exercicis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exercicis StyleSheet
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_6">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/05.%20Typescript/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  05. Typescript
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2_6" id="__nav_2_6_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_6_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_6">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  05. Typescript
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/05.%20Typescript/exercicis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exercicis Type script
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_7">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/06.%20States/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  06. States
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2_7" id="__nav_2_7_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_7_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_7">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  06. States
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/06.%20States/exercicis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exercicis
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_8">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/07.%20Navigation/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  07. Navigation
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2_8" id="__nav_2_8_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_8_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_8">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  07. Navigation
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/07.%20Navigation/exercicis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exercicis
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_9">
+        
+          
+          <label class="md-nav__link" for="__nav_2_9" id="__nav_2_9_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  08. Lifecicle
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_9_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_9">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  08. Lifecicle
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/08.%20Lifecicle/idnex/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Ciclo de vida
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_10">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/09.%20Storage/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  09. Storage
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_11">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/10.%20Desplegament/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  10. Desplegament
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_12">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/11.%20Heat%20map/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  11. Heat map
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2_12" id="__nav_2_12_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_12_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_12">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  11. Heat map
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_12_2">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/11.%20Heat%20map/exemple/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Exemple
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_13">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/12.%20Formularios/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  12. Formularios
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_14">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Practiques/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Practiques
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2_15">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Tutorial/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Tutorial
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2_15" id="__nav_2_15_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_2_15_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2_15">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Tutorial
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Tutorial/01-instalacio-configuracio/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  1. Instal·lació i configuració
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Tutorial/02-pantalla-components/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  2. Primera pantalla interactiva
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Tutorial/03-components-reutilitzables/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  3. Crear components reutilitzables
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Tutorial/04-estat-esdeveniments/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  4. Preparar l'estat de la calculadora
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Tutorial/05-estils-accessibilitat/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  5. Millorar l'aspecte de la calculadora
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Tutorial/06-operacions-validacions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  6. Afegir les operacions, pas a pas
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Tutorial/07-codi-complet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  7. Codi complet
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://materials.pages.inf.edt.cat/react/React%20Native/Tutorial/08-proves-mobil/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  8. Proves i execució al mòbil
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+        
+        
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" checked="checked">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  React Native with babylonjs
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_3" id="__nav_3_label" tabindex="">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="true">
+            <label class="md-nav__title" for="__nav_3">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  React Native with babylonjs
+
+            </label>
+            <ul class="md-nav__list">
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_2">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/01.%20Configuraci%C3%B3%20inicial/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  01. Configuració inicial
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_3">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/02.%20Teoria%20b%C3%A0sica%20de%20videojocs/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  02. Teoria bàsica de videojocs
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_4">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/03.%20C%C3%A0mera,%20jugador%20i%20entrada/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  03. Càmera, jugador i entrada
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_5">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/04.%20Colliders%20i%20triggers/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  04. Colliders i triggers
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_6">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/05.%20NPC%20-%20Patrulla/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  05. NPC   Patrulla
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_7">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/06.%20Barra%20de%20vida/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  06. Barra de vida
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_8">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/07.%20Disparar/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  07. Disparar
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_9">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/08.%20NPC%20-%20Visi%C3%B3%20i%20atac/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  08. NPC   Visió i atac
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_10">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/09.%20C%C3%A0rrega%20de%20nivells/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  09. Càrrega de nivells
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+    
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_11" checked="checked">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/" class="md-nav__link md-nav__link--active">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  10. Rotacions
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_12">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/11.%20Carregar%20models%20i%20animacions/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  11. Carregar models i animacions
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_13">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/12.%20Crear%20objectes%20amb%20un%20clic/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  12. Crear objectes amb un clic
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_14">
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/13.%20Nivells%20autom%C3%A0tics%20amb%20un%20mapa/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  13. Nivells automàtics amb un mapa
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+          </div>
+        
+        
+      
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc">
+                <div class="md-sidebar__scrollwrap">
+                  
+                    
+                    
+                    
+                      
+                    
+                    
+                      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+                      <div class="md-sidebar-button__wrapper">
+                        <label class="md-sidebar-button" for="__toc"></label>
+                      </div>
+                    
+                  
+                  <div class="md-sidebar__inner">
+                    
+
+
+<nav class="md-nav md-nav--secondary" aria-label="Taula de continguts">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Taula de continguts
+    </label>
+    <ul class="md-nav__list" data-md-component="toc">
+      
+        <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#1-radians-i-eixos" class="md-nav__link md-nav__link--passed">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        1. Radians i eixos
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1. Radians i eixos">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#ordre-dels-angles-euler" class="md-nav__link md-nav__link--passed">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Ordre dels angles (Euler)
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#2-rotacio-continua" class="md-nav__link md-nav__link--passed">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        2. Rotació contínua
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#3-girar-progressivament-el-problema-de-la-volta-llarga" class="md-nav__link md-nav__link--passed md-nav__link--active">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        3. Girar progressivament: el problema de la volta llarga
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="3. Girar progressivament: el problema de la volta llarga">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#aplicar-ho-al-jugador" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Aplicar-ho al jugador
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#4-pares-i-fills-rotacio-local" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        4. Pares i fills: rotació local
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="4. Pares i fills: rotació local">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#les-gemmes" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Les gemmes
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#5-lookat-mirar-cap-a-un-punt" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        5. <code>lookAt</code>: mirar cap a un punt
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#6-afegir-ho-al-joc" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        6. Afegir-ho al joc
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="6. Afegir-ho al joc">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#gemmes-als-nivells" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Gemmes als nivells
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#jocts" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Joc.ts
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#7-quaternions" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        7. Quaternions
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#comprovacio" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Comprovació
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#todo" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        TODO
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#referencies" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Referències
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                <a id="__skip" tabindex="-1"></a>
+                
+                  
+
+  
+    <a href="https://gitlab.inf.edt.cat/-/ide/project/materials/react/edit/main/-/docs/React%20Native%20with%20babylonjs/10.%20Rotacions/index.md" title="Edita aquesta pàgina" class="md-content__button md-icon" rel="edit">
+      
+      <span aria-hidden="true">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20.71 7.04c.39-.39.39-1.04 0-1.41l-2.34-2.34c-.37-.39-1.02-.39-1.41 0l-1.84 1.83 3.75 3.75M3 17.25V21h3.75L17.81 9.93l-3.75-3.75z"></path></svg>
+      </span>
+      <span class="md-visually-hidden">Edita aquesta pàgina</span>
+    </a>
+  
+  
+
+
+<h1 id="10-rotacions">10. Rotacions<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#10-rotacions" title="Permanent link">¶</a></h1>
+<p>Fins ara hem girat objectes amb una sola línia: <code>rotation.y = Math.atan2(x, z)</code>. En aquest apartat aprofundirem en les <strong>rotacions</strong>, perquè són una de les coses que més maldecaps donen quan es programen jocs 3D:</p>
+<ul>
+<li>Radians, eixos i l'ordre dels angles.</li>
+<li>Rotació <strong>contínua</strong> amb el delta time.</li>
+<li>Girar <strong>progressivament</strong> cap a un angle (sense fer la volta llarga).</li>
+<li><strong>Pares i fills</strong>: rotacions locals, òrbites i pivots.</li>
+<li><code>lookAt</code>: fer que un objecte miri cap a un punt.</li>
+<li><strong>Quaternions</strong>: què són i per què els models glTF els fan servir.</li>
+</ul>
+<p>Ho aplicarem al joc amb tres coses: el jugador girarà suaument, posarem <strong>gemmes</strong> que giren i floten i es poden recollir, i una <strong>fletxa</strong> sobre el cap del jugador que sempre apunta a la sortida.</p>
+<p><strong>Punt de partida:</strong> el joc amb nivells de l'apartat 9.</p>
+<h2 id="1-radians-i-eixos">1. Radians i eixos<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#1-radians-i-eixos" title="Permanent link">¶</a></h2>
+<p>Babylon treballa sempre en <strong>radians</strong>, no en graus:</p>
+<div class="md-typeset__scrollwrap"><div class="md-typeset__table"><table>
+<thead>
+<tr>
+<th>Graus</th>
+<th>Radians</th>
+<th>En codi</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0°</td>
+<td>0</td>
+<td><code>0</code></td>
+</tr>
+<tr>
+<td>45°</td>
+<td>π/4</td>
+<td><code>Math.PI / 4</code></td>
+</tr>
+<tr>
+<td>90°</td>
+<td>π/2</td>
+<td><code>Math.PI / 2</code></td>
+</tr>
+<tr>
+<td>180°</td>
+<td>π</td>
+<td><code>Math.PI</code></td>
+</tr>
+<tr>
+<td>360°</td>
+<td>2π</td>
+<td><code>Math.PI * 2</code></td>
+</tr>
+</tbody>
+</table></div></div>
+<p>Si prefereixes pensar en graus, Babylon té una funció per convertir: <code>Tools.ToRadians(90)</code> (i <code>Tools.ToDegrees</code> per tornar).</p>
+<p>Tot node (<code>TransformNode</code>, <code>Mesh</code>) té una propietat <code>rotation</code> amb tres angles, un per eix:</p>
+<div class="highlight"><pre id="__code_9"><span></span><nav class="md-code__nav"><button class="md-code__button" title="Còpia al porta-retalls" data-clipboard-target="#__code_9 &gt; code" data-md-type="copy"></button></nav><code>            Y (amunt)
+            │    ↻ rotation.y: girar com una baldufa (mirar a esquerra/dreta)
+            │
+            │
+            └──────── X (dreta)
+           ╱          ↻ rotation.x: capcinar (mirar amunt/avall)
+          ╱
+         Z (endavant)
+                      ↻ rotation.z: inclinar-se de costat (com un avió)
+</code></pre></div>
+<p>En un joc vist des de dalt o en tercera persona, <strong>gairebé sempre només toquem <code>rotation.y</code></strong>.</p>
+<div class="admonition note">
+<p class="admonition-title">Sentit del gir</p>
+<p>A Babylon (sistema de mà esquerra), augmentar <code>rotation.y</code> gira l'objecte de +Z cap a +X: vist des de dalt, en el sentit de les agulles del rellotge. Per això <code>rotation.y = Math.atan2(x, z)</code> fa que el +Z local apunti cap a <code>(x, z)</code>, i el vector "endavant" d'un objecte és <code>(sin(angle), 0, cos(angle))</code>.</p>
+</div>
+<h3 id="ordre-dels-angles-euler">Ordre dels angles (Euler)<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#ordre-dels-angles-euler" title="Permanent link">¶</a></h3>
+<p>Els tres angles de <code>rotation</code> s'anomenen <strong>angles d'Euler</strong>. El resultat depèn de l'<strong>ordre</strong> en què s'apliquen: girar 90° en Y i després 90° en X no dona el mateix que fer-ho al revés. Babylon els aplica en un ordre fix (Y, X, Z). Amb un sol eix no hi ha cap problema; quan en combines diversos, poden aparèixer resultats inesperats i el famós <strong><em>gimbal lock</em></strong> (dos eixos "s'alineen" i es perd un grau de llibertat). Per això existeixen els quaternions (secció 7).</p>
+<h2 id="2-rotacio-continua">2. Rotació contínua<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#2-rotacio-continua" title="Permanent link">¶</a></h2>
+<p>Per fer girar un objecte sense parar, li sumem un angle a cada fotograma. Com amb el moviment, multipliquem per <code>dt</code> perquè giri igual de ràpid a qualsevol velocitat de fotogrames:</p>
+<div class="highlight"><pre id="__code_10"><span></span><nav class="md-code__nav"><button class="md-code__button" title="Còpia al porta-retalls" data-clipboard-target="#__code_10 &gt; code" data-md-type="copy"></button></nav><code><span class="c1">// Mitja volta per segon, vagi el joc a 30 o a 144 FPS.</span>
+<span class="nx">objecte</span><span class="p">.</span><span class="nx">rotation</span><span class="p">.</span><span class="nx">y</span><span class="w"> </span><span class="o">+=</span><span class="w"> </span><span class="nb">Math</span><span class="p">.</span><span class="nx">PI</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nx">dt</span><span class="p">;</span>
+</code></pre></div>
+<p>Si no multipliquéssim per <code>dt</code> (<code>rotation.y += 0.05</code>), en un ordinador a 144 FPS giraria més del doble de ràpid que en un mòbil a 60 FPS.</p>
+<h2 id="3-girar-progressivament-el-problema-de-la-volta-llarga">3. Girar progressivament: el problema de la volta llarga<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#3-girar-progressivament-el-problema-de-la-volta-llarga" title="Permanent link">¶</a></h2>
+<p>Ara mateix el jugador es gira <strong>de cop</strong> cap on camina. Volem que giri de mica en mica, com a màxim <code>VELOCITAT_GIR × dt</code> radians per fotograma. La idea sembla senzilla: calcular la diferència entre l'angle objectiu i l'actual i avançar-ne una part. Però hi ha un parany:</p>
+<div class="highlight"><pre id="__code_11"><span></span><nav class="md-code__nav"><button class="md-code__button" title="Còpia al porta-retalls" data-clipboard-target="#__code_11 &gt; code" data-md-type="copy"></button></nav><code>  angle actual:   170°   (mirant gairebé enrere, cap a l'esquerra)
+  angle objectiu: -170°  (mirant gairebé enrere, cap a la dreta)
+
+  diferència ingènua: -170 - 170 = -340°  → fa gairebé una volta sencera ✘
+  diferència correcta: +20°               → només gira una mica          ✔
+</code></pre></div>
+<p>Els angles són <strong>circulars</strong>: 170° i -170° estan a només 20° de distància. La solució és <strong>normalitzar</strong> la diferència perquè sempre quedi entre -180° i 180° (entre -π i π). Així sempre prenem el camí curt.</p>
+<p><img alt="Per passar de 170 graus a menys 170 graus es pot restar 340 graus o avançar 20 graus travessant el límit entre 180 i menys 180." src="10.%20Rotacions%20-%20React_files/gir-curt_CS7c.png"></p>
+<p>Creem un fitxer amb utilitats de rotació:</p>
+<div class="highlight"><span class="filename">app/src/joc/rotacions.ts</span><pre id="__code_12"><span></span><nav class="md-code__nav"><button class="md-code__button" title="Còpia al porta-retalls" data-clipboard-target="#__code_12 &gt; code" data-md-type="copy"></button></nav><code><span class="c1">// Utilitats per treballar amb angles (en radians). Sense Babylon: només números.</span>
+
+<span class="kd">const</span><span class="w"> </span><span class="nx">VOLTA</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">Math</span><span class="p">.</span><span class="nx">PI</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mf">2</span><span class="p">;</span>
+
+<span class="cm">/** Porta qualsevol angle a l'interval (-π, π]. */</span>
+<span class="k">export</span><span class="w"> </span><span class="kd">function</span><span class="w"> </span><span class="nx">normalitzarAngle</span><span class="p">(</span><span class="nx">angle</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">)</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="kd">let</span><span class="w"> </span><span class="nx">a</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">angle</span><span class="w"> </span><span class="o">%</span><span class="w"> </span><span class="nx">VOLTA</span><span class="p">;</span><span class="w"> </span><span class="c1">// ara és entre -2π i 2π</span>
+<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">a</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="nb">Math</span><span class="p">.</span><span class="nx">PI</span><span class="p">)</span><span class="w"> </span><span class="nx">a</span><span class="w"> </span><span class="o">-=</span><span class="w"> </span><span class="nx">VOLTA</span><span class="p">;</span>
+<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">a</span><span class="w"> </span><span class="o">&lt;=</span><span class="w"> </span><span class="o">-</span><span class="nb">Math</span><span class="p">.</span><span class="nx">PI</span><span class="p">)</span><span class="w"> </span><span class="nx">a</span><span class="w"> </span><span class="o">+=</span><span class="w"> </span><span class="nx">VOLTA</span><span class="p">;</span>
+<span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="nx">a</span><span class="p">;</span>
+<span class="p">}</span>
+
+<span class="cm">/**</span>
+<span class="cm"> * Apropa `actual` a `objectiu` pel camí més curt, com a màxim `pasMaxim` radians.</span>
+<span class="cm"> * Retorna el nou angle.</span>
+<span class="cm"> */</span>
+<span class="k">export</span><span class="w"> </span><span class="kd">function</span><span class="w"> </span><span class="nx">girarCap</span><span class="p">(</span><span class="nx">actual</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">,</span><span class="w"> </span><span class="nx">objectiu</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">,</span><span class="w"> </span><span class="nx">pasMaxim</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">)</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="kd">const</span><span class="w"> </span><span class="nx">diferencia</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">normalitzarAngle</span><span class="p">(</span><span class="nx">objectiu</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="nx">actual</span><span class="p">);</span>
+<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nb">Math</span><span class="p">.</span><span class="nx">abs</span><span class="p">(</span><span class="nx">diferencia</span><span class="p">)</span><span class="w"> </span><span class="o">&lt;=</span><span class="w"> </span><span class="nx">pasMaxim</span><span class="p">)</span><span class="w"> </span><span class="k">return</span><span class="w"> </span><span class="nx">normalitzarAngle</span><span class="p">(</span><span class="nx">objectiu</span><span class="p">);</span><span class="w"> </span><span class="c1">// hi arribem</span>
+<span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="nx">actual</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="nb">Math</span><span class="p">.</span><span class="nx">sign</span><span class="p">(</span><span class="nx">diferencia</span><span class="p">)</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nx">pasMaxim</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre></div>
+<ul>
+<li><strong><code>%</code></strong> (mòdul) treu les voltes senceres. <code>7 % 6.28 ≈ 0.72</code>.</li>
+<li><strong><code>Math.sign</code></strong> retorna <code>1</code>, <code>-1</code> o <code>0</code> segons el signe: ens diu cap a quin costat cal girar.</li>
+<li>Si el que falta és menys que el pas, anem directament a l'objectiu (així no ens passem i no tremola).</li>
+</ul>
+<h3 id="aplicar-ho-al-jugador">Aplicar-ho al jugador<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#aplicar-ho-al-jugador" title="Permanent link">¶</a></h3>
+<p>A <code>Jugador.ts</code>:</p>
+<div class="highlight"><span class="filename">app/src/joc/Jugador.ts (fragment)</span><pre id="__code_13"><span></span><nav class="md-code__nav"><button class="md-code__button" title="Còpia al porta-retalls" data-clipboard-target="#__code_13 &gt; code" data-md-type="copy"></button></nav><code tabindex="0"><span class="c1">// 1. Import:</span>
+<span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">girarCap</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'./rotacions'</span><span class="p">;</span><span class="w"> </span><span class="c1">// NOU</span>
+
+<span class="c1">// 2. Constant (amb VELOCITAT):</span>
+<span class="kd">const</span><span class="w"> </span><span class="nx">VELOCITAT_GIR</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">10</span><span class="p">;</span><span class="w"> </span><span class="c1">// NOU: radians per segon (una volta en ~0,6 s)</span>
+
+<span class="c1">// 3. A moure(), substitueix la línia `this.arrel.rotation.y = Math.atan2(...)` per:</span>
+<span class="w">    </span><span class="c1">// NOU: girar progressivament pel camí curt.</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">angleObjectiu</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">Math</span><span class="p">.</span><span class="nx">atan2</span><span class="p">(</span><span class="nx">direccio</span><span class="p">.</span><span class="nx">x</span><span class="p">,</span><span class="w"> </span><span class="nx">direccio</span><span class="p">.</span><span class="nx">z</span><span class="p">);</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">arrel</span><span class="p">.</span><span class="nx">rotation</span><span class="p">.</span><span class="nx">y</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">girarCap</span><span class="p">(</span><span class="k">this</span><span class="p">.</span><span class="nx">arrel</span><span class="p">.</span><span class="nx">rotation</span><span class="p">.</span><span class="nx">y</span><span class="p">,</span><span class="w"> </span><span class="nx">angleObjectiu</span><span class="p">,</span><span class="w"> </span><span class="nx">VELOCITAT_GIR</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nx">dt</span><span class="p">);</span>
+</code></pre></div>
+<p>Prova de caminar endavant i, de cop, enrere: ara el jugador fa mitja volta en lloc de girar-se instantàniament. Prova també de girar en cercle: mai fa una volta "de més".</p>
+<div class="admonition tip">
+<p class="admonition-title">L'NPC de l'apartat 8</p>
+<p>A <code>Npc.atacar</code> vam resoldre el mateix problema amb el <strong>producte vectorial</strong> (per saber el costat) i el <strong>producte escalar</strong> (per saber l'angle que falta). Són dues maneres de fer el mateix: amb vectors o amb angles.</p>
+</div>
+<h2 id="4-pares-i-fills-rotacio-local">4. Pares i fills: rotació local<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#4-pares-i-fills-rotacio-local" title="Permanent link">¶</a></h2>
+<p>Quan un node té pare, la seva <code>position</code> i la seva <code>rotation</code> són <strong>relatives al pare</strong> (coordenades <strong>locals</strong>). Si el pare gira, el fill gira amb ell; i si el fill també té rotació, se suma a la del pare.</p>
+<p>Això permet fer coses que serien complicades amb matemàtiques:</p>
+<div class="highlight"><pre id="__code_14"><span></span><nav class="md-code__nav"><button class="md-code__button" title="Còpia al porta-retalls" data-clipboard-target="#__code_14 &gt; code" data-md-type="copy"></button></nav><code>  suport (gira en Y)                ← gira sobre si mateix
+  ├── cristall (rotation.x = 25°)   ← sempre inclinat respecte al suport
+  └── òrbita (gira en Y més ràpid)  ← el seu gir se suma al del suport
+      └── satèl·lit (position.x = 0.8)  ← a 0,8 del centre: en girar l'òrbita, dona voltes
+</code></pre></div>
+<ul>
+<li><strong>Òrbita:</strong> per fer que un objecte doni voltes al voltant d'un altre, no cal calcular cap sinus ni cosinus: el posem com a fill d'un node buit, a una certa distància, i girem el node buit.</li>
+<li><strong>Pivot:</strong> un objecte sempre gira al voltant del seu origen. Si vols que una porta giri per la frontissa i no pel centre, la penges d'un node buit col·locat a la frontissa i gires el node.</li>
+</ul>
+<p><img alt="El suport fa girar la jerarquia. El cristall hi manté la inclinació local i el satèl·lit, desplaçat 0,8 unitats del centre, dona voltes quan gira el node òrbita." src="10.%20Rotacions%20-%20React_files/gemma-orbita_CS7c.png"></p>
+<h3 id="les-gemmes">Les gemmes<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#les-gemmes" title="Permanent link">¶</a></h3>
+<p>Fem un objecte col·leccionable que utilitza tot això: gira, flota amunt i avall i té un petit satèl·lit que li dona voltes.</p>
+<div class="highlight"><span class="filename">app/src/joc/Gemma.ts</span><pre id="__code_15"><span></span><nav class="md-code__nav"><button class="md-code__button" title="Còpia al porta-retalls" data-clipboard-target="#__code_15 &gt; code" data-md-type="copy"></button></nav><code tabindex="0"><span class="k">import</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="nx">Color3</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">Mesh</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">MeshBuilder</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">Scene</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">ShadowGenerator</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">StandardMaterial</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">Tools</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">TransformNode</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">Vector3</span><span class="p">,</span>
+<span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'@babylonjs/core'</span><span class="p">;</span>
+
+<span class="kd">const</span><span class="w"> </span><span class="nx">VELOCITAT_GIR</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">Math</span><span class="p">.</span><span class="nx">PI</span><span class="p">;</span><span class="w"> </span><span class="c1">// mitja volta per segon</span>
+<span class="kd">const</span><span class="w"> </span><span class="nx">VELOCITAT_ORBITA</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">3</span><span class="p">;</span><span class="w"> </span><span class="c1">// radians per segon</span>
+<span class="k">export</span><span class="w"> </span><span class="kd">const</span><span class="w"> </span><span class="nx">RADI_GEMMA</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">0.6</span><span class="p">;</span>
+
+<span class="k">export</span><span class="w"> </span><span class="kd">class</span><span class="w"> </span><span class="nx">Gemma</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="nx">recollida</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">false</span><span class="p">;</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">suport</span><span class="o">:</span><span class="w"> </span><span class="kt">TransformNode</span><span class="p">;</span><span class="w"> </span><span class="c1">// gira sobre l'eix Y i flota</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">cristall</span><span class="o">:</span><span class="w"> </span><span class="kt">Mesh</span><span class="p">;</span><span class="w"> </span><span class="c1">// inclinat respecte al suport</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">orbita</span><span class="o">:</span><span class="w"> </span><span class="kt">TransformNode</span><span class="p">;</span><span class="w"> </span><span class="c1">// node buit que fa girar el satèl·lit</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">temps</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">0</span><span class="p">;</span>
+
+<span class="w">  </span><span class="kr">constructor</span><span class="p">(</span><span class="nx">escena</span><span class="o">:</span><span class="w"> </span><span class="kt">Scene</span><span class="p">,</span><span class="w"> </span><span class="nx">ombres</span><span class="o">:</span><span class="w"> </span><span class="kt">ShadowGenerator</span><span class="p">,</span><span class="w"> </span><span class="nx">x</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">,</span><span class="w"> </span><span class="nx">z</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">suport</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">TransformNode</span><span class="p">(</span><span class="s1">'gemma'</span><span class="p">,</span><span class="w"> </span><span class="nx">escena</span><span class="p">);</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">suport</span><span class="p">.</span><span class="nx">position</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">Vector3</span><span class="p">(</span><span class="nx">x</span><span class="p">,</span><span class="w"> </span><span class="mf">1</span><span class="p">,</span><span class="w"> </span><span class="nx">z</span><span class="p">);</span>
+
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">material</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">StandardMaterial</span><span class="p">(</span><span class="s1">'materialGemma'</span><span class="p">,</span><span class="w"> </span><span class="nx">escena</span><span class="p">);</span>
+<span class="w">    </span><span class="nx">material</span><span class="p">.</span><span class="nx">diffuseColor</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">Color3</span><span class="p">(</span><span class="mf">0.6</span><span class="p">,</span><span class="w"> </span><span class="mf">0.2</span><span class="p">,</span><span class="w"> </span><span class="mf">0.9</span><span class="p">);</span>
+<span class="w">    </span><span class="nx">material</span><span class="p">.</span><span class="nx">emissiveColor</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">Color3</span><span class="p">(</span><span class="mf">0.25</span><span class="p">,</span><span class="w"> </span><span class="mf">0.05</span><span class="p">,</span><span class="w"> </span><span class="mf">0.4</span><span class="p">);</span><span class="w"> </span><span class="c1">// brilla una mica</span>
+
+<span class="w">    </span><span class="c1">// Un octàedre (type: 1), inclinat 25° respecte al suport.</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">cristall</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">MeshBuilder</span><span class="p">.</span><span class="nx">CreatePolyhedron</span><span class="p">(</span><span class="s1">'cristall'</span><span class="p">,</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="kr">type</span><span class="o">:</span><span class="w"> </span><span class="mf">1</span><span class="p">,</span><span class="w"> </span><span class="nx">size</span><span class="o">:</span><span class="w"> </span><span class="kt">0.35</span><span class="w"> </span><span class="p">},</span><span class="w"> </span><span class="nx">escena</span><span class="p">);</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">cristall</span><span class="p">.</span><span class="nx">material</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">material</span><span class="p">;</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">cristall</span><span class="p">.</span><span class="nx">parent</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">suport</span><span class="p">;</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">cristall</span><span class="p">.</span><span class="nx">rotation</span><span class="p">.</span><span class="nx">x</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">Tools</span><span class="p">.</span><span class="nx">ToRadians</span><span class="p">(</span><span class="mf">25</span><span class="p">);</span>
+<span class="w">    </span><span class="nx">ombres</span><span class="p">.</span><span class="nx">addShadowCaster</span><span class="p">(</span><span class="k">this</span><span class="p">.</span><span class="nx">cristall</span><span class="p">);</span>
+
+<span class="w">    </span><span class="c1">// Òrbita: node buit al centre de la gemma...</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">orbita</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">TransformNode</span><span class="p">(</span><span class="s1">'orbita'</span><span class="p">,</span><span class="w"> </span><span class="nx">escena</span><span class="p">);</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">orbita</span><span class="p">.</span><span class="nx">parent</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">suport</span><span class="p">;</span>
+
+<span class="w">    </span><span class="c1">// ...i el satèl·lit, fill de l'òrbita, a 0,8 unitats del centre.</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">satellit</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">MeshBuilder</span><span class="p">.</span><span class="nx">CreateSphere</span><span class="p">(</span><span class="s1">'satellit'</span><span class="p">,</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">diameter</span><span class="o">:</span><span class="w"> </span><span class="kt">0.15</span><span class="w"> </span><span class="p">},</span><span class="w"> </span><span class="nx">escena</span><span class="p">);</span>
+<span class="w">    </span><span class="nx">satellit</span><span class="p">.</span><span class="nx">material</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">material</span><span class="p">;</span>
+<span class="w">    </span><span class="nx">satellit</span><span class="p">.</span><span class="nx">parent</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">orbita</span><span class="p">;</span>
+<span class="w">    </span><span class="nx">satellit</span><span class="p">.</span><span class="nx">position</span><span class="p">.</span><span class="nx">x</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">0.8</span><span class="p">;</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="nx">get</span><span class="w"> </span><span class="nx">posicio</span><span class="p">()</span><span class="o">:</span><span class="w"> </span><span class="nx">Vector3</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">suport</span><span class="p">.</span><span class="nx">position</span><span class="p">;</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="nx">actualitzar</span><span class="p">(</span><span class="nx">dt</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">temps</span><span class="w"> </span><span class="o">+=</span><span class="w"> </span><span class="nx">dt</span><span class="p">;</span>
+
+<span class="w">    </span><span class="c1">// Rotació contínua del suport: el cristall i l'òrbita giren amb ell.</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">suport</span><span class="p">.</span><span class="nx">rotation</span><span class="p">.</span><span class="nx">y</span><span class="w"> </span><span class="o">+=</span><span class="w"> </span><span class="nx">VELOCITAT_GIR</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nx">dt</span><span class="p">;</span>
+
+<span class="w">    </span><span class="c1">// L'òrbita gira més: el seu gir se SUMA al del suport.</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">orbita</span><span class="p">.</span><span class="nx">rotation</span><span class="p">.</span><span class="nx">y</span><span class="w"> </span><span class="o">+=</span><span class="w"> </span><span class="nx">VELOCITAT_ORBITA</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nx">dt</span><span class="p">;</span>
+<span class="w">    </span><span class="c1">// I s'inclina endavant i enrere: el satèl·lit puja i baixa en fer la volta.</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">orbita</span><span class="p">.</span><span class="nx">rotation</span><span class="p">.</span><span class="nx">z</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">Math</span><span class="p">.</span><span class="nx">sin</span><span class="p">(</span><span class="k">this</span><span class="p">.</span><span class="nx">temps</span><span class="p">)</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mf">0.5</span><span class="p">;</span>
+
+<span class="w">    </span><span class="c1">// Flotar: la Y oscil·la amb un sinus.</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">suport</span><span class="p">.</span><span class="nx">position</span><span class="p">.</span><span class="nx">y</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">1</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="nb">Math</span><span class="p">.</span><span class="nx">sin</span><span class="p">(</span><span class="k">this</span><span class="p">.</span><span class="nx">temps</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mf">2</span><span class="p">)</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mf">0.15</span><span class="p">;</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="nx">destruir</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">suport</span><span class="p">.</span><span class="nx">dispose</span><span class="p">(</span><span class="kc">false</span><span class="p">,</span><span class="w"> </span><span class="kc">true</span><span class="p">);</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></div>
+<ul>
+<li><strong><code>Math.sin(temps)</code></strong> oscil·la suaument entre -1 i 1. Multiplicat per 0,15, la gemma puja i baixa 15 cm. Multiplicar <code>temps</code> per 2 fa l'oscil·lació el doble de ràpida.</li>
+<li>Fixa't que el cristall <strong>no</strong> té cap codi a <code>actualitzar</code>: gira perquè el seu pare gira, i continua inclinat perquè la seva rotació local no canvia.</li>
+</ul>
+<h2 id="5-lookat-mirar-cap-a-un-punt">5. <code>lookAt</code>: mirar cap a un punt<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#5-lookat-mirar-cap-a-un-punt" title="Permanent link">¶</a></h2>
+<p><code>lookAt(punt)</code> orienta un node perquè el seu <strong>+Z local</strong> apunti cap a <code>punt</code>. Calcula els angles per nosaltres. Ho farem servir per a una <strong>fletxa</strong> sobre el cap del jugador que sempre assenyala la sortida.</p>
+<p>Hi ha un detall: un con creat amb <code>CreateCylinder</code> apunta cap a <strong>+Y</strong> (amunt), no cap a +Z. Si li féssim <code>lookAt</code> directament, apuntaria la seva base cap a la sortida, de costat. La solució és el truc del pivot: pengem el con d'un node buit, el <strong>tombem una sola vegada</strong> perquè apunti a +Z respecte al seu pare, i després fem <code>lookAt</code> sobre el <strong>pare</strong>.</p>
+<div class="highlight"><pre id="__code_16"><span></span><nav class="md-code__nav"><button class="md-code__button" title="Còpia al porta-retalls" data-clipboard-target="#__code_16 &gt; code" data-md-type="copy"></button></nav><code>  indicador (TransformNode)       ← lookAt cap a la sortida
+  └── fletxa (con, rotation.x = 90°)  ← tombat una vegada: ara apunta a +Z del pare
+</code></pre></div>
+<div class="highlight"><span class="filename">app/src/joc/Indicador.ts</span><pre id="__code_17"><span></span><nav class="md-code__nav"><button class="md-code__button" title="Còpia al porta-retalls" data-clipboard-target="#__code_17 &gt; code" data-md-type="copy"></button></nav><code tabindex="0"><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">Color3</span><span class="p">,</span><span class="w"> </span><span class="nx">MeshBuilder</span><span class="p">,</span><span class="w"> </span><span class="nx">Scene</span><span class="p">,</span><span class="w"> </span><span class="nx">StandardMaterial</span><span class="p">,</span><span class="w"> </span><span class="nx">TransformNode</span><span class="p">,</span><span class="w"> </span><span class="nx">Vector3</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'@babylonjs/core'</span><span class="p">;</span>
+
+<span class="kd">const</span><span class="w"> </span><span class="nx">ALCADA</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">2.7</span><span class="p">;</span><span class="w"> </span><span class="c1">// per sobre del cap del jugador</span>
+
+<span class="cm">/** Una fletxa que flota sobre un punt i apunta cap a un altre. */</span>
+<span class="k">export</span><span class="w"> </span><span class="kd">class</span><span class="w"> </span><span class="nx">Indicador</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">node</span><span class="o">:</span><span class="w"> </span><span class="kt">TransformNode</span><span class="p">;</span>
+
+<span class="w">  </span><span class="kr">constructor</span><span class="p">(</span><span class="nx">escena</span><span class="o">:</span><span class="w"> </span><span class="kt">Scene</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">node</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">TransformNode</span><span class="p">(</span><span class="s1">'indicador'</span><span class="p">,</span><span class="w"> </span><span class="nx">escena</span><span class="p">);</span>
+
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">fletxa</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">MeshBuilder</span><span class="p">.</span><span class="nx">CreateCylinder</span><span class="p">(</span>
+<span class="w">      </span><span class="s1">'fletxa'</span><span class="p">,</span>
+<span class="w">      </span><span class="p">{</span><span class="w"> </span><span class="nx">diameterTop</span><span class="o">:</span><span class="w"> </span><span class="kt">0</span><span class="p">,</span><span class="w"> </span><span class="nx">diameterBottom</span><span class="o">:</span><span class="w"> </span><span class="kt">0.35</span><span class="p">,</span><span class="w"> </span><span class="nx">height</span><span class="o">:</span><span class="w"> </span><span class="kt">0.7</span><span class="p">,</span><span class="w"> </span><span class="nx">tessellation</span><span class="o">:</span><span class="w"> </span><span class="kt">12</span><span class="w"> </span><span class="p">},</span>
+<span class="w">      </span><span class="nx">escena</span><span class="p">,</span>
+<span class="w">    </span><span class="p">);</span>
+<span class="w">    </span><span class="nx">fletxa</span><span class="p">.</span><span class="nx">rotation</span><span class="p">.</span><span class="nx">x</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">Math</span><span class="p">.</span><span class="nx">PI</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="mf">2</span><span class="p">;</span><span class="w"> </span><span class="c1">// el con apuntava a +Y; ara apunta a +Z del pare</span>
+<span class="w">    </span><span class="nx">fletxa</span><span class="p">.</span><span class="nx">parent</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">node</span><span class="p">;</span>
+<span class="w">    </span><span class="nx">fletxa</span><span class="p">.</span><span class="nx">isPickable</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">false</span><span class="p">;</span>
+
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">material</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">StandardMaterial</span><span class="p">(</span><span class="s1">'materialFletxa'</span><span class="p">,</span><span class="w"> </span><span class="nx">escena</span><span class="p">);</span>
+<span class="w">    </span><span class="nx">material</span><span class="p">.</span><span class="nx">emissiveColor</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">Color3</span><span class="p">(</span><span class="mf">1</span><span class="p">,</span><span class="w"> </span><span class="mf">0.85</span><span class="p">,</span><span class="w"> </span><span class="mf">0.1</span><span class="p">);</span>
+<span class="w">    </span><span class="nx">material</span><span class="p">.</span><span class="nx">disableLighting</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span><span class="p">;</span>
+<span class="w">    </span><span class="nx">fletxa</span><span class="p">.</span><span class="nx">material</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">material</span><span class="p">;</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="cm">/** Col·loca la fletxa sobre `origen` apuntant cap a `desti` (només en horitzontal). */</span>
+<span class="w">  </span><span class="nx">actualitzar</span><span class="p">(</span><span class="nx">origen</span><span class="o">:</span><span class="w"> </span><span class="kt">Vector3</span><span class="p">,</span><span class="w"> </span><span class="nx">desti</span><span class="o">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">x</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">;</span><span class="w"> </span><span class="nx">z</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="w"> </span><span class="p">})</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">node</span><span class="p">.</span><span class="nx">position</span><span class="p">.</span><span class="nx">set</span><span class="p">(</span><span class="nx">origen</span><span class="p">.</span><span class="nx">x</span><span class="p">,</span><span class="w"> </span><span class="nx">origen</span><span class="p">.</span><span class="nx">y</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="nx">ALCADA</span><span class="p">,</span><span class="w"> </span><span class="nx">origen</span><span class="p">.</span><span class="nx">z</span><span class="p">);</span>
+<span class="w">    </span><span class="c1">// Mateixa Y que la fletxa: així només gira en horitzontal, no s'inclina.</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">node</span><span class="p">.</span><span class="nx">lookAt</span><span class="p">(</span><span class="ow">new</span><span class="w"> </span><span class="nx">Vector3</span><span class="p">(</span><span class="nx">desti</span><span class="p">.</span><span class="nx">x</span><span class="p">,</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">node</span><span class="p">.</span><span class="nx">position</span><span class="p">.</span><span class="nx">y</span><span class="p">,</span><span class="w"> </span><span class="nx">desti</span><span class="p">.</span><span class="nx">z</span><span class="p">));</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></div>
+<p>La fletxa <strong>no</strong> és filla del jugador: si ho fos, giraria quan gira el jugador i hauríem de compensar-ho. És un node independent que cada fotograma copiem a la posició del jugador.</p>
+<div class="admonition tip">
+<p class="admonition-title">lookAt sense lookAt</p>
+<p><code>lookAt</code> en horitzontal és el mateix que fer <code>node.rotation.y = Math.atan2(desti.x - origen.x, desti.z - origen.z)</code>, la fórmula que ja coneixem. <code>lookAt</code> és més còmode quan també cal inclinar l'objecte amunt o avall (per exemple, una torreta que apunta a un avió).</p>
+</div>
+<h2 id="6-afegir-ho-al-joc">6. Afegir-ho al joc<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#6-afegir-ho-al-joc" title="Permanent link">¶</a></h2>
+<h3 id="gemmes-als-nivells">Gemmes als nivells<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#gemmes-als-nivells" title="Permanent link">¶</a></h3>
+<p>A <code>nivells.ts</code>, afegeix un camp opcional al tipus <code>ConfigNivell</code> i posa gemmes a cada nivell:</p>
+<div class="highlight"><span class="filename">app/src/joc/nivells.ts (fragment)</span><pre id="__code_18"><span></span><nav class="md-code__nav"><button class="md-code__button" title="Còpia al porta-retalls" data-clipboard-target="#__code_18 &gt; code" data-md-type="copy"></button></nav><code><span class="c1">// 1. Al tipus ConfigNivell:</span>
+<span class="w">  </span><span class="nx">gemmes?</span><span class="o">:</span><span class="w"> </span><span class="kt">Punt</span><span class="p">[];</span><span class="w"> </span><span class="c1">// NOU: opcional</span>
+
+<span class="c1">// 2. Dins de cada nivell, per exemple:</span>
+<span class="w">    </span><span class="nx">gemmes</span><span class="o">:</span><span class="w"> </span><span class="p">[</span><span class="w"> </span><span class="c1">// nivell 1</span>
+<span class="w">      </span><span class="p">{</span><span class="w"> </span><span class="nx">x</span><span class="o">:</span><span class="w"> </span><span class="o">-</span><span class="mf">8</span><span class="p">,</span><span class="w"> </span><span class="nx">z</span><span class="o">:</span><span class="w"> </span><span class="kt">2</span><span class="w"> </span><span class="p">},</span>
+<span class="w">      </span><span class="p">{</span><span class="w"> </span><span class="nx">x</span><span class="o">:</span><span class="w"> </span><span class="kt">12</span><span class="p">,</span><span class="w"> </span><span class="nx">z</span><span class="o">:</span><span class="w"> </span><span class="o">-</span><span class="mf">14</span><span class="w"> </span><span class="p">},</span>
+<span class="w">    </span><span class="p">],</span>
+
+<span class="w">    </span><span class="nx">gemmes</span><span class="o">:</span><span class="w"> </span><span class="p">[</span><span class="w"> </span><span class="c1">// nivell 2</span>
+<span class="w">      </span><span class="p">{</span><span class="w"> </span><span class="nx">x</span><span class="o">:</span><span class="w"> </span><span class="o">-</span><span class="mf">20</span><span class="p">,</span><span class="w"> </span><span class="nx">z</span><span class="o">:</span><span class="w"> </span><span class="kt">20</span><span class="w"> </span><span class="p">},</span>
+<span class="w">      </span><span class="p">{</span><span class="w"> </span><span class="nx">x</span><span class="o">:</span><span class="w"> </span><span class="kt">5</span><span class="p">,</span><span class="w"> </span><span class="nx">z</span><span class="o">:</span><span class="w"> </span><span class="kt">0</span><span class="w"> </span><span class="p">},</span>
+<span class="w">    </span><span class="p">],</span>
+
+<span class="w">    </span><span class="nx">gemmes</span><span class="o">:</span><span class="w"> </span><span class="p">[{</span><span class="w"> </span><span class="nx">x</span><span class="o">:</span><span class="w"> </span><span class="kt">0</span><span class="p">,</span><span class="w"> </span><span class="nx">z</span><span class="o">:</span><span class="w"> </span><span class="kt">0</span><span class="w"> </span><span class="p">}],</span><span class="w"> </span><span class="c1">// nivell 3</span>
+</code></pre></div>
+<h3 id="jocts">Joc.ts<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#jocts" title="Permanent link">¶</a></h3>
+<div class="highlight"><span class="filename">app/src/joc/Joc.ts (fragment)</span><pre id="__code_19"><span></span><nav class="md-code__nav"><button class="md-code__button" title="Còpia al porta-retalls" data-clipboard-target="#__code_19 &gt; code" data-md-type="copy"></button></nav><code tabindex="0"><span class="c1">// 1. Imports:</span>
+<span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">Gemma</span><span class="p">,</span><span class="w"> </span><span class="nx">RADI_GEMMA</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'./Gemma'</span><span class="p">;</span><span class="w"> </span><span class="c1">// NOU</span>
+<span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">Indicador</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'./Indicador'</span><span class="p">;</span><span class="w"> </span><span class="c1">// NOU</span>
+
+<span class="c1">// 2. Propietats (amb npcs, projectils...):</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">gemmes</span><span class="o">:</span><span class="w"> </span><span class="kt">Gemma</span><span class="p">[]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[];</span><span class="w"> </span><span class="c1">// NOU</span>
+<span class="w">  </span><span class="k">private</span><span class="w"> </span><span class="nx">indicador</span><span class="o">:</span><span class="w"> </span><span class="kt">Indicador</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="kc">null</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">null</span><span class="p">;</span><span class="w"> </span><span class="c1">// NOU</span>
+
+<span class="c1">// 3. A carregarNivell(), després de crear els triggers:</span>
+<span class="w">    </span><span class="c1">// NOU: gemmes i fletxa cap a la sortida.</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">gemmes</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">(</span><span class="nx">config</span><span class="p">.</span><span class="nx">gemmes</span><span class="w"> </span><span class="o">??</span><span class="w"> </span><span class="p">[]).</span><span class="nx">map</span><span class="p">(</span>
+<span class="w">      </span><span class="p">(</span><span class="nx">g</span><span class="p">)</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">Gemma</span><span class="p">(</span><span class="k">this</span><span class="p">.</span><span class="nx">mon</span><span class="p">.</span><span class="nx">escena</span><span class="p">,</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">mon</span><span class="p">.</span><span class="nx">ombres</span><span class="p">,</span><span class="w"> </span><span class="nx">g</span><span class="p">.</span><span class="nx">x</span><span class="p">,</span><span class="w"> </span><span class="nx">g</span><span class="p">.</span><span class="nx">z</span><span class="p">),</span>
+<span class="w">    </span><span class="p">);</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">indicador</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">Indicador</span><span class="p">(</span><span class="k">this</span><span class="p">.</span><span class="nx">mon</span><span class="p">.</span><span class="nx">escena</span><span class="p">);</span>
+
+<span class="c1">// 4. A descarregarNivell(), amb la resta de destruccions:</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">gemmes</span><span class="p">.</span><span class="nx">forEach</span><span class="p">((</span><span class="nx">g</span><span class="p">)</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="nx">g</span><span class="p">.</span><span class="nx">destruir</span><span class="p">());</span><span class="w"> </span><span class="c1">// NOU</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">gemmes</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[];</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">indicador</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">null</span><span class="p">;</span><span class="w"> </span><span class="c1">// la seva malla s'allibera amb escena.dispose()</span>
+
+<span class="c1">// 5. A actualitzar(), després de comprovar els triggers:</span>
+<span class="w">    </span><span class="c1">// NOU: gemmes (girar i recollir).</span>
+<span class="w">    </span><span class="k">for</span><span class="w"> </span><span class="p">(</span><span class="kd">const</span><span class="w"> </span><span class="nx">gemma</span><span class="w"> </span><span class="k">of</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">gemmes</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="nx">gemma</span><span class="p">.</span><span class="nx">actualitzar</span><span class="p">(</span><span class="nx">dt</span><span class="p">);</span>
+<span class="w">      </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">cercleTocaCercle</span><span class="p">(</span><span class="nx">p</span><span class="p">.</span><span class="nx">x</span><span class="p">,</span><span class="w"> </span><span class="nx">p</span><span class="p">.</span><span class="nx">z</span><span class="p">,</span><span class="w"> </span><span class="nx">RADI_JUGADOR</span><span class="p">,</span><span class="w"> </span><span class="nx">gemma</span><span class="p">.</span><span class="nx">posicio</span><span class="p">.</span><span class="nx">x</span><span class="p">,</span><span class="w"> </span><span class="nx">gemma</span><span class="p">.</span><span class="nx">posicio</span><span class="p">.</span><span class="nx">z</span><span class="p">,</span><span class="w"> </span><span class="nx">RADI_GEMMA</span><span class="p">))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="nx">gemma</span><span class="p">.</span><span class="nx">recollida</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span><span class="p">;</span>
+<span class="w">      </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">gemmes</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">this</span><span class="p">.</span><span class="nx">gemmes</span><span class="p">.</span><span class="nx">filter</span><span class="p">((</span><span class="nx">gemma</span><span class="p">)</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">gemma</span><span class="p">.</span><span class="nx">recollida</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="nx">console</span><span class="p">.</span><span class="nx">log</span><span class="p">(</span><span class="s1">'Gemma recollida!'</span><span class="p">);</span>
+<span class="w">        </span><span class="nx">gemma</span><span class="p">.</span><span class="nx">destruir</span><span class="p">();</span>
+<span class="w">      </span><span class="p">}</span>
+<span class="w">      </span><span class="k">return</span><span class="w"> </span><span class="o">!</span><span class="nx">gemma</span><span class="p">.</span><span class="nx">recollida</span><span class="p">;</span>
+<span class="w">    </span><span class="p">});</span>
+
+<span class="w">    </span><span class="c1">// NOU: la fletxa apunta a la sortida.</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="nx">indicador</span><span class="o">?</span><span class="p">.</span><span class="nx">actualitzar</span><span class="p">(</span><span class="k">this</span><span class="p">.</span><span class="nx">jugador</span><span class="p">.</span><span class="nx">posicio</span><span class="p">,</span><span class="w"> </span><span class="nx">NIVELLS</span><span class="p">[</span><span class="k">this</span><span class="p">.</span><span class="nx">indexNivell</span><span class="p">].</span><span class="nx">sortida</span><span class="p">);</span>
+</code></pre></div>
+<ul>
+<li><strong><code>config.gemmes ?? []</code></strong>: l'operador <code>??</code> retorna l'array buit si <code>gemmes</code> és <code>undefined</code> (un nivell sense gemmes).</li>
+<li>Recollir una gemma fa servir el mateix patró <strong>marcar i després esborrar</strong> dels projectils.</li>
+</ul>
+<h2 id="7-quaternions">7. Quaternions<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#7-quaternions" title="Permanent link">¶</a></h2>
+<p>Un <strong>quaternió</strong> és una altra manera de guardar una rotació: quatre números <code>(x, y, z, w)</code> que representen "girar un cert angle al voltant d'un cert eix". No cal entendre'n les matemàtiques per fer-los servir; el que importa és saber <strong>quan apareixen</strong> i <strong>què passa</strong>:</p>
+<div class="md-typeset__scrollwrap"><div class="md-typeset__table"><table>
+<thead>
+<tr>
+<th></th>
+<th>Angles d'Euler (<code>rotation</code>)</th>
+<th>Quaternió (<code>rotationQuaternion</code>)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Fàcil d'entendre</td>
+<td>✔ (tres angles)</td>
+<td>✘ (quatre números abstractes)</td>
+</tr>
+<tr>
+<td>Gimbal lock</td>
+<td>Pot passar</td>
+<td>No passa mai</td>
+</tr>
+<tr>
+<td>Interpolar entre dues rotacions</td>
+<td>Pot fer girs estranys</td>
+<td>Suau (<code>Quaternion.Slerp</code>)</td>
+</tr>
+<tr>
+<td>On el trobaràs</td>
+<td>Objectes creats amb <code>MeshBuilder</code></td>
+<td><strong>Models glTF</strong>, <code>mesh.rotate()</code>, física</td>
+</tr>
+</tbody>
+</table></div></div>
+<div class="admonition warning">
+<p class="admonition-title">La regla d'or</p>
+<p><strong>Si un node té <code>rotationQuaternion</code>, Babylon ignora <code>rotation</code>.</strong> Pots canviar <code>rotation.y</code> tant com vulguis: no passarà res.</p>
+</div>
+<p>Aquest problema apareix en dos casos molt habituals:</p>
+<ol>
+<li><strong>Models glTF/GLB.</strong> El carregador crea un node <code>__root__</code> amb un quaternió (per convertir el model de "mà dreta" a "mà esquerra"). Si intentes girar-lo amb <code>rotation.y</code>, no gira. Per això, a l'apartat 11, penjarem el model d'un node nostre i girarem el nostre node.</li>
+<li><strong><code>mesh.rotate(eix, angle)</code></strong>. Aquest mètode (molt útil per girar respecte a un eix qualsevol, en espai local o del món) crea un quaternió internament. A partir d'aquí, <code>rotation</code> deixa de funcionar en aquell node.</li>
+</ol>
+<p>Si mai necessites passar d'un a l'altre:</p>
+<div class="highlight"><pre id="__code_20"><span></span><nav class="md-code__nav"><button class="md-code__button" title="Còpia al porta-retalls" data-clipboard-target="#__code_20 &gt; code" data-md-type="copy"></button></nav><code><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">Quaternion</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'@babylonjs/core'</span><span class="p">;</span>
+
+<span class="c1">// Euler -&gt; quaternió</span>
+<span class="nx">node</span><span class="p">.</span><span class="nx">rotationQuaternion</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">Quaternion</span><span class="p">.</span><span class="nx">FromEulerAngles</span><span class="p">(</span><span class="mf">0</span><span class="p">,</span><span class="w"> </span><span class="nb">Math</span><span class="p">.</span><span class="nx">PI</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="mf">2</span><span class="p">,</span><span class="w"> </span><span class="mf">0</span><span class="p">);</span>
+
+<span class="c1">// Quaternió -&gt; Euler (i tornar a fer servir rotation)</span>
+<span class="nx">node</span><span class="p">.</span><span class="nx">rotation</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">node</span><span class="p">.</span><span class="nx">rotationQuaternion</span><span class="o">!</span><span class="p">.</span><span class="nx">toEulerAngles</span><span class="p">();</span>
+<span class="nx">node</span><span class="p">.</span><span class="nx">rotationQuaternion</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">null</span><span class="p">;</span>
+
+<span class="c1">// Interpolar suaument entre dues orientacions (t entre 0 i 1)</span>
+<span class="nx">node</span><span class="p">.</span><span class="nx">rotationQuaternion</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">Quaternion</span><span class="p">.</span><span class="nx">Slerp</span><span class="p">(</span><span class="nx">orientacioA</span><span class="p">,</span><span class="w"> </span><span class="nx">orientacioB</span><span class="p">,</span><span class="w"> </span><span class="nx">t</span><span class="p">);</span>
+</code></pre></div>
+<h2 id="comprovacio">Comprovació<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#comprovacio" title="Permanent link">¶</a></h2>
+<ul>
+<li>El jugador ja no es gira de cop: fa mitja volta suau en canviar de sentit i sempre gira pel camí curt.</li>
+<li>Al nivell 1 hi ha dues gemmes liles que giren, floten amunt i avall i tenen un satèl·lit que els dona voltes pujant i baixant.</li>
+<li>En tocar una gemma desapareix i a la consola surt <code>Gemma recollida!</code>.</li>
+<li>Sobre el cap del jugador hi ha una fletxa groga que sempre apunta a la zona de sortida, miris on miris i et moguis com et moguis.</li>
+<li>En canviar de nivell, la fletxa apunta a la nova sortida.</li>
+</ul>
+<div class="admonition example">
+<p class="admonition-title">Si alguna cosa no funciona</p>
+<div class="md-typeset__scrollwrap"><div class="md-typeset__table"><table>
+<thead>
+<tr>
+<th>Símptoma</th>
+<th>Causa probable</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>El jugador fa voltes senceres en girar</td>
+<td>No normalitzes la diferència d'angles (<code>girarCap</code>).</td>
+</tr>
+<tr>
+<td>La gemma gira més ràpid en un ordinador potent</td>
+<td>Falta multiplicar per <code>dt</code>.</td>
+</tr>
+<tr>
+<td>La fletxa apunta cap a un costat</td>
+<td>El <code>rotation.x</code> del con s'ha posat al node pare en lloc de la fletxa.</td>
+</tr>
+<tr>
+<td>La fletxa apunta just al revés</td>
+<td>Canvia <code>fletxa.rotation.x = Math.PI / 2</code> per <code>-Math.PI / 2</code>.</td>
+</tr>
+<tr>
+<td>La fletxa s'inclina cap al terra</td>
+<td>El punt del <code>lookAt</code> ha de tenir la mateixa Y que la fletxa.</td>
+</tr>
+<tr>
+<td>Canvio <code>rotation.y</code> d'un model i no gira</td>
+<td>El node té <code>rotationQuaternion</code> (secció 7).</td>
+</tr>
+</tbody>
+</table></div></div>
+</div>
+<h2 id="todo">TODO<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#todo" title="Permanent link">¶</a></h2>
+<ul>
+<li>Fes que el comptador de gemmes recollides es mostri al HUD (camp nou a <code>InfoJoc</code>).</li>
+<li>Amaga la fletxa mentre quedin enemics al nivell i mostra-la quan ja es pot sortir (<code>setEnabled</code>).</li>
+<li>Crea una <strong>porta</strong> que s'obri girant 90° per la frontissa quan el jugador s'apropa. Pista: node pivot a la frontissa i <code>girarCap</code> per animar l'angle.</li>
+<li>Fes que l'NPC miri cap al jugador amb <code>lookAt</code> en lloc del producte vectorial. Quina diferència notes? (Pista: <code>lookAt</code> gira de cop.)</li>
+<li>Afegeix a les gemmes un segon satèl·lit que orbiti en un pla diferent (un altre node òrbita amb <code>rotation.x</code>).</li>
+</ul>
+<h2 id="referencies">Referències<a class="headerlink" href="https://materials.pages.inf.edt.cat/react/React%20Native%20with%20babylonjs/10.%20Rotacions/#referencies" title="Permanent link">¶</a></h2>
+<p><a href="https://doc.babylonjs.com/features/featuresDeepDive/mesh/transforms/center_origin/rotation">Rotacions a Babylon</a> · <a href="https://doc.babylonjs.com/features/featuresDeepDive/mesh/transforms/center_origin/rotation_conventions">Angles d'Euler i quaternions</a> · <a href="https://doc.babylonjs.com/features/featuresDeepDive/mesh/transforms/parent_pivot/parent">Pares i fills</a> · <a href="https://doc.babylonjs.com/features/featuresDeepDive/mesh/transforms/parent_pivot/pivots">Pivots</a> · <a href="https://doc.babylonjs.com/typedoc/classes/BABYLON.Quaternion">Quaternion</a></p>
+
+
+
+
+
+
+
+
+
+  
+    
+  
+  
+    
+  
+
+
+  <aside class="md-source-file">
+    
+      
+  <span class="md-source-file__fact">
+    <span class="md-icon" title="Darrera actualització">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"></path></svg>
+    </span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="1 de desembre del 2026 18:08:35 UTC">1 de desembre del 2026</span>
+  </span>
+
+    
+    
+      
+  <span class="md-source-file__fact">
+    <span class="md-icon" title="Creada">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M14.47 15.08 11 13V7h1.5v5.25l3.08 1.83c-.41.28-.79.62-1.11 1m-1.39 4.84c-.36.05-.71.08-1.08.08-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8c0 .37-.03.72-.08 1.08.69.1 1.33.32 1.92.64.1-.56.16-1.13.16-1.72 0-5.5-4.5-10-10-10S2 6.5 2 12s4.47 10 10 10c.59 0 1.16-.06 1.72-.16-.32-.59-.54-1.23-.64-1.92M18 15v3h-3v2h3v3h2v-3h3v-2h-3v-3z"></path></svg>
+    </span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="1 de desembre del 2026 18:08:35 UTC">1 de desembre del 2026</span>
+  </span>
+
+    
+    
+    
+  </aside>
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" style="top: 64px;" hidden="" tabindex="-1">
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-circle-arrow-up" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="m16 12-4-4-4 4M12 16V8"></path></svg>
+  Torna a l'inici
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://zensical.org/" target="_blank" rel="noopener">
+      Zensical
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog" role="status" aria-atomic="true">
+      <div class="md-dialog__inner md-typeset">Copiat al porta-retalls</div>
+    </div>
+    
+    
+    
+      
+      
+      
+      
+        
+        
+      <script id="__config" type="application/json">{"annotate":null,"base":"../..","features":["navigation.instant","navigation.indexes","header.autohide","search.highlight","search.suggest","navigation.tabs","navigation.tabs.sticky","navigation.top","content.code.copy","content.action.edit","content.tooltips"],"redirect":null,"search":"../../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copiat al porta-retalls","clipboard.copy":"Còpia al porta-retalls","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 més en aquesta pàgina","search.result.more.other":"# més en aquesta pàgina","search.result.none":"Cap document coincideix","search.result.one":"1 document coincident","search.result.other":"# documents coincidents","search.result.placeholder":"Escriu per a començar a cercar","search.result.term.missing":"Desaparegut","select.version":"Selecciona la versió"},"version":null}</script>
+    
+    
+      <script src="10.%20Rotacions%20-%20React_files/bundle.ef37db6d.min_CS7c.js"></script><div style="position: fixed; height: 100%; top: 0px; z-index: 4;"></div>
+      
+      
+    
+  
+</body></html>
