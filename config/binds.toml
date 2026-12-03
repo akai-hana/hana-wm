@@ -88,12 +88,15 @@ Mod+Shift+D = "{kill} ghostty"
 Mod+I       = "xeyes"
 
 # -- Games --
-Mod+Z       = "prismlauncher"
-Mod+Shift+Z = "osu!"
+# GameMode raises the GPU clocks, CPU governor, and priority for the game only.
+# Steam titles still need `gamemoderun %command%` in their Steam launch options
+# when the Steam client is already running.
+Mod+Z       = "gamemoderun prismlauncher"
+Mod+Shift+Z = "gamemoderun osu!"
 # Mod+Shift+Z = "distrobox enter aur -- ~/Games/factorio-vanilla"
-Mod+X       = "TaterClient-DDNet"
-Mod+Shift+X = "etterna"
-Mod+C       = "steam steam://rungameid/1229490"
+Mod+X       = "gamemoderun TaterClient-DDNet"
+Mod+Shift+X = "gamemoderun etterna"
+Mod+C       = "gamemoderun steam steam://rungameid/1229490"
 Mod+Shift+C = "steam"
 
 # -- Media --
