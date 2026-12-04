@@ -96,7 +96,7 @@ Mod+I       = "xeyes"
 # The absolute path is needed inside Steam's sandbox, where ~/.local/bin is
 # not on PATH.
 Mod+Z       = "gamemoderun prismlauncher"
-Mod+Shift+Z = "gamemoderun osu!"
+Mod+Shift+Z = "otd-daemon & gamemoderun osu!"
 # Mod+Shift+Z = "distrobox enter aur -- ~/Games/factorio-vanilla"
 Mod+X       = "gamemoderun TaterClient-DDNet"
 Mod+Shift+X = "gamemoderun etterna"
