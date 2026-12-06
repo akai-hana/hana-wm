@@ -181,17 +181,11 @@ fn drainWMProtocolsReply(conn: core.Connection, cookie: xcb.xcb_get_property_coo
     // atom 0 can never match a real client atom, so the miss path stays
     // correct.
     const wm_delete = atoms.getAtomOrZero("WM_DELETE_WINDOW");
-    const at = focusAtomsOrNil() orelse
-        return protocolPropsFromReply(reply, 0, wm_delete);
-    return protocolPropsFromReply(reply, at.take_focus, wm_delete);
-}
-
-/// The WM_PROTOCOLS/WM_TAKE_FOCUS atom pair drainWMProtocolsReply needs,
-/// resolved through focus's atom helper (the same cache the WM_TAKE_FOCUS
-/// sender uses), or null when the atom cache is not ready.
-fn focusAtomsOrNil() ?struct { take_focus: u32 } {
-    const take_focus = atoms.getAtomCached("WM_TAKE_FOCUS") orelse return null;
-    return .{ .take_focus = take_focus };
+    // Resolve through focus's atom helper (the same cache the WM_TAKE_FOCUS
+    // sender uses); a not-yet-ready cache yields 0, which can never match a
+    // real client atom.
+    const take_focus = atoms.getAtomCached("WM_TAKE_FOCUS") orelse 0;
+    return protocolPropsFromReply(reply, take_focus, wm_delete);
 }
 
 /// Discards a pre-fired WM_PROTOCOLS cookie without draining it, so a

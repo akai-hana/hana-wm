@@ -261,9 +261,15 @@ pub const WindowModule = struct {
     /// `hookBinds`) that each name below has <= 1 binder.
     pub const single_binder_hooks = blk: {
         @setEvalBranchQuota(20_000);
-        var out: []const []const u8 = &.{};
+        var count: usize = 0;
+        for (families) |fam| count += std.meta.fields(fam[1]).len;
+        var out: [count][]const u8 = undefined;
+        var i: usize = 0;
         for (families) |fam| {
-            for (std.meta.fields(fam[1])) |f| out = out ++ .{f.name};
+            for (std.meta.fields(fam[1])) |f| {
+                out[i] = f.name;
+                i += 1;
+            }
         }
         break :blk out;
     };
@@ -341,7 +347,7 @@ comptime {
     // assert below.
     for (std.meta.fields(WindowModule)) |f| {
         if (dispatch.isListed(&WindowModule.non_hook_fields, f.name)) continue;
-        const s = dispatch.isListed(WindowModule.single_binder_hooks, f.name);
+        const s = dispatch.isListed(&WindowModule.single_binder_hooks, f.name);
         const m = dispatch.isListed(&WindowModule.multi_binder_hooks, f.name);
         if (s == m) @compileError(
             "WindowModule hook '" ++ f.name ++ "' must be listed in EXACTLY one of " ++

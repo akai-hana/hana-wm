@@ -89,7 +89,7 @@ pub const Drain = struct {
 /// discarded unread (the property may legally exist on any window; honoring
 /// it is what this module refuses to do).
 pub fn drain(conn: core.Connection, cookies: Cookies) Drain {
-    const is_dock = isDock(conn, cookies.type_cookie) orelse false;
+    const is_dock = isDock(conn, cookies.type_cookie);
     // Exactly one consumer per cookie: drainStrut reads (and frees) the reply
     // when the window is a dock; otherwise the reply is discarded unread (the
     // property may legally exist on any window; honoring it is what this
@@ -110,11 +110,10 @@ pub fn discard(conn: core.Connection, cookies: Cookies) void {
 }
 
 /// True when the ATOM-list reply contains `_NET_WM_WINDOW_TYPE_DOCK`.
-/// Null on a vanished window / malformed reply (treated as "not a dock" by
-/// callers via `orelse false`).
-fn isDock(conn: core.Connection, cookie: ?xcb.xcb_get_property_cookie_t) ?bool {
+/// A vanished window / malformed reply is "not a dock".
+fn isDock(conn: core.Connection, cookie: ?xcb.xcb_get_property_cookie_t) bool {
     const ck = cookie orelse return false;
-    const reply = xcb.xcb_get_property_reply(conn, ck, null) orelse return null;
+    const reply = xcb.xcb_get_property_reply(conn, ck, null) orelse return false;
     defer std.c.free(reply);
     if (reply.*.format != 32) return false;
     const dock_atom = atoms.getAtomOrZero("_NET_WM_WINDOW_TYPE_DOCK");
