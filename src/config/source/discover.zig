@@ -46,11 +46,13 @@ pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const stat: ?std.Io.File.Stat = file.stat(io) catch null;
     const known_size: usize = if (stat) |st| size: {
         if (st.size > max_file_bytes) return error.FileTooLarge;
-        if (st.size == 0) break :size 0;
         break :size @intCast(st.size);
     } else 0;
 
-    const initial: usize = if (known_size > 0) known_size else read_growth_initial_bytes;
+    // One spare byte past the stat size: an unchanged file reports EOF there,
+    // avoiding a grow-then-shrink realloc around one extra read. A stat that
+    // lied still grows through the loop below (and hits the ceiling check).
+    const initial: usize = if (known_size > 0) known_size + 1 else read_growth_initial_bytes;
     // Single ownership throughout: the armed errdefer frees the whole buffer
     // exactly once on every error path.
     var buf = try allocator.alloc(u8, initial);

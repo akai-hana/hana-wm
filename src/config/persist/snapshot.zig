@@ -96,14 +96,16 @@ pub fn publishReadFiles(items: []const []const u8) !void {
 /// record is not known to mirror any prior snapshot.
 fn dupeSourceFiles(allocator: std.mem.Allocator, items: []const []const u8) ![]SourceFile {
     const out = try allocator.alloc(SourceFile, items.len);
-    errdefer allocator.free(out);
+    // `done` is how many entries own a path: on failure the one errdefer
+    // releases exactly those plus the array itself.
+    var done: usize = 0;
+    errdefer {
+        for (out[0..done]) |f| allocator.free(f.path);
+        allocator.free(out);
+    }
     for (items, 0..) |item, i| {
-        out[i] = .{
-            .path = allocator.dupe(u8, item) catch |err| {
-                for (out[0..i]) |done| allocator.free(done.path);
-                return err;
-            },
-        };
+        out[i] = .{ .path = try allocator.dupe(u8, item) };
+        done = i + 1;
     }
     return out;
 }
