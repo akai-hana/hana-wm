@@ -131,10 +131,7 @@ pub fn stackingOwnedByReconcile(win: u32) bool {
 }
 
 pub inline fn isOnCurrentWorkspace(win: u32) bool {
-    if (getCurrentWorkspace()) |cur| {
-        const mm = m() orelse return false;
-        const e = mm.store.get(win) orelse return false;
-        return model_mod.maskedOn(e.mask, core.WorkspaceId.fromIndex(cur));
-    }
-    return false;
+    const mm = m() orelse return false;
+    const e = mm.store.get(win) orelse return false;
+    return model_mod.maskedOn(e.mask, mm.current);
 }
