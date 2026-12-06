@@ -439,8 +439,7 @@ test "EWMH: _NET_CLOSE_WINDOW sends WM_DELETE to a protocol-aware client" {
     // Round trip so the server has processed (and queued to us) the send,
     // then drain the queue looking for the outgoing ICCCM message. Bit 7 is
     // the SendEvent flag the server sets on every sent event.
-    const sync = fx.inputFocus();
-    _ = sync;
+    _ = fx.inputFocus();
     const wm_protocols = atoms.getAtomOrZero("WM_PROTOCOLS");
     const wm_delete = atoms.getAtomOrZero("WM_DELETE_WINDOW");
     var saw_delete = false;

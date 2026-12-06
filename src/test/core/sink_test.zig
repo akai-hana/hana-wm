@@ -130,7 +130,10 @@ test "oversize list wins over everything: bytes_after set means never write" {
     try testing.expectEqual(sink.StateWrite.skip_oversize, sink.planStateWrite(99, true, false, 64, 64));
     // Unchanged toggle on an oversize list still reports oversize (the shim
     // bails before parsing, so it never learns membership) -- pinned order.
-    try testing.expectEqual(sink.StateWrite.skip_oversize, sink.planStateWrite(1, false, true, 0, 64));
+    // `has_atom` + `add` is the unchanged-membership shape; oversize must win
+    // over it, not fall through to `noop`.
+    try testing.expectEqual(sink.StateWrite.skip_oversize, sink.planStateWrite(1, true, true, 0, 64));
+    try testing.expectEqual(sink.StateWrite.skip_oversize, sink.planStateWrite(1, false, false, 0, 64));
 }
 
 test "full buffer: add is refused, remove still writes" {

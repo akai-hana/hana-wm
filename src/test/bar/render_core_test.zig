@@ -534,15 +534,8 @@ test "P2-63 layout generation stamps scopes and bounds; a stale stamp is detecta
 
     // The clock's self-ticker scope carries the current generation.
     const clock_id = segmod.segId("clock").?;
-    var clock_idx: usize = undefined;
-    var found = false;
-    for (segmod.self_ticking_ids, 0..) |cid, i| {
-        if (cid == clock_id) {
-            clock_idx = i;
-            found = true;
-        }
-    }
-    try testing.expect(found);
+    const clock_idx = segmod.roleIndexOf(clock_id, segmod.self_ticking_ids) orelse
+        return error.ClockNotSelfTicking;
     try testing.expect(s.clock.segs[clock_idx].valid);
     try testing.expectEqual(s.layout_gen, s.clock.segs[clock_idx].gen);
 

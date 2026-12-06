@@ -17,9 +17,6 @@ pub const TmpFile = struct {
     /// allocation would need its own lifetime dance.
     path_buf: [std.fs.max_path_bytes]u8 = undefined,
     path_len: usize = 0,
-    /// True once `write` succeeded, so `deinit` never tries to remove a file
-    /// that was never created.
-    written: bool = false,
 
     /// Creates a temp directory and returns the absolute path of `name` inside
     /// it. The file is NOT created yet.
@@ -49,7 +46,6 @@ pub const TmpFile = struct {
         const f = try self.tmp.dir.createFile(io, self.basename(), .{});
         defer f.close(io);
         try f.writePositionalAll(io, bytes, 0);
-        self.written = true;
     }
 
     /// The file's name within the temp dir (what `createFile` wants).

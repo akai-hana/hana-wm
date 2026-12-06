@@ -82,7 +82,7 @@ test "probeDecision: a reachability FLIP is the re-probe trigger" {
     // Exactly on the deadline, and exactly on the window edge: both inclusive,
     // so neither trigger can be skipped by an off-by-one.
     try std.testing.expectEqual(yes, probeDecision(t0 + reprobe_interval_ms, t0, t0 + reprobe_interval_ms, false, false));
-    try std.testing.expectEqual(flip, probeDecision(t0 + 1, t0, t0, true, true == false));
+    try std.testing.expectEqual(flip, probeDecision(t0, t0, t0, true, false));
 }
 
 test "write: with no backend nothing moves the display" {

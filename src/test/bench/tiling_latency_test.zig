@@ -26,7 +26,6 @@ const window_state_ops = @import("window_state_ops");
 
 const core = @import("core");
 const reconcile = @import("reconcile");
-const sink = @import("sink");
 // Latency instrumentation only runs its full loops + timing output under
 // `-Dbench`; the default suite keeps a silent smoke so `zig build
 // test` never writes to stderr (the runner flags test stderr as `failed
