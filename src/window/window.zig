@@ -242,6 +242,9 @@ pub fn findManagedWindowWith(
     // been unmanaged since the entry was written), else fall through.
     if (get(win)) |managed| {
         if (is_managed(managed)) return managed;
+        // The cached toplevel has been unmanaged since the entry was written:
+        // drop it so the slot is reusable and the next hover starts fresh.
+        _ = cache.remove(win);
     }
 
     var current = win;

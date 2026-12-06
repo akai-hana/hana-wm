@@ -242,7 +242,7 @@ pub fn toggleTag(win: model.WindowId, ws_idx: u8, protect_current: bool) void {
         if (add_prov) |ap| ap.workspaces.addToWs.?(m, win, model.WSId.fromIndex(ws_idx), protect_current);
     }
 
-    if (removing_current or (!had_bit and ws_idx == m.current.index)) {
+    if (removing_current) {
         // Visible-set changed on the shown workspace: atomic evict/map+retile.
         pipeline.reconcileGrabFocus(.{}, ft, .before, null);
     }

@@ -269,7 +269,7 @@ pub fn startDrag(win: u32, button: u8, x: i16, y: i16) void {
             win,
             edge,
             cur,
-            usable_area.workArea(core.getState().screen),
+            usable_area.workArea(cs.screen),
             primaryOnRight(),
             m.ws[m.current.index].params.kind,
         );
