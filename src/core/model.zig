@@ -519,11 +519,14 @@ pub fn tiledCountOnWs(m: *const Model, ws: WSId) usize {
 /// returns the count. Only the first `buf.len` entries are written.
 ///
 /// `ws.tiled_order` is the LOCAL membership (single-home invariant): windows
-/// homed here that still carry the tag. Pinned tiled windows are visible on
-/// every workspace but live in their home's list, so they are appended (store
-/// order) when this workspace does not already hold them. Each workspace's
-/// layout therefore adapts a pinned window to its own window set instead of
-/// leaving it parked at its home geometry.
+/// homed here that still carry the tag. Foreign tiled windows that are visible
+/// on `ws` but live in another workspace's list are appended in store order:
+/// pinned windows (visible everywhere) always, and -- while all-view is active
+/// -- every other tiled window the view makes visible here. Multi-tagged
+/// orphans stay OUT of the normal-mode layout (they keep their last real
+/// geometry); all-view is the mode that tiles every workspace together. Each
+/// workspace's layout therefore adapts a shared window to its own window set
+/// instead of leaving it parked at its home geometry.
 pub fn tiledOrderOnWs(m: *const Model, ws: WSId, buf: []WindowId) usize {
     var n: usize = 0;
     for (m.ws[ws.index].tiled_order.constSlice()) |w| {
@@ -538,7 +541,7 @@ pub fn tiledOrderOnWs(m: *const Model, ws: WSId, buf: []WindowId) usize {
         if (n == buf.len) break;
         const e = row.val;
         if (e.anchor != .tiled or e.presence != .present) continue;
-        if (!isPinned(e.*)) continue;
+        if (!isPinned(e.*) and !(m.all_view_active and visibleEntry(m, e, ws))) continue;
         if (m.ws[ws.index].tiled_order.indexOfScalar(row.key) != null) continue;
         buf[n] = row.key;
         n += 1;

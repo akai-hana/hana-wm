@@ -469,6 +469,33 @@ test "cycle pool appends untiled windows and honors visibility" {
     try testing.expectEqual(@as(WindowId, 6), buf[0]);
 }
 
+test "tiledOrderOnWs merges foreign windows only in all-view or when pinned" {
+    var m = makeModel();
+    var buf: [model.store_capacity]WindowId = undefined;
+    const ws0 = WSId.fromIndex(0);
+    const ws1 = WSId.fromIndex(1);
+
+    regCur(&m, 1); // home workspace 0
+    try window_state_ops.register(&m, 2, ws1); // home workspace 1
+    // Multi-tag 2 onto workspace 0: visible there as an orphan, still homed 1.
+    m.store.getPtr(2).?.mask |= model.bit(ws0);
+
+    // Normal mode keeps multi-tag orphans out of the layout: only local 1.
+    var n = model.tiledOrderOnWs(&m, ws0, &buf);
+    try testing.expectEqualSlices(WindowId, &.{1}, buf[0..n]);
+
+    // All-view tiles every visible tiled window here, foreign ones appended.
+    m.all_view_active = true;
+    n = model.tiledOrderOnWs(&m, ws0, &buf);
+    try testing.expectEqualSlices(WindowId, &.{ 1, 2 }, buf[0..n]);
+
+    // Pinning merges a foreign tiled window unconditionally.
+    m.all_view_active = false;
+    m.store.getPtr(2).?.mask = model.ALL_MASK;
+    n = model.tiledOrderOnWs(&m, ws0, &buf);
+    try testing.expectEqualSlices(WindowId, &.{ 1, 2 }, buf[0..n]);
+}
+
 // cycleTarget is the pure selection step that cycleFocus commits: it resolves
 // which window a forward/backward step lands on, without touching focus. The
 // pool comes from collectCyclePool, so it follows tiled_order and a parked

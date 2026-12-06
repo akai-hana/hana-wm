@@ -224,6 +224,55 @@ test "pinned tiled window adopts a foreign workspace's layout instead of keeping
     try testing.expectEqual(golden.single, pinned_rect.?);
 }
 
+test "all-view tiles foreign workspaces' tiled windows into the current layout" {
+    var fx: Fixture = undefined;
+    fx.init();
+    defer fx.deinit();
+
+    // Current workspace 0: one tiled window filling the screen.
+    helpers.regCur(&fx.m, 101);
+    focus.setFocus(&fx.m, 101);
+    fx.reconcile(.{}); // baseline: 101 single
+
+    // Workspace 1: two tiled windows, reconciled there so they have real
+    // sent geometry to keep if the all-view pass treats them as orphans.
+    const ws1 = model.WSId.fromIndex(1);
+    try window_state_ops.register(&fx.m, 201, ws1);
+    try window_state_ops.register(&fx.m, 202, ws1);
+    fx.m.current = ws1;
+    focus.setFocus(&fx.m, 201);
+    fx.reconcile(.{}); // 201 master, 202 stack
+
+    // Back on workspace 0, enter all-view (Mod+5): every workspace's windows
+    // are visible here, so all three must tile together in THIS workspace's
+    // layout instead of two sitting at their home two-window geometry.
+    fx.m.current = model.WSId.fromIndex(0);
+    fx.m.all_view_active = true;
+    fx.rec.clear();
+    fx.reconcile(.{});
+
+    var r201: ?model.Rect = null;
+    var r202: ?model.Rect = null;
+    for (fx.rec.ops.items) |op| {
+        if (op != .configure) continue;
+        const r = op.configure.rect orelse continue;
+        if (op.configure.win == 201) r201 = r;
+        if (op.configure.win == 202) r202 = r;
+    }
+    // Both foreign windows were re-placed by the three-window layout: they now
+    // share the stack column, split into two rows, instead of keeping the
+    // master/stack halves they held on their home workspace.
+    try testing.expect(r201 != null);
+    try testing.expect(r202 != null);
+    try testing.expectEqual(golden.stack.x, r201.?.x);
+    try testing.expectEqual(golden.stack.width, r201.?.width);
+    try testing.expectEqual(golden.stack.x, r202.?.x);
+    try testing.expectEqual(golden.stack.width, r202.?.width);
+    try testing.expect(r201.?.y != r202.?.y);
+    try testing.expect(!std.meta.eql(r201.?, golden.master));
+    try testing.expect(!std.meta.eql(r202.?, golden.stack));
+}
+
 test "fullscreen enter keeps sibling geometry, only repositions it off-screen" {
     var fx: Fixture = undefined;
     fx.init();

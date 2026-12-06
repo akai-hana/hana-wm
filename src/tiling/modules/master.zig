@@ -125,7 +125,10 @@ fn tileColumn(
     const count: u16 = @intCast(windows.len);
     const avail = calcAvailableHeight(h, count, ctx.m, ctx.min_dim);
 
-    var heights_buf: [model.max_tiled_windows]u16 = undefined;
+    // Sized by the store, not the per-workspace cap: all-view lays every
+    // workspace's tiled windows out together, so the order can exceed one
+    // workspace's membership limit.
+    var heights_buf: [model.store_capacity]u16 = undefined;
     const heights = heights_buf[0..windows.len];
     const used = fillHeights(ctx, windows, avail, boost, heights);
     // Every water-filled height floors at min_dim, so the total can exceed avail when
@@ -173,7 +176,7 @@ fn fillHeights(ctx: tiling.LayoutCtx, windows: []const model.WindowId, avail: u1
     // Snapshot each window's max_height ONCE: the water-fill below would otherwise
     // re-read the hint inside every pinning pass, and hoisting keeps those passes O(n)
     // plain u16 compares.
-    var slots_buf: [model.max_tiled_windows]FillSlot = @splat(.{});
+    var slots_buf: [model.store_capacity]FillSlot = @splat(.{});
     const slots = slots_buf[0..windows.len];
     for (windows, 0..) |win, i| slots[i].max_h = ctx.v.hintsFor(win).max_height;
     var rem_avail = avail;
