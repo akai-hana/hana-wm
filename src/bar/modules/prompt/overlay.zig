@@ -264,7 +264,7 @@ fn refreshLayoutCache(
         );
 
     var scroll_x: u16 = 0;
-    const cursor_right = prompt_w + g.cached_pre_w + g.cached_caret_w;
+    const cursor_right = prompt_w +| g.cached_pre_w +| g.cached_caret_w;
     if (cursor_right > max_scroll_px) {
         const min_scroll: u16 = cursor_right -| max_scroll_px;
         // Snap scroll_x to the nearest character boundary at/past min_scroll:
@@ -316,7 +316,7 @@ fn drawPill(
     // The pill only exists when the mode has a hint; with no addon, or no
     // hint, the text region gets the full width.
     const show_pill = mode_w > 0;
-    const pill_w: u16 = mode_w + pill_h_pad * 2;
+    const pill_w: u16 = mode_w +| pill_h_pad *| 2;
     const pill_fits = text_end_x >= pill_w;
 
     // Reserve the pill width on the right; the scrollable region ends here.

@@ -80,8 +80,8 @@ pub fn mergedClockWidth(
     if (comptime self_ticking_ids.len == 0) return width;
     for (self_ticking_ids) |cid| {
         if (segmod.segmentAt(cid).measureString) |ms|
-            width = @max(width, measure(ctx, ms(), config.segmentProps(segmod.segmentAt(cid).name)) +
-                2 * config.scaledSegmentPadding(height));
+            width = @max(width, measure(ctx, ms(), config.segmentProps(segmod.segmentAt(cid).name)) +|
+                config.scaledSegmentPadding(height) *| 2);
     }
     return width;
 }

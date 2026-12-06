@@ -52,7 +52,7 @@ pub const ElemId = extern struct {
 
     fn matches(self: *const ElemId, name: []const u8) bool {
         if (self.iface != SNDRV_CTL_ELEM_IFACE_MIXER) return false;
-        return std.mem.eql(u8, self.name[0..@min(name.len, self.name.len)], name);
+        return std.mem.eql(u8, clipToFirstNul(&self.name), name);
     }
 };
 
