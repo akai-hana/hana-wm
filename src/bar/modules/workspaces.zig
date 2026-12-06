@@ -37,11 +37,10 @@ const workspace_labels: [model.max_workspaces][]const u8 = blk: {
 const fallback_width: u16 = 270;
 
 /// Owner state for the tags segment (P2-58): label/geometry caches plus
-/// the all-view collapse widths and indicator position. Config + height are
-/// captured at the last draw so the natural-width path can recompute cell
-/// width before a full ensureCache. The ws_current/ws_all_active pair is the
-/// cache key: the selected tag is measured bold (wider), so a stale-key
-/// cache would center the newly selected tag against the wrong width.
+/// the all-view collapse widths and indicator position. The
+/// ws_current/ws_all_active pair is the cache key: the selected tag is
+/// measured bold (wider), so a stale-key cache would center the newly
+/// selected tag against the wrong width.
 /// All-view (all_workspaces / Mod+5) collapse: every workspace tag is
 /// replaced by ONE "花" cell, at least the standard tag width, growing for
 /// the CJK glyph. cached_ind_x_off / cached_ind_y: indicator glyph position
@@ -53,9 +52,6 @@ const TagsState = struct {
     cache_valid: bool = false,
     cache_ws_current: u8 = 0,
     cache_ws_all_active: bool = false,
-    last_config: bar_config.Config = undefined,
-    last_height: u16 = 0,
-    last_geom_valid: bool = false,
     all_view_label_width: u16 = 0,
     all_view_cell_width: u16 = 0,
     cached_ind_x_off: u16 = 0,
@@ -101,9 +97,6 @@ fn ensureCache(
     g.cache_valid = true;
     g.cache_ws_current = ws_current;
     g.cache_ws_all_active = ws_all_active;
-    g.last_config = config.*;
-    g.last_height = height;
-    g.last_geom_valid = true;
 
     // All geometry inputs are constant between reloads, so the indicator
     // position holds until the next invalidate() + ensureCache() cycle.
@@ -255,16 +248,11 @@ fn draw(ctx: *segmod.DrawCtx, start_x: u16) !contract.Painted {
     );
 }
 
-/// The per-workspace cell width: the hot cache from the last draw; else
-/// re-derived from the config captured at that draw (covers the
-/// one-frame-after-config-change window, and the first frame where
-/// ensureCache has not run yet); else 0 when nothing has ever been drawn --
-/// the reservation and the click hit-test must agree on that 0, so they both
-/// ask here instead of restating the ladder.
+/// The per-workspace cell width measured by the last draw, or 0 when nothing
+/// has ever been drawn -- the reservation and the click hit-test must agree on
+/// that 0, so they both read the same cache.
 fn cellWidth() u16 {
-    if (g.ws_width > 0) return g.ws_width;
-    if (g.last_geom_valid) return g.last_config.scaledWorkspaceWidth(g.last_height);
-    return 0;
+    return g.ws_width;
 }
 
 /// This module's bar-segment contribution (registry binding).
@@ -280,13 +268,11 @@ fn naturalWidthHook(f: *const contract.Frame, _: u16) u16 {
     // All-view collapses 8 tags -> 1: the row reservation narrows with it.
     if (f.is_all_view_active) {
         if (g.all_view_cell_width > 0) return g.all_view_cell_width;
-        if (g.last_geom_valid) return @max(g.last_config.scaledWorkspaceWidth(g.last_height), g.all_view_label_width);
         return fallback_width;
     }
-    // Hot cache / last-config re-derivation (cellWidth); if nothing has
-    // ever been drawn, reserve the same honest fallback the empty case
-    // uses rather than workspace_count * 0, which showed a visible
-    // zero-width tags slot on the very first layout.
+    // Hot cache (cellWidth); if nothing has ever been drawn, reserve the same
+    // honest fallback the empty case uses rather than workspace_count * 0,
+    // which showed a visible zero-width tags slot on the very first layout.
     const cell_w = cellWidth();
     if (cell_w > 0) {
         // u16 * u16 arithmetic would overflow (and panic in Debug) on a
