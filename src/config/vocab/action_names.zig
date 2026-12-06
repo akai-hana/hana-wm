@@ -24,12 +24,8 @@ const types = @import("types");
 var cached_terminal: ?[]const u8 = null;
 
 fn resolveAutoTerminal(allocator: std.mem.Allocator) ![]const u8 {
-    const t = cached_terminal orelse blk: {
-        const probed = fallback.detectTerminal();
-        cached_terminal = probed;
-        break :blk probed;
-    };
-    return allocator.dupe(u8, t);
+    if (cached_terminal == null) cached_terminal = fallback.detectTerminal();
+    return allocator.dupe(u8, cached_terminal.?);
 }
 
 /// Every action key, as one hand-maintained table: the `Action` union's

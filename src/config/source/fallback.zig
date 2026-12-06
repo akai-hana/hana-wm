@@ -27,13 +27,12 @@ const probe_set = std.StaticStringMap(void).initComptime(blk: {
 /// already covered by a common dir. `env_val` aliases the caller's $PATH
 /// buffer (getenv or the config arena) and must outlive the iterator.
 pub fn dirIterator(env_val: []const u8) DirIterator {
-    return .{ .env = env_val };
+    return .{ .path_it = std.mem.splitScalar(u8, env_val, ':') };
 }
 
 const DirIterator = struct {
-    env: []const u8,
+    path_it: std.mem.SplitIterator(u8, .scalar),
     common_idx: usize = 0,
-    path_it: ?std.mem.SplitIterator(u8, .scalar) = null,
 
     pub fn next(self: *DirIterator) ?[]const u8 {
         if (self.common_idx < probe_order.len) {
@@ -41,8 +40,7 @@ const DirIterator = struct {
             self.common_idx += 1;
             return dir;
         }
-        self.path_it = self.path_it orelse std.mem.splitScalar(u8, self.env, ':');
-        while (self.path_it.?.next()) |dir| {
+        while (self.path_it.next()) |dir| {
             if (dir.len == 0) continue;
             if (probe_set.has(dir)) continue;
             return dir;

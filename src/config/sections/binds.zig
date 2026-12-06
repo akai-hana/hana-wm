@@ -84,13 +84,19 @@ fn expandRangeToken(
     suffix: []const u8,
     t: []const u8,
 ) !void {
-    var ch = t[0];
-    const end = t[2];
-    if (ch > end) {
-        log.warn("Keybind glob '{s}': descending range '{c}-{c}', skipping", .{ key_pattern, ch, end });
+    // Count in u16 so an endpoint of 0xFF cannot overflow the loop counter
+    // (a u8 `ch += 1` would panic in safe builds and wrap forever in fast ones).
+    const start: u16 = t[0];
+    const end: u16 = t[2];
+    if (start > end) {
+        log.warn("Keybind glob '{s}': descending range '{c}-{c}', skipping", .{ key_pattern, t[0], t[2] });
         return;
     }
-    while (ch <= end) : (ch += 1) try appendExpandedEntry(allocator, entries, prefix, suffix, &.{ch});
+    var ch = start;
+    while (ch <= end) : (ch += 1) {
+        const c: u8 = @intCast(ch);
+        try appendExpandedEntry(allocator, entries, prefix, suffix, &.{c});
+    }
 }
 
 /// Expands `{...}` glob patterns in a keybind key (e.g. `Mod+{1-4,Q}` -> 5 entries,
