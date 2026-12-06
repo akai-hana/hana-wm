@@ -166,12 +166,12 @@ fn writeU32File(path: []const u8, val: u32) WriteResult {
     var vbuf: [16]u8 = undefined;
     const txt = std.fmt.bufPrint(&vbuf, "{d}", .{val}) catch return .transient;
     const fd = c.open(&pz, c.O_WRONLY | c.O_TRUNC);
-    if (fd < 0) return classify(std.posix.errno(-fd));
+    if (fd < 0) return classify(std.posix.errno(fd));
     defer _ = c.close(fd);
     var off: usize = 0;
     while (off < txt.len) {
         const n = c.write(fd, txt.ptr + off, txt.len - off);
-        if (n <= 0) return classify(std.posix.errno(-n));
+        if (n <= 0) return classify(std.posix.errno(n));
         off += @intCast(n);
     }
     return .ok;

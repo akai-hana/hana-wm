@@ -248,7 +248,8 @@ pub const FontBook = struct {
         if (self.measure_cache.count() >= measure_cache_max) self.clearMeasureCache();
         const owned = self.allocator.dupe(u8, key.text) catch return;
         const entry = MeasureEntry{ .owned_text = owned, .width = width };
-        self.measure_cache.put(self.allocator, key, entry) catch {
+        const owned_key = MeasureKey{ .text = owned, .props = key.props, .sized_px = key.sized_px };
+        self.measure_cache.put(self.allocator, owned_key, entry) catch {
             self.allocator.free(owned);
         };
     }
