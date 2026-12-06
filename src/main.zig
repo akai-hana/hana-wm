@@ -191,8 +191,7 @@ fn runDumpConfigSchema() void {
     // A write that fails (closed pipe, EPIPE) must not exit 0: a caller
     // piping into `head` sees the reader's exit, but a genuine stdout
     // failure on our side deserves a non-zero of its own.
-    w.interface.writeAll(composed.knob_schema_json) catch std.process.exit(1);
-    w.interface.writeAll("\n") catch std.process.exit(1);
+    w.interface.writeAll(composed.knob_schema_json ++ "\n") catch std.process.exit(1);
     w.flush() catch std.process.exit(1);
     std.process.exit(0);
 }
