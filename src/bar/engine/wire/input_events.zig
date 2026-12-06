@@ -65,8 +65,7 @@ pub fn handleExpose(event: *const xcb.xcb_expose_event_t) void {
         // A compositor starting or stopping also changes how fills are
         // encoded (alpha is blended only while one owns the selection), so a
         // full repaint is required when that changed -- not just a re-blit.
-        var needs_full = s.render.dc.refreshCompositor();
-        if (s.render.dc.refreshColorMode()) needs_full = true;
+        const needs_full = s.render.dc.refreshCompositor();
         if (needs_full) render.requestFullRedraw();
         render.performDraw();
         render.blitWindow();

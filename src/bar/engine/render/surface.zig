@@ -59,42 +59,6 @@ pub fn nextCompositorProbeMs(current: i32) i32 {
     return @min(current *| 2, compositor_probe_max_ms);
 }
 
-/// File-based dev override for the paint formula. The color-demo tool writes
-/// this file and pokes the bar with a synthetic Expose; nothing in normal use
-/// creates it, so the shipped behavior stays `native`.
-pub const color_mode_path = "/tmp/hana-color-mode";
-
-pub const ColorMode = enum {
-    native,
-    normal,
-    legacy,
-    /// Source contribution is premultiplied in linear light, then encoded
-    /// back to sRGB before the compositor blends it.
-    linear,
-    /// Screen-like alpha response: k = 1 - (1 - A)^2.
-    screen,
-    /// Hermite smoothstep alpha response: k = A^2 * (3 - 2A).
-    smoothstep,
-    /// Sinusoidal ease-out alpha response: k = sin(pi * A / 2).
-    sine,
-    /// Contribution floor: k = max(A, 0.25), so color survives low alpha.
-    floor25,
-    /// Additive contribution: k = min(1, A + 0.25), saturating early.
-    boost25,
-    /// Quantized alpha response: k = round(4A) / 4.
-    posterize4,
-
-    fn fromFile() ColorMode {
-        const io = std.Options.debug_io;
-        var buf: [32]u8 = undefined;
-        const f = std.Io.Dir.openFileAbsolute(io, color_mode_path, .{}) catch return .native;
-        defer f.close(io);
-        const n = f.readPositionalAll(io, &buf, 0) catch return .native;
-        const name = std.mem.trim(u8, buf[0..n], " \t\r\n");
-        return std.meta.stringToEnum(ColorMode, name) orelse .native;
-    }
-};
-
 pub const Surface = struct {
     conn: core.Connection,
     /// The real X window, only used as the copy destination in `blit`.
@@ -124,8 +88,6 @@ pub const Surface = struct {
     /// Global alpha multiplier for XCB fills (0xFF = no global fade). The
     /// per-color alpha byte is folded in by `packFill`.
     alpha_u8: u8 = 0xFF,
-    /// Dev-only formula override from `color_mode_path`.
-    color_mode: ColorMode = .native,
     last_color: ?types.Color = null,
     /// Cached GC foreground: skips xcb_change_gc when unchanged (the common
     /// case for adjacent same-background segments).
@@ -198,7 +160,6 @@ pub const Surface = struct {
                 core.monotonicMs() + compositor_probe_initial_ms
             else
                 0,
-            .color_mode = ColorMode.fromFile(),
             .alpha_u8 = if (is_argb)
                 @intFromFloat(@round(std.math.clamp(transparency, 0.0, 1.0) * 255.0))
             else
@@ -249,16 +210,6 @@ pub const Surface = struct {
         if (self.last_color) |last| if (last.eql(color)) return;
         setCairoColor(self.ctx, color.raw());
         self.last_color = color;
-    }
-
-    /// Re-reads the dev color-mode file. True when it changed, so the caller
-    /// can trigger a full repaint with the new fill formula.
-    pub fn refreshColorMode(self: *Surface) bool {
-        if (!self.is_argb) return false;
-        const now = ColorMode.fromFile();
-        if (now == self.color_mode) return false;
-        self.color_mode = now;
-        return true;
     }
 
     /// Re-probes the compositor selection. Returns true when it changed, so
@@ -343,7 +294,7 @@ pub const Surface = struct {
             bindings.cairo_surface_flush(self.cairo_surface);
             self.xcb_filled_this_frame = true;
         }
-        const packed_color = packFillMode(color, self.alpha_u8, self.is_argb, self.composited, self.color_mode);
+        const packed_color = packFill(color, self.alpha_u8, self.is_argb, self.composited);
         if (self.last_gc_color != packed_color) {
             _ = core.xcb.xcb_change_gc(
                 self.conn,
@@ -410,110 +361,14 @@ pub const Surface = struct {
 /// black), so the fill degrades to opaque straight RGB -- the only useful
 /// rendering without a compositor.
 pub inline fn packFill(color: types.Color, global_alpha: u8, is_argb: bool, composited: bool) u32 {
-    return packFillMode(color, global_alpha, is_argb, composited, .native);
-}
-
-/// `packFill` plus the dev-only formula override. The alpha fed to a formula
-/// is the color's own alpha when explicit, otherwise the bar-wide fade; that
-/// keeps the color-demo's six-digit swatches comparable to real theme fills.
-pub inline fn packFillMode(
-    color: types.Color,
-    global_alpha: u8,
-    is_argb: bool,
-    composited: bool,
-    mode: ColorMode,
-) u32 {
     const argb = color.raw();
     if (!is_argb) return argb & 0x00FF_FFFF;
     if (!composited) return 0xFF00_0000 | (argb & 0x00FF_FFFF);
-    const rgb = argb & 0x00FF_FFFF;
-    const alpha = if (color.explicit_alpha) types.alphaOf(color) else global_alpha;
-    return switch (mode) {
-        .native => if (color.explicit_alpha)
-            premultiply(argb, alpha)
-        else
-            (@as(u32, global_alpha) << 24) | rgb,
-        .normal => premultiply(0xFF00_0000 | rgb, alpha),
-        .legacy => (@as(u32, alpha) << 24) | rgb,
-        .linear => linearPixel(rgb, alpha),
-        .screen => curvePixel(rgb, alpha, screenCurve(alpha)),
-        .smoothstep => curvePixel(rgb, alpha, smoothstepCurve(alpha)),
-        .sine => curvePixel(rgb, alpha, sineCurve(alpha)),
-        .floor25 => curvePixel(rgb, alpha, floorCurve(alpha, 0.25)),
-        .boost25 => curvePixel(rgb, alpha, boostCurve(alpha, 0.25)),
-        .posterize4 => curvePixel(rgb, alpha, posterizeCurve(alpha, 4)),
-    };
-}
-
-inline fn alphaFraction(alpha: u8) f64 {
-    return @as(f64, @floatFromInt(alpha)) / 255.0;
-}
-
-fn curvePixel(rgb: u32, alpha: u8, k: f64) u32 {
-    return (@as(u32, alpha) << 24) | scaleRgb(rgb, k);
-}
-
-fn screenCurve(alpha: u8) f64 {
-    const inv = 1.0 - alphaFraction(alpha);
-    return 1.0 - inv * inv;
-}
-
-fn smoothstepCurve(alpha: u8) f64 {
-    const a = alphaFraction(alpha);
-    return a * a * (3.0 - 2.0 * a);
-}
-
-fn sineCurve(alpha: u8) f64 {
-    return @sin(alphaFraction(alpha) * std.math.pi / 2.0);
-}
-
-fn floorCurve(alpha: u8, floor: f64) f64 {
-    return @max(alphaFraction(alpha), floor);
-}
-
-fn boostCurve(alpha: u8, boost: f64) f64 {
-    return @min(1.0, alphaFraction(alpha) + boost);
-}
-
-fn posterizeCurve(alpha: u8, steps: f64) f64 {
-    return @round(alphaFraction(alpha) * steps) / steps;
-}
-
-/// Premultiplies in linear light, then encodes back into the sRGB values the
-/// compositor treats as premultiplied source. This keeps the source's hue but
-/// changes how quickly it ramps in at low alpha.
-fn linearPixel(rgb: u32, alpha: u8) u32 {
-    const a = alphaFraction(alpha);
-    const r = linearChannel((rgb >> 16) & 0xFF, a);
-    const g = linearChannel((rgb >> 8) & 0xFF, a);
-    const b = linearChannel(rgb & 0xFF, a);
-    return (@as(u32, alpha) << 24) | (r << 16) | (g << 8) | b;
-}
-
-fn linearChannel(v: u32, alpha: f64) u32 {
-    const c = @as(f64, @floatFromInt(v)) / 255.0;
-    const encoded = srgbFromLinear(srgbToLinear(c) * alpha);
-    return @intFromFloat(@round(std.math.clamp(encoded, 0.0, 1.0) * 255.0));
-}
-
-fn srgbToLinear(c: f64) f64 {
-    return if (c <= 0.04045) c / 12.92 else std.math.pow(f64, (c + 0.055) / 1.055, 2.4);
-}
-
-fn srgbFromLinear(c: f64) f64 {
-    return if (c <= 0.0031308) c * 12.92 else 1.055 * std.math.pow(f64, c, 1.0 / 2.4) - 0.055;
-}
-
-fn scaleRgb(rgb: u32, factor: f64) u32 {
-    const f = std.math.clamp(factor, 0.0, 1.0);
-    const r = scaleChannel((rgb >> 16) & 0xFF, f);
-    const g = scaleChannel((rgb >> 8) & 0xFF, f);
-    const b = scaleChannel(rgb & 0xFF, f);
-    return (r << 16) | (g << 8) | b;
-}
-
-fn scaleChannel(v: u32, factor: f64) u32 {
-    return @intFromFloat(@round(@as(f64, @floatFromInt(v)) * factor));
+    if (color.explicit_alpha) {
+        const alpha = types.alphaOf(color);
+        return premultiply(argb, alpha);
+    }
+    return (@as(u32, global_alpha) << 24) | (argb & 0x00FF_FFFF);
 }
 
 /// Packs a straight-alpha `0xAARRGGBB` color into XRender's premultiplied
