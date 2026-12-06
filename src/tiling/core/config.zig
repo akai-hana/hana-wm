@@ -107,13 +107,20 @@ pub const Config = struct {
         return lookup;
     }
 
+    /// Frees each override's variant copy, then clears the list. Shared by
+    /// deinit and the reparse path so a reload cannot leak old strings.
+    fn clearWorkspaceLayoutOverrides(self: *Config, allocator: std.mem.Allocator) void {
+        for (self.workspace_layout_overrides.items) |o| {
+            if (o.variant) |v| allocator.free(v);
+        }
+        self.workspace_layout_overrides.clearRetainingCapacity();
+    }
+
     pub fn deinit(self: *Config, allocator: std.mem.Allocator) void {
         for (self.layouts.items) |layout| allocator.free(layout);
         self.layouts.deinit(allocator);
         types.freeStringMap(&self.variants, allocator, types.free_storage);
-        for (self.workspace_layout_overrides.items) |o| {
-            if (o.variant) |v| allocator.free(v);
-        }
+        self.clearWorkspaceLayoutOverrides(allocator);
         self.workspace_layout_overrides.deinit(allocator);
         self.workspace_master_count_overrides.deinit(allocator);
     }
@@ -283,7 +290,7 @@ pub fn parseTilingStructures(
 ) !void {
     const section = doc.getSection(types.section_tiling) orelse return;
     types.freeStrings(&cfg.layouts, allocator, types.keep_capacity);
-    cfg.workspace_layout_overrides.clearRetainingCapacity();
+    cfg.clearWorkspaceLayoutOverrides(allocator);
     types.freeStringMap(&cfg.variants, allocator, types.keep_capacity);
     if (section.getAsOrWarn([]const parser.Value, "layouts")) |arr| try parseLayoutsArray(allocator, arr, cfg) else {
         const layout_str = section.getAsOrWarn([]const u8, "layout") orelse types.canon_master_layout;
@@ -315,6 +322,7 @@ fn setTilingVariant(
     const key = try allocator.dupe(u8, canon);
     errdefer allocator.free(key);
     const val = try allocator.dupe(u8, value);
+    errdefer allocator.free(val);
     try cfg.variants.put(allocator, key, val);
 }
 
@@ -405,6 +413,7 @@ fn parseWorkspaceListInto(
         const trimmed = std.mem.trim(u8, ws_tok, " \t");
         const ws_1based = tryParseWsToken(trimmed, model.max_workspaces, "layouts array: invalid workspace number '{s}' for layout '{s}', skipping", .{ trimmed, layout_name }) orelse continue;
         const variant_copy: ?[]const u8 = if (variant) |v| try allocator.dupe(u8, v) else null;
+        errdefer if (variant_copy) |v| allocator.free(v);
         try overrides.append(allocator, .{ .workspace_idx = model.WorkspaceId.fromIndex(ws_1based - 1), .layout_idx = layout_idx, .variant = variant_copy });
     }
 }
