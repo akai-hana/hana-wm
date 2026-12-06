@@ -60,40 +60,53 @@ pub fn nextCompositorProbeMs(current: i32) i32 {
 }
 
 pub const Surface = struct {
-    conn: core.Connection,
-    /// The real X window, only used as the copy destination in `blit`.
-    window: u32,
-    /// Off-screen pixmap; all drawing targets this.
-    pixmap: u32,
-    width: u16,
-    height: u16,
     cairo_surface: *bindings.cairo_surface_t,
     ctx: *bindings.cairo_t,
-    /// GC used by `fillRect` (xcb_poly_fill_rectangle).
-    gc: u32,
-    /// Separate GC used exclusively for the xcb_copy_area blit.
-    copy_gc: u32,
-    is_argb: bool = false,
-    /// Whether a compositor owned the selection when this surface was made.
-    /// Without one, alpha is not blended and fills stay straight RGB.
-    composited: bool = false,
-    /// Monotonic time of the next compositor re-probe. Meaningful only while
-    /// `is_argb` is set and no compositor has been seen yet: a bar mapped
-    /// before the compositor has no Expose to wake it, so the loop owes it a
-    /// short poll.
-    compositor_probe_at_ms: i64 = 0,
-    /// Current retry interval, doubling from `compositor_probe_initial_ms` to
-    /// `compositor_probe_max_ms` so a compositor-less session settles down.
-    compositor_probe_interval_ms: i32 = compositor_probe_initial_ms,
-    /// Global alpha multiplier for XCB fills (0xFF = no global fade). The
-    /// per-color alpha byte is folded in by `packFill`.
-    alpha_u8: u8 = 0xFF,
+    height: u16,
     last_color: ?types.Color = null,
-    /// Cached GC foreground: skips xcb_change_gc when unchanged (the common
-    /// case for adjacent same-background segments).
-    last_gc_color: ?u32 = null,
-    /// True once this frame has issued its first XCB fill.
-    xcb_filled_this_frame: bool = false,
+    kind: Kind,
+
+    /// The two drawing targets: a real X pixmap blitted to `window`, or a
+    /// headless image used by tests. The cairo half is shared; only the X
+    /// variant owns wire handles and compositor state, so the image path has
+    /// no zero-handle sentinels to dodge.
+    const Kind = union(enum) {
+        x: XSurface,
+        image,
+    };
+
+    const XSurface = struct {
+        conn: core.Connection,
+        /// The real X window, only used as the copy destination in `blit`.
+        window: u32,
+        /// Off-screen pixmap; all drawing targets this.
+        pixmap: u32,
+        /// GC used by `fillRect` (xcb_poly_fill_rectangle).
+        gc: u32,
+        /// Separate GC used exclusively for the xcb_copy_area blit.
+        copy_gc: u32,
+        is_argb: bool = false,
+        /// Whether a compositor owned the selection when this surface was made.
+        /// Without one, alpha is not blended and fills stay straight RGB.
+        composited: bool = false,
+        /// Monotonic time of the next compositor re-probe. Meaningful only
+        /// while `is_argb` is set and no compositor has been seen yet: a bar
+        /// mapped before the compositor has no Expose to wake it, so the loop
+        /// owes it a short poll.
+        compositor_probe_at_ms: i64 = 0,
+        /// Current retry interval, doubling from `compositor_probe_initial_ms`
+        /// to `compositor_probe_max_ms` so a compositor-less session settles
+        /// down.
+        compositor_probe_interval_ms: i32 = compositor_probe_initial_ms,
+        /// Global alpha multiplier for XCB fills (0xFF = no global fade). The
+        /// per-color alpha byte is folded in by `packFill`.
+        alpha_u8: u8 = 0xFF,
+        /// Cached GC foreground: skips xcb_change_gc when unchanged (the
+        /// common case for adjacent same-background segments).
+        last_gc_color: ?u32 = null,
+        /// True once this frame has issued its first XCB fill.
+        xcb_filled_this_frame: bool = false,
+    };
 
     pub fn init(
         conn: core.Connection,
@@ -145,41 +158,49 @@ pub const Surface = struct {
 
         const composited = is_argb and compositorActive(conn);
         return .{
-            .conn = conn,
-            .window = window,
-            .pixmap = pixmap,
-            .width = width,
-            .height = height,
             .cairo_surface = cairo_surface,
             .ctx = ctx,
-            .gc = gc,
-            .copy_gc = copy_gc,
-            .is_argb = is_argb,
-            .composited = composited,
-            .compositor_probe_at_ms = if (is_argb and !composited)
-                core.monotonicMs() + compositor_probe_initial_ms
-            else
-                0,
-            .alpha_u8 = if (is_argb)
-                @intFromFloat(@round(std.math.clamp(transparency, 0.0, 1.0) * 255.0))
-            else
-                0xFF,
+            .height = height,
+            .kind = .{ .x = .{
+                .conn = conn,
+                .window = window,
+                .pixmap = pixmap,
+                .gc = gc,
+                .copy_gc = copy_gc,
+                .is_argb = is_argb,
+                .composited = composited,
+                .compositor_probe_at_ms = if (is_argb and !composited)
+                    core.monotonicMs() + compositor_probe_initial_ms
+                else
+                    0,
+                .alpha_u8 = if (is_argb)
+                    @intFromFloat(@round(std.math.clamp(transparency, 0.0, 1.0) * 255.0))
+                else
+                    0xFF,
+            } },
         };
     }
 
     pub fn deinit(self: *Surface) void {
-        if (self.gc != 0) _ = core.xcb.xcb_free_gc(self.conn, self.gc);
-        if (self.copy_gc != 0) _ = core.xcb.xcb_free_gc(self.conn, self.copy_gc);
-        bindings.cairo_destroy(self.ctx);
-        // Destroy surface before pixmap: Cairo holds a reference to the
-        // pixmap.
-        bindings.cairo_surface_destroy(self.cairo_surface);
-        if (self.pixmap != 0) _ = core.xcb.xcb_free_pixmap(self.conn, self.pixmap);
+        switch (self.kind) {
+            .x => {
+                const x = &self.kind.x;
+                _ = core.xcb.xcb_free_gc(x.conn, x.gc);
+                _ = core.xcb.xcb_free_gc(x.conn, x.copy_gc);
+                bindings.cairo_destroy(self.ctx);
+                // Destroy surface before pixmap: Cairo holds a reference to
+                // the pixmap.
+                bindings.cairo_surface_destroy(self.cairo_surface);
+                _ = core.xcb.xcb_free_pixmap(x.conn, x.pixmap);
+            },
+            .image => {
+                bindings.cairo_destroy(self.ctx);
+                bindings.cairo_surface_destroy(self.cairo_surface);
+            },
+        }
     }
 
-    /// Image-backed surface with the XCB half inert: no pixmap, no GCs, so
-    /// every wire path short-circuits on its zero handle (`fillRect` falls
-    /// back to cairo, `blitImpl` returns after the flush). The test-only
+    /// Image-backed surface with no XCB half at all. The test-only
     /// constructor for a headless DrawContext -- same cairo surface type the
     /// font probe measures against, no display.
     pub fn initImage(width: u16, height: u16) !Surface {
@@ -194,15 +215,10 @@ pub const Surface = struct {
         errdefer bindings.cairo_destroy(ctx);
 
         return .{
-            .conn = undefined,
-            .window = 0,
-            .pixmap = 0,
-            .width = width,
-            .height = height,
             .cairo_surface = cairo_surface,
             .ctx = ctx,
-            .gc = 0,
-            .copy_gc = 0,
+            .height = height,
+            .kind = .image,
         };
     }
 
@@ -216,18 +232,24 @@ pub const Surface = struct {
     /// the caller can repaint every fill with the new packing (a compositor
     /// starting makes alpha live; one stopping makes it meaningless again).
     pub fn refreshCompositor(self: *Surface) bool {
-        if (!self.is_argb) return false;
-        const now = compositorActive(self.conn);
-        if (now == self.composited) return false;
-        self.composited = now;
-        if (!now) {
-            // A stopped compositor means the next start can again be missed:
-            // restart the short probe cadence instead of trusting an old,
-            // far-future deadline.
-            self.compositor_probe_interval_ms = compositor_probe_initial_ms;
-            self.compositor_probe_at_ms = core.monotonicMs() + compositor_probe_initial_ms;
+        switch (self.kind) {
+            .image => return false,
+            .x => {
+                const x = &self.kind.x;
+                if (!x.is_argb) return false;
+                const now = compositorActive(x.conn);
+                if (now == x.composited) return false;
+                x.composited = now;
+                if (!now) {
+                    // A stopped compositor means the next start can again be
+                    // missed: restart the short probe cadence instead of
+                    // trusting an old, far-future deadline.
+                    x.compositor_probe_interval_ms = compositor_probe_initial_ms;
+                    x.compositor_probe_at_ms = core.monotonicMs() + compositor_probe_initial_ms;
+                }
+                return true;
+            },
         }
-        return true;
     }
 
     /// Milliseconds until the loop should re-probe for a compositor, or null
@@ -236,29 +258,42 @@ pub const Surface = struct {
     /// started after the bar was mapped (no Expose is generated by the
     /// compositor taking over an already-mapped window).
     pub fn compositorProbeTimeoutMs(self: *const Surface) ?i32 {
-        if (!self.is_argb or self.composited) return null;
-        const remaining = self.compositor_probe_at_ms - core.monotonicMs();
-        return @intCast(std.math.clamp(remaining, 0, std.math.maxInt(i32)));
+        switch (self.kind) {
+            .image => return null,
+            .x => {
+                const x = &self.kind.x;
+                if (!x.is_argb or x.composited) return null;
+                const remaining = x.compositor_probe_at_ms - core.monotonicMs();
+                return @intCast(std.math.clamp(remaining, 0, std.math.maxInt(i32)));
+            },
+        }
     }
 
     /// Probes the selection when the retry deadline has arrived. Returns true
     /// when a compositor appeared, so the caller can repaint with live alpha.
     pub fn maybeRefreshCompositor(self: *Surface) bool {
-        if (!self.is_argb or self.composited) return false;
-        const now = core.monotonicMs();
-        if (now < self.compositor_probe_at_ms) return false;
-        if (compositorActive(self.conn)) {
-            self.composited = true;
-            return true;
+        switch (self.kind) {
+            .image => return false,
+            .x => {
+                const x = &self.kind.x;
+                if (!x.is_argb or x.composited) return false;
+                const now = core.monotonicMs();
+                if (now < x.compositor_probe_at_ms) return false;
+                if (compositorActive(x.conn)) {
+                    x.composited = true;
+                    return true;
+                }
+                x.compositor_probe_interval_ms = nextCompositorProbeMs(x.compositor_probe_interval_ms);
+                x.compositor_probe_at_ms = now + x.compositor_probe_interval_ms;
+                return false;
+            },
         }
-        self.compositor_probe_interval_ms = nextCompositorProbeMs(self.compositor_probe_interval_ms);
-        self.compositor_probe_at_ms = now + self.compositor_probe_interval_ms;
-        return false;
     }
 
     /// Uses XCB rather than Cairo to write background pixels; `packFill`
     /// owns the alpha encoding (legacy straight-alpha for six-digit colors,
-    /// premultiplied for explicit per-color alpha).
+    /// premultiplied for explicit per-color alpha). An image surface takes the
+    /// same pixels through cairo instead.
     ///
     /// ## Paint-order rule: XCB fills are ordered BEFORE every cairo glyph
     /// of the frame
@@ -274,43 +309,44 @@ pub const Surface = struct {
     /// first, so no cairo operation is left pending across the boundary
     /// where the two orderings diverge.
     pub fn fillRect(self: *Surface, x: u16, y: u16, width: u16, height: u16, color: types.Color) void {
-        // Image surface (no pixmap): the same pixels via cairo, so a
-        // headless frame still paints a background. The wire-only state
-        // below is skipped entirely -- no GC to arm, no ordering to enforce.
-        if (self.pixmap == 0) {
-            self.setColor(color);
-            bindings.cairo_rectangle(
-                self.ctx,
-                @floatFromInt(x),
-                @floatFromInt(y),
-                @floatFromInt(width),
-                @floatFromInt(height),
-            );
-            bindings.cairo_fill(self.ctx);
-            return;
+        switch (self.kind) {
+            .image => {
+                self.setColor(color);
+                bindings.cairo_rectangle(
+                    self.ctx,
+                    @floatFromInt(x),
+                    @floatFromInt(y),
+                    @floatFromInt(width),
+                    @floatFromInt(height),
+                );
+                bindings.cairo_fill(self.ctx);
+            },
+            .x => {
+                const s = &self.kind.x;
+                if (!s.xcb_filled_this_frame) {
+                    // Quiesce before the first wire write of the frame.
+                    bindings.cairo_surface_flush(self.cairo_surface);
+                    s.xcb_filled_this_frame = true;
+                }
+                const packed_color = packFill(color, s.alpha_u8, s.is_argb, s.composited);
+                if (s.last_gc_color != packed_color) {
+                    _ = core.xcb.xcb_change_gc(
+                        s.conn,
+                        s.gc,
+                        core.xcb.XCB_GC_FOREGROUND,
+                        &[_]u32{packed_color},
+                    );
+                    s.last_gc_color = packed_color;
+                }
+                const rect = core.xcb.xcb_rectangle_t{
+                    .x = @intCast(x),
+                    .y = @intCast(y),
+                    .width = width,
+                    .height = height,
+                };
+                _ = core.xcb.xcb_poly_fill_rectangle(s.conn, s.pixmap, s.gc, 1, &rect);
+            },
         }
-        if (!self.xcb_filled_this_frame) {
-            // Quiesce before the first wire write of the frame.
-            bindings.cairo_surface_flush(self.cairo_surface);
-            self.xcb_filled_this_frame = true;
-        }
-        const packed_color = packFill(color, self.alpha_u8, self.is_argb, self.composited);
-        if (self.last_gc_color != packed_color) {
-            _ = core.xcb.xcb_change_gc(
-                self.conn,
-                self.gc,
-                core.xcb.XCB_GC_FOREGROUND,
-                &[_]u32{packed_color},
-            );
-            self.last_gc_color = packed_color;
-        }
-        const rect = core.xcb.xcb_rectangle_t{
-            .x = @intCast(x),
-            .y = @intCast(y),
-            .width = width,
-            .height = height,
-        };
-        _ = core.xcb.xcb_poly_fill_rectangle(self.conn, self.pixmap, self.gc, 1, &rect);
     }
 
     /// Shared blit body: bindings.cairo_surface_flush + xcb_copy_area of
@@ -322,21 +358,26 @@ pub const Surface = struct {
         // this frame's fills. Re-arms the one-shot quiesce for the next
         // frame.
         bindings.cairo_surface_flush(self.cairo_surface);
-        self.xcb_filled_this_frame = false;
-        if (self.copy_gc == 0) return;
-        _ = core.xcb.xcb_copy_area(
-            self.conn,
-            self.pixmap,
-            self.window,
-            self.copy_gc,
-            @intCast(x),
-            0,
-            @intCast(x),
-            0,
-            w,
-            self.height,
-        );
-        if (flush) _ = core.xcb.xcb_flush(self.conn);
+        switch (self.kind) {
+            .image => {},
+            .x => {
+                const s = &self.kind.x;
+                s.xcb_filled_this_frame = false;
+                _ = core.xcb.xcb_copy_area(
+                    s.conn,
+                    s.pixmap,
+                    s.window,
+                    s.copy_gc,
+                    @intCast(x),
+                    0,
+                    @intCast(x),
+                    0,
+                    w,
+                    self.height,
+                );
+                if (flush) _ = core.xcb.xcb_flush(s.conn);
+            },
+        }
     }
 };
 
