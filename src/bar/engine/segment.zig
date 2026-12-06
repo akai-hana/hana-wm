@@ -194,16 +194,26 @@ pub inline fn hasRegisteredSegments() bool {
 /// Comptime-friendly: when `modules` is comptime-known the returned slice is a
 /// comptime value, so empty-set guards dead-code-eliminate.
 pub fn findAllByCapability(
-    modules: []const contract.Segment,
+    comptime modules: []const contract.Segment,
     comptime name: std.meta.FieldEnum(contract.Segment),
 ) []const usize {
-    var result: []const usize = &.{};
-    for (modules, 0..) |m, idx| {
-        if (@field(m, @tagName(name))) {
-            result = result ++ [_]usize{idx};
-        }
-    }
-    return result;
+    const tag = @tagName(name);
+    // Build one fixed-size array at comptime: the old repeated
+    // `result ++ [_]usize{idx}` reallocated the whole slice per match.
+    const ids = comptime blk: {
+        var count: usize = 0;
+        for (modules) |m| if (@field(m, tag)) {
+            count += 1;
+        };
+        var arr: [count]usize = undefined;
+        var n: usize = 0;
+        for (modules, 0..) |m, idx| if (@field(m, tag)) {
+            arr[n] = idx;
+            n += 1;
+        };
+        break :blk arr;
+    };
+    return &ids;
 }
 
 /// Registry capability sets (comptime, from the generated registry): the

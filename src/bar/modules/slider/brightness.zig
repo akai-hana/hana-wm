@@ -238,11 +238,7 @@ pub fn findDevice(base: []const u8, pin: []const u8, out_class: *Class, out_dev:
 }
 
 fn discoverDevice(base: []const u8) void {
-    if (findDevice(base, g.pin[0..g.pin_len], &g.class, &g.dev)) |n| {
-        g.dev_len = n;
-    } else {
-        g.dev_len = 0;
-    }
+    g.dev_len = findDevice(base, g.pin[0..g.pin_len], &g.class, &g.dev) orelse 0;
 }
 
 /// Re-reads the level from the live backend (sysfs preferred, brightnessctl

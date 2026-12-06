@@ -274,26 +274,26 @@ fn naturalWidthHook(f: *const contract.Frame, _: u16) u16 {
     // would hold 270px for a segment that can never paint. Reserve what there
     // is.
     if (comptime !build_options.has_workspaces) return 0;
-    if (f.workspace_count > 0) {
-        // All-view collapses 8 tags -> 1: the row reservation narrows with it.
-        if (f.is_all_view_active) {
-            if (g.all_view_cell_width > 0) return g.all_view_cell_width;
-            if (g.last_geom_valid) return @max(g.last_config.scaledWorkspaceWidth(g.last_height), g.all_view_label_width);
-            return fallback_width;
-        }
-        // Hot cache / last-config re-derivation (cellWidth); if nothing has
-        // ever been drawn, reserve the same honest fallback the empty case
-        // uses rather than workspace_count * 0, which showed a visible
-        // zero-width tags slot on the very first layout.
-        const cell_w = cellWidth();
-        if (cell_w > 0) {
-            // u16 * u16 arithmetic would overflow (and panic in Debug) on a
-            // very large font at a very wide cell; the reservation is a bar
-            // width, so clamp to the representable max instead.
-            const total: u32 = @as(u32, f.workspace_count) * @as(u32, cell_w);
-            return @intCast(@min(total, std.math.maxInt(u16)));
-        }
+    // Nothing to draw and nothing ever measured: the honest reserve is the
+    // same fallback the hot-cache miss below uses.
+    if (f.workspace_count == 0) return fallback_width;
+    // All-view collapses 8 tags -> 1: the row reservation narrows with it.
+    if (f.is_all_view_active) {
+        if (g.all_view_cell_width > 0) return g.all_view_cell_width;
+        if (g.last_geom_valid) return @max(g.last_config.scaledWorkspaceWidth(g.last_height), g.all_view_label_width);
         return fallback_width;
+    }
+    // Hot cache / last-config re-derivation (cellWidth); if nothing has
+    // ever been drawn, reserve the same honest fallback the empty case
+    // uses rather than workspace_count * 0, which showed a visible
+    // zero-width tags slot on the very first layout.
+    const cell_w = cellWidth();
+    if (cell_w > 0) {
+        // u16 * u16 arithmetic would overflow (and panic in Debug) on a
+        // very large font at a very wide cell; the reservation is a bar
+        // width, so clamp to the representable max instead.
+        const total: u32 = @as(u32, f.workspace_count) * @as(u32, cell_w);
+        return @intCast(@min(total, std.math.maxInt(u16)));
     }
     return fallback_width;
 }

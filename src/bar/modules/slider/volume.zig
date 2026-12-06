@@ -200,7 +200,8 @@ fn readVolume() bool {
 }
 
 fn commitCost() slider.CommitCost {
-    return if (g.rung) |r| (if (r.immediate) .immediate else .rate_limited) else .rate_limited;
+    const rung = g.rung orelse return .rate_limited;
+    return if (rung.immediate) .immediate else .rate_limited;
 }
 
 /// `.preview` moves only the display, `.commit` only the sink, `.apply` both.

@@ -922,10 +922,8 @@ fn parseWorkspaceIcons(
     if (section.getAs([]const parser.Value, "icons")) |arr| {
         try appendDupedStrings(false, true, allocator, arr, &cfg.workspace_icons);
     } else if (section.getAsOrWarn([]const u8, "icons")) |str| {
-        var ch_buf: [1]u8 = undefined;
         for (str) |ch| {
-            ch_buf[0] = ch;
-            try appendOwnedString(allocator, &cfg.workspace_icons, try allocator.dupe(u8, &ch_buf));
+            try appendOwnedString(allocator, &cfg.workspace_icons, try allocator.dupe(u8, &[_]u8{ch}));
         }
     }
 
