@@ -110,17 +110,23 @@ fn logFn(
 /// never the thing a reader has to reconstruct.
 const check_line_buf = 1024;
 
+/// True when `name` appears among the process arguments (argv[0] excluded).
+/// Shared by the pre-X11 modes so both scan the command line the same way.
+fn argRequested(args: std.process.Args, comptime name: []const u8) bool {
+    var it = std.process.Args.Iterator.init(args);
+    _ = it.skip(); // argv[0]
+    while (it.next()) |arg| {
+        if (std.mem.eql(u8, arg, name)) return true;
+    }
+    return false;
+}
+
 /// True when the process was asked to validate its config and stop. Checked
 /// before ANY X11 work on purpose: a config check that needs a display (or
 /// claims a window-manager role) is unusable from CI, which is the only place
 /// it earns its keep.
 fn checkConfigRequested(args: std.process.Args) bool {
-    var it = std.process.Args.Iterator.init(args);
-    _ = it.skip(); // argv[0]
-    while (it.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--check-config")) return true;
-    }
-    return false;
+    return argRequested(args, "--check-config");
 }
 
 fn runCheckConfig() !void {
@@ -169,12 +175,7 @@ fn runCheckConfig() !void {
 /// comptime constant, useful precisely where no display exists (CI, docs
 /// pipelines).
 fn dumpSchemaRequested(args: std.process.Args) bool {
-    var it = std.process.Args.Iterator.init(args);
-    _ = it.skip(); // argv[0]
-    while (it.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--dump-config-schema")) return true;
-    }
-    return false;
+    return argRequested(args, "--dump-config-schema");
 }
 
 /// Prints the composed knob inventory as JSON on stdout and exits 0 (P1-44).
