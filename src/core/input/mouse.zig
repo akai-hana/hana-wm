@@ -206,7 +206,10 @@ pub fn reportUndeliverableMouseBinds() void {
         const reason = keybinds.undeliverableMouseBindReason(mb, grab) orelse continue;
         var dup = false;
         for (binds[0..i]) |earlier| {
-            if (earlier.button == mb.button and earlier.modifiers == mb.modifiers) dup = true;
+            if (earlier.button == mb.button and earlier.modifiers == mb.modifiers) {
+                dup = true;
+                break;
+            }
         }
         if (dup) continue;
         log.warn(

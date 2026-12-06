@@ -616,17 +616,7 @@ pub const PollBackoff = struct {
 /// retry path sleeps the same way); resumes on EINTR so a signal doesn't
 /// skip the delay — the loop re-polls either way.
 fn pollBackoffSleep() void {
-    const ns = poll_error_backoff_ms * std.time.ns_per_ms;
-    var req = std.os.linux.timespec{
-        .sec = @intCast(ns / std.time.ns_per_s),
-        .nsec = @intCast(ns % std.time.ns_per_s),
-    };
-    var rem = std.os.linux.timespec{ .sec = 0, .nsec = 0 };
-    while (true) {
-        const rc = std.os.linux.nanosleep(&req, &rem);
-        if (std.posix.errno(rc) != .INTR) break;
-        req = rem;
-    }
+    core.sleepMs(poll_error_backoff_ms);
 }
 
 /// Backoff delay between failed poll iterations: long enough to break a

@@ -31,9 +31,8 @@ pub fn providerOf(
     registry: []const T,
     comptime field: std.meta.FieldEnum(T),
 ) ?*const T {
-    var i: usize = 0;
-    while (i < registry.len) : (i += 1) {
-        if (@field(registry[i], @tagName(field)) != null) return &registry[i];
+    for (registry) |*module| {
+        if (@field(module.*, @tagName(field)) != null) return module;
     }
     return null;
 }
