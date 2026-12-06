@@ -114,6 +114,9 @@ pub fn setDockClaim(
     bottom: u16,
 ) bool {
     if (left == 0 and right == 0 and top == 0 and bottom == 0) return releaseDockClaim(win);
+    // One pass for both outcomes: replace an existing entry, or remember the
+    // first free slot for a new one.
+    var free: ?*?DockClaim = null;
     for (&dock_claims) |*slot| {
         if (slot.*) |*c| {
             if (c.win != win) continue;
@@ -121,12 +124,11 @@ pub fn setDockClaim(
             c.* = .{ .win = win, .left = left, .right = right, .top = top, .bottom = bottom };
             return changed;
         }
+        if (free == null) free = slot;
     }
-    for (&dock_claims) |*slot| {
-        if (slot.* == null) {
-            slot.* = .{ .win = win, .left = left, .right = right, .top = top, .bottom = bottom };
-            return true;
-        }
+    if (free) |slot| {
+        slot.* = .{ .win = win, .left = left, .right = right, .top = top, .bottom = bottom };
+        return true;
     }
     // Table full: the window contributes no claim (documented above).
     return false;
