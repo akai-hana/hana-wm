@@ -96,7 +96,7 @@ pub fn splitWeightPrefix(part: []const u8) struct { weight: ?u32, operand: []con
     return .{ .weight = p.weight, .operand = part[p.end..] };
 }
 
-fn hexPrefixLen(value: []const u8) ?u2 {
+fn hexPrefixLen(value: []const u8) ?usize {
     if (value.len == 0) return null;
     if (value[0] == '#') return 1;
     if (value.len > 2 and value[0] == '0' and (value[1] == 'x' or value[1] == 'X')) return 2;
@@ -111,7 +111,7 @@ fn hexPrefixLen(value: []const u8) ?u2 {
 pub fn parseColor(value: []const u8) !types.Color {
     if (value.len == 0) return error.InvalidColor;
 
-    const offset: u8 = hexPrefixLen(value) orelse 0;
+    const offset = hexPrefixLen(value) orelse 0;
     const hex_part = value[offset..];
 
     if (hex_part.len != 6 and hex_part.len != 8) return error.InvalidColor;

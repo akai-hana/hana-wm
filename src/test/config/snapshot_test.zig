@@ -49,6 +49,10 @@ pub const Sandbox = struct {
     /// null = variable was unset before redirectEnv (restored as: unset).
     prior_cfg_home: ?[:0]u8 = null,
     prior_runtime_dir: ?[:0]u8 = null,
+    /// A running hana leaves HANA_CONFIG_DIR set (the re-exec hand-off pin).
+    /// A test load that honored it would read the developer's live snapshot
+    /// instead of the sandbox, so the sandbox unsets it for its lifetime.
+    prior_config_dir: ?[:0]u8 = null,
 
     pub fn init(alloc: std.mem.Allocator, name: []const u8) !Sandbox {
         // A per-sandbox tmpDir rather than a child of a shared
@@ -92,6 +96,15 @@ pub const Sandbox = struct {
                 alloc.free(v);
             }
         }
+        if (self.prior_config_dir) |v| {
+            if (v.len > 0) {
+                setEnv("HANA_CONFIG_DIR", v);
+                alloc.free(v);
+            } else {
+                _ = libc.unsetenv("HANA_CONFIG_DIR".ptr);
+                alloc.free(v);
+            }
+        }
         // Tmp.cleanup() removes the whole tree, root and runtime included,
         // in a single pass, so a partially-failed delete cannot silently
         // leave files behind with nothing left to retry with.
@@ -115,12 +128,17 @@ pub const Sandbox = struct {
             try alloc.dupeZ(u8, std.mem.span(v))
         else
             try alloc.dupeZ(u8, "");
+        self.prior_config_dir = if (std.c.getenv("HANA_CONFIG_DIR")) |v|
+            try alloc.dupeZ(u8, std.mem.span(v))
+        else
+            try alloc.dupeZ(u8, "");
         const cfg_home = try alloc.dupeZ(u8, self.root);
         errdefer alloc.free(cfg_home);
         const runtime = try alloc.dupeZ(u8, self.runtime);
         errdefer alloc.free(runtime);
         setEnv("XDG_CONFIG_HOME", cfg_home);
         setEnv("XDG_RUNTIME_DIR", runtime);
+        _ = libc.unsetenv("HANA_CONFIG_DIR".ptr);
         return .{ cfg_home, runtime };
     }
 

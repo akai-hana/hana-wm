@@ -313,7 +313,7 @@ pub fn tryLoadOrWarn(
         // embedded config. Swallowing it here would silently install the
         // fallback over a user's typo'd config.
         if (isFatalLoadError(err)) return err;
-        for (silent_missing[0..]) |e| if (err == e) return null;
+        for (silent_missing) |e| if (err == e) return null;
         log.warn(err_msg, .{ path, err });
         return null;
     };
