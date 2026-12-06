@@ -326,3 +326,20 @@ pub inline fn realtimeMs() i64 {
 pub inline fn realtimeNs() u64 {
     return clockNs(.REALTIME);
 }
+
+/// Sleeps for `ms` milliseconds, resuming after EINTR so a signal cannot
+/// shorten the requested delay. The WM's signal handlers make interrupted
+/// sleeps routine, not exceptional.
+pub fn sleepMs(ms: u64) void {
+    const ns = ms * std.time.ns_per_ms;
+    var req = std.os.linux.timespec{
+        .sec = @intCast(ns / std.time.ns_per_s),
+        .nsec = @intCast(ns % std.time.ns_per_s),
+    };
+    var rem = std.os.linux.timespec{ .sec = 0, .nsec = 0 };
+    while (true) {
+        const rc = std.os.linux.nanosleep(&req, &rem);
+        if (std.posix.errno(rc) != .INTR) break;
+        req = rem;
+    }
+}

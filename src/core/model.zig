@@ -541,7 +541,7 @@ pub fn tiledOrderOnWs(m: *const Model, ws: WSId, buf: []WindowId) usize {
         if (n == buf.len) break;
         const e = row.val;
         if (e.anchor != .tiled or e.presence != .present) continue;
-        if (!isPinned(e.*) and !(m.all_view_active and visibleEntry(m, e, ws))) continue;
+        if (!isPinned(e.*) and !m.all_view_active) continue;
         if (m.ws[ws.index].tiled_order.indexOfScalar(row.key) != null) continue;
         buf[n] = row.key;
         n += 1;

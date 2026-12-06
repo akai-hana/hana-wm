@@ -219,17 +219,7 @@ pub const XkbState = struct {
 /// handler can interrupt it) so a signal can't shorten it.
 fn retryDelay(attempt: u8) void {
     if (attempt >= max_xkb_retries - 1) return;
-    const ns = xkb_retry_delay_ms * std.time.ns_per_ms;
-    var req = std.os.linux.timespec{
-        .sec = @intCast(ns / std.time.ns_per_s),
-        .nsec = @intCast(ns % std.time.ns_per_s),
-    };
-    var rem = std.os.linux.timespec{ .sec = 0, .nsec = 0 };
-    while (true) {
-        const rc = std.os.linux.nanosleep(&req, &rem);
-        if (std.posix.errno(rc) != .INTR) break;
-        req = rem;
-    }
+    core.sleepMs(xkb_retry_delay_ms);
 }
 
 /// Shared early-startup retry skeleton behind the three XKB probes: runs

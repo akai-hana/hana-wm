@@ -72,7 +72,10 @@ pub inline fn mut() *model_mod.Model {
 /// from the live model state. Falls back to config name resolution pre-init. An
 /// unresolvable config name is loud, never silent.
 pub inline fn getCurrentLayout() u8 {
-    if (core.isModelReady()) return state().ws[state().current.index].params.kind;
+    if (core.isModelReady()) {
+        const m = state();
+        return m.ws[m.current.index].params.kind;
+    }
     if (comptime !build_options.has_tiling) return port.default_kind;
     return defaultIndexForLayoutName(core.getState().config.tiling.defaultLayout());
 }
@@ -81,7 +84,8 @@ pub inline fn getCurrentLayout() u8 {
 /// model.WSParams.variant_idx) from the live model state, checked at the one place
 /// that already owns the workspace-index rule.
 pub inline fn getCurrentVariantIdx() usize {
-    return @intCast(state().ws[state().current.index].params.variant_idx);
+    const m = state();
+    return @intCast(m.ws[m.current.index].params.variant_idx);
 }
 
 /// Resolves a config layout name to a registry index (see model.LayoutParams.kind),
@@ -142,6 +146,7 @@ fn ctx() *reconcile.Ctx {
     // start a new operation, call prepare().
     assertGrab(grab_depth == 0);
     const cs = core.getState();
+    const m = state();
     const screen_h = cs.screen.height_in_pixels;
     const env = layoutEnv();
     g_ctx = .{
@@ -158,7 +163,7 @@ fn ctx() *reconcile.Ctx {
         .bar_win = usable_area.mappedSurfaceWindow(),
         // Resolved ONCE here, through the same provider the bar reads, so
         // geometry and the bar's "no layout" report can never disagree.
-        .layout_active = layout.status(state().ws[state().current.index].params.kind).active,
+        .layout_active = layout.status(m.ws[m.current.index].params.kind).active,
     };
     return &g_ctx;
 }

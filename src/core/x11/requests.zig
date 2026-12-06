@@ -56,8 +56,9 @@ pub fn lastSequence(win: model.WindowId) ?u16 {
 /// request carried `seq`? First match wins -- the sequence space is 16-bit and
 /// wraps, so a collision can only mislabel diagnostics, never state.
 pub fn windowForSequence(seq: u16) ?model.WindowId {
-    for (last_outbound.keys[0..last_outbound.len], last_outbound.vals[0..last_outbound.len]) |w, s| {
-        if (s == seq) return w;
+    var it = last_outbound.iterator();
+    while (it.next()) |item| {
+        if (item.val.* == seq) return item.key;
     }
     return null;
 }
@@ -180,31 +181,6 @@ comptime {
     }
 }
 
-/// Publishes hana's EWMH conformance on the root window: per the spec a
-/// conformant WM creates a small identity ("check") window, tags it and the
-/// root with `_NET_SUPPORTING_WM_CHECK`, gives it a `_NET_WM_NAME`, and lists
-/// every honour-able hint in `_NET_SUPPORTED`. Clients probe this once at
-/// startup; without it they assume a bare ICCCM-only WM and take conservative,
-/// in GLFW's case broken, code paths. Must run once at startup, after
-/// atoms.initAtomCache() and before any client can map a window.
-///
-/// The advertised set is the NARROW reading of the spec: what hana does NOT
-/// implement stays off `_NET_SUPPORTED` rather than documented as aspirational
-/// -- an absent atom makes clients take their conservative path, while a
-/// listed-but-dropped request leaves them waiting on a click that never lands.
-/// The honest gap list, one line each:
-/// - `_NET_WM_STATE_ABOVE`/`_STICKY`: preserved through our read-merge-write
-///   but they change nothing we act on, so neither the states nor their
-///   `_NET_WM_ACTION_*` hints are advertised.
-/// - `_NET_WM_ALLOWED_ACTIONS`: never written on managed windows.
-/// - The generic `_NET_WM_WINDOW_TYPE`: only the DOCK member is read, for
-///   float+strut handling; the atom and other members stay unadvertised.
-/// - `_NET_CLIENT_LIST`/`_STACKING`: not maintained, so pagers cannot
-///   enumerate clients. `_NET_WM_STATE_HIDDEN`/`_DEMANDS_ATTENTION`: neither
-///   advertised nor answered (minimize is internal-only).
-/// - `_NET_WORKAREA`: absent; dock-safe geometry comes from
-///   `_NET_WM_STRUT_PARTIAL` instead (honored: protocol/struts.zig).
-///
 /// Claim SubstructureRedirectMask on the root window, which is what makes this
 /// process the window manager. The server rejects the claim if another WM
 /// already holds it, so a failure here is the "another WM is running" case --
@@ -243,6 +219,30 @@ pub fn flush(conn: Connection) void {
     _ = xcb.xcb_flush(conn);
 }
 
+/// Publishes hana's EWMH conformance on the root window: per the spec a
+/// conformant WM creates a small identity ("check") window, tags it and the
+/// root with `_NET_SUPPORTING_WM_CHECK`, gives it a `_NET_WM_NAME`, and lists
+/// every honour-able hint in `_NET_SUPPORTED`. Clients probe this once at
+/// startup; without it they assume a bare ICCCM-only WM and take conservative,
+/// in GLFW's case broken, code paths. Must run once at startup, after
+/// atoms.initAtomCache() and before any client can map a window.
+///
+/// The advertised set is the NARROW reading of the spec: what hana does NOT
+/// implement stays off `_NET_SUPPORTED` rather than documented as aspirational
+/// -- an absent atom makes clients take their conservative path, while a
+/// listed-but-dropped request leaves them waiting on a click that never lands.
+/// The honest gap list, one line each:
+/// - `_NET_WM_STATE_ABOVE`/`_STICKY`: preserved through our read-merge-write
+///   but they change nothing we act on, so neither the states nor their
+///   `_NET_WM_ACTION_*` hints are advertised.
+/// - `_NET_WM_ALLOWED_ACTIONS`: never written on managed windows.
+/// - The generic `_NET_WM_WINDOW_TYPE`: only the DOCK member is read, for
+///   float+strut handling; the atom and other members stay unadvertised.
+/// - `_NET_CLIENT_LIST`/`_STACKING`: not maintained, so pagers cannot
+///   enumerate clients. `_NET_WM_STATE_HIDDEN`/`_DEMANDS_ATTENTION`: neither
+///   advertised nor answered (minimize is internal-only).
+/// - `_NET_WORKAREA`: absent; dock-safe geometry comes from
+///   `_NET_WM_STRUT_PARTIAL` instead (honored: protocol/struts.zig).
 pub fn advertiseEwmhSupport(conn: Connection, screen: Screen, root: u32) void {
     const supporting_wm_check = atoms.getAtomCached("_NET_SUPPORTING_WM_CHECK") orelse return;
     const net_wm_name = atoms.getAtomCached("_NET_WM_NAME") orelse return;
