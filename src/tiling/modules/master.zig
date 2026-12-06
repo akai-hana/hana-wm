@@ -123,7 +123,7 @@ fn tileColumn(
     boost: StackBoost,
 ) void {
     const count: u16 = @intCast(windows.len);
-    const avail = calcAvailableHeight(h, count, ctx.m, ctx.min_dim);
+    const avail = calcAvailableHeight(h, count, ctx.m);
 
     // Sized by the store, not the per-workspace cap: all-view lays every
     // workspace's tiled windows out together, so the order can exceed one
@@ -315,7 +315,7 @@ fn tileStackExtra(
         for (windows) |win| tiling.emitHidden(ctx.out, win);
         return;
     }
-    const row_avail = calcAvailableHeight(h, max_fit, ctx.m, ctx.min_dim);
+    const row_avail = calcAvailableHeight(h, max_fit, ctx.m);
     // Row heights floor at min_dim too: rows whose share cannot hold max_fit * min_dim
     // would spill the bottom row off the workarea. Each row takes an integer share of
     // row_avail (windowHeight), so every row is >= 1 only while row_avail >= max_fit;
@@ -399,8 +399,7 @@ inline fn emitRow(ctx: tiling.LayoutCtx, win: model.WindowId, px: u16, py: u16, 
 /// Total pixel height available for content after gaps and borders. Saturates to 0
 /// when the margins exceed total_h -- the degenerate case the callers' min_dim-fit
 /// guards turn into a park.
-inline fn calcAvailableHeight(total_h: u16, count: u16, m: model.Margins, min_dim: u16) u16 {
-    _ = min_dim;
+inline fn calcAvailableHeight(total_h: u16, count: u16, m: model.Margins) u16 {
     // gap + count * rowPitch: the row seam gaps (one leading, count+1 with the trailing
     // gap folded in) plus each row's doubled border.
     const overhead = m.gap +| count *| rowPitch(m);

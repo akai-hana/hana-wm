@@ -334,11 +334,7 @@ pub fn cycleKind(cur: u8, dir: i32, names: []const []const u8) u8 {
         // A repeated name would make the value-equality search below bounce between the
         // two rows and never reach the rest of the ring — skip it so every DISTINCT
         // layout stays reachable.
-        var seen = false;
-        for (indices[0..n]) |prev| {
-            if (prev == idx) seen = true;
-        }
-        if (seen) continue;
+        if (std.mem.indexOfScalar(u8, indices[0..n], idx) != null) continue;
         if (n < indices.len) {
             indices[n] = idx;
             n += 1;
