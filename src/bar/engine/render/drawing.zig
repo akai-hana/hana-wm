@@ -358,11 +358,6 @@ pub const DrawContext = struct {
         return self.surface.maybeRefreshCompositor();
     }
 
-    /// Facade forwarder for the dev-only color-formula override.
-    pub fn refreshColorMode(self: *DrawContext) bool {
-        return self.surface.refreshColorMode();
-    }
-
     /// Paints a segment's background only when it differs from the bar-wide
     /// default. The frame's region clear already painted `config.bg`;
     /// repainting that same pixel would be redundant. A state color (selected
