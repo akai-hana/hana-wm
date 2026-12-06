@@ -227,9 +227,11 @@ const Parser = struct {
 
         const start = self.pos;
         const rest = self.content[start..];
-        const close = std.mem.indexOfScalar(u8, rest, ']') orelse return ParseError.InvalidSection;
-        // A section header is one line; a newline before ']' is malformed.
-        if (std.mem.indexOfScalar(u8, rest[0..close], '\n') != null) return ParseError.InvalidSection;
+        // A section header is one line: look for the closing ']' only up to
+        // the next newline, so a malformed header cannot scan the rest of the
+        // file and a ']' on a later line is still rejected.
+        const line_end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+        const close = std.mem.indexOfScalar(u8, rest[0..line_end], ']') orelse return ParseError.InvalidSection;
 
         const name = std.mem.trim(u8, rest[0..close], " \t\r");
         if (name.len == 0) return ParseError.InvalidSection;

@@ -216,13 +216,6 @@ fn mixColors(parts: []const MixOperand) types.Color {
     if (n == 1) return parts[0].color;
 
     const stats = scanWeights(parts[1..]);
-    var weights: [max_mix_operands]u64 = undefined;
-    if (stats.any_explicit) {
-        weights[0] = mix_percent_total - stats.sum;
-        for (parts[1..], 0..) |p, i| weights[i + 1] = p.weight orelse 0;
-    } else {
-        for (parts, 0..) |_, i| weights[i] = 1;
-    }
 
     var acc_a: u64 = 0;
     var acc_r: u64 = 0;
@@ -231,7 +224,15 @@ fn mixColors(parts: []const MixOperand) types.Color {
     var wsum: u64 = 0;
     var explicit_alpha = false;
     for (parts, 0..) |p, i| {
-        const w = weights[i];
+        // With no weights anywhere every operand shares equally (weight 1).
+        // Otherwise the head absorbs the explicit-weight remainder and every
+        // later operand takes its annotation.
+        const w: u64 = if (!stats.any_explicit)
+            1
+        else if (i == 0)
+            mix_percent_total - stats.sum
+        else
+            p.weight orelse 0;
         const argb = p.color.argb;
         acc_a += ((argb >> 24) & 0xFF) * w;
         acc_r += ((argb >> 16) & 0xFF) * w;

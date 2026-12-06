@@ -285,10 +285,8 @@ fn lintDocument(doc: *parser.Document) void {
 /// unconsumed-key warns for its leftover headers).
 const known_sections = blk: {
     @setEvalBranchQuota(20_000);
-    var entries: []const struct { []const u8, void } = &.{};
-    for (composed.known_section_names) |name| {
-        entries = entries ++ .{.{ name, {} }};
-    }
+    var entries: [composed.known_section_names.len]struct { []const u8, void } = undefined;
+    for (composed.known_section_names, 0..) |name, i| entries[i] = .{ name, {} };
     break :blk std.StaticStringMap(void).initComptime(entries);
 };
 
