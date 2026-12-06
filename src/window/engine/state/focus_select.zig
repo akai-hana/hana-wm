@@ -15,12 +15,12 @@ pub fn setFocus(m: *model_mod.Model, win: model_mod.WindowId) void {
     if (!m.store.has(win)) return;
     m.focused = win;
     const list = &m.ws[m.current.index].focus_mru;
-    // Re-focusing an already-tracked window moves it to the front WITHOUT
-    // spending an eviction, so the newest `mru_capacity` DISTINCT windows
-    // are the ones retained. One call, so the order (evict, then insert)
-    // cannot be transposed at the call site.
-    const already = list.removeValue(win);
-    if (!already) _ = list.pushFrontEvictingTail(win) else _ = list.insert(0, win);
+    // Remove first so an already-tracked window moves to the front without
+    // spending an eviction (the list is below capacity after the removal);
+    // a new window evicts the tail only when the list is full. One call, so
+    // the order (evict, then insert) cannot be transposed at the call site.
+    _ = list.removeValue(win);
+    _ = list.pushFrontEvictingTail(win);
 }
 
 /// Model-side focus drop (minimize/close with no eligible successor).
@@ -71,15 +71,16 @@ pub fn fallbackFocusCandidate(m: *const model_mod.Model, ws: model_mod.WSId, exc
     //    minimizing the focused window falls back to the previously focused
     //    one). visibleOn rejects parked entries, including the just-parked
     //    window itself.
-    const mru = &m.ws[ws.index].focus_mru;
+    const ws_state = &m.ws[ws.index];
+    const mru = &ws_state.focus_mru;
     for (mru.constSlice()) |cand| {
         if (qualifies(m, cand, ws, excluded)) return cand;
     }
     // 2. reversed tiled_order.
-    var j = m.ws[ws.index].tiled_order.len;
+    var j = ws_state.tiled_order.len;
     while (j > 0) {
         j -= 1;
-        const cand = m.ws[ws.index].tiled_order.items[j];
+        const cand = ws_state.tiled_order.items[j];
         if (qualifies(m, cand, ws, excluded)) return cand;
     }
     // 3. any floating window on the workspace (base geometry, not in
@@ -90,7 +91,7 @@ pub fn fallbackFocusCandidate(m: *const model_mod.Model, ws: model_mod.WSId, exc
     while (it.next()) |row| {
         if (row.val.anchor != .floating or row.val.presence == .covering) continue;
         if (row.key == excluded or !model_mod.visibleEntry(m, row.val, ws)) continue;
-        if (m.ws[ws.index].tiled_order.indexOfScalar(row.key) == null) return row.key;
+        if (ws_state.tiled_order.indexOfScalar(row.key) == null) return row.key;
     }
     return null;
 }

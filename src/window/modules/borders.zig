@@ -104,10 +104,6 @@ fn applyWith(conn: core.Connection, win: u32, occupants: []const ?model.WindowId
     if (reconcile.markSentBorderPixelIfChanged(win, c)) requests.setBorderPixel(conn, win, c);
 }
 
-inline fn tilingActive() bool {
-    return build_options.has_tiling;
-}
-
 /// Fill `buf` with the per-workspace covering-occupant table in ONE store
 /// pass. Asking the covering question per window made sweeps O(N^2) in store
 /// scans, so every sweep variant (and reloadBorders) builds it up-front.
@@ -138,7 +134,7 @@ fn sweepWorkspaceBorders(comptime skip_tiled: bool) void {
         // re-establishes their color).
         if (entry.presence == .parked) continue;
         if (comptime skip_tiled) {
-            if (build_options.has_tiling and tilingActive() and query.isTiledMode(win)) continue;
+            if (build_options.has_tiling and query.isTiledMode(win)) continue;
         }
         const color = resolveBorderColorWith(win, &occupants);
         if (reconcile.markSentBorderPixelIfChanged(win, color))

@@ -255,7 +255,10 @@ fn snapViewportParamsToFocused() void {
     var order_buf: [model_mod.store_capacity]model_mod.WindowId = undefined;
     const n = model_mod.tiledOrderOnWs(m, m.current, &order_buf);
     for (order_buf[0..n], 0..) |w, i| {
-        if (w == win) idx = i;
+        if (w == win) {
+            idx = i;
+            break;
+        }
     }
     const i = idx orelse return;
 

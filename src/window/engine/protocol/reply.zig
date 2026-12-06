@@ -75,6 +75,7 @@ const Aspect = struct { min: f32, max: f32 };
 /// convention: min_aspect = y/x (upper bound on h/w), max_aspect = x/y
 /// (upper bound on w/h).
 pub fn parse(fields: [*]const u32, field_count: u32) ?model.SizeHints {
+    if (field_count == 0) return null;
     const flags = fields[0];
 
     const want_min = flags & p_min_size != 0;

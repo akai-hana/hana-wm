@@ -201,9 +201,16 @@ fn pickTitle(conn: core.Connection, cookies: TitleCookies, buf: []u8) []const u8
     var title: []const u8 = "";
     if (net_wm_name != null) {
         if (takePropertyReply(conn, cookies.net_wm, utf8Type(), buf)) |t| title = t;
+    } else {
+        // _NET_WM_NAME is unavailable, so the fired reply is unused: discard
+        // it rather than leaving an unconsumed reply on the connection.
+        xcb.xcb_discard_reply(conn, cookies.net_wm.sequence);
     }
     if (title.len == 0) {
         if (takePropertyReply(conn, cookies.wm_name, xcb.XCB_ATOM_STRING, buf)) |t| title = t;
+    } else {
+        // The UTF-8 title won; consume the legacy reply so it does not linger.
+        xcb.xcb_discard_reply(conn, cookies.wm_name.sequence);
     }
     return title;
 }
