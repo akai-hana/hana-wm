@@ -95,8 +95,13 @@ const ResolvedCmd = struct {
 
 /// Copies `cmd` nul-terminated into the stack buffer, else a heap dupe the caller frees.
 fn resolveCmdZ(alloc: std.mem.Allocator, cmd: []const u8, buf: *[stack_cmd_capacity]u8) !ResolvedCmd {
-    if (cmd.len < buf.len)
-        return .{ .z = try std.fmt.bufPrintZ(buf, "{s}", .{cmd}) };
+    // A plain copy rather than `bufPrintZ`: `{s}` only copies the bytes, and
+    // the length check already guarantees room for the terminator.
+    if (cmd.len < buf.len) {
+        @memcpy(buf[0..cmd.len], cmd);
+        buf[cmd.len] = 0;
+        return .{ .z = buf[0..cmd.len :0] };
+    }
     const heap = try alloc.dupeZ(u8, cmd);
     return .{ .z = heap, .heap = heap };
 }
@@ -244,6 +249,9 @@ pub fn nextDeadlineMs() ?i32 {
 /// needn't be awaited. finishSpawn() classifies.
 pub fn drainPendingSpawns() void {
     if (g_pending.len == 0) return;
+    // One clock read for the whole sweep: every entry's timeout check compares
+    // against the same instant instead of sampling the clock per row.
+    const now_ms = core.monotonicMs();
     var i: usize = 0;
     while (i < g_pending.len) {
         const entry = &g_pending.slice()[i];
@@ -270,7 +278,7 @@ pub fn drainPendingSpawns() void {
         // or closed with the child never reaped) is dropped once it is older
         // than spawn_timeout_ms, so 16 stuck entries cannot wedge `exec`
         // forever behind SpawnQueueFull.
-        if (entry.started_ms != 0 and core.monotonicMs() - entry.started_ms > spawn_timeout_ms) {
+        if (entry.started_ms != 0 and now_ms - entry.started_ms > spawn_timeout_ms) {
             log.warn("spawn stuck for {d}ms, dropping: '{s}'", .{
                 spawn_timeout_ms,
                 entry.command(),
