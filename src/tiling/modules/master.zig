@@ -48,7 +48,7 @@ fn compute(v: *const tiling.View, out: *tiling.List) void {
     // zero width -- so surplus windows fall to tileStack, which has its own
     // overflow/park guard; without the cap a master column overflows its rows off the
     // workarea.
-    const space_per_window: u16 = ctx.min_dim +| rowPitch(ctx.m);
+    const space_per_window: u16 = ctx.min_dim +| rowPitch(m);
     const available: u32 = @as(u32, screen_h) -| @as(u32, m.gap);
     const row_fit: u16 = @intCast(@max(1, available / @max(1, @as(u32, space_per_window))));
     const master_n: u16 = @intCast(@max(1, @min(@min(v.params.primary_count, n), row_fit)));
@@ -136,11 +136,7 @@ fn tileColumn(
     // under it): parking the column beats flaring its bottom rows off the workarea. A
     // zero height in the mix (min_dim=0 splits rounding a share to 0) is the unmappable
     // twin: park rather than hand the server a zero-area rect.
-    var any_zero = false;
-    for (heights) |hi| {
-        if (hi == 0) any_zero = true;
-    }
-    if (used > avail or any_zero) {
+    if (used > avail or std.mem.indexOfScalar(u16, heights, 0) != null) {
         for (windows) |win| tiling.emitHidden(ctx.out, win);
         return;
     }

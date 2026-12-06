@@ -100,15 +100,17 @@ fn compute(v: *const tiling.View, out: *tiling.List) void {
     }
 }
 
-/// THE scroll clamp: a viewport offset is always in [0, max_off] for the
-/// CURRENT window count and slot width. Two sites need it, and spelling them
-/// separately (`@max(0, @min(...))` in the layout vs `std.math.clamp` in the
-/// grow duty) would let tightening one bound silently not apply to the other --
-/// the two answers would disagree by exactly the window that scrolls furthest.
-fn clampOffset(offset: i32, n: usize, wa_width: u16) i32 {
-    const slot_w = slotWidth(wa_width);
-    const max_off = maxOffset(n, slot_w, wa_width);
+/// THE scroll clamp core: `offset` bounded to [0, max_off]. The layout read and
+/// the grow duty's pre-reconcile clamp both go through this ONE spelling, so
+/// tightening a bound cannot silently apply to only one of them -- the two
+/// answers would disagree by exactly the window that scrolls furthest.
+inline fn clampToMax(offset: i32, max_off: i32) i32 {
     return @max(0, @min(offset, max_off));
+}
+
+/// Viewport offset clamped for the CURRENT window count and slot width.
+fn clampOffset(offset: i32, n: usize, wa_width: u16) i32 {
+    return clampToMax(offset, maxOffset(n, slotWidth(wa_width), wa_width));
 }
 
 /// Pre-reconcile duty (pure): snap right when the visible count grew
@@ -116,11 +118,10 @@ fn clampOffset(offset: i32, n: usize, wa_width: u16) i32 {
 /// VALUE; the pipeline choke point applies the returned delta -- no mutable
 /// pointer into the model.
 fn preReconcileHook(p: model.LayoutParams, n: usize, wa_width: u16) model.LayoutParams {
-    const slot_w = slotWidth(wa_width);
-    const max_off = maxOffset(n, slot_w, wa_width);
+    const max_off = maxOffset(n, slotWidth(wa_width), wa_width);
     var next = p;
     if (n > next.viewport_prev_count) next.viewport_offset = max_off;
-    next.viewport_offset = clampOffset(next.viewport_offset, n, wa_width);
+    next.viewport_offset = clampToMax(next.viewport_offset, max_off);
     next.viewport_prev_count = @intCast(n);
     return next;
 }

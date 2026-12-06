@@ -484,7 +484,9 @@ pub const Variant = struct {
 };
 
 fn variantIndicators(comptime variants: []const Variant) []const []const u8 {
-    const arr: [variants.len][]const u8 = blk: {
+    // Comptime-only (called while assembling the registry entry): the returned
+    // slice points at comptime memory, so it outlives this call.
+    const arr = comptime blk: {
         var a: [variants.len][]const u8 = undefined;
         for (variants, 0..) |v, i| a[i] = v.indicator;
         break :blk a;
