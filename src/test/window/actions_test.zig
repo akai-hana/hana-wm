@@ -369,7 +369,6 @@ test "actions: unmanage drops the window and re-focuses" {
     fx.flush();
     try std.testing.expectEqual(w2, m.focused.?);
 
-    // Non-focused removal is silent for focus.
     // Silent removal, no focus involved.
     window.unmanage(w1);
     fx.flush();

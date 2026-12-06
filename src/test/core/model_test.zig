@@ -502,7 +502,6 @@ test "tiledOrderOnWs merges foreign windows only in all-view or when pinned" {
 // or covering window changes the answer the same way it changes the pool.
 test "cycleTarget: forward/backward step and single-window no-op" {
     var m = makeModel();
-    const ws = WSId.fromIndex(0);
 
     regCur(&m, 1);
     regCur(&m, 2);
@@ -534,7 +533,6 @@ test "cycleTarget: forward/backward step and single-window no-op" {
     // Nothing visible at all: no target.
     m.store.getPtr(2).?.presence = .parked;
     try testing.expectEqual(@as(?WindowId, null), focus_select.cycleTarget(&m, null, .forward));
-    _ = ws;
 }
 
 // unregister cleans tiled_order/MRU/minimized/fs refs everywhere.

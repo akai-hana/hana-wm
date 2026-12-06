@@ -174,8 +174,9 @@ pub const Fx = struct {
         var connected = false;
         // Any early return below (server error, boot failure) tears the
         // connection down; the FIRST successful boot keeps it for the process
-        // lifetime (the request sink caches it).
-        errdefer {
+        // lifetime (the request sink caches it). These are `return null` skips,
+        // not error returns, so this must be a plain defer.
+        defer {
             if (!connected) _ = xcb.xcb_disconnect(conn);
         }
         if (xcb.xcb_connection_has_error(conn) != 0) {

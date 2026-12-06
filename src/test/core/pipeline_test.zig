@@ -404,8 +404,7 @@ test "pipeline: a client's XSetInputFocus is reasserted back to model focus" {
     // Deliver the FocusIn the server generated for the steal, through the
     // same handler the production dispatch table routes it to. Round trip
     // first so the event is sitting in the connection's queue.
-    const sync = fx.inputFocus();
-    _ = sync;
+    _ = fx.inputFocus();
     try std.testing.expect(deliverNormalFocusIn(fx, w1));
     fx.flush();
 
