@@ -182,7 +182,7 @@ pub fn segmentFor(comptime i: usize) contract.Segment {
         fn naturalWidth(frame: *const contract.Frame, fallback: u16) u16 {
             return shell.naturalWidthFor(i, frame, fallback);
         }
-        fn draw(ctx: *anyopaque, x: u16) anyerror!contract.Painted {
+        fn draw(ctx: *contract.DrawCtx, x: u16) anyerror!contract.Painted {
             return shell.drawFor(i, ctx, x);
         }
         fn onPainted(width: u16) void {

@@ -316,7 +316,7 @@ const TitleState = struct {
 };
 var g: TitleState = .{};
 
-fn drawHook(ctx: *anyopaque, x: u16) !contract.Painted {
+fn drawHook(ctx: *contract.DrawCtx, x: u16) !contract.Painted {
     if (overlay) |o| if (o.is_active()) {
         g.overlay_was_active = true;
         // The overlay returns advanced x, not a width report: it covers

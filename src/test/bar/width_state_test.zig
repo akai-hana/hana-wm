@@ -110,11 +110,11 @@ test "the bar's post-draw step hands the width back and reports a paint" {
 
 // P2-56: the bar contract names a typed, X-free `DrawEnv` (config, height,
 // allocator, width, name, frame) rather than leaving the whole per-frame
-// environment reachable only through the type-erased `*anyopaque` the bar
+// environment reachable only through the opaque `contract.DrawCtx` the bar
 // hands to `draw`. This is the headless proof: a `DrawEnv` is assembled and
 // read with NO X connection and NO drawing context, exactly the subset a
 // config-only tool or a headless test can consume. The X pieces (`dc`, `conn`)
-// stay out of it, opaque the way `KeyPressEvent` is opaque.
+// stay out of it behind the contract's opaque pointers.
 test "DrawEnv carries the X-free frame environment" {
     const alloc = std.testing.allocator;
     var cfg: @import("bar.config").Config = .{};

@@ -138,19 +138,20 @@ fn consumeRedrawRequest() bool {
 /// ever opened: the bar service handles, vim engine, and key-symbol table.
 fn init(
     allocator: std.mem.Allocator,
-    conn: *const anyopaque,
-    bar_handlers: ?*const anyopaque,
+    conn: *const contract.Connection,
+    bar_handlers: ?*const segmod.BarHandlers,
 ) !void {
     if (g.vim_state.buf.len != 0) return; // already initialised
-    g.handlers = @ptrCast(@alignCast(bar_handlers));
+    g.handlers = bar_handlers;
     g.allocator = allocator;
     g.vim_state = try EditorState.init(allocator, default_max_input);
     // A failed addon init must leave no half-built prompt behind: otherwise
     // the early "already initialised" return below would skip the addon on
     // the next attempt, and the key-symbol/editor allocations would leak.
     errdefer deinit(allocator);
-    // The segment hook's connection is `*const anyopaque` (contract is
-    // X-free); the one segment that needs it casts back to the real handle.
+    // The contract carries the connection as the opaque `Connection` boundary
+    // value (it names no X type); the one segment that needs it casts back to
+    // the real handle.
     g.key_syms = xcb_key_symbols_alloc(@ptrCast(@constCast(conn)));
     if (g.key_syms == null)
         log.warn("prompt: xcb_key_symbols_alloc failed: key input will not work", .{});
@@ -202,27 +203,24 @@ fn closeWindowOrPromptUnderCursor() bool {
 /// delegates to `handleKeyPress`. `bound_action` is whatever the keybind
 /// map resolved (null is fine when there's no binding).
 fn handlePromptKeypress(
-    event: *const contract.KeyPressEvent,
+    event: *const contract.KeyPress,
     bound_action: ?*const types.Action,
 ) bool {
     if (!g.is_active) return false;
-    // The hook receives the opaque event (contract is X-free); the fields
-    // are read here, on the X side, via the concrete xcb type.
-    const xevent: *const core.xcb.xcb_key_press_event_t = @ptrCast(@alignCast(event));
 
     // With the mod key (Super) held and a WM action bound to this key, let
     // the normal dispatcher run so WM operations don't cancel the prompt;
     // close_window still routes here when the cursor is over the bar.
     if (bound_action) |action| {
         if (action.* == .close_window) return closeWindowOrPromptUnderCursor();
-        if (xevent.state & xcb.XCB_MOD_MASK_4 != 0)
+        if (event.state & xcb.XCB_MOD_MASK_4 != 0)
             return false; // let WM dispatch execute the bind; prompt stays open
     }
-    return handleKeyPress(xevent);
+    return handleKeyPress(event);
 }
 
 /// Low-level key-press handler, called after all prompt-level routing.
-fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) bool {
+fn handleKeyPress(event: *const contract.KeyPress) bool {
     // Only process XCB_KEY_PRESS events: press and release share the same
     // struct layout, so the loop sometimes casts a release and dispatches
     // it here. Without this guard the Escape release is a trap:
@@ -383,7 +381,7 @@ fn deactivate() void {
 /// by default -- but `prompt` IS a valid entry (listing it renders the
 /// segment inline; the SEGMENT draw hook below is bound for that path): the
 /// prompt paints the full slot it was reserved, so its width is that slot.
-fn drawHook(ctx: *anyopaque, x: u16) !contract.Painted {
+fn drawHook(ctx: *contract.DrawCtx, x: u16) !contract.Painted {
     const dc = segmod.castDraw(ctx);
     return contract.Painted.span(x, try draw(dc, x));
 }
@@ -391,7 +389,7 @@ fn drawHook(ctx: *anyopaque, x: u16) !contract.Painted {
 /// The OVERLAY draw: the overlay contract is a different hook with a
 /// different return (advanced x, no width report -- the host slot owns
 /// the geometry), so the same body needs its own adapter.
-fn overlayDrawHook(ctx: *anyopaque, x: u16) !u16 {
+fn overlayDrawHook(ctx: *contract.DrawCtx, x: u16) !u16 {
     const dc = segmod.castDraw(ctx);
     return draw(dc, x);
 }
