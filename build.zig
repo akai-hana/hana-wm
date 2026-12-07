@@ -2006,6 +2006,7 @@ fn validateRegistryNames(
 /// (`max_scan_source_bytes`) and the read/free pairing live in one place.
 const SourceScanner = struct {
     b: *std.Build,
+    path: []const u8,
     src: []const u8,
 
     /// Monotonic milliseconds for the configure-stats header (P2-71). Zig
@@ -2027,10 +2028,17 @@ const SourceScanner = struct {
     /// counts the real reads; each consumer parses it itself (parsing is
     /// cheap, the I/O is what this dedupes). Reset at the top of `build()`.
     var memo: std.StringHashMapUnmanaged([]const u8) = .empty;
+    /// Comment-stripped copies, built on first `codeLines()` use. Keyed by
+    /// the same arena-backed path as `memo`; declaration scans read this so
+    /// prose in a block comment cannot look like a declaration, while the
+    /// raw `lines()` view stays available for scans that deliberately read
+    /// comment markers (build gates, X-harness vocabulary).
+    var code_memo: std.StringHashMapUnmanaged([]const u8) = .empty;
     var reads: usize = 0;
 
     fn reset() void {
         memo = .empty;
+        code_memo = .empty;
         reads = 0;
     }
 
@@ -2039,7 +2047,11 @@ const SourceScanner = struct {
     /// few hundred bytes of a file, and a build script is not a place to
     /// allocate an unbounded read for.
     fn open(b: *std.Build, rel_path: []const u8) !SourceScanner {
-        if (memo.get(rel_path)) |src| return .{ .b = b, .src = src };
+        if (memo.getEntry(rel_path)) |entry| return .{
+            .b = b,
+            .path = entry.key_ptr.*,
+            .src = entry.value_ptr.*,
+        };
         const src = try b.build_root.handle.readFileAlloc(
             b.graph.io,
             rel_path,
@@ -2050,9 +2062,10 @@ const SourceScanner = struct {
         // path_buf), which the memo outlives. The arena already owns the
         // value; nothing is ever torn down (same lifetime contract as
         // DiscoveryContext's maps).
-        try memo.put(b.allocator, try b.allocator.dupe(u8, rel_path), src);
+        const key = try b.allocator.dupe(u8, rel_path);
+        try memo.put(b.allocator, key, src);
         reads += 1;
-        return .{ .b = b, .src = src };
+        return .{ .b = b, .path = key, .src = src };
     }
 
     fn close(self: SourceScanner) void {
@@ -2067,6 +2080,21 @@ const SourceScanner = struct {
     /// line, the shape every line-oriented scan consumes.
     fn lines(self: SourceScanner) LineIterator {
         return .{ .rest = self.src };
+    }
+
+    /// Line iterator over a comment-stripped copy of the source, preserving
+    /// newlines (so reported lines keep their true numbers) and string
+    /// literals (so import spellings survive). Declaration scans use this:
+    /// `pub const module` quoted in prose or in a block-comment body must
+    /// not register a file, and an inline `// ...` tail must not either.
+    fn codeLines(self: SourceScanner) !LineIterator {
+        if (code_memo.get(self.path)) |src| return .{ .rest = src };
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.b.allocator);
+        try source_scan.stripCommentsInto(&out, self.b.allocator, self.src);
+        const owned = try out.toOwnedSlice(self.b.allocator);
+        try code_memo.put(self.b.allocator, self.path, owned);
+        return .{ .rest = owned };
     }
 };
 
@@ -2122,13 +2150,11 @@ fn classifyFile(b: *std.Build, rel_path: []const u8) !Module.FileClass {
     // Any `pub const module` declaration in an unrecognized spelling.
     const module_needle = "pub const module";
     var saw_unrecognized: bool = false;
-    var it = scan.lines();
+    var it = try scan.codeLines();
     while (it.next()) |trimmed| {
-        // Skip doc/comments: a mentioning of `pub const module` inside a doc
-        // line (an example or a cross-reference) would otherwise trip the
-        // same saw_unrecognized / wrong-shape guard declaresBinding already
-        // escapes with.
-        if (source_scan.isCommentOnlyLine(trimmed)) continue;
+        // `codeLines` has already removed comments, so a doc example or a
+        // block-comment body quoting `pub const module` cannot trip the
+        // same saw_unrecognized / wrong-shape guard.
         for (typed_needles) |typed_needle| {
             if (std.mem.indexOf(u8, trimmed, typed_needle)) |at| {
                 const rest = trimmed[at + typed_needle.len ..];
@@ -2347,9 +2373,8 @@ fn discoverSubRegistrySpecs(
         var scan = try SourceScanner.open(b, rel_path);
         defer scan.close();
         {
-            var lines = scan.lines();
+            var lines = try scan.codeLines();
             while (lines.next()) |line| {
-                if (std.mem.startsWith(u8, line, "//")) continue;
                 try parseSubsConsumers(b, line, rel_path, &consumers);
             }
         }
@@ -2476,7 +2501,7 @@ fn declaresBinding(b: *std.Build, rel_path: []const u8, binding: []const u8) !bo
     defer scan.close();
     const needle = try std.fmt.allocPrint(b.allocator, "pub const {s}", .{binding});
     defer b.allocator.free(needle);
-    var it = scan.lines();
+    var it = try scan.codeLines();
     while (it.next()) |trimmed| {
         if (source_scan.isCommentOnlyLine(trimmed)) continue;
         if (!std.mem.startsWith(u8, trimmed, needle)) continue;
@@ -2496,7 +2521,7 @@ fn declaresBinding(b: *std.Build, rel_path: []const u8, binding: []const u8) !bo
 fn declaresSegmentFor(b: *std.Build, rel_path: []const u8) !bool {
     var scan = try SourceScanner.open(b, rel_path);
     defer scan.close();
-    var it = scan.lines();
+    var it = try scan.codeLines();
     while (it.next()) |trimmed| {
         if (source_scan.isCommentOnlyLine(trimmed)) continue;
         if (std.mem.startsWith(u8, trimmed, "pub fn segmentFor")) return true;
