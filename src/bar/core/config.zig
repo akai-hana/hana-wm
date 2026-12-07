@@ -109,6 +109,14 @@ pub fn freeSegmentMap(comptime V: type, map: *std.StringHashMapUnmanaged(V), all
     map.* = .empty;
 }
 
+/// Clears every `[bar.properties]` map. Kept in one place so the field list
+/// cannot drift between the reload path and `deinit`.
+fn freeSegmentMaps(cfg: *Config, allocator: std.mem.Allocator) void {
+    freeSegmentMap(types.Color, &cfg.segment_fg, allocator);
+    freeSegmentMap(types.Color, &cfg.segment_value_fg, allocator);
+    freeSegmentMap(SegmentProps, &cfg.segment_props, allocator);
+}
+
 /// Frees every `?[]const u8` field of `Config`. Type-driven: a new string
 /// field is freed with no edit here; no name is written down to go stale.
 inline fn freeOwnedStrings(self: *Config, allocator: std.mem.Allocator) void {
@@ -216,9 +224,7 @@ pub const Config = struct {
         types.freeStrings(&self.workspace_icons, allocator, types.free_storage);
         types.freeStrings(&self.fonts, allocator, types.free_storage);
         freeBarLayouts(&self.layout, allocator, types.free_storage);
-        freeSegmentMap(types.Color, &self.segment_fg, allocator);
-        freeSegmentMap(types.Color, &self.segment_value_fg, allocator);
-        freeSegmentMap(SegmentProps, &self.segment_props, allocator);
+        freeSegmentMaps(self, allocator);
         freeOwnedStrings(self, allocator);
     }
 
@@ -577,9 +583,7 @@ pub fn applyBarProperties(
     doc: *parser.Document,
     cfg: *Config,
 ) !void {
-    freeSegmentMap(types.Color, &cfg.segment_fg, allocator);
-    freeSegmentMap(types.Color, &cfg.segment_value_fg, allocator);
-    freeSegmentMap(SegmentProps, &cfg.segment_props, allocator);
+    freeSegmentMaps(cfg, allocator);
     if (doc.getSection(types.section_bar) == null) return;
     const sec = doc.getSection(types.section_bar_properties) orelse return;
     var it = sec.orderedIterator();
@@ -719,11 +723,14 @@ fn applySegmentEntry(
     }
 
     const items = raw.asArray().?;
+    // The color map is picked once: every store below targets the same one, so
+    // the `is_value` branch cannot drift from the entry it belongs to.
+    const cmap = segmentColorMap(cfg, is_value);
     // A satisfying color-mix expression spans the whole array; resolve it as a
     // unit first, so `a + (weight:40%) b` compounds aren't misread as stray tokens
     // (the per-item scan below would grab just the head operand).
     if (color.resolveColorExpr(raw, palette)) |mix| {
-        try putSegmentEntry(types.Color, allocator, segmentColorMap(cfg, is_value), seg_key, mix);
+        try putSegmentEntry(types.Color, allocator, cmap, seg_key, mix);
         return;
     }
 
@@ -775,11 +782,11 @@ fn applySegmentEntry(
     }
 
     if (found) |f| {
-        try putSegmentEntry(types.Color, allocator, segmentColorMap(cfg, is_value), seg_key, f.color);
+        try putSegmentEntry(types.Color, allocator, cmap, seg_key, f.color);
     } else if (is_value) {
         // A `_value` key is color-only: an array with no color is invalid.
         const c = color.getColorFromValue(key, raw, cfg.fg, palette);
-        try putSegmentEntry(types.Color, allocator, &cfg.segment_value_fg, seg_key, c);
+        try putSegmentEntry(types.Color, allocator, cmap, seg_key, c);
     }
     // Else: style-only base entry; the segment color stays default fg (no
     // map entry), so segmentFg's orelse fallback yields exactly that.
@@ -811,7 +818,7 @@ pub fn initDefaultBarLayout(allocator: std.mem.Allocator, cfg: *Config) !void {
     for (bar_anchors) |a| {
         var layout = BarLayout{ .position = a.position, .segments = .empty };
         errdefer layout.deinit(allocator);
-        try appendOwnedString(allocator, &layout.segments, try allocator.dupe(u8, a.default_seg));
+        try appendDupedString(allocator, &layout.segments, a.default_seg);
         try cfg.layout.append(allocator, layout);
     }
 }
@@ -827,6 +834,16 @@ fn appendOwnedString(
         allocator.free(owned);
         return err;
     };
+}
+
+/// Dupes `text` and appends it through `appendOwnedString`: the common
+/// "own a borrowed string" site.
+fn appendDupedString(
+    allocator: std.mem.Allocator,
+    dst: *std.ArrayList([]const u8),
+    text: []const u8,
+) !void {
+    try appendOwnedString(allocator, dst, try allocator.dupe(u8, text));
 }
 
 /// `appendDupedStrings`'s comptime `warn` argument: segment list warns on a
@@ -848,7 +865,7 @@ fn appendDupedStrings(
     var skipped = false;
     for (items) |item| {
         if (item.asScalar([]const u8)) |s| {
-            try appendOwnedString(allocator, dst, try allocator.dupe(u8, s));
+            try appendDupedString(allocator, dst, s);
             continue;
         }
         if (comptime ints_as_numbers) {
@@ -923,7 +940,7 @@ fn parseWorkspaceIcons(
         try appendDupedStrings(false, true, allocator, arr, &cfg.workspace_icons);
     } else if (section.getAsOrWarn([]const u8, "icons")) |str| {
         for (str) |ch| {
-            try appendOwnedString(allocator, &cfg.workspace_icons, try allocator.dupe(u8, &[_]u8{ch}));
+            try appendDupedString(allocator, &cfg.workspace_icons, &[_]u8{ch});
         }
     }
 
