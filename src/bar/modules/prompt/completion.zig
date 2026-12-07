@@ -12,16 +12,6 @@ const fallback = @import("fallback");
 const snapshot = @import("snapshot");
 const editor = @import("editor");
 
-const c = @cImport({
-    @cInclude("unistd.h");
-    @cInclude("stdlib.h");
-    @cInclude("stdio.h");
-    @cInclude("fcntl.h");
-    @cInclude("dirent.h");
-    @cInclude("sys/stat.h");
-    @cInclude("sys/wait.h");
-});
-
 const max_completions: usize = 1024;
 const max_completion_len: usize = 64;
 const max_history: usize = 128;
@@ -88,29 +78,26 @@ pub fn loadCompletions() void {
     // Mark attempted up front: a missing $PATH or an empty result must not
     // re-trigger the scan on the next activation.
     g.is_completions_loaded = true;
-    const path_env_ptr = c.getenv("PATH") orelse return;
+    const path_env_ptr = std.c.getenv("PATH") orelse return;
     const path_env = std.mem.span(path_env_ptr);
 
-    var dir_buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    const io = std.Options.debug_io;
 
     var dir_it = fallback.dirIterator(path_env);
     outer: while (dir_it.next()) |dir_path| {
-        if (dir_path.len >= dir_buf.len) continue;
-        @memcpy(dir_buf[0..dir_path.len], dir_path);
-        dir_buf[dir_path.len] = 0;
+        // `cwd()` keeps a relative $PATH entry relative; an absolute entry is
+        // opened as-is. A missing or unreadable directory is simply skipped.
+        var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch continue;
+        defer dir.close(io);
 
-        const dirp = c.opendir(&dir_buf) orelse continue;
-        defer _ = c.closedir(dirp);
-
-        while (c.readdir(dirp)) |entry| {
-            const name = std.mem.span(@as([*:0]const u8, @ptrCast(&entry.*.d_name)));
-            // d_type 0 (DT_UNKNOWN on filesystems with no type) counts as a
-            // candidate: it rules out only "obviously not a plain file"; the
-            // X_OK probe inside isRunnableFile is the real test.
-            const dt = entry.*.d_type;
-            if (dt != 0 and dt != c.DT_REG and dt != c.DT_LNK) continue;
-            if (!isRunnableFile(dir_path, name)) continue;
-            if (offerCompletion(name)) break :outer;
+        var entries = dir.iterate();
+        while (entries.next(io) catch null) |entry| {
+            // `unknown` (a filesystem without d_type) stays a candidate: it
+            // rules out only "obviously not a plain file"; the executable
+            // probe inside isRunnableFile is the real test.
+            if (entry.kind != .unknown and entry.kind != .file and entry.kind != .sym_link) continue;
+            if (!isRunnableFile(dir_path, entry.name)) continue;
+            if (offerCompletion(entry.name)) break :outer;
         }
     }
 
@@ -299,25 +286,34 @@ fn histPrepend(cmd: []const u8) void {
 
 fn histAppendToFile(cmd: []const u8) void {
     if (cmd.len == 0) return;
-    const home = std.mem.span(c.getenv("HOME") orelse return);
+    const home = std.mem.span(std.c.getenv("HOME") orelse return);
 
-    var path_buf: [history_path_buf_len:0]u8 = undefined;
-    const file_path = std.fmt.bufPrintZ(
+    var path_buf: [history_path_buf_len]u8 = undefined;
+    const file_path = std.fmt.bufPrint(
         &path_buf,
         "{s}/{s}",
         .{ home, run_history_suffix },
     ) catch return;
 
-    const last_sep = std.mem.lastIndexOfScalar(u8, file_path, '/') orelse return;
-    path_buf[last_sep] = 0;
-    _ = c.mkdir(@ptrCast(&path_buf), 0o700);
-    path_buf[last_sep] = '/';
+    const io = std.Options.debug_io;
+    const parent = std.fs.path.dirname(file_path) orelse return;
+    _ = std.Io.Dir.cwd().createDirPathStatus(
+        io,
+        parent,
+        @enumFromInt(0o700),
+    ) catch return;
 
-    const fd = c.open(@ptrCast(&path_buf), c.O_WRONLY | c.O_CREAT | c.O_APPEND, @as(c_int, @intCast(snapshot.restricted_file_mode)));
-    if (fd < 0) return;
-    defer _ = c.close(fd);
-    _ = c.write(fd, cmd.ptr, cmd.len);
-    _ = c.write(fd, "\n", 1);
+    // `truncate = false` appends: Zig 0.16's create options have no append
+    // flag, so the write offset comes from the current end of file.
+    var file = std.Io.Dir.cwd().createFile(io, file_path, .{
+        .truncate = false,
+        .permissions = @enumFromInt(snapshot.restricted_file_mode),
+    }) catch return;
+    defer file.close(io);
+
+    const end = (file.stat(io) catch return).size;
+    file.writePositionalAll(io, cmd, end) catch return;
+    file.writePositionalAll(io, "\n", end + cmd.len) catch {};
 }
 
 /// Parse one line from a shell history file into `out`, returning its length
@@ -427,7 +423,7 @@ fn histLoadFile(allocator: std.mem.Allocator, path: []const u8) void {
 pub fn loadHistory(allocator: std.mem.Allocator) void {
     g.is_hist_loaded = true;
     var path_buf: [history_path_buf_len]u8 = undefined;
-    const home = std.mem.span(c.getenv("HOME") orelse return);
+    const home = std.mem.span(std.c.getenv("HOME") orelse return);
 
     const history_suffixes = [_][]const u8{
         run_history_suffix,
