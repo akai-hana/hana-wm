@@ -13,17 +13,18 @@
 //! A private sibling of `title.zig` in a `modules/` tree, and therefore NOT
 //! a segment of its own (like `carousel.zig` beside it): it shares neither
 //! its directory name nor the registered binding, so the registry leaves it
-//! alone.
-//!
-//! (Build note: that registry is a TEXT scan for the binding spelling, so
-//! this file must never quote the binding declaration literally -- not even
-//! in a comment. The first draft did, and the build tried to register
-//! geom.zig as a segment.)
+//! alone. The registry's text scan strips comments before matching
+//! declarations, so prose cannot register this file.
 
 const std = @import("std");
 
 const segmod = @import("segment");
 const vocab = @import("vocab");
+
+// Canary: the registry scanner strips this inline tail, so the prose here
+// cannot make the build register geom.zig as a segment. If the scanner
+// regresses to raw text matching, the build fails here.
+const canary = 0; // Example only, not a declaration: pub const module = someAlias.module(.{ ... });
 
 const max_visible_windows = segmod.max_visible_windows;
 const TitleSnapshot = vocab.TitleSnapshot;
