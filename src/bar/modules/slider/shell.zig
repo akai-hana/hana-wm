@@ -281,7 +281,7 @@ fn drawDragBar(dc: *segmod.DrawCtx, x: u16, slot: u16, pct: u8) u16 {
     return x + slot;
 }
 
-pub fn drawFor(comptime idx: usize, ctx: *anyopaque, x: u16) !contract.Painted {
+pub fn drawFor(comptime idx: usize, ctx: *contract.DrawCtx, x: u16) !contract.Painted {
     const dc = segmod.castDraw(ctx);
     const sub = subs[idx];
     const st = &g_state[idx];

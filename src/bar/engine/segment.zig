@@ -25,12 +25,9 @@ const model = @import("model");
 
 /// Service handles the bar passes into mechanism segments (the prompt) at
 /// init. Passed once so segments never import the bar orchestrator;
-/// one-way bar -> segment only.
-pub const BarHandlers = struct {
-    presentForPrompt: *const fn () void,
-    dismissAfterPrompt: *const fn () void,
-    isBarWindow: *const fn (u32) bool,
-};
+/// one-way bar -> segment only. The type lives in the contract so the
+/// `Segment.init` signature can name it.
+pub const BarHandlers = contract.BarHandlers;
 
 /// The bar's per-frame workspace facts, collected fresh by bar.zig every draw --
 /// the only segment-visible slice of WM state. Defined in `src/bar/core/contract.zig` so
@@ -49,18 +46,18 @@ pub const MinimizedApi = struct {
     ) void = null,
 };
 
-/// Type-free cast of the bar-built `*anyopaque` back into `*DrawCtx`.
-/// Every segment's draw adapter performs this identical cast, so it lives
-/// here once instead of being copy-pasted per module.
-pub inline fn castDraw(ctx: *anyopaque) *DrawCtx {
+/// Cast of the contract's opaque draw scratch back into the concrete
+/// `*DrawCtx`. Every segment's draw adapter performs this identical cast, so
+/// it lives here once instead of being copy-pasted per module.
+pub inline fn castDraw(ctx: *contract.DrawCtx) *DrawCtx {
     return @ptrCast(@alignCast(ctx));
 }
 
 /// Per-frame scratch shared by every segment's `draw(ctx, x)` call. Built once
 /// per frame by the bar. The X-free frame environment (config/height/allocator/
 /// width/name/frame) is exposed as a typed `contract.DrawEnv` via `drawEnv()`, so
-/// a headless consumer can read it without the X pieces (`dc`, `conn`), which
-/// stay opaque here exactly as `KeyPressEvent` is opaque in the contract.
+/// a headless consumer can read it without the X pieces (`dc`, `conn`); the
+/// contract names this struct only through its opaque `DrawCtx` boundary.
 pub const DrawCtx = struct {
     dc: *drawing.DrawContext,
     config: *const bar_config.Config,
@@ -421,7 +418,7 @@ const Opts = struct {
     dirty_sources: contract.DirtySources = .{},
     needsRepaint: ?*const fn () bool = null,
     clickable: bool = true,
-    init: ?*const fn (std.mem.Allocator, *const anyopaque, ?*const anyopaque) anyerror!void = null,
+    init: ?*const fn (std.mem.Allocator, *const contract.Connection, ?*const BarHandlers) anyerror!void = null,
     deinit: ?*const fn (std.mem.Allocator) void = null,
     pollTimeoutMs: ?*const fn () i32 = null,
     onPollWakeup: ?*const fn () void = null,
@@ -436,7 +433,7 @@ const Opts = struct {
     /// Raw redraw-request walker; wins over the mode-derived one (the
     /// prompt folds its own pending requests).
     consumeRedrawRequest: ?*const fn () bool = null,
-    handleKeypress: ?*const fn (*const contract.KeyPressEvent, ?*const types.Action) bool = null,
+    handleKeypress: ?*const fn (*const contract.KeyPress, ?*const types.Action) bool = null,
     measureString: ?*const fn () []const u8 = null,
     /// Reserved row width probe; defaults to the measure-string passthrough
     /// (clock) when `measureString` is set, else the cached drawn width.
@@ -447,15 +444,16 @@ const Opts = struct {
 
 /// The draw wiring: adapts a module's draw function to the contract hook.
 /// Three shapes, picked at comptime from the function's signature --
-/// `(*anyopaque, x)` is already contract-shaped (title, prompt), `(*DrawCtx, x)`
-/// gets the scratch pointer cast (tags), `(dc, config, height, x)` unpacks the icon form.
-fn drawHook(comptime draw: anytype) *const fn (*anyopaque, u16) anyerror!contract.Painted {
+/// `(*contract.DrawCtx, x)` is the boundary-shaped form (title, prompt),
+/// `(*DrawCtx, x)` gets the concrete scratch (workspaces), and
+/// `(dc, config, height, x)` unpacks the icon form.
+fn drawHook(comptime draw: anytype) *const fn (*contract.DrawCtx, u16) anyerror!contract.Painted {
     const info = @typeInfo(@TypeOf(draw)).@"fn";
     return struct {
-        fn f(ctx: *anyopaque, x: u16) !contract.Painted {
+        fn f(ctx: *contract.DrawCtx, x: u16) !contract.Painted {
             const c = castDraw(ctx);
             if (comptime info.params.len == 4) return draw(c.dc, c.config, c.height, x);
-            if (comptime info.params[0].type.? == *anyopaque) return draw(ctx, x);
+            if (comptime info.params[0].type.? == *contract.DrawCtx) return draw(ctx, x);
             return draw(c, x);
         }
     }.f;

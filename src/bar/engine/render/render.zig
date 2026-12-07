@@ -636,7 +636,7 @@ fn drawSegment(s: *State, ctx: *segmod.DrawCtx, id: ?usize, x: u16, width: ?u16)
     // draw so width-reading renderers advance and modules resolve their colors.
     ctx.name = seg.name;
     ctx.width = width orelse measureSegmentWidth(s, &ctx.frame, id);
-    const painted = seg.draw.?(ctx, x) catch |e| {
+    const painted = seg.draw.?(@ptrCast(ctx), x) catch |e| {
         // Rate-limited (P2-62): a permanently broken segment fails every
         // dirty frame; first failure logs at once.
         if (s.drawFailLogDue(id, core.realtimeMs()))

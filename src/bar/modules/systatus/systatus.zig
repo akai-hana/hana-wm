@@ -257,7 +257,7 @@ fn consumeRedrawRequestFor(comptime idx: usize) bool {
     return Lifecycle.consumeRedrawRequestFor(idx);
 }
 
-fn drawFor(comptime idx: usize, ctx: *anyopaque, x: u16) !contract.Painted {
+fn drawFor(comptime idx: usize, ctx: *contract.DrawCtx, x: u16) !contract.Painted {
     const c = segmod.castDraw(ctx);
     const st = &g_readouts[idx];
     // First draw arms the readout: prime the text so it isn't empty.
@@ -302,7 +302,7 @@ pub fn segmentFor(comptime i: usize) contract.Segment {
         fn naturalWidth(frame: *const contract.Frame, fallback: u16) u16 {
             return Lifecycle.naturalWidthFor(i, frame, fallback);
         }
-        fn draw(ctx: *anyopaque, x: u16) anyerror!contract.Painted {
+        fn draw(ctx: *contract.DrawCtx, x: u16) anyerror!contract.Painted {
             return drawFor(i, ctx, x);
         }
         /// Where the bar's painted-width report lands: this readout's own

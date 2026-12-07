@@ -43,7 +43,7 @@ pub fn dispatchClick(s: *State, id: usize, offset: u16, is_left: bool, is_right:
             .offset = offset,
             .is_left = is_left,
             .is_right = is_right,
-            .state = s,
+            .state = @ptrCast(s),
             .title_click = titleClickTrampoline,
             .redraw = render.redrawInsideGrab,
         };
@@ -193,7 +193,7 @@ fn handleTitleClick(s: *State, offset: u16) void {
     }
 }
 
-fn titleClickTrampoline(ptr: *anyopaque, offset: u16) void {
+fn titleClickTrampoline(ptr: *contract.BarState, offset: u16) void {
     const s: *State = @ptrCast(@alignCast(ptr));
     handleTitleClick(s, offset);
 }

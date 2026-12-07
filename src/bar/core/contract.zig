@@ -1,23 +1,58 @@
 //! The bar sub-system contract: the `Segment` hook set plus the bar-side
-//! shared vocabulary every segment casts to (`Frame`, `ClickCtx`, `Painted`,
-//! `BarOverlay`, `DirtySources`, the opaque `KeyPressEvent`). Engine-local —
-//! lives beside the bar subsystem. Type-free hooks carry `*anyopaque` so this
-//! file stays importable without the bar orchestrator. Pure vocabulary, no
-//! X11, no feature imports.
+//! shared vocabulary every segment uses (`Frame`, `DrawCtx`, `ClickCtx`,
+//! `Painted`, `BarOverlay`, `BarHandlers`, `DirtySources`, `KeyPress`).
+//! Engine-local -- lives beside the bar subsystem. This file stays importable
+//! without the bar orchestrator and without X: X-owned values cross the
+//! boundary as named opaque pointers (`DrawCtx`, `Connection`, `BarState`)
+//! whose concrete shapes live in the engine/modules. Pure vocabulary, no X11,
+//! no feature imports.
 
 const std = @import("std");
 const types = @import("types");
 const bar_config = @import("bar.config");
 const dispatch = @import("contract_dispatch");
 
-/// The bar-segment hook set. Every module under a bar-owner's `modules/`
-/// binds its `pub const module` value to this type, binding only the hooks
-/// it owns (everything else stays `null`). build.zig emits a `bar_modules`
-/// registry array; the bar orchestrator iterates it with uniform loops, so
-/// adding a segment is a drop-in file. Same open-addon contract as
-/// `WindowModule`, typed for bar segments. Type-free hooks: hooks that must
-/// carry bar-side structs pass `*anyopaque`; the segment casts to the
-/// shared bar vocabulary it imports.
+/// The bar's per-frame draw scratch, built once per frame by the bar. The
+/// concrete struct (`segment.DrawCtx`) carries the X draw context and title
+/// snapshot, so this file names it only as an opaque pointer: segments cast
+/// back with `segment.castDraw`. A headless consumer reads the X-free half
+/// through `DrawEnv` instead.
+pub const DrawCtx = opaque {};
+
+/// The X connection, opaque here for the same reason as `DrawCtx`: the bar is
+/// the only producer, and only the prompt reads it. Keeps the contract free of
+/// any X header.
+pub const Connection = opaque {};
+
+/// The bar orchestrator's mutable state, opaque because the title click path
+/// re-passes it to the bar's own title-click trampoline. Modules never deref
+/// it; it travels alongside the click offset it belongs to.
+pub const BarState = opaque {};
+
+/// Service handles the bar passes into mechanism segments (the prompt) at
+/// init. Passed once so segments never import the bar orchestrator; one-way
+/// bar -> segment only.
+pub const BarHandlers = struct {
+    presentForPrompt: *const fn () void,
+    dismissAfterPrompt: *const fn () void,
+    isBarWindow: *const fn (u32) bool,
+};
+
+/// The X key-press facts a segment's `handleKeypress` hook reads, typed so the
+/// hook needs no X header or cast. The bar projects the real xcb event into
+/// this value at the boundary.
+pub const KeyPress = struct {
+    /// X event type (press vs release share a struct layout).
+    response_type: u8,
+    /// Modifier mask at the time of the press.
+    state: u16,
+    /// Keycode.
+    detail: u8,
+};
+
+/// Which core fact-revisions repaint a segment. A segment opts into the
+/// signals it actually reads; the bar maps each revision to the segments that
+/// declare it.
 pub const DirtySources = packed struct(u2) {
     /// A focus change (focus_rev diff) repaints this segment.
     focus: bool = false,
@@ -28,27 +63,19 @@ pub const DirtySources = packed struct(u2) {
 /// A bar-segment runtime overlay value: a segment that owns a slot can
 /// bind itself as an overlay provider (the prompt over the title slot),
 /// and the slot's core finds it through the generated segment registry.
-/// Shares the opaque `*anyopaque` convention of `Segment.draw`.
 pub const BarOverlay = struct {
     /// True while the overlay is actively covering the slot.
     is_active: *const fn () bool,
     /// Toggle the overlay open/closed.
     toggle: *const fn () void,
     /// Render the overlay across the slot at `x`, returning the advanced `x`.
-    draw: *const fn (ctx: *anyopaque, x: u16) anyerror!u16,
+    draw: *const fn (*DrawCtx, x: u16) anyerror!u16,
     /// Runtime "repaint me" query, mirroring `Segment.needsRepaint`: true
     /// while the overlay holds visual state (a caret-blink toggle). The
     /// host slot's `needsRepaint` forwards this so the bar repaints just
     /// that slot. The overlay clears the state inside its own draw.
     needsRepaint: *const fn () bool,
 };
-
-/// The X key-press event a segment's `handleKeypress` hook receives,
-/// opaque. The concrete struct is `core.xcb.xcb_key_press_event_t`; bar.zig
-/// casts the real event INTO this opaque type, and the prompt module casts
-/// back to read the fields. Keeping it opaque here keeps this file
-/// importable by a non-X consumer while consumers still name the real type.
-pub const KeyPressEvent = opaque {};
 
 /// The X-free, typed per-frame environment a segment's `draw` reads. The
 /// `dc` and `conn` stay OUTSIDE this type, kept opaque at the top of the
@@ -122,17 +149,23 @@ pub const ClickCtx = struct {
     is_left: bool,
     /// True for button 3.
     is_right: bool,
-    /// The bar's segment state, kept opaque so modules do not depend on
-    /// `bar.zig`. The title module re-passes it to `title_click`, which is
-    /// why the field is a pointer and not a copy.
-    state: *anyopaque,
+    /// The bar's segment state, typed as the opaque boundary value so modules
+    /// do not depend on `bar.zig`. The title module re-passes it to
+    /// `title_click`, which is why the field is a pointer and not a copy.
+    state: *BarState,
     /// Bar-provided: route a left-click at `offset` into the title segment.
     /// Takes the same `state` pointer, so the two travel together.
-    title_click: *const fn (*anyopaque, u16) void,
+    title_click: *const fn (*BarState, u16) void,
     /// Bar-provided full redraw, safe to call inside an input grab.
     redraw: *const fn () void,
 };
 
+/// The bar-segment hook set. Every module under a bar-owner's `modules/`
+/// binds its `pub const module` value to this type, binding only the hooks
+/// it owns (everything else stays `null`). build.zig emits a `bar_modules`
+/// registry array; the bar orchestrator iterates it with uniform loops, so
+/// adding a segment is a drop-in file. Same open-addon contract as
+/// `WindowModule`, typed for bar segments.
 pub const Segment = struct {
     /// The `Segment` hooks whose contract is "at most one segment binds
     /// this". `measureString` supplies THE row's reserved-width probe and
@@ -187,10 +220,10 @@ pub const Segment = struct {
     clickable: bool = true,
     // Lifecycle. `handlers` is a bar-provided service handle; passed once
     // at init so segments never import the bar orchestrator.
-    /// `conn` is the X connection, carried as `*const anyopaque` for the
-    /// same reason `KeyPressEvent` is: this file names no X type. The bar
-    /// is the only producer, and exactly one segment (the prompt) reads it.
-    init: ?*const fn (std.mem.Allocator, *const anyopaque, ?*const anyopaque) anyerror!void = null,
+    /// `conn` is the X connection, typed as the opaque `Connection` boundary
+    /// value: this file names no X type. The bar is the only producer, and
+    /// exactly one segment (the prompt) reads it.
+    init: ?*const fn (std.mem.Allocator, *const Connection, ?*const BarHandlers) anyerror!void = null,
     deinit: ?*const fn (std.mem.Allocator) void = null,
     // Bar-frame services: uniform polls the orchestrator runs each loop,
     // regardless of whether the segment is configured.
@@ -205,9 +238,10 @@ pub const Segment = struct {
     /// Reserved width in the row. `frame` is a real `*const Frame` (above)
     /// and `clock_width` the measured clock width for segments that need it.
     naturalWidth: ?*const fn (*const Frame, u16) u16 = null,
-    /// Draw at `x`, return what it painted. `ctx` is `*segment.DrawCtx`
-    /// (bar-built scratch shared by every segment draw).
-    draw: ?*const fn (*anyopaque, u16) anyerror!Painted = null,
+    /// Draw at `x`, return what it painted. `ctx` is the opaque `DrawCtx`
+    /// boundary value; segments cast it to `segment.DrawCtx` (the bar-built
+    /// scratch shared by every segment draw).
+    draw: ?*const fn (*DrawCtx, u16) anyerror!Painted = null,
     /// The bar reports back the width the segment ACTUALLY painted, after
     /// every draw, so the reservation can follow the content.
     ///
@@ -238,10 +272,9 @@ pub const Segment = struct {
     // through `anyBoolHook`/`runVoidHook` regardless of which module binds
     // them.
     //
-    // `KeyPressEvent` is OPAQUE here and the real xcb struct at the cast
-    // points (bar.zig produces it, prompt.zig reads it): this file is
-    // X-free, so the field cannot name an xcb type. Prompt-only today.
-    handleKeypress: ?*const fn (*const KeyPressEvent, ?*const types.Action) bool = null,
+    // `KeyPress` carries only the X-free key facts the hook reads; bar.zig
+    // projects the real xcb event into it at the boundary.
+    handleKeypress: ?*const fn (*const KeyPress, ?*const types.Action) bool = null,
     /// Module queued a redraw (width change, subprocess output, blink
     /// tick). Returning true DRAINS the request and forces a whole-bar
     /// redraw in the CURRENT batch: every caller funnels through

@@ -111,10 +111,14 @@ pub fn chromeHandleKeypress(
     event: *const xcb.xcb_key_press_event_t,
     matched: ?*const types.Action,
 ) bool {
-    // `Segment.handleKeypress` takes the OPAQUE `contract.KeyPressEvent`, so
-    // the cast happens here -- the one place a real X key-press enters the registry.
-    const key_event: *const contract.KeyPressEvent = @ptrCast(event);
-    return anyBoolHook(.handleKeypress, .{ key_event, matched });
+    // Project the xcb event onto the contract's X-free key facts here -- the
+    // one place a real X key-press enters the registry.
+    const key_event: contract.KeyPress = .{
+        .response_type = event.response_type,
+        .state = event.state,
+        .detail = event.detail,
+    };
+    return anyBoolHook(.handleKeypress, .{ &key_event, matched });
 }
 
 /// Toggles the chrome overlay. Routed through the resolved title module's
@@ -200,7 +204,7 @@ pub fn init() !void {
         .dismissAfterPrompt = dismissAfterPrompt,
         .isBarWindow = isBarWindow,
     };
-    for (segmod.all()) |seg| if (seg.init) |f| try f(cs.alloc, cs.conn, &g_bar_handlers);
+    for (segmod.all()) |seg| if (seg.init) |f| try f(cs.alloc, @ptrCast(cs.conn), &g_bar_handlers);
     syncScreenClaim();
 }
 
