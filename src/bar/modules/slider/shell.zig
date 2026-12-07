@@ -1,7 +1,8 @@
 //! The slider interaction shell: click hit-test, exclusive press-hold drag,
 //! wheel steps, one-shot applies, the poll loop (per-control cadence +
 //! owed-sweep), the commit scheduler (`Throttle`), and the per-segment
-//! lifecycle (arm-on-first-draw, dirty redraw, painted-width tracking).
+//! lifecycle (arm-on-first-draw, dirty redraw, painted-width tracking), which
+//! it configures through the shared `engine/polled_segment.zig` helper.
 //!
 //! Sits BESIDE the package core (`slider.zig`), which keeps the `Sub`
 //! contract, the generated `subs` registry, and the `segmentFor(i)` binding.
@@ -23,6 +24,7 @@ const core = @import("core");
 const level = @import("level");
 const drawing = @import("drawing");
 const segmod = @import("segment");
+const polled = @import("polled_segment");
 const contract = @import("bar.contract");
 
 /// The generated registry, imported directly: this file never imports the
@@ -115,10 +117,8 @@ pub const Throttle = struct {
 /// One control's mutable state, indexed by registry position (segment i ==
 /// subs[i]). `&g_state[idx]` hands the whole lifecycle to a helper at once.
 const SubState = struct {
-    /// Set by the control's first draw (which arms it: the segment doesn't
-    /// wake the loop before the bar actually renders it).
-    armed: bool = false,
-    pending_redraw: bool = false,
+    /// Shared arm/poll/redraw lifecycle.
+    core: polled.CoreState = .{},
     /// Whether this control is currently scrubbed by a press-hold.
     drag: bool = false,
     /// Wheel cursor in half-percent units, so steps land on the 2.5 % grid
@@ -128,7 +128,6 @@ const SubState = struct {
     /// backend read moved the control and the cursor re-seeds from there.
     scroll_half: u16 = 0,
     scroll_written: ?u8 = null,
-    next_read_ms: i64 = 0,
     /// The control's commit scheduler, pointing at its own write hook.
     /// `subs` is comptime-generated, so the wiring is a comptime loop.
     throttle: Throttle,
@@ -148,12 +147,55 @@ var g_state: [subs.len]SubState = blk: {
 fn applyCommitWindow(idx: usize) void {
     if (subs[idx].commit_window_ms) |w| g_state[idx].throttle.interval_ms = w;
 }
-/// The shared `segmod.widthState` singleton for this control's name: owns
-/// the store / consumeRedrawRequest / resolved triple, and is the ONE
-/// denominator for the row reservation, drag mapping and click hit-test --
-/// `resolved` is the shared "not measured yet" rule.
+
+/// The lifecycle policy for sliders: per-control cadence, an owed commit as a
+/// second deadline, and a width probe that keeps the row stable until the
+/// first paint.
+const Policy = struct {
+    pub const State = SubState;
+    pub const width_redraw_on_consume = false;
+    pub const width_redraw_on_paint = true;
+
+    pub fn states() []SubState {
+        return &g_state;
+    }
+    pub fn name(comptime idx: usize) []const u8 {
+        return subs[idx].name;
+    }
+    pub fn intervalMs(idx: usize) i64 {
+        return readIntervalMs(subs[idx]);
+    }
+    pub fn intervalAfterRead(idx: usize) i64 {
+        return readIntervalMs(subs[idx]);
+    }
+    pub fn read(idx: usize) bool {
+        return subs[idx].read();
+    }
+    pub fn beforeRead(idx: usize) void {
+        g_state[idx].throttle.flushOwed(subLevelOrZero(subs[idx]));
+    }
+    pub fn extraDeadlineMs(idx: usize) ?i64 {
+        const th = &g_state[idx].throttle;
+        return if (th.pending) th.last_ms + th.interval_ms else null;
+    }
+    pub fn deadlineCapMs(_: usize) i64 {
+        return max_cadence_ms;
+    }
+    pub fn onArm(idx: usize) void {
+        applyCommitWindow(idx);
+    }
+    pub fn present(idx: usize) bool {
+        return subPresent(subs[idx]);
+    }
+    pub fn reserveProbe(idx: usize) ?u16 {
+        return subs[idx].probeNaturalWidth;
+    }
+};
+const Lifecycle = polled.Lifecycle(Policy);
+
+/// The shared `segmod.widthState` singleton for this control's name.
 fn widthStateFor(comptime idx: usize) type {
-    return segmod.widthState(subs[idx].name);
+    return Lifecycle.widthStateFor(idx);
 }
 
 fn reservedWidth(idx: usize) u16 {
@@ -200,43 +242,20 @@ fn commitPreview(idx: usize, pct: u8) void {
     g_state[idx].throttle.apply(sub.commit_cost(), pct);
 }
 
-/// Poll deadline for control `idx`: doesn't arm until its first draw, so an
-/// unconfigured control never wakes the loop. -1 while unarmed; ms until the
-/// next wake otherwise (0 = due now): earliest of read cadence and owed flush.
 pub fn pollDeadlineMsFor(idx: usize) i32 {
-    const st = &g_state[idx];
-    if (!st.armed) return -1;
-    var deadline: i64 = st.next_read_ms;
-    if (st.throttle.pending) {
-        const flush_at = st.throttle.last_ms + st.throttle.interval_ms;
-        if (flush_at < deadline) deadline = flush_at;
-    }
-    const left = deadline - core.realtimeMs();
-    if (left <= 0) return 0;
-    return @intCast(@min(left, max_cadence_ms));
+    return Lifecycle.pollDeadlineMsFor(idx);
 }
 
 pub fn onPollWakeupFor(idx: usize) void {
-    const st = &g_state[idx];
-    if (!st.armed) return;
-    // Sweep an owed commit whose throttle window elapsed (the read cadence
-    // stays gated: this wake exists purely to land the newest value).
-    st.throttle.flushOwed(subLevelOrZero(subs[idx]));
-    if (core.realtimeMs() < st.next_read_ms) return;
-    st.next_read_ms = core.realtimeMs() + readIntervalMs(subs[idx]);
-    if (subs[idx].read()) st.pending_redraw = true;
+    Lifecycle.onPollWakeupFor(idx);
 }
 
-pub fn consumeRedrawRequestFor(idx: usize) bool {
-    const st = &g_state[idx];
-    const p = st.pending_redraw;
-    st.pending_redraw = false;
-    return p;
+pub fn consumeRedrawRequestFor(comptime idx: usize) bool {
+    return Lifecycle.consumeRedrawRequestFor(idx);
 }
 
-pub fn naturalWidthFor(idx: usize) u16 {
-    if (!subPresent(subs[idx])) return 0;
-    return reservedWidth(idx);
+pub fn naturalWidthFor(comptime idx: usize, frame: *const contract.Frame, fallback: u16) u16 {
+    return Lifecycle.naturalWidthFor(idx, frame, fallback);
 }
 
 /// Drag-mode loading bar for one control: track, fill, centered percentage.
@@ -267,12 +286,7 @@ pub fn drawFor(comptime idx: usize, ctx: *anyopaque, x: u16) !contract.Painted {
     const sub = subs[idx];
     const st = &g_state[idx];
     // First draw arms the control: fill its label before its own cadence.
-    if (!st.armed) {
-        _ = sub.read();
-        st.armed = true;
-        st.next_read_ms = core.realtimeMs() + readIntervalMs(sub);
-        applyCommitWindow(idx);
-    }
+    Lifecycle.arm(idx);
     // Absent backend: zero-width slot, unclickable, never polled past arm;
     // naturalWidth reports 0 so the layout leaves no gap.
     if (!subPresent(subs[idx])) return contract.Painted.nothing(x);
@@ -313,7 +327,7 @@ pub fn onClickFor(idx: usize, ctx: *const contract.ClickCtx) bool {
         const secondary = sub.secondary orelse return false;
         secondary();
     }
-    st.pending_redraw = true;
+    st.core.pending_redraw = true;
     ctx.redraw();
     return true;
 }
@@ -321,7 +335,7 @@ pub fn onClickFor(idx: usize, ctx: *const contract.ClickCtx) bool {
 pub fn onScrollFor(idx: usize, dir: i8, redraw: *const fn () void) bool {
     const sub = subs[idx];
     const st = &g_state[idx];
-    if (!st.armed) return false;
+    if (!st.core.armed) return false;
     if (!subPresent(subs[idx])) return false;
     if (!sub.writable()) return false;
     const current = subLevelOrZero(subs[idx]);
@@ -373,16 +387,13 @@ pub fn onDragEndFor(idx: usize, redraw: *const fn () void) void {
     if (st.drag) {
         st.drag = false;
         _ = subs[idx].read();
-        st.pending_redraw = true;
+        st.core.pending_redraw = true;
         redraw();
     }
 }
-/// Where the bar's painted-width report lands: this control's own width
-/// state, which its naturalWidth hook and the click bound's denominator read
-/// back. The store is not here: the bar hands the width back through
-/// `onPainted`, which owns "changed -> owes a re-layout"; the module's
-/// pending flag means the OTHER repaint reason (value committed).
+/// Where the bar's painted-width report lands: the shared lifecycle hands it
+/// to this control's width state and folds a width-change request into the
+/// module's dirty flag.
 pub fn onPaintedFor(comptime idx: usize, width: u16) void {
-    widthStateFor(idx).store(width);
-    if (widthStateFor(idx).consumeRedrawRequest()) g_state[idx].pending_redraw = true;
+    Lifecycle.onPaintedFor(idx, width);
 }

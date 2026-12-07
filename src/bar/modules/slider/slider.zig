@@ -24,7 +24,8 @@
 //!   - `shell.zig` -- the interaction shell (slot hit-test, exclusive
 //!     press-hold drag, wheel steps, one-shot applies), the poll loop, the
 //!     commit scheduler, and the per-segment lifecycle (arm-on-first-draw,
-//!     poll deadline, dirty redraw, painted-width tracking);
+//!     poll deadline, dirty redraw, painted-width tracking) configured through
+//!     `engine/polled_segment.zig`, which slider shares with systatus;
 //!   - `spawn_capture.zig` -- the `/bin/sh` racers each control runs its
 //!     spawned commands through (allocation-free, inlined);
 //!   - `bar/render/drawing.zig` -- the format walker (`renderLineValue`) and
@@ -178,8 +179,8 @@ pub fn segmentFor(comptime i: usize) contract.Segment {
         fn redraw() bool {
             return shell.consumeRedrawRequestFor(i);
         }
-        fn naturalWidth(_: *const contract.Frame, _: u16) u16 {
-            return shell.naturalWidthFor(i);
+        fn naturalWidth(frame: *const contract.Frame, fallback: u16) u16 {
+            return shell.naturalWidthFor(i, frame, fallback);
         }
         fn draw(ctx: *anyopaque, x: u16) anyerror!contract.Painted {
             return shell.drawFor(i, ctx, x);
