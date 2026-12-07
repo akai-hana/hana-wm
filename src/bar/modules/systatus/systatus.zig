@@ -8,15 +8,15 @@
 //! owns the machinery every readout shares: arm-on-first-draw, the poll
 //! deadline, dirty redraw requests, and the "<label> <pct>%" render.
 //!
-//! This per-segment lifecycle is a structural twin of slider.zig's, but the
-//! two are deliberately NOT merged: a readout is read-only on one fixed
-//! cadence, while a slider adds drag/scroll, a commit throttle and per-control
-//! cadences -- an extracted core would be a parameterised contract surface
-//! around a thin body. See slider.zig.
+//! The poll/redraw lifecycle itself lives in `engine/polled_segment.zig` and
+//! is shared with slider: a readout supplies only its cadence, its read and
+//! its absence policy. The slider's extra drag/scroll/commit machinery stays
+//! in its own shell; see slider.zig.
 
 const std = @import("std");
 const drawing = @import("drawing");
 const segmod = @import("segment");
+const polled = @import("polled_segment");
 const contract = @import("bar.contract");
 
 const core = @import("core");
@@ -101,8 +101,8 @@ const absent_reprobe_ms: i64 = 30_000;
 /// One readout's mutable state, indexed by registry position (segment i ==
 /// subs[i]). `&g_readouts[idx]` hands the whole lifecycle to a helper.
 const Readout = struct {
-    /// Set by the first draw so an unconfigured readout never wakes the loop.
-    armed: bool = false,
+    /// Shared arm/poll/redraw lifecycle.
+    core: polled.CoreState = .{},
     /// Consecutive failed reads; reset on every successful read. Drives the
     /// sticky last-good window (see `miss_tolerance`).
     misses: u8 = 0,
@@ -110,8 +110,6 @@ const Readout = struct {
     /// nothing and its poll slows to `absent_reprobe_ms`. Cleared by the
     /// first success.
     absent: bool = false,
-    pending_redraw: bool = false,
-    next_read_ms: i64 = 0,
     /// The last rendered text ("<label> <value>"), owned here so the sticky
     /// last-good window (see `refresh`) can keep it without a second buffer.
     last: [render_buf_len]u8 = undefined,
@@ -123,14 +121,50 @@ const Readout = struct {
 };
 var g_readouts: [subs.len]Readout = @splat(.{});
 
-/// The last drawn width of a readout is NOT tracked in `Readout`: it is the
-/// shared `segmod.widthState` singleton for that readout's name, which owns
-/// the store / consume / naturalWidth triple. Every readout is
-/// comptime-indexed by `segmentFor`, so one instantiation per name is
-/// exactly the state each needs.
-fn widthStateFor(comptime idx: usize) type {
-    return segmod.widthState(subs[idx].name);
-}
+/// The lifecycle policy for readouts: one fixed cadence, sticky absence with
+/// a slow re-probe, and a raw painted width (no declared probe) because a
+/// readout has no stable pre-paint size.
+const Policy = struct {
+    pub const State = Readout;
+    pub const width_redraw_on_consume = true;
+    pub const width_redraw_on_paint = false;
+
+    pub fn states() []Readout {
+        return &g_readouts;
+    }
+    pub fn name(comptime idx: usize) []const u8 {
+        return subs[idx].name;
+    }
+    pub fn intervalMs(_: usize) i64 {
+        return readIntervalMs();
+    }
+    pub fn intervalAfterRead(idx: usize) i64 {
+        // The read just updated `absent`: a readout that collapsed on this
+        // tick backs off, one that recovered returns to the fast cadence.
+        return if (g_readouts[idx].absent) absent_reprobe_ms else readIntervalMs();
+    }
+    pub fn read(idx: usize) bool {
+        return refresh(idx);
+    }
+    pub fn beforeRead(_: usize) void {}
+    pub fn extraDeadlineMs(_: usize) ?i64 {
+        return null;
+    }
+    pub fn deadlineCapMs(idx: usize) i64 {
+        // An absent readout still wakes, but only for the slow re-probe.
+        return if (g_readouts[idx].absent) absent_reprobe_ms else readIntervalMs();
+    }
+    pub fn onArm(_: usize) void {}
+    pub fn present(_: usize) bool {
+        // Collapse is expressed through the painted width, not presence: an
+        // unreadable readout reports a zero span and `onPainted` stores it.
+        return true;
+    }
+    pub fn reserveProbe(_: usize) ?u16 {
+        return null;
+    }
+};
+const Lifecycle = polled.Lifecycle(Policy);
 
 /// A rendered readout: the full segment text plus the span of the value within
 /// it. Offsets, not a subslice, so the painter never has to recover a
@@ -209,48 +243,25 @@ fn refresh(idx: usize) bool {
 /// first draw, so an unconfigured readout never wakes the loop. Returns -1
 /// while unarmed, ms until the next read otherwise (0 = due now).
 fn pollDeadlineMsFor(comptime idx: usize) i32 {
-    const st = &g_readouts[idx];
-    if (!st.armed) return -1;
-    // An absent readout still contributes a wakeup, but only on the slow
-    // re-probe cadence: stopping entirely would hide a hot-swapped battery.
-    const interval: i64 = if (st.absent) absent_reprobe_ms else readIntervalMs();
-    const left = st.next_read_ms - core.realtimeMs();
-    if (left <= 0) return 0;
-    return @intCast(@min(left, interval));
+    return Lifecycle.pollDeadlineMsFor(idx);
 }
 
 fn onPollWakeupFor(comptime idx: usize) void {
-    const st = &g_readouts[idx];
-    if (!st.armed) return;
-    if (core.realtimeMs() < st.next_read_ms) return;
-    // Refresh FIRST: the next deadline must use the absent/present state the
-    // read just produced, not the state before it. Otherwise a readout that
-    // collapses on this tick waits out the old fast cadence, and one that
-    // recovers still carries the old slow deadline.
-    if (refresh(idx)) st.pending_redraw = true;
-    st.next_read_ms = core.realtimeMs() +
-        (if (st.absent) absent_reprobe_ms else readIntervalMs());
+    Lifecycle.onPollWakeupFor(idx);
 }
 
 /// A redraw is owed for either reason the segment can change shape: the
-/// TEXT changed (refresh), or the painted WIDTH changed (widthState). Both
-/// are consumed here, so neither source can leak a stale request.
+/// TEXT changed (refresh), or the painted WIDTH changed (widthState). The
+/// shared lifecycle consumes both.
 fn consumeRedrawRequestFor(comptime idx: usize) bool {
-    const st = &g_readouts[idx];
-    const p = st.pending_redraw;
-    st.pending_redraw = false;
-    const width = widthStateFor(idx).consumeRedrawRequest();
-    return p or width;
+    return Lifecycle.consumeRedrawRequestFor(idx);
 }
 
 fn drawFor(comptime idx: usize, ctx: *anyopaque, x: u16) !contract.Painted {
     const c = segmod.castDraw(ctx);
     const st = &g_readouts[idx];
-    if (!st.armed) {
-        st.armed = true;
-        st.next_read_ms = core.realtimeMs() + readIntervalMs();
-        _ = refresh(idx); // prime the text so the first draw isn't empty
-    }
+    // First draw arms the readout: prime the text so it isn't empty.
+    Lifecycle.arm(idx);
 
     // Nothing to show this tick: render nothing (zero width) so an absent
     // readout -- no battery, unreadable file -- takes no space. The reserved
@@ -289,7 +300,7 @@ pub fn segmentFor(comptime i: usize) contract.Segment {
             return consumeRedrawRequestFor(i);
         }
         fn naturalWidth(frame: *const contract.Frame, fallback: u16) u16 {
-            return widthStateFor(i).naturalWidth(frame, fallback);
+            return Lifecycle.naturalWidthFor(i, frame, fallback);
         }
         fn draw(ctx: *anyopaque, x: u16) anyerror!contract.Painted {
             return drawFor(i, ctx, x);
@@ -297,7 +308,7 @@ pub fn segmentFor(comptime i: usize) contract.Segment {
         /// Where the bar's painted-width report lands: this readout's own
         /// width state, which its naturalWidth hook reads back.
         fn onPainted(width: u16) void {
-            widthStateFor(i).store(width);
+            Lifecycle.onPaintedFor(i, width);
         }
     };
     return .{
