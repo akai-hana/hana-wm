@@ -194,6 +194,34 @@ test "switchTo and visibleOn" {
     try testing.expect(!model.visibleOn(&m, unknown_win, WSId.fromIndex(0)));
 }
 
+// visibleMasked is the snapshot-fields form of visibleEntry: sweeps holding
+// only presence/mask must see windows tagged on OTHER workspaces while the
+// all-view is on, or they keep stale focused borders.
+test "visibleMasked is union visibility over snapshot fields" {
+    var m = makeModel();
+    const ws0 = WSId.fromIndex(0);
+    const ws1 = WSId.fromIndex(1);
+
+    // Without the all-view only the tagged workspace is visible.
+    try testing.expect(model.visibleMasked(&m, .present, model.bit(ws0), ws0));
+    try testing.expect(!model.visibleMasked(&m, .present, model.bit(ws0), ws1));
+
+    // Under the all-view a window tagged elsewhere is still on screen.
+    m.all_view_active = true;
+    try testing.expect(model.visibleMasked(&m, .present, model.bit(ws0), ws1));
+
+    // Parked wins over both: never visible, even with the all-view on.
+    try testing.expect(!model.visibleMasked(&m, .parked, model.bit(ws0), ws0));
+    try testing.expect(!model.visibleMasked(&m, .parked, model.bit(ws0), ws1));
+
+    // The Entry form delegates to the same predicate.
+    const e = model.Entry{ .mask = model.bit(ws0), .anchor = .tiled, .presence = .present };
+    try testing.expectEqual(
+        model.visibleMasked(&m, e.presence, e.mask, ws1),
+        model.visibleEntry(&m, &e, ws1),
+    );
+}
+
 // moveWindowToWs retargets mask; minimized record follows.
 test "moveWindowToWs for tiled, minimized, and pinned" {
     var m = makeModel();
