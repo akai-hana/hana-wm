@@ -128,11 +128,12 @@ fn sweepWorkspaceBorders(comptime skip_tiled: bool) void {
     var snapshot: [model.store_capacity]query.Entry = undefined;
     for (query.allWindowsInto(&snapshot)) |entry| {
         const win = entry.win;
-        if (!model.maskedOn(entry.mask, cur_ws)) continue;
-        // Parked windows are invisible; recoloring them is pointless XCB
-        // traffic and can race the park position (the unpark reconcile
+        // Union visibility, not mask membership: under the all-view a window
+        // tagged on another workspace is still on screen and its focused
+        // border must follow focus. The parked arm also skips pointless XCB
+        // traffic that could race the park position (the unpark reconcile
         // re-establishes their color).
-        if (entry.presence == .parked) continue;
+        if (!model.visibleMasked(pipeline.state(), entry.presence, entry.mask, cur_ws)) continue;
         if (comptime skip_tiled) {
             if (build_options.has_tiling and query.isTiledMode(win)) continue;
         }

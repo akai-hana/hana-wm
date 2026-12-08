@@ -477,12 +477,20 @@ pub fn visibleOn(m: *const Model, win: WindowId, ws: WSId) bool {
     return visibleEntry(m, &e, ws);
 }
 
+/// The union-visibility predicate over snapshot fields: a window is visible
+/// on `ws` when it is not parked and either the all-view is active or its
+/// mask carries `ws`. This is the one spelling of "shown right now"; sweeps
+/// holding only presence/mask (not a full `Entry`) call it directly.
+pub inline fn visibleMasked(m: *const Model, presence: Presence, mask: Mask, ws: WSId) bool {
+    if (presence == .parked) return false;
+    return m.all_view_active or maskedOn(mask, ws);
+}
+
 /// Whether entry `e` is visible on `ws`: the exact predicate behind
 /// `visibleOn`, minus the store lookup. `pub inline` so the sync layer's
 /// fast-path derives visibility with no spelling drift.
 pub inline fn visibleEntry(m: *const Model, e: *const Entry, ws: WSId) bool {
-    if (e.presence == .parked) return false;
-    return m.all_view_active or taggedOn(e.*, ws);
+    return visibleMasked(m, e.presence, e.mask, ws);
 }
 
 /// Whether `e` is pinned: its mask carries the soft all-workspaces sentinel
