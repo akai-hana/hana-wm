@@ -333,27 +333,33 @@ pub fn minimizeWindow(focused: ?model.WindowId) void {
     const win = focused orelse return;
     const m = pipeline.mut();
     const was_focused = m.focused == win;
-    const fs_ws_before =
-        model.coveringWsOf(m, win); // Model query
+    // The bar hides under the reconciler's union rule, not the anchored-only
+    // one: a cover anchored on another workspace but visible here through
+    // all-view still owns this screen, so parking it must release the claim.
+    const had_cover = reconcile_tails.currentOccupied(m);
 
     // Direct call, not hide.providerOf(.hideWindow): this module binds
     // hideWindow unconditionally (single-binder), so the registry lookup
     // only ever re-found this file's own fn.
     minimize(m, win) catch return; // Pre-refusal (CapacityFull)
 
-    // Hiding the current workspace's covering occupant releases its screen
-    // claim; retileWithFallback bumps the core fact so the bar reacts.
-    reconcile_tails.retileWithFallback(m, if (fs_ws_before) |fs_ws| fs_ws.eql(m.current) else false, was_focused);
+    // Parking the cover that owns the current workspace's screen releases its
+    // claim; retileWithFallback re-derives the bar and bumps the core fact.
+    reconcile_tails.retileWithFallback(m, had_cover, was_focused);
 }
 
 /// Shared hide/close withdraw tail helper for the restore family: arms the
-/// deferred bar-hide when the restore opened a fresh claim.
+/// deferred bar-hide when the restore opened a fresh claim. The claim test is
+/// the reconciler's union rule: a restored cover anchored on another
+/// workspace but visible here through all-view owns this screen too.
 fn armFullscreenBarHideIfNeeded(
     m: *const model.Model,
     win: model.WindowId,
     had_occupant_before: bool,
 ) void {
-    if (build_options.has_bar and !had_occupant_before and model.isCoveringOn(m, win, m.current)) {
+    if (build_options.has_bar and !had_occupant_before and
+        model.coveringOccupantOn(m, m.current, .anchored_or_visible) == win)
+    {
         registry.dispatchAll(.armPendingBarHide, .{win});
     }
 }
@@ -361,7 +367,7 @@ fn armFullscreenBarHideIfNeeded(
 /// Restores `win` via the `restoreWindow` hook, re-focuses it, and arms the
 /// deferred bar-hide when the restore opened a fresh claim.
 fn restoreTarget(m: *model.Model, win: model.WindowId) void {
-    const had_occupant_before = model.coveringOccupantOn(m, m.current, .anchored_and_visible) != null;
+    const had_occupant_before = reconcile_tails.currentOccupied(m);
     registry.hide.callHook(.restoreWindow, .{ m, win });
     restoreAndFocus(m, win);
     armFullscreenBarHideIfNeeded(m, win, had_occupant_before);
@@ -392,10 +398,10 @@ pub fn unminimizeAll() void {
     const wm = registry.hide.providerOf(.latestHiddenOnWs) orelse return;
     const ws = m.current;
     const target = (wm.hide.latestHiddenOnWs.?(m, ws) orelse return);
-    const had_occupant_before = model.coveringOccupantOn(m, m.current, .anchored_and_visible) != null;
+    const had_occupant_before = reconcile_tails.currentOccupied(m);
     registry.hide.callHook(.restoreOnWs, .{ m, ws });
     restoreAndFocus(m, target);
-    if (model.coveringOccupantOn(m, m.current, .anchored_and_visible)) |occ|
+    if (model.coveringOccupantOn(m, m.current, .anchored_or_visible)) |occ|
         armFullscreenBarHideIfNeeded(m, occ, had_occupant_before);
 }
 

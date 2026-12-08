@@ -156,28 +156,20 @@ pub fn moveToWorkspace(win: model.WindowId, ws_idx: u8) void {
 
     const m = pipeline.mut();
     const was_focused = m.focused == win;
-    const was_fs_current = model.isCoveringOn(m, win, m.current);
+    // Occupancy under the reconciler's union rule: a cover can claim this
+    // screen while anchored elsewhere (all-view / multi-tag mask), and a move
+    // can add OR remove that claim. Sample before the transition and let the
+    // shared tail apply the bar's new answer before the reconcile reads it.
+    const had_cover = reconcile_tails.currentOccupied(m);
 
     wm.workspaces.sendToWs.?(m, win, model.WSId.fromIndex(ws_idx));
     if (m.store.get(win) == null) return; // unknown window: no-op
 
     var ft: focus.FocusTransition = .none;
-    if (ws_idx != m.current.index) {
-        if (was_focused) {
-            ft = focus.focusFallback(m, .tiling_operation);
-        }
-        // Moving the current workspace's covering window away changes the
-        // workspace's covering occupancy: bump the core fact; bar reacts.
-        if (was_fs_current) core.fullscreen.bump();
-    } else if (!was_fs_current and model.isCoveringOn(m, win, m.current)) {
-        // A covering window moved ONTO the current workspace: it gained a
-        // screen-claiming occupant, so bump the fullscreen fact and re-apply
-        // the bar's visibility (switchWorkspace handles arrival on a switch;
-        // this move path must handle it too). Without this the bar stays
-        // mapped over the new cover.
-        surfaces.updateBarVisibilityForWorkspace(ws_idx);
-        core.fullscreen.bump();
+    if (ws_idx != m.current.index and was_focused) {
+        ft = focus.focusFallback(m, .tiling_operation);
     }
+    reconcile_tails.syncBarCovering(m, had_cover);
     reconcile_tails.retile(.{ .mode = .focus }, ft);
 }
 
@@ -199,7 +191,9 @@ pub fn setDesktop(win: model.WindowId, target: ?u8) void {
     if (model.isPinned(e.*)) return;
     // EWMH all-desktops is a pin request: the config gate applies here too.
     if (!pinningEnabled()) return;
+    const had_cover = reconcile_tails.currentOccupied(m);
     e.mask = model.ALL_MASK;
+    reconcile_tails.syncBarCovering(m, had_cover);
     reconcile_tails.retile(.{}, null);
 }
 
@@ -229,6 +223,11 @@ pub fn toggleTag(win: model.WindowId, ws_idx: u8, protect_current: bool) void {
 
     const had_bit = model.taggedOn(e, model.WSId.fromIndex(ws_idx));
     const removing_current = ws_idx == m.current.index;
+    // A tag edit can add or remove a cover's visibility here (the toggle may
+    // target the current tag, and removing a cover's ANCHOR tag can retarget
+    // it onto this workspace). Sample the union-rule occupancy before the
+    // edit so the bar is re-derived before the reconcile reads work area.
+    const had_cover = reconcile_tails.currentOccupied(m);
 
     var ft: focus.FocusTransition = .none;
     if (had_bit) {
@@ -242,6 +241,7 @@ pub fn toggleTag(win: model.WindowId, ws_idx: u8, protect_current: bool) void {
         if (add_prov) |ap| ap.workspaces.addToWs.?(m, win, model.WSId.fromIndex(ws_idx), protect_current);
     }
 
+    reconcile_tails.syncBarCovering(m, had_cover);
     if (removing_current) {
         // Visible-set changed on the shown workspace: atomic evict/map+retile.
         pipeline.reconcileGrabFocus(.{}, ft, .before, null);
@@ -262,7 +262,12 @@ pub fn pinWindow(win: model.WindowId) void {
     };
     const m = pipeline.mut();
     if (!canTagChange(m, win)) return;
+    // Pinning makes a cover visible on every workspace, including this one;
+    // a toggle back to current-only can also change the answer. Sample before
+    // the edit so the bar claim lands before the reconcile reads work area.
+    const had_cover = reconcile_tails.currentOccupied(m);
     wm.workspaces.togglePin.?(m, win);
+    reconcile_tails.syncBarCovering(m, had_cover);
     reconcile_tails.retile(.{}, null);
 }
 
@@ -277,9 +282,8 @@ pub fn allWorkspaces() void {
     // All-view changes which covering windows are visible on the current
     // workspace: a fullscreen window elsewhere now shares this screen. The
     // bar's screen claim must follow the same fact as a workspace switch.
-    const had_cover = model.coveringOccupantOn(m, m.current, .anchored_or_visible) != null;
+    const had_cover = reconcile_tails.currentOccupied(m);
     const entering = wm.workspaces.toggleAllView.?(m);
-    const has_cover = model.coveringOccupantOn(m, m.current, .anchored_or_visible) != null;
     var ft: focus.FocusTransition = .none;
     if (!entering and m.focused != null and !model.visibleOn(m, m.focused.?, m.current)) {
         ft = focus.focusFallback(m, .tiling_operation);
@@ -287,10 +291,9 @@ pub fn allWorkspaces() void {
     // Apply the new claim NOW (before the reconcile snapshots the workarea),
     // exactly like switchWorkspace, so the first pass already uses the
     // bar-less area when a fullscreen window now owns the screen and the bar
-    // hides (or returns on exit). Bump the fact only when the answer actually
-    // changed, so a no-cover toggle does not churn a bar visibility pass.
-    surfaces.updateBarVisibilityForWorkspace(m.current.index);
-    if (had_cover != has_cover) core.fullscreen.bump();
+    // hides (or returns on exit). The shared tail bumps the fact only when the
+    // answer actually changed, so a no-cover toggle does not churn a bar pass.
+    reconcile_tails.syncBarCovering(m, had_cover);
     reconcile_tails.retile(.{ .mode = .focus_restack }, ft);
 }
 

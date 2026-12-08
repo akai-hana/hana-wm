@@ -377,8 +377,17 @@ pub fn fullscreenSetWindow(win: model.WindowId, want: ?bool) void {
 
     // Classify BEFORE toggling: classification and prev_fs_win share one
     // occupant scan.
-    const prev_fs_win = model.coveringOccupantOn(m, m.current, .anchored_and_visible);
-    const is_fs = model.isCoveringOn(m, win, m.current);
+    //
+    // Both questions use the reconciler's screen-owner rule. All-view (and a
+    // multi-tag mask) makes a cover anchored on ANOTHER workspace visible --
+    // and screen-sized -- here, so an anchored-only answer would call an exit
+    // an enter: the model would release the cover while the EWMH state stayed
+    // set, and the fullscreen fact would never bump, leaving the bar hidden
+    // over a freed screen until an unrelated switch. `is_fs` therefore asks
+    // whether the window holds covering intent at all (the visibility guard
+    // above already proved it is on this screen).
+    const prev_fs_win = model.coveringOccupantOn(m, m.current, .anchored_or_visible);
+    const is_fs = model.isCovering(m, win);
     // An explicit request matching the current state is a no-op: without
     // this guard a redundant request would flip the window the wrong way.
     if (want) |target| if (target == is_fs) return;
