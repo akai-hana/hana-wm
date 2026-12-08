@@ -426,15 +426,19 @@ pub fn unmanage(win: model_mod.WindowId) void {
     // an onWindowGone binder mutating model focus or the covering record
     // would make them unreadable. The hooks that fire on this path touch
     // module-local stores only.
-    const was_fs_current = if (model_mod.coveringWsOf(m, win)) |ws_id| ws_id.eql(m.current) else false;
+    //
+    // Occupancy uses the reconciler's union rule, not the anchored-only one:
+    // closing a cover anchored elsewhere but visible here through all-view
+    // frees this screen just the same, so the bar must be re-derived.
+    const had_cover = reconcile_tails.currentOccupied(m);
     const was_focused = m.focused == win;
 
     window_state_ops.unregister(m, win);
     reconcile.forget(win); // X ids recycle; stale LastSent must not survive
 
-    // Closing the current workspace's covering occupant releases the area;
-    // retileWithFallback bumps the core fact so the bar reacts.
-    reconcile_tails.retileWithFallback(m, was_fs_current, was_focused);
+    // Closing a covering occupant releases the area; retileWithFallback
+    // re-derives the bar and bumps the core fact so it reacts.
+    reconcile_tails.retileWithFallback(m, had_cover, was_focused);
 }
 
 fn unmanageWindow(win: u32) void {

@@ -12,7 +12,7 @@
 
 // Declared here, next to the imports that make it necessary, rather than in a
 // build.zig table that must be kept in agreement with them by hand.
-// build-gate: tiling, floating, minimize, workspaces
+// build-gate: tiling, floating, minimize, workspaces, fullscreen
 
 const std = @import("std");
 
@@ -25,6 +25,7 @@ const focus = @import("focus");
 const workspaces = @import("window.workspaces");
 const minimize = @import("window.minimize");
 const floating = @import("window.floating");
+const fullscreen = @import("window.fullscreen");
 const tiling = @import("tiling");
 const fixture = @import("fixture");
 const reconcile = @import("reconcile");
@@ -198,6 +199,89 @@ test "actions: all-workspaces bumps the fullscreen fact when a foreign cover bec
     fx.flush();
     try std.testing.expect(!m.all_view_active);
     try std.testing.expectEqual(before_exit +% 1, core.fullscreen.rev());
+}
+
+/// Seeds an ordinary tiled window plus a second window whose covering intent
+/// anchors on `other`; all-view is enabled so that cover shares the current
+/// screen. The union-rule occupancy of the current workspace is therefore
+/// the foreign cover, which is exactly the state the anchored-only checks
+/// used to misread. Returns the cover's id.
+fn seedForeignCover(fx: *fixture.Fx, other: u8) !model.WindowId {
+    const m = pipeline.mut();
+    const w1 = fx.createWindow();
+    window.mapRequest(w1, 0, true, null, null);
+    fx.flush();
+
+    const w2 = fx.createWindow();
+    window.mapRequest(w2, 0, true, null, null);
+    workspaces.moveToWorkspace(w2, other);
+    fx.flush();
+    const e2 = m.store.getPtr(w2) orelse return error.UnknownWindow;
+    e2.presence = .covering;
+    e2.covering_ws = model.WSId.fromIndex(other);
+
+    workspaces.allWorkspaces();
+    fx.flush();
+    return w2;
+}
+
+// Exiting a cover that is only visible here through all-view must still be
+// classified as an EXIT: the window is fullscreen, just anchored elsewhere.
+// An anchored-only classification called it an enter, left the EWMH state
+// set, and skipped the fact bump, so the bar stayed hidden over a freed
+// screen until an unrelated workspace switch.
+test "actions: exiting a foreign cover visible via all-view clears the claim and bumps" {
+    var fx = try fixture.setUp("actions_test");
+    defer fx.deinit();
+    const m = pipeline.state();
+    const other: u8 = if (m.current.index == 0) 1 else 0;
+    const w2 = try seedForeignCover(fx, other);
+    try std.testing.expect(m.all_view_active);
+
+    const before = core.fullscreen.rev();
+    fullscreen.fullscreenSetWindow(w2, false);
+    fx.flush();
+
+    try std.testing.expect(!model.isCovering(m, w2));
+    try std.testing.expectEqual(@as(?model.WindowId, null), model.coveringOccupantOn(m, m.current, .anchored_or_visible));
+    try std.testing.expectEqual(before +% 1, core.fullscreen.rev());
+}
+
+// Minimizing the same foreign cover changes the current workspace's screen
+// occupancy exactly like exiting it: the bar must be re-derived before the
+// reconcile reads work area, not left hidden until the next switch.
+test "actions: minimizing a foreign cover visible via all-view re-derives the bar fact" {
+    var fx = try fixture.setUp("actions_test");
+    defer fx.deinit();
+    const m = pipeline.state();
+    const other: u8 = if (m.current.index == 0) 1 else 0;
+    const w2 = try seedForeignCover(fx, other);
+
+    const before = core.fullscreen.rev();
+    minimize.minimizeWindow(w2);
+    fx.flush();
+
+    try std.testing.expectEqual(before +% 1, core.fullscreen.rev());
+    try std.testing.expectEqual(@as(?model.WindowId, null), model.coveringOccupantOn(m, m.current, .anchored_or_visible));
+    try std.testing.expectEqual(.parked, (m.store.get(w2) orelse return error.UnknownWindow).presence);
+}
+
+// Closing the foreign cover releases the screen the same way; the withdraw
+// tail must ask the union-rule occupancy question before the unregister.
+test "actions: closing a foreign cover visible via all-view re-derives the bar fact" {
+    var fx = try fixture.setUp("actions_test");
+    defer fx.deinit();
+    const m = pipeline.state();
+    const other: u8 = if (m.current.index == 0) 1 else 0;
+    const w2 = try seedForeignCover(fx, other);
+
+    const before = core.fullscreen.rev();
+    window.unmanage(w2);
+    fx.flush();
+
+    try std.testing.expectEqual(before +% 1, core.fullscreen.rev());
+    try std.testing.expect(!m.store.has(w2));
+    try std.testing.expectEqual(@as(?model.WindowId, null), model.coveringOccupantOn(m, m.current, .anchored_or_visible));
 }
 
 test "actions: pin_window is a no-op when [workspaces] pinning is disabled" {

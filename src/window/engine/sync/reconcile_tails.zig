@@ -17,6 +17,7 @@ const pipeline = @import("pipeline");
 const focus = @import("focus");
 const build_options = @import("build_options");
 const usable_area = @import("usable_area");
+const surfaces = @import("surfaces").Surfaces;
 // Layout metadata and order transitions via the build-generated generic
 // provider. When no layout subsystem is present the provider is inert, so
 // these transitions need no per-call tiling guard.
@@ -24,14 +25,13 @@ const layout = @import("layout_provider").provider;
 
 /// The four reconcile shapes a tiling action can ask for, as ONE axis.
 ///
-/// A four-bool bag (`restack` / `full_redraw` / `with_focus` /
-/// `bump_fullscreen`) resolved by a three-way if-chain would let a caller
-/// name a combination that means nothing — `with_focus` with no focus
-/// transition, or `restack` silently ignored on the plain path — and would
-/// make the dispatch unreadable without re-deriving the truth table. All
-/// four reachable combinations are enumerated here instead, so the compiler
-/// rejects the impossible ones and a reader sees the dispatch without
-/// reading the chain.
+/// Independent `restack` / `with_focus` / `full_redraw` booleans resolved by
+/// a three-way if-chain would let a caller name a combination that means
+/// nothing — `with_focus` with no focus transition, or `restack` silently
+/// ignored on the plain path — and would make the dispatch unreadable without
+/// re-deriving the truth table. All four reachable combinations are
+/// enumerated here instead, so the compiler rejects the impossible ones and a
+/// reader sees the dispatch without reading the chain.
 pub const RetileMode = enum {
     /// reconcileGrab: no focus, no restack.
     plain,
@@ -43,12 +43,11 @@ pub const RetileMode = enum {
     focus_restack,
 };
 
-/// The two flags genuinely orthogonal to the reconcile shape: which geometry
-/// fact to bump, and whether the fullscreen fact changes here.
+/// The one flag genuinely orthogonal to the reconcile shape: which geometry
+/// fact to bump.
 pub const RetileOpts = struct {
     mode: RetileMode = .plain,
     full_redraw: bool = false,
-    bump_fullscreen: bool = false,
 };
 
 /// The one fact-bump + reconcile entry for a tiling action.
@@ -67,7 +66,6 @@ pub const RetileOpts = struct {
 /// side-effect ORDER keep their own tails instead of routing through here.
 pub fn retile(opts: RetileOpts, ft: ?focus.FocusTransition) void {
     if (opts.full_redraw) core.layout.bump() else if (opts.mode == .focus or opts.mode == .focus_restack) core.window.bump();
-    if (opts.bump_fullscreen) core.fullscreen.bump();
 
     switch (opts.mode) {
         .plain => pipeline.reconcileGrab(.{}),
@@ -81,14 +79,35 @@ pub fn retile(opts: RetileOpts, ft: ?focus.FocusTransition) void {
     }
 }
 
-/// Shared hide/close withdraw tail: when the withdrawn window was the
-/// current workspace's covering occupant, bump the core fact so the bar
-/// re-derives its screen claim before the reconcile reads the work area;
-/// then hand focus to the fallback winner (or clear) and reconcile focus +
-/// geometry under one grab.
-pub fn retileWithFallback(m: *model_mod.Model, fs_current: bool, was_focused: bool) void {
+/// Whether ANY covering window claims the current workspace's screen under
+/// the reconciler's union rule. The bar hides on exactly this predicate, so
+/// occupancy transitions and the bar must ask the same question: a cover
+/// anchored on another workspace but visible here (all-view, or a multi-tag
+/// mask) still owns this screen.
+pub fn currentOccupied(m: *const model_mod.Model) bool {
+    return model_mod.coveringOccupantOn(m, m.current, .anchored_or_visible) != null;
+}
+
+/// Re-derive the bar's screen claim when the current workspace's covering
+/// occupancy changed since `had_cover` was sampled, then bump the core
+/// fullscreen fact. Runs BEFORE the caller's reconcile: the claim updates
+/// usable_area, which that reconcile reads for placement, so deferring it to
+/// the bar's fact reaction would tile once into a stale work area.
+pub fn syncBarCovering(m: *model_mod.Model, had_cover: bool) void {
+    if (had_cover == currentOccupied(m)) return;
+    surfaces.updateBarVisibilityForWorkspace(m.current.index);
+    core.fullscreen.bump();
+}
+
+/// Shared hide/close withdraw tail: when the withdrawal changed the current
+/// workspace's covering occupancy, re-derive the bar's screen claim (and bump
+/// the core fact) before the reconcile reads the work area; then hand focus
+/// to the fallback winner (or clear) and reconcile focus + geometry under one
+/// grab.
+pub fn retileWithFallback(m: *model_mod.Model, had_cover: bool, was_focused: bool) void {
     const ft: focus.FocusTransition = if (was_focused) focus.focusFallback(m, .tiling_operation) else .none;
-    retile(.{ .mode = .focus_restack, .bump_fullscreen = fs_current }, ft);
+    syncBarCovering(m, had_cover);
+    retile(.{ .mode = .focus_restack }, ft);
 }
 
 /// Secondary-column balance swing cap for grow_stack adjustments (see
