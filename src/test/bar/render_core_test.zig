@@ -397,6 +397,36 @@ test "scanLiveFrame fills the frame from the model alone" {
     }
 }
 
+test "scanLiveFrame titles foreign windows only under the all-view" {
+    var fx = try Fixture.setup();
+    defer fx.teardown();
+    const s = fx.s;
+    const m = pipeline.mut();
+    helpers.regCur(m, 101);
+    try window_state_ops.register(m, 201, model.WSId.fromIndex(1));
+
+    // Without the all-view only the current workspace's window is titled.
+    render.scanLiveFrame(s);
+    try testing.expectEqual(@as(usize, 1), s.frame.entries_len);
+    try testing.expectEqual(@as(u32, 101), s.frame.entries[0].window);
+
+    // The all-view puts the foreign window on screen; its title must be
+    // listed too, or the split view has no cell to draw for it.
+    m.all_view_active = true;
+    render.scanLiveFrame(s);
+    try testing.expectEqual(@as(usize, 2), s.frame.entries_len);
+    try testing.expectEqual(@as(u32, 101), s.frame.entries[0].window);
+    try testing.expectEqual(@as(u32, 201), s.frame.entries[1].window);
+
+    // A current-workspace window stays listed while parked (minimized): the
+    // split view still names it offscreen. A parked FOREIGN window drops out.
+    m.store.getPtr(101).?.presence = .parked;
+    m.store.getPtr(201).?.presence = .parked;
+    render.scanLiveFrame(s);
+    try testing.expectEqual(@as(usize, 1), s.frame.entries_len);
+    try testing.expectEqual(@as(u32, 101), s.frame.entries[0].window);
+}
+
 test "performDraw end-to-end: dirty consumed, bounds recorded, frame cached" {
     var fx = try Fixture.setup();
     defer fx.teardown();
