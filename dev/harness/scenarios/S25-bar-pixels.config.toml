@@ -7,7 +7,6 @@
 # sliders) so the bar is pixel-stable from the first frame.
 
 [tiling]
-enabled = true
 border_width = 4
 gap_width = 8
 layouts = ["master-stack", "monocle"]

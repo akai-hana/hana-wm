@@ -1,6 +1,4 @@
 # sig-format: 4
-warning: [document] Unrecognized key 'enabled' in section [tiling] (config.toml:9); ignoring
-warning: [document] Unrecognized key 'enabled' in section [tiling] (config.toml:9); ignoring
 info: [diagnostic] ========== STATE DUMP ==========
 info: [diagnostic] Focused:        W01
 info: [diagnostic] Total windows:  2

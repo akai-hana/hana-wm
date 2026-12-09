@@ -1,7 +1,6 @@
 # S15 config override: master + monocle everywhere (P1-15 needs >= 2 layouts
 # so a real cycle exists), gapless monocle variant.
 [tiling]
-enabled = true
 border_width = 4
 gap_width = 8
 # Two compiled layouts so super+space has somewhere to cycle TO (cycling is
