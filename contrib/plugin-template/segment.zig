@@ -52,10 +52,10 @@ var g_polls: u32 = 0;
 /// prompt (`*const segment.BarHandlers` — presentForPrompt/dismissAfterPrompt/
 /// isBarWindow). Cast it on this side; leave null-ignored when your
 /// segment needs no bar services.
-/// `conn` is `*const anyopaque`, not `core.Connection`: `src/bar/core/contract.zig` is
-/// xcb-free so the segment hook can name no X type. Cast it back with
-/// `@ptrCast(@constCast(conn))` if you actually need the connection.
-pub fn init(allocator: std.mem.Allocator, conn: *const anyopaque, handlers: ?*const anyopaque) anyerror!void {
+/// Both are named by the contract's opaque types, not `anyopaque`:
+/// `src/bar/core/contract.zig` stays xcb-free (the connection is opaque there),
+/// so cast `conn` back with the concrete type at the point you need it.
+pub fn init(allocator: std.mem.Allocator, conn: *const contract.Connection, handlers: ?*const contract.BarHandlers) anyerror!void {
     _ = conn;
     _ = handlers;
     g_active = false;
@@ -128,8 +128,8 @@ pub fn naturalWidth(frame: *const segment.Frame, clock_width: u16) u16 {
 /// for content that occupied `n` pixels, or `.nothing(x)` for the valid
 /// "drew an empty cell, keep my slot" outcome the bar must tell apart from a
 /// caught draw error.
-pub fn draw(ctx: *anyopaque, x: u16) anyerror!contract.Painted {
-    const dctx: *segment.DrawCtx = @ptrCast(@alignCast(ctx));
+pub fn draw(ctx: *contract.DrawCtx, x: u16) anyerror!contract.Painted {
+    const dctx: *segment.DrawCtx = segment.castDraw(ctx);
     _ = dctx;
     return contract.Painted.nothing(x); // TODO: `.span(x, x + painted_width)`.
 }
