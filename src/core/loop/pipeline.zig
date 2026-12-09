@@ -74,7 +74,7 @@ pub inline fn mut() *model_mod.Model {
 pub inline fn getCurrentLayout() u8 {
     if (core.isModelReady()) {
         const m = state();
-        return m.ws[m.current.index].params.kind;
+        return m.viewParamsConst().kind;
     }
     if (comptime !build_options.has_tiling) return port.default_kind;
     return defaultIndexForLayoutName(core.getState().config.tiling.defaultLayout());
@@ -85,7 +85,7 @@ pub inline fn getCurrentLayout() u8 {
 /// that already owns the workspace-index rule.
 pub inline fn getCurrentVariantIdx() usize {
     const m = state();
-    return @intCast(m.ws[m.current.index].params.variant_idx);
+    return @intCast(m.viewParamsConst().variant_idx);
 }
 
 /// Resolves a config layout name to a registry index (see model.LayoutParams.kind),
@@ -163,7 +163,7 @@ fn ctx() *reconcile.Ctx {
         .bar_win = usable_area.mappedSurfaceWindow(),
         // Resolved ONCE here, through the same provider the bar reads, so
         // geometry and the bar's "no layout" report can never disagree.
-        .layout_active = layout.status(m.ws[m.current.index].params.kind).active,
+        .layout_active = layout.status(m.viewParamsConst().kind).active,
     };
     return &g_ctx;
 }
@@ -177,12 +177,15 @@ fn preReconcileDuties() void {
     // state()/mut()) because this is the model owner applying the active layout's pure
     // pre-reconcile delta (value-in, value-out). The WRITE goes through
     // window_state_ops.applyParamsDelta, closing the last un-gated channel.
+    // The shown view's params: the all-view's copy while it is active, else
+    // the current workspace's. The window count comes from the same workspace
+    // read (tiledCountOnWs unions every visible window under the all-view).
     const ws = instance.current;
-    const p = instance.ws[ws.index].params;
+    const p = instance.viewParamsConst().*;
     const n = model_mod.tiledCountOnWs(&instance, ws);
     const wa = usable_area.workArea(core.getState().screen);
     const next = layout.preReconcile(p.kind, p, n, wa.width) orelse return;
-    window_state_ops.applyParamsDelta(&instance, ws, next);
+    window_state_ops.applyViewParamsDelta(&instance, next);
 }
 
 /// The ONE place a reconcile ctx is built and the one place pre-reconcile duties run.

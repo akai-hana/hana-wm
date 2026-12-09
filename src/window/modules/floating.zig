@@ -271,7 +271,7 @@ pub fn startDrag(win: u32, button: u8, x: i16, y: i16) void {
             cur,
             usable_area.workArea(cs.screen),
             primaryOnRight(),
-            m.ws[m.current.index].params.kind,
+            m.viewParamsConst().kind,
         );
     } else null;
 
@@ -533,7 +533,7 @@ fn commitTiledSplit(drag: *DragState, dx: i32, dy: i32) void {
     drag.last_commit_ns = now;
 
     const m = pipeline.state();
-    const p = m.ws[m.current.index].params;
+    const p = m.viewParamsConst().*;
     const desired = s.start + mappedSplitDelta(s, dx, dy);
     const live: f32 = switch (s.knob) {
         .primary => p.primary_width,

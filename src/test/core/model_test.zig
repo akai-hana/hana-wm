@@ -69,6 +69,20 @@ fn eqEntry(a: *const model.Entry, b: *const model.Entry) bool {
     return a.mask == b.mask and a.presence == b.presence and eqBase(a.anchor, b.anchor);
 }
 
+fn eqParams(a: model.LayoutParams, b: model.LayoutParams) bool {
+    if (a.kind != b.kind) return false;
+    if (a.variant_idx != b.variant_idx) return false;
+    if (a.primary_width != b.primary_width) return false;
+    if (a.primary_count != b.primary_count) return false;
+    if (a.secondary_balance != b.secondary_balance) return false;
+    // The viewport fields must be compared too: both are per-workspace
+    // layout params that a preReconcile duty mutates, which is exactly the
+    // kind of state a determinism replay has to catch.
+    if (a.viewport_offset != b.viewport_offset) return false;
+    if (a.viewport_prev_count != b.viewport_prev_count) return false;
+    return true;
+}
+
 fn eqModel(a: *const Model, b: *const Model) bool {
     if (a.store.count() != b.store.count()) return false;
     for (0..a.store.count()) |i| {
@@ -80,21 +94,14 @@ fn eqModel(a: *const Model, b: *const Model) bool {
     if (a.current.index != b.current.index) return false;
     if (a.focused != b.focused) return false;
     if (a.all_view_active != b.all_view_active) return false;
+    if (a.all_view_params_seeded != b.all_view_params_seeded) return false;
+    if (!eqParams(a.all_view_params, b.all_view_params)) return false;
     for (&a.ws, &b.ws) |*sa, *sb| {
         if (!std.mem.eql(WindowId, sa.tiled_order.constSlice(), sb.tiled_order.constSlice()))
             return false;
         if (!std.mem.eql(WindowId, sa.focus_mru.constSlice(), sb.focus_mru.constSlice()))
             return false;
-        if (sa.params.kind != sb.params.kind) return false;
-        if (sa.params.variant_idx != sb.params.variant_idx) return false;
-        if (sa.params.primary_width != sb.params.primary_width) return false;
-        if (sa.params.primary_count != sb.params.primary_count) return false;
-        if (sa.params.secondary_balance != sb.params.secondary_balance) return false;
-        // The viewport fields must be compared too: both are per-workspace
-        // layout params that a preReconcile duty mutates, which is exactly the
-        // kind of state a determinism replay has to catch.
-        if (sa.params.viewport_offset != sb.params.viewport_offset) return false;
-        if (sa.params.viewport_prev_count != sb.params.viewport_prev_count) return false;
+        if (!eqParams(sa.params, sb.params)) return false;
     }
     return true;
 }
@@ -301,6 +308,55 @@ test "all-view flag drives visibility for every stored window" {
     try testing.expect(!m.all_view_active);
     try testing.expect(!model.visibleOn(&m, 1, WSId.fromIndex(1)));
     try testing.expect(!model.visibleOn(&m, 2, WSId.fromIndex(0)));
+}
+
+// all-view params: seeded once from the entered workspace, then owned by the
+// view across toggles and workspace switches (the "Mod+5 loses its tiling
+// configuration" regression).
+test "all-view keeps its own tiling params across toggles and workspace switches" {
+    if (!build_options.has_workspaces) return;
+    var m = makeModel();
+    regCur(&m, 1);
+    m.ws[0].params.primary_width = 0.7;
+    m.ws[0].params.primary_count = 2;
+    m.ws[1].params.primary_width = 0.3;
+    m.ws[1].params.primary_count = 4;
+
+    // First entry seeds from the workspace the view is entered on.
+    try testing.expect(workspaces.allViewToggle(&m));
+    try testing.expectEqual(@as(f32, 0.7), m.viewParamsConst().primary_width);
+    try testing.expectEqual(@as(u8, 2), m.viewParamsConst().primary_count);
+
+    // A layout change made while the view is shown belongs to the view; the
+    // workspace underneath keeps its own configuration.
+    m.viewParams().primary_width = 0.55;
+    m.viewParams().primary_count = 5;
+
+    // Leave the view and switch workspace.
+    try testing.expect(!workspaces.allViewToggle(&m));
+    try testing.expectEqual(@as(f32, 0.7), m.ws[0].params.primary_width);
+    m.current = WSId.fromIndex(1);
+
+    // Re-entering must keep the view's configuration, NOT adopt workspace 2's.
+    try testing.expect(workspaces.allViewToggle(&m));
+    try testing.expect(m.all_view_params_seeded);
+    try testing.expectEqual(@as(f32, 0.55), m.viewParamsConst().primary_width);
+    try testing.expectEqual(@as(u8, 5), m.viewParamsConst().primary_count);
+    try testing.expectEqual(@as(f32, 0.3), m.ws[1].params.primary_width);
+}
+
+test "paramsForWs reads the view's copy only for the shown workspace" {
+    var m = makeModel();
+    m.ws[0].params.primary_width = 0.2;
+    m.ws[1].params.primary_width = 0.8;
+    m.current = WSId.fromIndex(0);
+    try testing.expectEqual(@as(f32, 0.2), m.paramsForWs(WSId.fromIndex(0)).primary_width);
+    try testing.expectEqual(@as(f32, 0.8), m.paramsForWs(WSId.fromIndex(1)).primary_width);
+
+    m.all_view_active = true;
+    m.all_view_params.primary_width = 0.45;
+    try testing.expectEqual(@as(f32, 0.45), m.paramsForWs(WSId.fromIndex(0)).primary_width);
+    try testing.expectEqual(@as(f32, 0.8), m.paramsForWs(WSId.fromIndex(1)).primary_width);
 }
 
 // reorderTiled bounds-checked; swapPrimary primary/next-slot swap.

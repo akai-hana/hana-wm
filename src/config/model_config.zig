@@ -121,6 +121,16 @@ pub fn applyConfigReload(m: *model_mod.Model, tpl: model_mod.LayoutParams) void 
         s.params.viewport_offset = keep_offset;
         s.params.viewport_prev_count = keep_prev_count;
     }
+    // The all-view's own copy is config-driven too: reseed it from the same
+    // template (viewport state preserved). Marking it seeded only while the
+    // view is shown means an inactive view still adopts the entered
+    // workspace's resolved params on its next entry, matching a fresh session.
+    const keep_offset = m.all_view_params.viewport_offset;
+    const keep_prev_count = m.all_view_params.viewport_prev_count;
+    m.all_view_params = tpl;
+    m.all_view_params.viewport_offset = keep_offset;
+    m.all_view_params.viewport_prev_count = keep_prev_count;
+    m.all_view_params_seeded = m.all_view_active;
 }
 
 /// Resolve the active variant index for `kind` from the registry-driven

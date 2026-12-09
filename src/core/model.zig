@@ -372,6 +372,14 @@ pub const Model = struct {
     current: WSId = WSId.fromIndex(0),
     focused: ?WindowId = null,
     all_view_active: bool = false,
+    /// The all-view's OWN tiling configuration. Seeded from the workspace the
+    /// view is first entered on, then owned by the view: layout commands target
+    /// it while the view is shown, and the reconcile lays the shared window set
+    /// out with it. Persisting it across toggles is what stops a workspace
+    /// switch made while the view was off from swapping the view's layout on
+    /// re-entry.
+    all_view_params: LayoutParams = .{},
+    all_view_params_seeded: bool = false,
 
     pub inline fn isManaged(self: *Model, win: WindowId) bool {
         return self.store.has(win);
@@ -384,6 +392,28 @@ pub const Model = struct {
     }
     pub inline fn isAllViewActive(self: *Model) bool {
         return self.all_view_active;
+    }
+    /// The params the currently shown view lays out with: the active
+    /// workspace's, or the all-view's own copy while the view is shown.
+    pub inline fn viewParams(self: *Model) *LayoutParams {
+        return if (self.all_view_active) &self.all_view_params else &self.ws[self.current.index].params;
+    }
+    pub inline fn viewParamsConst(self: *const Model) *const LayoutParams {
+        return if (self.all_view_active) &self.all_view_params else &self.ws[self.current.index].params;
+    }
+    /// Params to lay `ws` out with: the view's params when `ws` is the shown
+    /// workspace, else that workspace's own stored params.
+    pub inline fn paramsForWs(self: *const Model, ws: WSId) *const LayoutParams {
+        if (self.all_view_active and ws.eql(self.current)) return &self.all_view_params;
+        return &self.ws[ws.index].params;
+    }
+    /// Seeds the all-view's params from the workspace it is entered on, ONCE.
+    /// A later toggle round-trip keeps the view's configuration instead of
+    /// adopting whatever workspace happens to be current on re-entry.
+    pub fn seedAllViewParams(self: *Model) void {
+        if (self.all_view_params_seeded) return;
+        self.all_view_params = self.ws[self.current.index].params;
+        self.all_view_params_seeded = true;
     }
     pub inline fn entry(self: *Model, win: WindowId) ?*Entry {
         return self.store.getPtr(win);

@@ -132,6 +132,9 @@ pub fn pinToggle(m: *model.Model, win: model.WindowId) void {
 
 pub fn allViewToggle(m: *model.Model) bool {
     m.all_view_active = !m.all_view_active;
+    // The view owns its tiling configuration once it is first shown; later
+    // toggles keep it rather than re-adopting the current workspace.
+    if (m.all_view_active) m.seedAllViewParams();
     return m.all_view_active;
 }
 
@@ -283,7 +286,15 @@ pub fn allWorkspaces() void {
     // workspace: a fullscreen window elsewhere now shares this screen. The
     // bar's screen claim must follow the same fact as a workspace switch.
     const had_cover = reconcile_tails.currentOccupied(m);
+    const before = m.viewParamsConst().*;
     const entering = wm.workspaces.toggleAllView.?(m);
+    // The bar's layout/variant indicators render whichever view is shown; the
+    // window fact alone does not carry that, so bump the layout fact when the
+    // toggle changed the effective kind/variant (typically exiting a view
+    // whose own configuration differs from the current workspace's).
+    const after = m.viewParamsConst().*;
+    if (before.kind != after.kind or before.variant_idx != after.variant_idx)
+        core.layout.bump();
     var ft: focus.FocusTransition = .none;
     if (!entering and m.focused != null and !model.visibleOn(m, m.focused.?, m.current)) {
         ft = focus.focusFallback(m, .tiling_operation);
@@ -314,14 +325,15 @@ pub fn switchWorkspace(ws_idx: u8) void {
     // Suppression reset, then the switch transition.
     focus.setSuppressReason(.none);
 
+    // The shown view's params are captured BEFORE the flip: leaving the
+    // all-view must compare against the VIEW's own kind/variant, not the
+    // current workspace's (they can differ once the view has its own layout).
+    const leaving = m.viewParamsConst().*;
     // All-view exit is a flag flip (emerges from visibility).
     m.all_view_active = false;
 
     // model.current is the ONLY store for the current workspace; the layout
-    // params are per-workspace too, so the outgoing kind/variant are
-    // captured HERE, before the flip.
-    const leaving_kind = m.ws[m.current.index].params.kind;
-    const leaving_variant = m.ws[m.current.index].params.variant_idx;
+    // params are per-workspace too.
     m.current = model.WSId.fromIndex(ws_idx);
 
     // Bump the window fact: the workspace indicator always changes on
@@ -329,12 +341,12 @@ pub fn switchWorkspace(ws_idx: u8) void {
     // so the focus fact alone can't guarantee a redraw.
     core.window.bump();
     // The window fact repaints only the frame-declaring segments (title,
-    // tags): the layout/variants indicators render the ACTIVE workspace's
+    // tags): the layout/variants indicators render the ACTIVE view's
     // kind/variant, which that fact does not carry. The layout fact means
     // "the kind or variants changed"; bump it ONLY when the switch changed
     // what they render (an identical switch must not churn a redraw).
     const entering = m.ws[ws_idx].params;
-    if (leaving_kind != entering.kind or leaving_variant != entering.variant_idx)
+    if (leaving.kind != entering.kind or leaving.variant_idx != entering.variant_idx)
         core.layout.bump();
     // Bar visibility follows the NEW workspace's fullscreen occupant. Apply
     // it NOW (X-free, no reconcile) so the first reconcile already reads the

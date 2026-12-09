@@ -52,3 +52,11 @@ pub fn applyParamsDelta(m: *model.Model, ws: model.WSId, delta: model.LayoutPara
     std.debug.assert(ws.isValid());
     m.ws[ws.index].params = delta;
 }
+
+/// Applies a pre-reconcile delta to the SHOWN view's params: the all-view's
+/// own copy while it is active, else the current workspace's. The viewport
+/// duty must clamp the very record the layout just read, or the all-view would
+/// stamp its window count onto a workspace it is only borrowing.
+pub fn applyViewParamsDelta(m: *model.Model, delta: model.LayoutParams) void {
+    m.viewParams().* = delta;
+}

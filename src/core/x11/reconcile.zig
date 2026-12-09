@@ -357,8 +357,9 @@ fn computeLayoutForWs(m: *const model.Model, ctx: *Ctx, plan: *Plan, ws: model.W
 
     // ONE activation gate, and it also SUPPLIES the geometry: gating on the
     // resolved kind keeps geometry in step with what the bar reports as the
-    // active layout (enabled AND registered).
-    const params = &m.ws[ws.index].params;
+    // active layout (enabled AND registered). The shown workspace reads the
+    // all-view's own configuration while that view is up.
+    const params = m.paramsForWs(ws);
     if (plan.fs_win == null) {
         var order_buf: [model.store_capacity]model.WindowId = undefined;
         // Local tiled members plus pinned tiled windows homed elsewhere, so a
