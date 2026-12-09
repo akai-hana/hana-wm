@@ -6,7 +6,6 @@
 # a fixed keysym. No includes, no themes, no clock-dependent settings.
 
 [tiling]
-enabled = true
 border_width = 4
 gap_width = 8
 
