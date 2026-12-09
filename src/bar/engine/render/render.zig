@@ -99,11 +99,17 @@ pub fn scanLiveFrame(s: *State) void {
         else
             0;
         // OR-accumulate all window masks in a single pass, collecting the
-        // current workspace's windows on the way.
+        // titled windows on the way. The snapshot feeds the title split view,
+        // which lists every window on the current workspace -- including
+        // minimized ones, still tagged there while parked offscreen -- plus,
+        // under the all-view, every foreign window actually on screen. A
+        // parked foreign window stays out: it has no on-screen cell to name.
         var combined_mask: u64 = 0;
         for (query.allWindowsInto(&s.snapshot)) |entry| {
             combined_mask |= entry.mask;
-            if (cur_bit != 0 and model.maskedOn(entry.mask, cur_ws) and
+            const on_current = cur_bit != 0 and model.maskedOn(entry.mask, cur_ws);
+            const all_view_shown = m.all_view_active and entry.presence != .parked;
+            if ((on_current or all_view_shown) and
                 s.frame.entries_len < state.max_frame_windows)
             {
                 // Id only: fillDrawCtx annotates title + geom before any
