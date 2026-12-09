@@ -121,6 +121,7 @@ fn occupantsInto(buf: *[model.max_workspaces]?model.WindowId) void {
 fn sweepWorkspaceBorders(comptime skip_tiled: bool) void {
     const cur = query.getCurrentWorkspace() orelse return;
     const cur_ws = model.WSId.fromIndex(cur);
+    const m = pipeline.state();
     var occupants: [model.max_workspaces]?model.WindowId = undefined;
     occupantsInto(&occupants);
     // Caller-owned scratch: a plain buffer instead of module-level State, so
@@ -133,7 +134,7 @@ fn sweepWorkspaceBorders(comptime skip_tiled: bool) void {
         // border must follow focus. The parked arm also skips pointless XCB
         // traffic that could race the park position (the unpark reconcile
         // re-establishes their color).
-        if (!model.visibleMasked(pipeline.state(), entry.presence, entry.mask, cur_ws)) continue;
+        if (!model.visibleMasked(m, entry.presence, entry.mask, cur_ws)) continue;
         if (comptime skip_tiled) {
             if (build_options.has_tiling and query.isTiledMode(win)) continue;
         }

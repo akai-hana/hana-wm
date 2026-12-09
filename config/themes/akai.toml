@@ -9,7 +9,7 @@
 # Color code values can be set to either of the following formats:
 # ("#RRGGBB" / RRGGBB / 0xRRGGBB)
 
-# Color palette knobs 
+# Color palette knobs
 # (purely convenience aliases. you can do wtv u want.)
 primary_color     = "#ac3232"
 secondary_color   = "#52263e"
@@ -65,7 +65,7 @@ fonts = [
 ]
 
 # When set as a percentage, this'll be the font's size in respect to bar height.
-# e.g. `100%` => font is as big as it could be, without spilling out of the bar. 
+# e.g. `100%` => font is as big as it could be, without spilling out of the bar.
 font_size = 72.5%
 
 # Basically, any value under 100% effectively acts as padding between the text
