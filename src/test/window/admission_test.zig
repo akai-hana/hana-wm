@@ -105,6 +105,35 @@ test "admission spawn placement: fifo -> head (0), lifo -> tail (null)" {
     try testing.expectEqual(@as(?usize, null), layout.spawnHeadSlot(&m, home));
 }
 
+// Under all-view the layout places every visible window, so the fifo head
+// decision must count that union, not only the home workspace's local list.
+test "admission spawn placement: all-view fifo counts every visible window" {
+    if (comptime !@import("build_options").has_tiling) return;
+    const layout = @import("layout_provider").provider;
+    const tiling = @import("tiling");
+    const contract = @import("tiling.contract");
+
+    var m = helpers.makeModel();
+    const home = model.WSId.fromIndex(0);
+    const ms_kind = tiling.layoutByName("master-stack") orelse return;
+    const ms = contract.moduleOf(ms_kind) orelse return;
+    const fifo_v = ms.fifo_variant orelse return;
+
+    // The new window lands on `home`; two more live on another workspace and
+    // are laid out here only because all-view is up.
+    try window_state_ops.register(&m, 10, home);
+    try window_state_ops.register(&m, 20, model.WSId.fromIndex(1));
+    try window_state_ops.register(&m, 21, model.WSId.fromIndex(1));
+    m.ws[home.index].params = .{ .kind = ms_kind, .variant_idx = fifo_v };
+
+    // Normal mode: home shows only the new window -> nothing to displace.
+    try testing.expectEqual(@as(?usize, null), layout.spawnHeadSlot(&m, home));
+
+    // All-view: three windows are placed, so the new one takes the head slot.
+    m.all_view_active = true;
+    try testing.expectEqual(@as(?usize, 0), layout.spawnHeadSlot(&m, home));
+}
+
 // ---- P1-19: the admission spine ----
 
 const build_options = @import("build_options");

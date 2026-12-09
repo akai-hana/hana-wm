@@ -709,7 +709,10 @@ fn spawnHeadSlotOf(m: *const model.Model, home: model.WSId) ?usize {
     const mv = contract.moduleOf(p.kind) orelse return null;
     const v = mv.fifo_variant orelse return null;
     if (p.variant_idx != v) return null;
-    if (m.ws[home.index].tiled_order.len <= 1) return null;
+    // Count the windows the layout will actually place here. While the
+    // all-view is shown that is every visible window, not just `home`'s local
+    // list, so a spawn into a one-window workspace still has a head to take.
+    if (model.tiledCountOnWs(m, home) <= 1) return null;
     return 0;
 }
 
