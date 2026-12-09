@@ -938,6 +938,9 @@ test "actions: global_layout propagates a layout cycle to all workspaces" {
         try std.testing.expectEqual(cycled, s.params.kind);
         try std.testing.expectEqual(@as(u8, 0), s.params.variant_idx);
     }
+    // The all-view's saved copy is machine-wide state too.
+    try std.testing.expectEqual(cycled, m.all_view_params.kind);
+    try std.testing.expectEqual(@as(u8, 0), m.all_view_params.variant_idx);
 
     // global_layout = false: only the current workspace moves; the rest keep
     // the kind the previous (global) cycle stamped.
@@ -948,6 +951,7 @@ test "actions: global_layout propagates a layout cycle to all workspaces" {
     window.cycleLayoutKind(1);
     try std.testing.expect(m.ws[m.current.index].params.kind != before);
     try std.testing.expectEqual(other_before, m.ws[other_idx].params.kind);
+    try std.testing.expectEqual(cycled, m.all_view_params.kind);
 }
 
 // P1-19 / P1-40: onWindowGone must fan out EXACTLY once per window

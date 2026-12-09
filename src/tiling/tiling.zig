@@ -624,10 +624,10 @@ pub fn swapFocusedWithPrevious(m: *model.Model) void {
     list.items[j] = focused;
 }
 
-/// Steps the current workspace's primary-column width fraction by `delta`,
-/// clamped to the shared master-width bounds.
+/// Steps the shown view's primary-column width fraction by `delta`, clamped to
+/// the shared master-width bounds.
 pub fn adjustPrimaryWidth(m: *model.Model, delta: f32) void {
-    const p = &m.ws[m.current.index].params;
+    const p = m.viewParams();
     p.primary_width = std.math.clamp(
         p.primary_width + delta,
         model.min_master_width,
@@ -705,7 +705,7 @@ fn viewportOf(kind: u8, count: usize, wa_width: u16) ?port.Viewport {
 /// active layout's fifo variant, or null (lifo, single-window lists,
 /// non-fifo layouts).
 fn spawnHeadSlotOf(m: *const model.Model, home: model.WSId) ?usize {
-    const p = &m.ws[home.index].params;
+    const p = m.paramsForWs(home);
     const mv = contract.moduleOf(p.kind) orelse return null;
     const v = mv.fifo_variant orelse return null;
     if (p.variant_idx != v) return null;
@@ -729,7 +729,7 @@ fn splitPlanOf(
     const md = contract.moduleOf(kind) orelse return null;
     if (!std.mem.eql(u8, md.name, "master")) return null;
     const ws = &m.ws[m.current.index];
-    const p = ws.params;
+    const p = m.viewParamsConst().*;
     const base: port.SplitPlan = .{
         .sign = if (primary_on_right) -1 else 1,
         .start = 0,

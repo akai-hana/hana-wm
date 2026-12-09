@@ -125,7 +125,9 @@ pub fn cycleLayoutKind(dir: i32) void {
 fn cycleActiveLayout(m: *model_mod.Model, dir: i32) void {
     if (!build_options.has_tiling) return;
     const cfg = &core.getState().config.tiling;
-    const p = &m.ws[m.current.index].params;
+    // The shown view owns the params: the all-view's copy while it is active,
+    // else the current workspace's.
+    const p = m.viewParams();
     const next_kind = layout.cycleKind(p.kind, dir, cfg.layouts.items);
     p.kind = next_kind;
     p.variant_idx = 0;
@@ -133,21 +135,24 @@ fn cycleActiveLayout(m: *model_mod.Model, dir: i32) void {
     // when set, the cycled kind propagates to every workspace so a layout
     // change is machine-wide. Mirrors the config-reload stamping
     // (model_config.applyConfigReload) but touches only `kind`/`variant_idx`,
-    // leaving per-workspace master counts and viewport state alone. The
-    // active workspace is stamped above; this loop covers the rest.
+    // leaving per-workspace master counts and viewport state alone.
     if (cfg.global_layout) {
-        for (&m.ws, 0..) |*s, i| {
-            if (i == m.current.index) continue;
+        for (&m.ws) |*s| {
             s.params.kind = next_kind;
             s.params.variant_idx = 0;
         }
+        // The view's own saved copy participates too: `global_layout` is
+        // machine-wide, so a change made while the view is off must not make
+        // the next entry show a stale layout.
+        m.all_view_params.kind = next_kind;
+        m.all_view_params.variant_idx = 0;
     }
 }
 
 pub fn stepVariantDir(dir: i32) void {
     if (layout.count == 0) return;
     const m = pipeline.mut();
-    const p = &m.ws[m.current.index].params;
+    const p = m.viewParams();
     const n = layout.variantCount(p.kind);
     p.variant_idx = @intCast(model_mod.wrapIndex(p.variant_idx, dir, n));
     retile(.{ .full_redraw = true }, null);
@@ -161,7 +166,7 @@ pub fn adjustPrimaryWidthAction(delta: f32) void {
 
 pub fn adjustPrimaryCount(delta: i32) void {
     const m = pipeline.mut();
-    const p = &m.ws[m.current.index].params;
+    const p = m.viewParams();
     const next = std.math.clamp(@as(i32, p.primary_count) + delta, 1, model_mod.max_primary_count);
     p.primary_count = @intCast(next);
     pipeline.reconcileGrab(.{});
@@ -169,7 +174,7 @@ pub fn adjustPrimaryCount(delta: i32) void {
 
 pub fn adjustSecondaryBalance(delta: f32) void {
     const m = pipeline.mut();
-    const p = &m.ws[m.current.index].params;
+    const p = m.viewParams();
     p.secondary_balance = std.math.clamp(p.secondary_balance + delta, -max_primary_swing, max_primary_swing);
     pipeline.reconcileGrab(.{});
 }
@@ -228,7 +233,7 @@ const viewport_inactive: ViewportContext =
 /// viewport hook: a layout "has a viewport" iff it provides the hook.
 /// Inactive for layouts without a viewport or an out-of-range kind.
 fn viewportContext(m: *const model_mod.Model) ViewportContext {
-    const p = &m.ws[m.current.index].params;
+    const p = m.viewParamsConst();
     const n = model_mod.tiledCountOnWs(m, m.current);
     const wa = usable_area.workArea(core.getState().screen);
     const vp = layout.viewport(p.kind, n, wa.width) orelse return viewport_inactive;
@@ -310,7 +315,7 @@ fn activeViewport() ?struct {
     // is the full screen without a bar, so a scroll layout works headless
     // too — the clamp target is bar-independent.
     const m = pipeline.mut();
-    const p = &m.ws[m.current.index].params;
+    const p = m.viewParams();
     const sc = viewportContext(m);
     if (!sc.active) return null;
     return .{ .m = m, .p = p, .sc = sc };

@@ -115,6 +115,11 @@ const StateFile = struct {
     current: u8,
     focused: ?u32,
     all_view_active: bool,
+    /// The all-view's OWN tiling configuration. Defaulted so a version-5 file
+    /// written before the view owned its params still parses; restore then
+    /// seeds it from the entered workspace (see `applyModelLevel`).
+    all_view_params: model.LayoutParams = .{},
+    all_view_params_seeded: bool = false,
     workspaces: [MAX_WS]WsRecord,
     windows: []const WindowRecord,
 };
@@ -328,6 +333,8 @@ pub fn save(allocator: std.mem.Allocator, m: *const model.Model, path: []const u
         .current = @intCast(m.current.index),
         .focused = m.focused,
         .all_view_active = m.all_view_active,
+        .all_view_params = m.all_view_params,
+        .all_view_params_seeded = m.all_view_params_seeded,
         .workspaces = snap.workspaces,
         .windows = snap.windows,
     };
@@ -416,6 +423,38 @@ fn dropAlreadyListed(list: anytype, earlier: []const model.WsState) void {
     }
 }
 
+/// Validates one restored params record against the live layout registry.
+/// Registry-driven layout kind: a persisted index that no longer resolves
+/// (module removed between runs) falls back to the config default kind,
+/// loudly. variant_idx is validated for the same reason: a bare ordinal whose
+/// variant list shrank would otherwise index past the module's own table --
+/// clamp to the reported count and say so. Shared by the per-workspace loop
+/// and the all-view's own record, which serialize the same shape.
+fn restoreLayoutParams(p: *model.LayoutParams) void {
+    const restored = layout.status(p.kind);
+    if (restored.active) {
+        const vc = restored.variant_count;
+        if (p.variant_idx >= vc) {
+            log.warn(
+                "handoff: clamping restored variant_idx {} to {} (layout " ++
+                    "'{}' exposes {} variant(s))",
+                .{ p.variant_idx, vc -| 1, p.kind, vc },
+            );
+            p.variant_idx = vc -| 1;
+        }
+    }
+    if (!restored.active and layout.count > 0) {
+        const fallback = resumableDefaultKind();
+        log.warn(
+            "handoff: restoring persisted layout kind {} which no " ++
+                "longer resolves ({} registered); using default kind {}",
+            .{ p.kind, layout.count, fallback },
+        );
+        p.kind = fallback;
+        p.variant_idx = 0;
+    }
+}
+
 /// Restores model-level fields: current/focused/all_view, per-workspace
 /// params, tiled_order and focus_mru (pruned to registered windows). Call
 /// AFTER the adoption phase registered the surviving windows. No feature
@@ -445,36 +484,23 @@ pub fn applyModelLevel(m: *model.Model) void {
     for (&m.ws, 0..) |*s, i| {
         const r = &f.workspaces[i];
         s.params = r.params;
-        // Registry-driven layout kind: a persisted index that no longer
-        // resolves (module removed between runs) falls back to the config
-        // default kind, loudly. variant_idx is validated for the same reason:
-        // a bare ordinal whose variant list shrank would otherwise index past
-        // the module's own table -- clamp to the reported count and say so.
-        const restored = layout.status(s.params.kind);
-        if (restored.active) {
-            const vc = restored.variant_count;
-            if (s.params.variant_idx >= vc) {
-                log.warn(
-                    "handoff: clamping restored variant_idx {} to {} (layout " ++
-                        "'{}' exposes {} variant(s))",
-                    .{ s.params.variant_idx, vc -| 1, s.params.kind, vc },
-                );
-                s.params.variant_idx = vc -| 1;
-            }
-        }
-        if (!restored.active and layout.count > 0) {
-            const fallback = resumableDefaultKind();
-            log.warn(
-                "handoff: restoring persisted layout kind {} which no " ++
-                    "longer resolves ({} registered); using default kind {}",
-                .{ s.params.kind, layout.count, fallback },
-            );
-            s.params.kind = fallback;
-            s.params.variant_idx = 0;
-        }
+        restoreLayoutParams(&s.params);
         restoreMembers(&s.tiled_order, r.tiled, m, model.max_tiled_per_ws);
         dropAlreadyListed(&s.tiled_order, m.ws[0..i]);
         restoreMembers(&s.focus_mru, r.mru, m, model.mru_capacity);
+    }
+
+    // The all-view's own tiling configuration, validated like any workspace's.
+    // A version-5 file written before the view owned its params parses with
+    // `seeded = false`; the FIRST toggle then seeds from the entered
+    // workspace, exactly as a fresh session would. A view restored as active
+    // is seeded now from the current workspace if the file did not carry one.
+    m.all_view_params = f.all_view_params;
+    m.all_view_params_seeded = f.all_view_params_seeded;
+    if (m.all_view_params_seeded) {
+        restoreLayoutParams(&m.all_view_params);
+    } else if (m.all_view_active) {
+        m.seedAllViewParams();
     }
 
     // Membership repair: the loop above rebuilds tiled_order from a file that

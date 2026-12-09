@@ -49,6 +49,10 @@ fn buildFixtureModel(m: *model.Model) !void {
     m.ws[0].params.primary_width = 0.6;
     m.ws[0].params.primary_count = 2;
     m.ws[1].params.viewport_offset = -1;
+    // The all-view owns a separate params record; give it values that differ
+    // from every workspace so the round trip proves it is not borrowed.
+    m.all_view_params = .{ .primary_width = 0.75, .primary_count = 3 };
+    m.all_view_params_seeded = true;
 }
 
 /// The window id set the restore path expects to see again (adoption would
@@ -79,6 +83,9 @@ test "F10: save/load keeps every window record and workspace field" {
     try testing.expectEqual(@as(u8, 1), recorded.current);
     try testing.expectEqual(@as(?model.WindowId, 1), recorded.focused);
     try testing.expect(recorded.all_view_active);
+    try testing.expect(recorded.all_view_params_seeded);
+    try testing.expectEqual(@as(f32, 0.75), recorded.all_view_params.primary_width);
+    try testing.expectEqual(@as(u8, 3), recorded.all_view_params.primary_count);
 
     // Store keys persist in sorted order: 1, 2, 3, 4.
     try testing.expectEqual(@as(usize, 4), recorded.windows.len);
@@ -165,6 +172,10 @@ test "F10: applyModelLevel restores focus, workspace state and every membership"
     try testing.expectEqual(@as(f32, 0.6), restored.ws[0].params.primary_width);
     try testing.expectEqual(@as(u8, 2), restored.ws[0].params.primary_count);
     try testing.expectEqual(@as(i32, -1), restored.ws[1].params.viewport_offset);
+    // The view's own record survives beside the workspace params.
+    try testing.expect(restored.all_view_params_seeded);
+    try testing.expectEqual(@as(f32, 0.75), restored.all_view_params.primary_width);
+    try testing.expectEqual(@as(u8, 3), restored.all_view_params.primary_count);
 
     // Membership fully reconstructed: every window has a home workspace and
     // sits in exactly one tiled order / presence list.
@@ -174,6 +185,52 @@ test "F10: applyModelLevel restores focus, workspace state and every membership"
     try testing.expect(model.visibleOn(&restored, 1, model.findHome(&restored, 1).?));
     try testing.expect(model.visibleOn(&restored, 2, model.findHome(&restored, 2).?));
     try testing.expect(model.visibleOn(&restored, 3, model.findHome(&restored, 3).?));
+}
+
+test "F10: applyModelLevel seeds an unseeded all-view from the current workspace" {
+    // A version-5 file written before the view owned its params parses with
+    // `seeded = false`; an active view must then adopt the current workspace,
+    // exactly as a fresh session's first toggle does.
+    var src = helpers.makeModel();
+    try buildFixtureModel(&src);
+    src.all_view_params = .{};
+    src.all_view_params_seeded = false;
+    src.ws[1].params.primary_width = 0.35;
+
+    var f = try scratch.TmpFile.init("apply_allview_seed");
+    defer f.deinit();
+    try session.save(testing.allocator, &src, f.path());
+    try testing.expect(session.loadToGlobal(page_alloc, f.path()));
+
+    var restored = helpers.makeModel();
+    try registerSurvivors(&restored);
+    session.applyModelLevel(&restored);
+
+    try testing.expect(restored.all_view_active);
+    try testing.expect(restored.all_view_params_seeded);
+    try testing.expectEqual(@as(f32, 0.35), restored.all_view_params.primary_width);
+}
+
+test "F10: applyModelLevel leaves an unseeded inactive all-view unseeded" {
+    // With the view off, the first entry must still adopt whatever workspace
+    // is current THEN -- so restore must not mark it seeded early.
+    var src = helpers.makeModel();
+    try buildFixtureModel(&src);
+    src.all_view_active = false;
+    src.all_view_params = .{};
+    src.all_view_params_seeded = false;
+
+    var f = try scratch.TmpFile.init("apply_allview_inactive");
+    defer f.deinit();
+    try session.save(testing.allocator, &src, f.path());
+    try testing.expect(session.loadToGlobal(page_alloc, f.path()));
+
+    var restored = helpers.makeModel();
+    try registerSurvivors(&restored);
+    session.applyModelLevel(&restored);
+
+    try testing.expect(!restored.all_view_active);
+    try testing.expect(!restored.all_view_params_seeded);
 }
 
 test "F10: applyModelLevel drops duplicate tiled_order and mru entries" {
