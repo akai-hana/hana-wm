@@ -296,6 +296,15 @@ test "splitPlan: master routes, stack balance rules, fallbacks to null" {
     // anything but master (and no resolved layout at all) -> float fallback
     try testing.expect(layout.splitPlan(&m, 2, .left, srect, wa, false, monocle) == null);
     try testing.expect(layout.splitPlan(&m, 2, .left, srect, wa, false, 255) == null);
+
+    // A foreign window the all-view shows is in the placed order even though
+    // it is absent from the current workspace's home list. Its interior
+    // divider must resolve to the balance knob, not the float fallback.
+    try window_state_ops.register(&m, 3, WSId.fromIndex(1));
+    m.all_view_active = true;
+    const foreign_rect: model.Rect = .{ .x = 600, .y = 400, .width = 680, .height = 300 };
+    const f = layout.splitPlan(&m, 3, .top, foreign_rect, wa, false, master).?;
+    try testing.expectEqual(floating.SplitKnob.balance, f.knob);
 }
 
 test "mappedSplitDelta: total displacement in knob units" {

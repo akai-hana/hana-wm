@@ -731,7 +731,6 @@ fn splitPlanOf(
 ) ?port.SplitPlan {
     const md = contract.moduleOf(kind) orelse return null;
     if (!std.mem.eql(u8, md.name, "master")) return null;
-    const ws = &m.ws[m.current.index];
     const p = m.viewParamsConst().*;
     const base: port.SplitPlan = .{
         .sign = if (primary_on_right) -1 else 1,
@@ -747,7 +746,12 @@ fn splitPlanOf(
             return s;
         },
         .top, .bottom => {
-            const idx = ws.tiled_order.indexOfScalar(win) orelse return null;
+            // The slot index comes from the SAME order the layout places, so
+            // a foreign window shown by the all-view resolves too (its home
+            // list would not contain it).
+            var order_buf: [model.store_capacity]model.WindowId = undefined;
+            const order = order_buf[0..model.tiledOrderOnWs(m, m.current, &order_buf)];
+            const idx = std.mem.indexOfScalar(model.WindowId, order, win) orelse return null;
             if (idx < p.primary_count) return null; // master rows: no knob
             const outer = if (edge == .top)
                 rect.y <= wa.y
