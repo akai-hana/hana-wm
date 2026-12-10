@@ -691,6 +691,58 @@ test "actions: a workspace switch bumps the layout fact only when the variant di
     try std.testing.expectEqual(stepped + 2, core.layout.rev());
 }
 
+// The all-view is a shown view of its own: entering or leaving it can change
+// the kind/variant the layout segments render (the view keeps its own pair
+// once seeded), so the toggle must bump the layout fact exactly when that
+// pair changes -- and stay quiet when it does not.
+test "actions: an all-view toggle bumps the layout fact only when the effective pair differs" {
+    var fx = try fixture.setUp("actions_test");
+    defer fx.deinit();
+    const m = pipeline.mut();
+    const home: u8 = @intCast(m.current.index);
+
+    const cfg_layouts = core.getState().config.tiling.layouts.items;
+    var kind: u8 = m.ws[home].params.kind;
+    var guard: usize = 0;
+    while (tiling.variantCount(kind) <= 1 and guard < cfg_layouts.len) : (guard += 1)
+        kind = tiling.cycleKind(kind, 1, cfg_layouts);
+    if (tiling.variantCount(kind) <= 1) return; // no multi-variant layout compiled
+    const other_kind = tiling.cycleKind(kind, 1, cfg_layouts);
+    if (other_kind == kind) return; // no second layout to distinguish
+
+    // Enter the view on a workspace of one kind, then give the view another.
+    m.ws[home].params = .{ .kind = kind };
+    workspaces.allWorkspaces();
+    if (!m.all_view_active) return;
+    m.all_view_params.kind = other_kind;
+
+    // Leaving the view changes what the bar renders -> one bump.
+    const leaving = core.layout.rev();
+    workspaces.allWorkspaces();
+    fx.flush();
+    try std.testing.expect(!m.all_view_active);
+    try std.testing.expectEqual(leaving +% 1, core.layout.rev());
+
+    // Re-entering the seeded view changes it back -> another bump.
+    const reentering = core.layout.rev();
+    workspaces.allWorkspaces();
+    fx.flush();
+    try std.testing.expect(m.all_view_active);
+    try std.testing.expectEqual(reentering +% 1, core.layout.rev());
+
+    // Match the pair, then round-trip: nothing the segments render changes,
+    // so neither direction may churn the fact.
+    m.all_view_params.kind = m.ws[m.current.index].params.kind;
+    m.all_view_params.variant_idx = m.ws[m.current.index].params.variant_idx;
+    workspaces.allWorkspaces(); // exit
+    fx.flush();
+    const quiet = core.layout.rev();
+    workspaces.allWorkspaces(); // re-enter
+    fx.flush();
+    try std.testing.expect(m.all_view_active);
+    try std.testing.expectEqual(quiet, core.layout.rev());
+}
+
 // P1-10 / ICCCM 4.1.5: a DENIED ConfigureRequest must still be answered with
 // a synthetic ConfigureNotify carrying the geometry the window actually has,
 // so a self-resizing client learns the WM overruled it instead of wedging
