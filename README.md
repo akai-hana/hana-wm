@@ -220,7 +220,7 @@ Some optional features:
 - Tiling layouts: master-stack, monocle, grid, fibonacci, scroll, leaf (some have variants)
 - Per-window tiling/floating, toggleable and set by window rules
 - Fullscreen and minimize, with LIFO/FIFO restore order
-- Workspaces: window tags, multi-workspace tagging, pinning, all-view mode
+- Workspaces: window tags, multi-workspace tagging, pinning, all-view mode with its own tiling layout
 - Per-workspace layouts, or one global layout
 - Per-program window rules: send a class to a workspace, or admit it as floating
 - Per-workspace config and rules (`[workspace.rules.N]` tables)
@@ -287,6 +287,8 @@ All window state lives in `src/core/model.zig`. Writes to `tiled_order` (which k
 ## Workspaces
 
 Workspaces are tags: a window can be on several, or pinned to all. EWMH pagers can switch workspaces and move windows, but EWMH's all-desktops request is ignored, since tags don't map to it. Per-program and per-workspace rules decide how new windows arrive (see [Config](#config)).
+
+All-view tiles every visible window together on one screen. It owns its tiling configuration: the layout is seeded once from the workspace where the view is first entered, then kept across toggles, so switching workspaces while the view is closed does not change it. Layout keys pressed while the view is shown change the view, not the workspace underneath.
 
 ---
 
