@@ -233,6 +233,60 @@ test "F10: applyModelLevel leaves an unseeded inactive all-view unseeded" {
     try testing.expect(!restored.all_view_params_seeded);
 }
 
+test "F10: a pre-all-view state file (no view fields) restores and seeds on entry" {
+    // The literal upgrade path: a file written BEFORE the all-view owned its
+    // params. The new fields are additive with defaults, so this must parse --
+    // no hand-built "seeded = false" struct, an actual old-shaped file.
+    const OldWs = struct {
+        params: model.LayoutParams,
+        tiled: []const u32,
+        mru: []const u32,
+    };
+    const OldState = struct {
+        version: u32 = 5,
+        current: u8,
+        focused: ?u32,
+        all_view_active: bool,
+        workspaces: [model.max_workspaces]OldWs,
+        windows: []const session.WindowRecord,
+    };
+
+    var workspaces: [model.max_workspaces]OldWs = undefined;
+    for (&workspaces) |*w| w.* = .{ .params = .{}, .tiled = &.{}, .mru = &.{} };
+    // The view was active on workspace 2, whose params the seed must adopt.
+    workspaces[1].params.primary_width = 0.35;
+    const old = OldState{
+        .current = 1,
+        .focused = null,
+        .all_view_active = true,
+        .workspaces = workspaces,
+        .windows = &.{},
+    };
+
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try std.json.Stringify.value(old, .{ .whitespace = .indent_2 }, &aw.writer);
+    try aw.writer.flush();
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "all_view_params") == null);
+
+    var f = try scratch.TmpFile.init("pre_allview_fields");
+    defer f.deinit();
+    try f.write(aw.written());
+    try testing.expect(session.loadToGlobal(page_alloc, f.path()));
+
+    // Parsed with the defaults: unseeded, view params untouched.
+    const recorded = session.loaded().?;
+    try testing.expect(!recorded.all_view_params_seeded);
+    try testing.expectEqual(@as(f32, 0.5), recorded.all_view_params.primary_width);
+
+    // The active view then seeds from the workspace it was entered on.
+    var restored = helpers.makeModel();
+    session.applyModelLevel(&restored);
+    try testing.expect(restored.all_view_active);
+    try testing.expect(restored.all_view_params_seeded);
+    try testing.expectEqual(@as(f32, 0.35), restored.all_view_params.primary_width);
+}
+
 test "F10: applyModelLevel drops duplicate tiled_order and mru entries" {
     var src = helpers.makeModel();
     try buildFixtureModel(&src);
