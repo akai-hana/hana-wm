@@ -22,10 +22,14 @@ const window_mods = @import("window_modules").modules;
 const MAX_WS = model.max_workspaces;
 
 /// Wire-format revision of the restore file; failed or older revisions are
-/// rejected in loadToGlobal, never migrated. Bumped when the durable record
-/// shape changes. The per-blob header is versioned SEPARATELY
-/// (`ext_format_version`): changing the header does not change the record
-/// shape, so a v5 file with a v1 ordinal blob header is still a v5 file.
+/// rejected in loadToGlobal, never migrated. Bumped only for a BREAKING record
+/// change: a new field that defaults correctly on an older file (such as
+/// `all_view_params`) is additive and keeps the version, so an upgrade keeps
+/// the user's session. Downgrades are not supported -- an older binary sees
+/// the unknown field, fails the parse, and boots fresh. The per-blob header is
+/// versioned SEPARATELY (`ext_format_version`): changing the header does not
+/// change the record shape, so a v5 file with a v1 ordinal blob header is
+/// still a v5 file.
 const handoff_version: u32 = 5;
 
 /// The per-window feature blob header format: every blob is wrapped as
