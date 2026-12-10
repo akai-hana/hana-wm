@@ -124,6 +124,16 @@ count; only meaningful with `global_layout = false`). Window chrome
 (`gap_width`, `border_width`, `border_focused`, `border_unfocused`)
 lives in `[tiling]` itself, usually themed by the theme file.
 
+Tiling itself is a build feature, not a config switch: there is no
+`[tiling] enabled` key. A config that still sets one gets an "unrecognized
+key" warning and the key is ignored.
+
+A config reload re-stamps every workspace's layout from this section. The
+all-view's own saved layout is re-stamped from the same template (its runtime
+viewport is preserved), not from the entered workspace's per-workspace
+overrides; an all-view that is not currently shown re-seeds from the workspace
+it is next entered on.
+
 ### `[drag]`
 
 `snap_distance` for the drag-and-drop placement behavior.
