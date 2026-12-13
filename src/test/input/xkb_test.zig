@@ -19,7 +19,7 @@ const Pair = struct { kc: u8, sym: u32 };
 /// same way `XkbState.init` builds it, so the lookups below exercise the
 /// production wiring rather than a re-implementation.
 fn stateOf(pairs: []const Pair) !xkb.XkbState {
-    var table: [keymap.x11_max_keycode]u32 = [_]u32{NoSymbol} ** keymap.x11_max_keycode;
+    var table: [keymap.x11_max_keycode]u32 = @splat(NoSymbol);
     for (pairs) |p| table[p.kc] = p.sym;
     const ctx = keymap.xkb.xkb_context_new(keymap.xkb.XKB_CONTEXT_NO_FLAGS) orelse
         return error.XkbContextFailed;

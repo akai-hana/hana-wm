@@ -14,7 +14,7 @@ const Pair = struct { kc: u8, sym: u32 };
 
 /// A forward table with the given (keycode, keysym) pairs, NoSymbol elsewhere.
 fn tableOf(pairs: []const Pair) [keymap.x11_max_keycode]u32 {
-    var t: [keymap.x11_max_keycode]u32 = [_]u32{NoSymbol} ** keymap.x11_max_keycode;
+    var t: [keymap.x11_max_keycode]u32 = @splat(NoSymbol);
     for (pairs) |p| t[p.kc] = p.sym;
     return t;
 }
@@ -87,7 +87,7 @@ test "keymap: a run of duplicates of one keysym collapses to the lowest" {
 test "keymap: an empty table yields an empty index, not a garbage one" {
     // len == 0 is the case the bisection must survive: hi == lo on entry, so
     // it must return null without reading the uninitialized tail.
-    const t: [keymap.x11_max_keycode]u32 = [_]u32{NoSymbol} ** keymap.x11_max_keycode;
+    const t: [keymap.x11_max_keycode]u32 = @splat(NoSymbol);
     const idx = keymap.buildReverseIndex(t);
     try std.testing.expectEqual(@as(usize, 0), idx.len);
     try std.testing.expectEqual(@as(?u8, null), lookup(&idx, 0x0061));
@@ -97,7 +97,7 @@ test "keymap: keycodes below the X11 floor are never indexed" {
     // 0..7 are reserved. A table with a symbol at keycode 3 must not surface
     // it: those keycodes are not deliverable, so a binding resolved to one
     // could never fire.
-    var t: [keymap.x11_max_keycode]u32 = [_]u32{NoSymbol} ** keymap.x11_max_keycode;
+    var t: [keymap.x11_max_keycode]u32 = @splat(NoSymbol);
     t[3] = 0x0061;
     t[8] = 0x0062;
     const idx = keymap.buildReverseIndex(t);

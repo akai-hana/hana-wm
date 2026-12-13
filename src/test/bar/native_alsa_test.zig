@@ -86,8 +86,8 @@ test "card name extraction stops at the NUL and tolerates a full field" {
     // Exercises the same helper cardName calls (native_alsa.clipToFirstNul),
     // not a locally re-derived extraction: a regression in the real one
     // fails here.
-    const full = "a" ** 32;
-    try std.testing.expectEqual(@as(usize, 32), native_alsa.clipToFirstNul(full).len);
+    const full: [32]u8 = @splat('a');
+    try std.testing.expectEqual(@as(usize, 32), native_alsa.clipToFirstNul(&full).len);
 
     const padded = [_]u8{ 'H', 'D', 'A', 0, 0, 0 };
     try std.testing.expectEqualStrings("HDA", native_alsa.clipToFirstNul(&padded));

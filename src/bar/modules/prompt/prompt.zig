@@ -256,7 +256,7 @@ fn handleKeyPress(event: *const contract.KeyPress) bool {
     }
 
     // Tab: accept ghost completion
-    if (sym == @intFromEnum(XK.Tab) and g.vim_state.mode == .insert) {
+    if (sym == @backingInt(XK.Tab) and g.vim_state.mode == .insert) {
         return acceptGhost();
     }
 

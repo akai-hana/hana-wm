@@ -28,14 +28,14 @@ const CompState = struct {
     // Completion table: `max_completions` fixed 65-byte zero-terminated slots,
     // embedded in the global so no allocation/partial-OOM bookkeeping exists.
     // `comp_count` is the live length; slots beyond it are stale.
-    comp_names: [max_completions][max_completion_len + 1:0]u8 = .{.{0} ** (max_completion_len + 1)} ** max_completions,
+    comp_names: [max_completions][max_completion_len + 1:0]u8 = @splat(@splat(0)),
     comp_count: usize = 0,
 
     // Ghost text: the completion suffix shown dimmed after the cursor.
-    ghost_buf: [max_completion_len:0]u8 = .{0} ** max_completion_len,
+    ghost_buf: [max_completion_len:0]u8 = @splat(0),
     ghost_len: usize = 0,
 
-    hist_entries: [max_history][max_history_line + 1:0]u8 = .{.{0} ** (max_history_line + 1)} ** max_history,
+    hist_entries: [max_history][max_history_line + 1:0]u8 = @splat(@splat(0)),
     hist_count: usize = 0,
     hist_head: usize = 0,
     is_hist_loaded: bool = false,
@@ -300,14 +300,14 @@ fn histAppendToFile(cmd: []const u8) void {
     _ = std.Io.Dir.cwd().createDirPathStatus(
         io,
         parent,
-        @enumFromInt(0o700),
+        @fromBackingInt(@intCast(0o700)),
     ) catch return;
 
-    // `truncate = false` appends: Zig 0.16's create options have no append
-    // flag, so the write offset comes from the current end of file.
+    // `truncate = false` appends: the create options have no append flag,
+    // so the write offset comes from the current end of file.
     var file = std.Io.Dir.cwd().createFile(io, file_path, .{
         .truncate = false,
-        .permissions = @enumFromInt(snapshot.restricted_file_mode),
+        .permissions = @fromBackingInt(@intCast(snapshot.restricted_file_mode)),
     }) catch return;
     defer file.close(io);
 

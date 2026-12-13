@@ -62,15 +62,12 @@ pub fn consumeReload() bool {
 // libc bindings for execv/setenv (no stdlib wrappers exist). execv (not
 // execvp) is deliberate: we hand it the absolute self path (no PATH lookup),
 // and the variadic form inherits the environ carrying DISPLAY and HANA_RESTORE.
-const c = @cImport({
-    @cInclude("unistd.h");
-    @cInclude("stdlib.h");
-});
+const c = @import("c_libc");
 
 /// c_allocator-owned, NUL-terminated copy of `src`, or die: the X connection
 /// is already closed, so ending the session is all that is left.
 fn mustDupeZ(src: []const u8, what: []const u8) [:0]const u8 {
-    return std.heap.c_allocator.dupeZ(u8, src) catch {
+    return std.heap.c_allocator.dupeSentinel(u8, src, 0) catch {
         log.err("restart: out of memory copying {s}", .{what});
         std.process.exit(1);
     };
@@ -98,7 +95,7 @@ pub fn init() void {
         );
         exec_path_z = null;
     } else {
-        exec_path_z = std.heap.c_allocator.dupeZ(u8, buf[0..n]) catch null;
+        exec_path_z = std.heap.c_allocator.dupeSentinel(u8, buf[0..n], 0) catch null;
     }
 }
 
@@ -167,8 +164,8 @@ pub fn currentHandoff(restore_path: []const u8, config_snapshot: ?[:0]const u8) 
 /// fork-then-exit would make xinit tear down Xorg mid-hand-off.
 ///
 /// The restore path crosses via `restore_env`: execv inherits environ, and
-/// Zig 0.16's `main() !void` cannot read argv, so the environment is the one
-/// channel a fresh boot can see.
+/// `main() !void` cannot read argv, so the environment is the one channel a
+/// fresh boot can see.
 pub fn execNext(handoff: Handoff) noreturn {
     const self_z = handoff.self_path;
     const restore_z = mustDupeZ(handoff.restore_path, "restore path");
@@ -212,7 +209,7 @@ fn signalHandler(signo: std.posix.SIG) callconv(.c) void {
     // Clamp past-63 signal numbers rather than panic: a panic in an
     // async-signal handler cannot unwind and would abort the process; a
     // clamped signal still lands in the bitmap and still gets dispatched.
-    const bit: u6 = @intCast(@min(@intFromEnum(signo), 63));
+    const bit: u6 = @intCast(@min(@backingInt(signo), 63));
     _ = pending_signals.fetchOr(@as(u64, 1) << bit, .release);
     writeWakeToken();
 }
@@ -426,7 +423,7 @@ pub fn readFd() std.posix.fd_t {
 // Dispatches one signal from the pending-signals bitmap (the pipe byte is
 // only a wake token; the number comes from the bitmap).
 fn dispatchSignal(pending_sig: u8) void {
-    switch (@as(std.posix.SIG, @enumFromInt(pending_sig))) {
+    switch (@as(std.posix.SIG, @fromBackingInt(@intCast(pending_sig)))) {
         .HUP => reload(),
         // Runs on the event loop, NOT in the signal handler, so flag work is safe.
         .USR1 => requestReexec(),

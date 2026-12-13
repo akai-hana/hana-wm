@@ -15,12 +15,7 @@
 const std = @import("std");
 const core = @import("core");
 
-const c = @cImport({
-    @cInclude("unistd.h");
-    @cInclude("sys/wait.h");
-    @cInclude("signal.h");
-    @cInclude("poll.h");
-});
+const c = @import("c_libc");
 
 const log = std.log.scoped(.bar);
 

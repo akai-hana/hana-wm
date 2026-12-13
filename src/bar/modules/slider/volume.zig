@@ -27,10 +27,7 @@ const spawn_capture = @import("spawn_capture");
 const core = @import("core");
 const native_alsa = @import("native_alsa");
 
-const c = @cImport({
-    @cInclude("unistd.h");
-    @cInclude("stdlib.h");
-});
+const c = @import("c_libc");
 
 const default_format = "VOL {pct}%";
 const default_muted_format = "MUTE";
@@ -138,7 +135,7 @@ fn pulseReachable() bool {
     var rt: [64]u8 = undefined;
     var path: [256]u8 = undefined;
     const dir = if (c.getenv("XDG_RUNTIME_DIR")) |e| std.mem.span(e) else std.fmt.bufPrint(&rt, "/run/user/{d}", .{c.getuid()}) catch return false;
-    const p = std.fmt.bufPrintZ(&path, "{s}/pulse/native", .{dir}) catch return false;
+    const p = std.fmt.bufPrintSentinel(&path, "{s}/pulse/native", .{dir}, 0) catch return false;
     return c.access(p, c.F_OK) == 0;
 }
 

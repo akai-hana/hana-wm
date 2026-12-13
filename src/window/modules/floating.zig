@@ -75,7 +75,7 @@ pub fn grabEdge(x: i16, y: i16, rect: model.Rect) ?GrabEdge {
     const y1: i32 = rect.y + @as(i32, rect.height);
     var best_dist: i32 = edge_band + 1;
     var best: ?GrabEdge = null;
-    // @abs is unsigned in 0.16, so cast back; screen coordinates keep the
+    // @abs is unsigned, so cast back; screen coordinates keep the
     // signed distance from overflowing i32.
     const cand = [_]struct { GrabEdge, i32 }{
         .{ .left, @intCast(@abs(px - x0)) },

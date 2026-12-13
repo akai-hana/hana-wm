@@ -92,12 +92,12 @@ test "F10: save/load keeps every window record and workspace field" {
     const w1 = recorded.windows[0];
     try testing.expectEqual(@as(model.WindowId, 1), w1.win);
     try testing.expectEqual(@as(model.Mask, model.bit(model.WSId.fromIndex(0))), w1.mask);
-    try testing.expect(@intFromEnum(w1.anchor) == @intFromEnum(model.BaseMode.tiled));
+    try testing.expect(@backingInt(w1.anchor) == @backingInt(model.BaseMode.tiled));
     try testing.expect(w1.presence == .present);
     try testing.expect(w1.covering_ws == null);
     try testing.expectEqual(@as(model.WindowId, 3), recorded.windows[2].win);
     try testing.expectEqual(@as(model.WindowId, 4), recorded.windows[3].win);
-    try testing.expect(@intFromEnum(recorded.windows[3].anchor) == @intFromEnum(model.BaseMode.floating));
+    try testing.expect(@backingInt(recorded.windows[3].anchor) == @backingInt(model.BaseMode.floating));
     const fr = recorded.windows[3].anchor.floating;
     try testing.expectEqual(@as(i32, 5), fr.x);
     try testing.expectEqual(@as(i32, 6), fr.y);

@@ -836,11 +836,11 @@ test "Diagnostics.line clips an over-long diagnostic instead of erroring" {
     // bufPrint refuses rather than truncating; line() must swallow that and
     // report it, because --check-config printing a >1KiB diagnostic used to
     // abort the whole check with a propagated NoSpaceLeft.
-    const long_msg = "y" ** 4096;
+    const long_msg: [4096]u8 = @splat('y');
     const d: diagnostics.Diagnostic = .{
         .level = .warn,
         .module = "mod",
-        .message = long_msg,
+        .message = &long_msg,
     };
     var buf: [64]u8 = undefined;
     const clipped = diagnostics.Diagnostics.line(d, &buf);

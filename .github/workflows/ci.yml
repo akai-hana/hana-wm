@@ -60,11 +60,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # hana's build.zig.zon pins minimum_zig_version = 0.16.0; match it for
+      # hana's build.zig.zon pins minimum_zig_version = 0.17.1; match it for
       # reproducible CI rather than drifting on a moving `master`.
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.16.0
+          version: 0.17.1
 
       # Content-addressed build cache: a warm run only recompiles what the
       # diff touched. Keyed on the Zig sources (+ sha) so a source change saves
@@ -132,7 +132,7 @@ jobs:
 
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.16.0
+          version: 0.17.1
 
       # xdotool drives the synthetic input, x11-utils provides xprop/xwininfo
       # for the golden diff, x11-xserver-utils provides xset for the display
@@ -202,7 +202,7 @@ jobs:
 
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.16.0
+          version: 0.17.1
 
       # Each scenario builds in its own persistent copy under /tmp, and the
       # script keeps each copy's .zig-cache between runs. Caching that directory
@@ -249,7 +249,7 @@ jobs:
 
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.16.0
+          version: 0.17.1
 
       - name: Install X11 + harness tools
         run: |

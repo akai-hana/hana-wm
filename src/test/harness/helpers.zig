@@ -183,7 +183,7 @@ pub fn benchLog(comptime fmt: []const u8, args: anytype) void {
         cwd.createDirPath(io, ".zig-cache/bench") catch return;
         bench_file = cwd.createFile(io, ".zig-cache/bench/timings.txt", .{
             .truncate = false,
-            .permissions = @enumFromInt(0o644),
+            .permissions = @fromBackingInt(@intCast(0o644)),
         }) catch return;
     }
     // Append a newline only if the caller's format does not already end in
@@ -198,8 +198,8 @@ pub fn benchLog(comptime fmt: []const u8, args: anytype) void {
     // like every other error here. CreateFileOptions has no append mode, so
     // EOF is re-established by hand -- and createFile leaves the handle at
     // START OF FILE, so a fresh process must seek before its first record or
-    // it clobbers the previous run's tail. std.os.linux wraps no lseek at
-    // 0.16, so we reach for it through the fused built-in end endpoints;
+    // it clobbers the previous run's tail. std.os.linux wraps no lseek, so
+    // we reach for it through the fused built-in end endpoints;
     // wrap the syscall for plain portability to our Linux-only test harness.
     var locked = false;
     if (f.lock(io, .exclusive)) {

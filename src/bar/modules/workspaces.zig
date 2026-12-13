@@ -47,7 +47,7 @@ const fallback_width: u16 = 270;
 /// within a cell, constant across cells.
 const all_view_label = "花";
 const TagsState = struct {
-    label_widths: [workspace_labels.len]u16 = [_]u16{0} ** workspace_labels.len,
+    label_widths: [workspace_labels.len]u16 = @splat(0),
     ws_width: u16 = 0,
     cache_valid: bool = false,
     cache_ws_current: u8 = 0,

@@ -67,20 +67,22 @@ const table: []const u8 = blk: {
     for (WM.multi_binder_hooks) |hook| {
         out = out ++ "WindowModule\t" ++ hook ++ "\tmulti\tregistry loop\n";
     }
-    for (std.meta.fields(WM)) |f| {
-        if (listed(WM.single_binder_hooks, f.name)) continue;
-        if (listed(&WM.multi_binder_hooks, f.name)) continue;
-        out = out ++ "WindowModule\t" ++ f.name ++ "\tdata\t-\n";
+    const wm_info = @typeInfo(WM).@"struct";
+    for (wm_info.field_names) |name| {
+        if (listed(WM.single_binder_hooks, name)) continue;
+        if (listed(&WM.multi_binder_hooks, name)) continue;
+        out = out ++ "WindowModule\t" ++ name ++ "\tdata\t-\n";
     }
 
     const Seg = bar_contract.Segment;
     for (Seg.single_binder_hooks) |hook| {
         out = out ++ "Segment\t" ++ hook ++ "\tsingle\tproviderOf\n";
     }
-    for (std.meta.fields(Seg)) |f| {
-        if (listed(&Seg.single_binder_hooks, f.name)) continue;
-        const kind: []const u8 = if (isHookField(f.type)) "multi" else "data";
-        out = out ++ "Segment\t" ++ f.name ++ "\t" ++ kind ++ "\tbar walk\n";
+    const seg_info = @typeInfo(Seg).@"struct";
+    for (seg_info.field_names, seg_info.field_types) |name, T| {
+        if (listed(&Seg.single_binder_hooks, name)) continue;
+        const kind: []const u8 = if (isHookField(T)) "multi" else "data";
+        out = out ++ "Segment\t" ++ name ++ "\t" ++ kind ++ "\tbar walk\n";
     }
 
     break :blk out;

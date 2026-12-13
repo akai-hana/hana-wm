@@ -12,14 +12,14 @@ const xcb = core.xcb;
 const drawing = @import("drawing");
 
 pub const XK = core.XK;
-const xk_back_space = @intFromEnum(XK.BackSpace);
-pub const xk_return = @intFromEnum(XK.Return);
-pub const xk_escape = @intFromEnum(XK.Escape);
-const xk_delete = @intFromEnum(XK.Delete);
-pub const xk_left = @intFromEnum(XK.Left);
-pub const xk_right = @intFromEnum(XK.Right);
-pub const xk_home = @intFromEnum(XK.Home);
-pub const xk_end = @intFromEnum(XK.End);
+const xk_back_space = @backingInt(XK.BackSpace);
+pub const xk_return = @backingInt(XK.Return);
+pub const xk_escape = @backingInt(XK.Escape);
+const xk_delete = @backingInt(XK.Delete);
+pub const xk_left = @backingInt(XK.Left);
+pub const xk_right = @backingInt(XK.Right);
+pub const xk_home = @backingInt(XK.Home);
+pub const xk_end = @backingInt(XK.End);
 
 /// 256 input chars fits a full `.desktop` file path plus arguments, the
 /// longest payload a run-segment entry can produce.

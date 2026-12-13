@@ -16,9 +16,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const xcb = @cImport({
-    @cInclude("xcb/xcb.h");
-});
+const xcb = @import("c_xcb");
 
 const events = @import("events");
 

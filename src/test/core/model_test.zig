@@ -58,7 +58,7 @@ const addFloating = helpers.addFloating;
 const registerRange = helpers.registerRange;
 
 fn eqBase(a: model.BaseMode, b: model.BaseMode) bool {
-    if (@intFromEnum(a) != @intFromEnum(b)) return false;
+    if (@backingInt(a) != @backingInt(b)) return false;
     return switch (a) {
         .tiled => true,
         .floating => |r| r.eql(b.floating),

@@ -132,7 +132,7 @@ fn fieldTypeAt(comptime root: type, comptime path: []const u8) ?type {
         var it = std.mem.splitScalar(u8, path, '.');
         while (it.next()) |seg| {
             const idx = std.meta.fieldIndex(cur, seg) orelse return null;
-            const t = std.meta.fields(cur)[idx].type;
+            const t = @typeInfo(cur).@"struct".field_types[idx];
             // Last segment is the answer even when its type is a struct
             // (ScalableValue IS one); treating it as a waypoint would make
             // every size knob look like a dangling path.
@@ -224,9 +224,9 @@ pub fn validateTable(
         // container-scope comptime block and reports a bogus arity error.
         var unclaimed: []const u8 = "";
         var unclaimed_n: usize = 0;
-        for (std.meta.fields(CfgT)) |f| {
-            if (!isScalarLeaf(f.type)) continue;
-            const path = f.name;
+        const cfg_info = @typeInfo(CfgT).@"struct";
+        for (cfg_info.field_names, cfg_info.field_types) |path, T| {
+            if (!isScalarLeaf(T)) continue;
             var covered = false;
             for (knobs) |k| {
                 if (std.mem.eql(u8, k.target, path)) covered = true;
@@ -695,7 +695,7 @@ fn valueLabels(comptime kind: Kind) []const []const u8 {
     return switch (kind) {
         .enum_read => |er| comptime blk: {
             var out: []const []const u8 = &.{};
-            for (std.meta.fields(er.T)) |f| out = out ++ &[_][]const u8{f.name};
+            for (@typeInfo(er.T).@"enum".field_names) |name| out = out ++ &[_][]const u8{name};
             break :blk out;
         },
         else => &.{},

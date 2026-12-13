@@ -5,11 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 // libc bindings for fork/exec/wait/prctl (no stdlib wrappers exist).
-const c = @cImport({
-    @cInclude("unistd.h");
-    @cInclude("sys/wait.h");
-    @cInclude("sys/prctl.h");
-});
+const c = @import("c_libc");
 
 /// Installs hana as a child subreaper (PR_SET_CHILD_SUBREAPER), once, before
 /// anything forks. Without it an orphaned grandchild re-parents to init/PID 1
@@ -102,7 +98,7 @@ fn resolveCmdZ(alloc: std.mem.Allocator, cmd: []const u8, buf: *[stack_cmd_capac
         buf[cmd.len] = 0;
         return .{ .z = buf[0..cmd.len :0] };
     }
-    const heap = try alloc.dupeZ(u8, cmd);
+    const heap = try alloc.dupeSentinel(u8, cmd, 0);
     return .{ .z = heap, .heap = heap };
 }
 

@@ -13,12 +13,9 @@ const testing = std.testing;
 
 const config = @import("config");
 
-// libc bindings for setenv/chdir; the 0.16 stdlib has no wrappers for them,
+// libc bindings for setenv/chdir; the stdlib has no wrappers for them,
 // mirroring the pattern process.zig and events.zig already use.
-const libc = @cImport({
-    @cInclude("unistd.h");
-    @cInclude("stdlib.h");
-});
+const libc = @import("c_libc");
 
 const snapio = std.Options.debug_io;
 
@@ -121,20 +118,20 @@ pub const Sandbox = struct {
         // Snapshot the current env values before overwriting them: an empty
         // slice records "variable was unset before", so deinit can unsetenv.
         self.prior_cfg_home = if (std.c.getenv("XDG_CONFIG_HOME")) |v|
-            try alloc.dupeZ(u8, std.mem.span(v))
+            try alloc.dupeSentinel(u8, std.mem.span(v), 0)
         else
-            try alloc.dupeZ(u8, "");
+            try alloc.dupeSentinel(u8, "", 0);
         self.prior_runtime_dir = if (std.c.getenv("XDG_RUNTIME_DIR")) |v|
-            try alloc.dupeZ(u8, std.mem.span(v))
+            try alloc.dupeSentinel(u8, std.mem.span(v), 0)
         else
-            try alloc.dupeZ(u8, "");
+            try alloc.dupeSentinel(u8, "", 0);
         self.prior_config_dir = if (std.c.getenv("HANA_CONFIG_DIR")) |v|
-            try alloc.dupeZ(u8, std.mem.span(v))
+            try alloc.dupeSentinel(u8, std.mem.span(v), 0)
         else
-            try alloc.dupeZ(u8, "");
-        const cfg_home = try alloc.dupeZ(u8, self.root);
+            try alloc.dupeSentinel(u8, "", 0);
+        const cfg_home = try alloc.dupeSentinel(u8, self.root, 0);
         errdefer alloc.free(cfg_home);
-        const runtime = try alloc.dupeZ(u8, self.runtime);
+        const runtime = try alloc.dupeSentinel(u8, self.runtime, 0);
         errdefer alloc.free(runtime);
         setEnv("XDG_CONFIG_HOME", cfg_home);
         setEnv("XDG_RUNTIME_DIR", runtime);
@@ -373,7 +370,7 @@ test "a single-file config source still snapshots as config.toml" {
     // has a real one.
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     _ = std.c.getcwd(&cwd_buf, cwd_buf.len) orelse return error.CwdUnavailable;
-    const orig_cwd = try alloc.dupeZ(u8, std.mem.sliceTo(&cwd_buf, 0));
+    const orig_cwd = try alloc.dupeSentinel(u8, std.mem.sliceTo(&cwd_buf, 0), 0);
     defer alloc.free(orig_cwd);
     const empty = try box.path(alloc, "elsewhere");
     defer alloc.free(empty);
@@ -429,7 +426,7 @@ test "P2-66: an unwritable runtime dir logs the failed refresh" {
     try box.write("imnotadir", "x");
     const bad_runtime = try box.path(alloc, "imnotadir");
     defer alloc.free(bad_runtime);
-    const bad_runtime_z = try alloc.dupeZ(u8, bad_runtime);
+    const bad_runtime_z = try alloc.dupeSentinel(u8, bad_runtime, 0);
     defer alloc.free(bad_runtime_z);
     setEnv("XDG_RUNTIME_DIR", bad_runtime_z);
 

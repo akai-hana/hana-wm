@@ -100,7 +100,7 @@ pub inline fn freeBarLayouts(
 }
 
 /// Frees the owned segment-name keys of a [bar.properties] segment map, then
-/// deinits the map itself. Values are scalars; only keys need freeing. Zig 0.16
+/// deinits the map itself. Values are scalars; only keys need freeing.
 /// HashMapUnmanaged.deinit leaves `undefined`, so reset to `.empty` for reload.
 pub fn freeSegmentMap(comptime V: type, map: *std.StringHashMapUnmanaged(V), allocator: std.mem.Allocator) void {
     var it = map.iterator();
@@ -120,9 +120,10 @@ fn freeSegmentMaps(cfg: *Config, allocator: std.mem.Allocator) void {
 /// Frees every `?[]const u8` field of `Config`. Type-driven: a new string
 /// field is freed with no edit here; no name is written down to go stale.
 inline fn freeOwnedStrings(self: *Config, allocator: std.mem.Allocator) void {
-    inline for (std.meta.fields(Config)) |f| {
-        if (f.type != ?[]const u8) continue;
-        if (@field(self, f.name)) |s| allocator.free(s);
+    const info = @typeInfo(Config).@"struct";
+    inline for (info.field_names, info.field_types) |field_name, T| {
+        if (T != ?[]const u8) continue;
+        if (@field(self, field_name)) |s| allocator.free(s);
     }
 }
 
@@ -276,9 +277,10 @@ pub const Config = struct {
         var props = self.segmentProps(seg_workspaces);
         if (!is_current) return props;
         const sel = self.segmentProps(seg_workspaces_selected);
-        inline for (std.meta.fields(SegmentProps)) |f| {
-            if (f.type != bool) continue;
-            @field(props, f.name) = @field(props, f.name) or @field(sel, f.name);
+        const info = @typeInfo(SegmentProps).@"struct";
+        inline for (info.field_names, info.field_types) |field_name, T| {
+            if (T != bool) continue;
+            @field(props, field_name) = @field(props, field_name) or @field(sel, field_name);
         }
         return props;
     }
@@ -609,10 +611,11 @@ fn isBarPropertiesKnobKey(key: []const u8) bool {
 
 /// Sets one style flag (`underline`/`bold`/`italic`); true when recognized.
 fn setStyleFlag(props: *SegmentProps, name: []const u8, val: bool) bool {
-    inline for (std.meta.fields(SegmentProps)) |f| {
-        if (f.type != bool) continue;
-        if (std.mem.eql(u8, name, f.name)) {
-            @field(props, f.name) = val;
+    const info = @typeInfo(SegmentProps).@"struct";
+    inline for (info.field_names, info.field_types) |field_name, T| {
+        if (T != bool) continue;
+        if (std.mem.eql(u8, name, field_name)) {
+            @field(props, field_name) = val;
             return true;
         }
     }
