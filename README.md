@@ -76,15 +76,17 @@ src
 └── window
 ```
 
-### Core
-
-hana's core is the loop that turns X events and input into changes to the window/workspace model, then updates X11 to match, sending only what differs.
-
-Core never imports an optional system by name. It reaches them through generated registries and the contracts in `core/architecture/`, so with all of them removed, hana still builds and runs as a floating-only window manager. Only `core/`, `window/` and `config/` are mandatory.
-
 ### Systems
 
-Systems are segmented into sub-directories, e.g. the bar:
+Only `core/`, `window/` and `config/` systems are necessary for hana to boot.
+
+hana's core system is the loop that turns X events and input into changes to the window/workspace model, then updates X11 to match, sending only what differs. Core never imports an optional system by name. It reaches them through generated registries and the contracts in `core/architecture/`, so with all of them removed, hana still builds and runs as a floating-only window manager. 
+
+The window and config systems, being pretty self-explanatory, handle the core of window logic and user configuration. <!-- maybe expand some more? -->
+
+### Sub-systems
+
+Sub-systems (systems that aren't required for hana to boot) are segmented into sub-directories, e.g. the bar:
 
 ```
 $ tree bar -L 1
@@ -95,7 +97,7 @@ bar
 └── modules
 ```
 
-A system can have:
+Sub-systems generally follow this structure:
 
 - `<system>/<system>.zig` acts as a central coordinator for its system.
 - `core/` contains internal system infrastructure (e.g. contract, config fragment, ...).
@@ -104,7 +106,7 @@ A system can have:
 
 ### Modules
 
-Modules interact with the system's engine through its contract, so removing one leaves no trace in the code. Every tiling layout, bar segment, and windowing feature is its own codefile(s). Deleting a system's directory also deletes all of its modules.
+Modules interact with the system's engine through its contract, so removing one leaves no trace in the code. Every tiling layout, bar segment, and windowing feature is its own codefile(s). This also means that deleting a sub-system's directory takes all of its modules with it.
 
 ### Build
 
