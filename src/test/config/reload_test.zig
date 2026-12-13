@@ -41,9 +41,9 @@ test "decide: the decision table is pinned" {
     // A new or renamed arm must be a deliberate edit here AND at the
     // exhaustive switch in handleConfigReload: both fail loudly otherwise,
     // so no decision row can be added without a test naming it.
-    const fields = @typeInfo(reload.Decision).@"enum".fields;
-    try testing.expectEqual(@as(usize, 3), fields.len);
-    try testing.expectEqualStrings("fail_keep_old", fields[0].name);
-    try testing.expectEqualStrings("reject_keep_old", fields[1].name);
-    try testing.expectEqualStrings("apply_new", fields[2].name);
+    const field_names = @typeInfo(reload.Decision).@"enum".field_names;
+    try testing.expectEqual(@as(usize, 3), field_names.len);
+    try testing.expectEqualStrings("fail_keep_old", field_names[0]);
+    try testing.expectEqualStrings("reject_keep_old", field_names[1]);
+    try testing.expectEqualStrings("apply_new", field_names[2]);
 }

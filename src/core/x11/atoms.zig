@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-// Imported from the leaf xcb hub (pure @cImport) rather than from `core`, so
+// Imported from the leaf xcb hub (pure C bindings) rather than from `core`, so
 // this layer stays a DAG root: `core` re-exports these decls upward.
 const xcb = @import("xcb");
 const Connection = xcb.Connection;
@@ -62,20 +62,20 @@ var atom_cache: ?AtomCache = null;
 /// `AtomCache`'s field names at comptime, so adding a field is the only change
 /// required -- no parallel array, no index-order mismatch risk.
 pub fn initAtomCache(conn: Connection) !void {
-    const fields = std.meta.fields(AtomCache);
-    var cookies: [fields.len]xcb.xcb.xcb_intern_atom_cookie_t = undefined;
+    const names = @typeInfo(AtomCache).@"struct".field_names;
+    var cookies: [names.len]xcb.xcb.xcb_intern_atom_cookie_t = undefined;
 
-    inline for (fields, 0..) |f, i|
-        cookies[i] = xcb.xcb.xcb_intern_atom(conn, 0, @intCast(f.name.len), f.name.ptr);
+    inline for (names, 0..) |name, i|
+        cookies[i] = xcb.xcb.xcb_intern_atom(conn, 0, @intCast(name.len), name.ptr);
 
     var cache: AtomCache = undefined;
-    inline for (fields, 0..) |f, i| {
+    inline for (names, 0..) |name, i| {
         const reply = xcb.xcb.xcb_intern_atom_reply(conn, cookies[i], null) orelse {
-            for (i + 1..fields.len) |j| xcb.xcb.xcb_discard_reply(conn, cookies[j].sequence);
+            for (i + 1..names.len) |j| xcb.xcb.xcb_discard_reply(conn, cookies[j].sequence);
             return error.AtomFailed;
         };
         defer std.c.free(reply);
-        @field(cache, f.name) = reply.*.atom;
+        @field(cache, name) = reply.*.atom;
     }
     atom_cache = cache;
 }

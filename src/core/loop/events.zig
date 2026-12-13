@@ -131,13 +131,13 @@ comptime {
 }
 
 const dispatch_table = blk: {
-    var table = [_]?EventHandler{null} ** dispatch_table_len;
+    var table: [dispatch_table_len]?EventHandler = @splat(null);
     for (event_specs) |spec| table[spec.code] = spec.handler;
     break :blk table;
 };
 
 const window_offset_table = blk: {
-    var table = [_]?u8{null} ** dispatch_table_len;
+    var table: [dispatch_table_len]?u8 = @splat(null);
     for (event_specs) |spec| table[spec.code] = spec.window_offset;
     break :blk table;
 };
@@ -149,12 +149,12 @@ const window_offset_table = blk: {
 // wrong signature fails to build instead of miscompiling through the cast.
 inline fn asHandler(comptime f: anytype) EventHandler {
     const info = @typeInfo(@TypeOf(f)).@"fn";
-    if (info.params.len != 1)
+    if (info.param_types.len != 1)
         @compileError(
             "event handler must take exactly one parameter, got " ++
                 @typeName(@TypeOf(f)),
         );
-    if (info.params[0].type == null or @typeInfo(info.params[0].type.?) != .pointer)
+    if (info.param_types[0] == null or @typeInfo(info.param_types[0].?) != .pointer)
         @compileError(
             "event handler's parameter must be a single-item pointer, got " ++
                 @typeName(@TypeOf(f)),

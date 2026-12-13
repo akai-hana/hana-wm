@@ -368,7 +368,7 @@ pub const WsState = struct {
 /// directly).
 pub const Model = struct {
     store: StoreT = .{},
-    ws: [max_workspaces]WsState = [_]WsState{.{}} ** max_workspaces,
+    ws: [max_workspaces]WsState = @splat(WsState{}),
     current: WSId = WSId.fromIndex(0),
     focused: ?WindowId = null,
     all_view_active: bool = false,
@@ -440,7 +440,7 @@ pub fn findHome(m: *const Model, win: WindowId) ?WSId {
         // holding the window means the invariant broke upstream, and returning
         // one of them would hand a plausible-looking wrong answer. Trip loudly
         // in Debug (folded out of Release).
-        if (builtin.mode == .Debug) {
+        if (builtin.mode == .debug) {
             if (found) |prev| std.debug.panic(
                 "findHome: window 0x{x} listed on workspaces {d} and {d} (single-membership violated)",
                 .{ win, prev.index, i },
@@ -487,7 +487,7 @@ pub fn checkInvariants(m: *const Model) InvariantViolation!void {
 /// Invoked inside the reconcile grab right after `reconcile.run` mutates the
 /// model, so any stray membership write trips loudly in a Debug session.
 pub fn debugCheckInvariants(m: *const Model) void {
-    if (builtin.mode != .Debug) return;
+    if (builtin.mode != .debug) return;
     checkInvariants(m) catch |err| std.debug.panic(
         "model single-writer invariant violated: {s} (debug hook at reconcileGrab)",
         .{@errorName(err)},
@@ -660,7 +660,7 @@ pub fn coveringOccupantOn(m: *const Model, ws: WSId, rule: OccupantRule) ?Window
 /// one-off query, wrong for a sweep (the border sweep asks once per window, so
 /// a full sweep would be O(N^2) store scans).
 pub fn coveringOccupants(m: *const Model, buf: []?WindowId) void {
-    if (builtin.mode == .Debug) assertOneAnchorPerWs(m);
+    if (builtin.mode == .debug) assertOneAnchorPerWs(m);
     for (buf) |*slot| slot.* = null;
     var it = m.store.iterator();
     while (it.next()) |row| {
@@ -683,8 +683,8 @@ pub fn coveringOccupants(m: *const Model, buf: []?WindowId) void {
 /// no two covering entries may carry the same `covering_ws`. The batch fill's
 /// tie-break would otherwise silently mask a second anchor.
 fn assertOneAnchorPerWs(m: *const Model) void {
-    if (builtin.mode != .Debug) return;
-    var anchored = [_]?WindowId{null} ** max_workspaces;
+    if (builtin.mode != .debug) return;
+    var anchored: [max_workspaces]?WindowId = @splat(null);
     var it = m.store.iterator();
     while (it.next()) |row| {
         if (row.val.presence != .covering) continue;

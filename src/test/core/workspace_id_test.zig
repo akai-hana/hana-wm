@@ -46,6 +46,6 @@ test "fromIndexChecked returns the index on the in-range path" {
     );
     // Its OTHER behavior -- panicking on an out-of-range index -- is
     // std.debug.assert and has no in-process pin (std.testing has no
-    // expectPanic in 0.16; an out-of-range call would abort the test
+    // expectPanic; an out-of-range call would abort the test
     // binary). Panic-only contract: verified by construction, not assertion.
 }

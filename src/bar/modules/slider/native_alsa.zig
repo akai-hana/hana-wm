@@ -30,11 +30,7 @@
 const std = @import("std");
 const slider = @import("slider");
 
-const c = @cImport({
-    @cInclude("fcntl.h");
-    @cInclude("unistd.h");
-    @cInclude("sys/ioctl.h");
-});
+const c = @import("c_libc");
 
 const SNDRV_CTL_ELEM_IFACE_MIXER = 2;
 const SNDRV_CTL_ELEM_TYPE_BOOLEAN = 1;
@@ -123,7 +119,7 @@ fn ioc(comptime dir: u2, comptime nr: u8, comptime T: type) c_ulong {
 fn devctl(fd: c_int, request: c_ulong, ptr: anytype) c_int {
     // musl declares the request as `int`, glibc as `unsigned long`: match
     // whichever this libc's header says (bit-31 requests sign-extend on musl).
-    const Req = @typeInfo(@TypeOf(c.ioctl)).@"fn".params[1].type.?;
+    const Req = @typeInfo(@TypeOf(c.ioctl)).@"fn".param_types[1].?;
     const req: Req = if (@typeInfo(Req).int.signedness == .signed)
         @bitCast(@as(u32, @truncate(request)))
     else
@@ -165,7 +161,7 @@ const CARD_INFO = ioc(2, 0x01, CardInfo);
 /// and stays testable without /dev/snd.
 pub fn isShimCard(name: []const u8) bool {
     for ([_][]const u8{ "pipewire", "pulse", "pulseaudio" }) |shim| {
-        if (std.ascii.indexOfIgnoreCase(name, shim) != null) return true;
+        if (std.ascii.findIgnoreCase(name, shim) != null) return true;
     }
     return false;
 }
@@ -346,7 +342,7 @@ fn masterOn(fd: c_int) ?Master {
 pub fn openMaster() ?Master {
     var path: [32]u8 = undefined;
     for (0..32) |card| {
-        const p = std.fmt.bufPrintZ(&path, "/dev/snd/controlC{d}", .{card}) catch return null;
+        const p = std.fmt.bufPrintSentinel(&path, "/dev/snd/controlC{d}", .{card}, 0) catch return null;
         const fd = c.open(p, c.O_RDWR | c.O_CLOEXEC, @as(c_uint, 0));
         if (fd < 0) continue;
         if (masterOn(fd)) |m| return m;

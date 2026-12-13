@@ -90,7 +90,7 @@ test "CompletionSource names both lookup strategies the union replaced" {
     // The union exists so priority lives in one list. Pin the members so a
     // rename that silently drops a source is a compile error at the call site
     // rather than a source that is never consulted.
-    try testing.expectEqual(@as(usize, 2), @typeInfo(prompt.CompletionSource).@"enum".fields.len);
+    try testing.expectEqual(@as(usize, 2), @typeInfo(prompt.CompletionSource).@"enum".field_names.len);
 }
 
 test "history completion matches the token under the cursor, not the first word" {

@@ -183,7 +183,7 @@ pub fn reexecSnapshotPathZ() ?[:0]const u8 {
     defer d.close(io);
     var it = d.iterate();
     if ((it.next(io) catch null) == null) return null;
-    return std.heap.c_allocator.dupeZ(u8, snap) catch null;
+    return std.heap.c_allocator.dupeSentinel(u8, snap, 0) catch null;
 }
 
 /// Removes `abs_path` and everything under it. `deleteTree` is a Dir method

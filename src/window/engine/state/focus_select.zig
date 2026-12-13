@@ -110,7 +110,7 @@ pub fn collectCyclePool(m: *const model_mod.Model, ws: model_mod.WSId, buf: []mo
         buf[0] = occ;
         return 1;
     }
-    var seen: [model_mod.store_capacity]bool = [_]bool{false} ** model_mod.store_capacity;
+    var seen: [model_mod.store_capacity]bool = @splat(false);
     // Pass 1: the shown workspace's tiled order (local members, then pinned
     // windows homed elsewhere) == screen order. Compact in place, dropping
     // entries that are not visible here (a parked window keeps its slot until

@@ -452,8 +452,8 @@ fn drawHook(comptime draw: anytype) *const fn (*contract.DrawCtx, u16) anyerror!
     return struct {
         fn f(ctx: *contract.DrawCtx, x: u16) !contract.Painted {
             const c = castDraw(ctx);
-            if (comptime info.params.len == 4) return draw(c.dc, c.config, c.height, x);
-            if (comptime info.params[0].type.? == *contract.DrawCtx) return draw(ctx, x);
+            if (comptime info.param_types.len == 4) return draw(c.dc, c.config, c.height, x);
+            if (comptime info.param_types[0].? == *contract.DrawCtx) return draw(ctx, x);
             return draw(c, x);
         }
     }.f;

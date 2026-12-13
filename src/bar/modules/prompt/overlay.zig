@@ -14,7 +14,7 @@ const completion = @import("completion");
 // Minimum pixel width of the block cursor; ensures it is visible even on
 // the narrowest glyphs (e.g. '.', '!').
 const min_cursor_px: u16 = 8;
-const num_modes = @typeInfo(editor.Mode).@"enum".fields.len;
+const num_modes = @typeInfo(editor.Mode).@"enum".field_names.len;
 
 const cursor_width: u16 = 1;
 const cursor_v_pad: u16 = 2;
@@ -25,7 +25,7 @@ const pill_ink_gap_px: u16 = 2;
 const RenderState = struct {
     cached_prompt_w: ?u16 = null,
     // Cached pixel width of each mode label, indexed by `vim.Mode` integer value.
-    cached_mode_w: [num_modes]?u16 = .{null} ** num_modes,
+    cached_mode_w: [num_modes]?u16 = @splat(null),
 
     is_blink_visible: bool = true,
 
@@ -57,7 +57,7 @@ var g: RenderState = .{};
 /// Called from bar.applyReload: built against the OLD config's fonts/height.
 pub fn invalidateReloadCaches() void {
     g.cached_prompt_w = null;
-    g.cached_mode_w = .{null} ** num_modes;
+    g.cached_mode_w = @splat(null);
     g.cached_caret_top = null;
     g.cached_caret_h = null;
     g.layout_dirty = true;
@@ -306,7 +306,7 @@ fn drawPill(
     // on the config key suppressed it for exactly the addons that installed
     // a mode engine, so the bar showed a mode with no label. The width
     // comes from the mode: the bar owns only the drawing, not the rule.
-    const mode_idx: usize = @intFromEnum(vim_state.mode);
+    const mode_idx: usize = @backingInt(vim_state.mode);
     const mode_w: u16 = if (editor.addon_active)
         vim_state.mode.hintWidth(dc, &g.cached_mode_w[mode_idx])
     else

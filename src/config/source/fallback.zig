@@ -56,7 +56,7 @@ const DirIterator = struct {
 /// so a non-executable file named like a command is not misreported as
 /// "available" and left to fail later with EACCES.
 pub fn exeInDir(buf: []u8, dir: []const u8, name: []const u8) bool {
-    const full_path = std.fmt.bufPrintZ(buf, "{s}/{s}", .{ dir, name }) catch return false;
+    const full_path = std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ dir, name }, 0) catch return false;
     const rc: isize = @bitCast(std.os.linux.faccessat(
         std.os.linux.AT.FDCWD,
         full_path,

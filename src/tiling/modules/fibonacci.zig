@@ -25,12 +25,12 @@ const SpiralDirection = enum(u2) {
     };
 
     inline fn step(self: SpiralDirection) Step {
-        return steps[@intFromEnum(self)];
+        return steps[@backingInt(self)];
     }
 
     inline fn next(self: SpiralDirection) SpiralDirection {
         // Increments by one, wrapping past `up` via the 2-bit representation.
-        return @enumFromInt(@intFromEnum(self) +% 1);
+        return @fromBackingInt(@intCast(@backingInt(self) +% 1));
     }
 };
 

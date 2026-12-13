@@ -251,9 +251,9 @@ test "tiling scaffold table matches the dispatcher's grafted set" {
     // actually grafted at the dispatch site. Enumerated from the tag enum by
     // index rather than by name, so `tag` is comptime-known without paying
     // `stringToEnum`'s linear scan once per field.
-    const fields = @typeInfo(types.Action).@"union".fields;
-    inline for (0..fields.len) |i| {
-        const tag: std.meta.Tag(types.Action) = @enumFromInt(i);
+    const field_names = @typeInfo(types.Action).@"union".field_names;
+    inline for (0..field_names.len) |i| {
+        const tag: std.meta.Tag(types.Action) = @fromBackingInt(@intCast(i));
         var claimed = false;
         inline for (grafted_tags) |g| {
             if (g == tag) claimed = true;
@@ -261,7 +261,7 @@ test "tiling scaffold table matches the dispatcher's grafted set" {
         if (action_mod.needsTilingFocusScaffold(tag) != claimed) {
             std.debug.print(
                 "action '{s}': needsTilingFocusScaffold={} but grafted={}\n",
-                .{ fields[i].name, action_mod.needsTilingFocusScaffold(tag), claimed },
+                .{ field_names[i], action_mod.needsTilingFocusScaffold(tag), claimed },
             );
             return error.TilingScaffoldDeclarationMismatch;
         }

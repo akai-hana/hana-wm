@@ -431,7 +431,7 @@ fn createPangoLayout(ctx: *bindings.cairo_t, dpi: f32) !*bindings.PangoLayout {
 fn convertFontName(allocator: std.mem.Allocator, xft_name: []const u8) ![:0]const u8 {
     if (std.mem.indexOfScalar(u8, xft_name, ':') == null and
         std.mem.indexOfScalar(u8, xft_name, ',') == null)
-        return allocator.dupeZ(u8, xft_name);
+        return allocator.dupeSentinel(u8, xft_name, 0);
 
     var result: std.ArrayListUnmanaged(u8) = .empty;
     errdefer result.deinit(allocator);

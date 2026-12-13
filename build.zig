@@ -64,14 +64,14 @@ fn resolveOptimize(b: *std.Build) std.builtin.OptimizeMode {
 
     // Aliased so `-Drelease` keeps working; it means `--release=fast`.
     const legacy_release = b.option(bool, "release", "Optimize for end users (same as --release=fast)") orelse false;
-    if (legacy_release) return .ReleaseFast;
+    if (legacy_release) return .fast;
 
-    return switch (b.release_mode) {
+    return switch (b.graph.release_mode) {
         // `.off` is the bare `zig build` case, and `.any` is a bare
         // `--release`; both mean "whatever release mode hana prefers".
-        .off, .any, .fast => .ReleaseFast,
-        .safe => .ReleaseSafe,
-        .small => .ReleaseSmall,
+        .off, .any, .fast => .fast,
+        .safe => .safe,
+        .small => .small,
     };
 }
 
@@ -232,11 +232,16 @@ pub fn build(b: *std.Build) !void {
     const has_usr = gen.has_usr;
     const owner_modules = gen.owner_modules;
 
+    const c_modules = buildCModules(b, target, optimize, has_usr);
+
     const shared_ctx: SharedBuildContext = .{
         .build_opts = build_opts_mod,
         .fallback_toml = fallback_toml_mod,
         .surfaces = surfaces_mod,
         .owner_modules = owner_modules,
+        .c_libc = c_modules.libc,
+        .c_xcb = c_modules.xcb,
+        .c_xkb = c_modules.xkb,
     };
 
     const root_mod = try wireRootModule(b, target, optimize, has_usr, shared_ctx, &discovery, features, cursor_enabled);
@@ -361,6 +366,12 @@ const SharedBuildContext = struct {
     /// so core source can `@import("window_modules").modules` to iterate an
     /// owner's auto-discovered sub-system set with uniform loops.
     owner_modules: std.StringHashMapUnmanaged(*std.Build.Module),
+    /// Build-time `zig translate-c` bindings (see `buildCModules`). Injected
+    /// into every module so C callers keep a stable import name; `@cImport`
+    /// is no longer a builtin.
+    c_libc: *std.Build.Module,
+    c_xcb: *std.Build.Module,
+    c_xkb: *std.Build.Module,
 };
 
 // Helpers
@@ -535,6 +546,43 @@ const GeneratedModules = struct {
     has_usr: UsrDirs,
 };
 
+/// Build-time C translations (`zig translate-c`).
+///
+/// Zig has no `@cImport` builtin; the C bindings the tree calls into are
+/// translated once from the committed headers under `src/c/` and injected into
+/// every module under the names the source imports. One unit per header keeps
+/// libc-only modules from pulling in the whole X protocol surface.
+const CModules = struct {
+    libc: *std.Build.Module,
+    xcb: *std.Build.Module,
+    xkb: *std.Build.Module,
+};
+
+fn buildCModules(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    has_usr: UsrDirs,
+) CModules {
+    // Order matches the return value below.
+    const headers = [_][]const u8{ "src/c/libc.h", "src/c/xcb.h", "src/c/xkb.h" };
+    var modules: [headers.len]*std.Build.Module = undefined;
+    for (headers, 0..) |header, i| {
+        const translate = b.addTranslateC(.{
+            .root_source_file = b.path(header),
+            .target = target,
+            .optimize = optimize,
+        });
+        // Same host include fallback as every other module (see
+        // wireRootModule): some musl hosts report an empty system search path.
+        if (has_usr.include) translate.addSystemIncludePath(.{ .cwd_relative = "/usr/include" });
+        const mod = translate.createModule();
+        finalizeModuleLinked(mod, optimize, has_usr);
+        modules[i] = mod;
+    }
+    return .{ .libc = modules[0], .xcb = modules[1], .xkb = modules[2] };
+}
+
 fn buildGeneratedModules(
     b: *std.Build,
     discovery: *Module.DiscoveryContext,
@@ -550,8 +598,8 @@ fn buildGeneratedModules(
     // /usr probe memoization: host-invariant within a build, so run once
     // instead of per finalizeModule call.
     const has_usr: UsrDirs = .{
-        .lib = pathExists(b.build_root.handle, b.graph.io, "/usr/lib"),
-        .include = pathExists(b.build_root.handle, b.graph.io, "/usr/include"),
+        .lib = pathExists(b.root.root_dir.handle, b.graph.io, "/usr/lib"),
+        .include = pathExists(b.root.root_dir.handle, b.graph.io, "/usr/include"),
     };
 
     const build_opts_mod = build_opts.createModule();
@@ -663,7 +711,7 @@ fn wireRootModule(
     try SystemLibraries.loadLinks(b);
     SystemLibraries.link(root_mod, features, cursor_enabled);
     // Discovered modules don't inherit root_mod's include/library paths, so
-    // give each one the same system paths for its @cImport / link work.
+    // give each one the same system paths for its link work.
     var mod_it = discovery.modules.valueIterator();
     while (mod_it.next()) |mod| {
         // All discovered modules are compiled into the libc-linked `hana`
@@ -856,7 +904,7 @@ fn buildExeAndRunStep(b: *std.Build, root_mod: *std.Build.Module) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
     b.step("run", "Run hana").dependOn(&run_cmd.step);
 }
 
@@ -986,7 +1034,7 @@ fn wireCheckSteps(
 /// warning instead of being silently swallowed, so a real problem doesn't
 /// quietly degrade the build.
 fn readFallbackToml(b: *std.Build) ?[]const u8 {
-    return b.build_root.handle.readFileAlloc(
+    return b.root.root_dir.handle.readFileAlloc(
         b.graph.io,
         fallback_toml_path,
         b.allocator,
@@ -2009,9 +2057,9 @@ const SourceScanner = struct {
     path: []const u8,
     src: []const u8,
 
-    /// Monotonic milliseconds for the configure-stats header (P2-71). Zig
-    /// 0.16's std.time has no wall-clock reads left, and build() is
-    /// Linux-only anyway, so this goes straight to the kernel like the
+    /// Monotonic milliseconds for the configure-stats header (P2-71). std.time
+    /// has no wall-clock reads left, and build() is Linux-only anyway, so this
+    /// goes straight to the kernel like the
     /// runtime's core.monotonicMs does (same fallback-free best effort: a
     /// failed clock read yields 0 and only skews the printed figure).
     fn nowMs() i64 {
@@ -2052,7 +2100,7 @@ const SourceScanner = struct {
             .path = entry.key_ptr.*,
             .src = entry.value_ptr.*,
         };
-        const src = try b.build_root.handle.readFileAlloc(
+        const src = try b.root.root_dir.handle.readFileAlloc(
             b.graph.io,
             rel_path,
             b.allocator,
@@ -2972,7 +3020,7 @@ fn buildPluginTemplateCheck(
             .target = target,
             .optimize = optimize,
         });
-        finalizeModuleLinked(mod, optimize, has_usr); // libc for @cImport in imported core modules
+        finalizeModuleLinked(mod, optimize, has_usr); // libc for imported core modules
         injectShared(mod, ctx);
         var it = discovered.iterator();
         while (it.next()) |entry| {
@@ -3015,7 +3063,7 @@ fn buildPluginTemplateCheck(
 /// Has no effect on Debug or ReleaseSafe builds.
 fn stripIfRelease(mod: *std.Build.Module, optimize: std.builtin.OptimizeMode) void {
     switch (optimize) {
-        .ReleaseFast, .ReleaseSmall => mod.strip = true,
+        .fast, .small => mod.strip = true,
         else => {},
     }
 }
@@ -3032,6 +3080,9 @@ fn injectShared(mod: *std.Build.Module, ctx: SharedBuildContext) void {
     mod.addImport("build_options", ctx.build_opts);
     mod.addImport("fallback_toml", ctx.fallback_toml);
     mod.addImport("surfaces", ctx.surfaces);
+    mod.addImport("c_libc", ctx.c_libc);
+    mod.addImport("c_xcb", ctx.c_xcb);
+    mod.addImport("c_xkb", ctx.c_xkb);
     var it = ctx.owner_modules.iterator();
     while (it.next()) |entry| mod.addImport(entry.key_ptr.*, entry.value_ptr.*);
 }
@@ -3062,7 +3113,7 @@ fn finalizeModule(mod: *std.Build.Module, optimize: std.builtin.OptimizeMode, ha
 
 /// The standard "this module joins the libc-linked build graph" finalization:
 /// declare libc (several modules call it directly — fallback's getenv,
-/// window/floating's free, every @cImport — and edge-based wiring does not
+/// window/floating's free, the C translation units — and edge-based wiring does not
 /// supply it through a blanket test root) and apply `finalizeModule`.
 /// Mirrors `injectShared` as the single call every module builder that needs
 /// libc routes through, so the pair cannot drift apart.
@@ -3165,7 +3216,7 @@ const Module = struct {
         /// ancestor `dir_path`), valid for the whole build.
         fn discoverAll(ctx: *DiscoveryContext, dir_path: []const u8, owner: ?[]const u8, in_modules_root: bool) !void {
             const b = ctx.b;
-            var dir = try b.build_root.handle.openDir(b.graph.io, dir_path, .{ .iterate = true });
+            var dir = try b.root.root_dir.handle.openDir(b.graph.io, dir_path, .{ .iterate = true });
             defer dir.close(b.graph.io);
 
             var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -3699,24 +3750,20 @@ const SystemLibraries = struct {
     /// `.links` fails the build (an empty set would silently link nothing,
     /// which a runtime relocation error would surface much later).
     fn loadLinks(b: *std.Build) !void {
-        const src = try b.build_root.handle.readFileAlloc(
+        const src = try b.root.root_dir.handle.readFileAlloc(
             b.graph.io,
             "build.zig.zon",
             b.allocator,
             .limited(1 << 16),
         );
-        var diag: std.zon.parse.Diagnostics = .{};
-        defer diag.deinit(b.allocator);
-        const parsed = std.zon.parse.fromSliceAlloc(
-            Zon,
-            b.allocator,
-            try b.allocator.dupeZ(u8, src),
-            &diag,
-            .{},
-        ) catch |err| {
-            std.debug.print("SystemLibraries: build.zig.zon `.links` unparsable:\n", .{});
-            var it = diag.iterateErrors();
-            while (it.next()) |d| std.debug.print("  {}\n", .{d});
+        var diag: std.zon.parse.Diagnostics = undefined;
+        const parsed = std.zon.parse.fromSlice(Zon, .{
+            .gpa = b.allocator,
+            .arena = b.allocator,
+            .source = try b.allocator.dupeSentinel(u8, src, 0),
+            .diagnostics = &diag,
+        }) catch |err| {
+            std.debug.print("SystemLibraries: build.zig.zon `.links` unparsable:\n{f}\n", .{diag.fmt("build.zig.zon")});
             return err;
         };
         if (parsed.links.len == 0) return error.EmptyLinksDeclaration;

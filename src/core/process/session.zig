@@ -320,7 +320,7 @@ fn atomicWrite(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8
 
 /// Exclusive, owner-only create (no-follow): see atomicWrite's comment.
 fn createExclusive(io: std.Io, path: []const u8) !std.Io.File {
-    return std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = @enumFromInt(snapshot.restricted_file_mode) });
+    return std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = @fromBackingInt(@intCast(snapshot.restricted_file_mode)) });
 }
 
 /// Serializes the live model to `path`. Any error returns to the caller,

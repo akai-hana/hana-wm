@@ -1,17 +1,14 @@
 //! X-free keymap utilities: given an `xkb_keymap`, build a flat keycode→keysym table
 //! and a reverse index, plus keysym-name parsing -- pure functions of the compiled
 //! keymap, no X connection or `xkb_state`. Home to the keymap readiness heuristic and
-//! keycode tie-break policy (headless-testable), and the SINGLE `@cImport` owner for
-//! libxkbcommon (xkb.zig borrows it, translated once instead of once per importer).
-//! Connection-free, so the pure layers and config can parse binding names through it
-//! without reaching a live-device input module.
+//! keycode tie-break policy (headless-testable), and the SINGLE re-export of the
+//! libxkbcommon translation (xkb.zig borrows it, translated once instead of once per
+//! importer). Connection-free, so the pure layers and config can parse binding names
+//! through it without reaching a live-device input module.
 
 const std = @import("std");
 
-pub const xkb = @cImport({
-    @cInclude("xkbcommon/xkbcommon.h");
-    @cInclude("xkbcommon/xkbcommon-x11.h");
-});
+pub const xkb = @import("c_xkb");
 
 /// X11 reserves keycodes 0..7; the first real keycode is 8, so the flat keysym table
 /// covers 8..255.
@@ -62,7 +59,7 @@ const BuiltTable = struct {
 /// keeps the health count to the low-end window while the table runs to
 /// x11_max_keycode.
 pub fn buildKeysymTable(km: *xkb_keymap) BuiltTable {
-    var table: [x11_max_keycode]u32 = [_]u32{XKB_KEY_NoSymbol} ** x11_max_keycode;
+    var table: [x11_max_keycode]u32 = @splat(XKB_KEY_NoSymbol);
     var valid_keys: u32 = 0;
     for (x11_min_keycode..x11_max_keycode) |kc| {
         const sym = baseSymbol(km, @intCast(kc));
@@ -141,7 +138,7 @@ pub fn buildReverseIndex(table: [x11_max_keycode]u32) ReverseIndex {
 /// agree), or `XKB_KEY_NoSymbol` when unknown; `name` may carry trailing NUL bytes
 /// and parsing stops at the first. Pure libxkbcommon table lookups -- no X
 /// connection, `xkb_state`, or XKB setup -- which is possible only because this file
-/// owns the single @cImport of that header, and the module is connection-free so
+/// owns the single translation of that header, and the module is connection-free so
 /// config can import it without pulling in live-device-state modules.
 pub fn keysymFromName(name: []const u8) u32 {
     // xkb_keysym_from_name wants a NUL-terminated C string; a name without an embedded

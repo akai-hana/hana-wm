@@ -28,10 +28,7 @@ const slider = @import("slider");
 const drawing = @import("drawing");
 const spawn_capture = @import("spawn_capture");
 
-const c = @cImport({
-    @cInclude("fcntl.h");
-    @cInclude("unistd.h");
-});
+const c = @import("c_libc");
 
 /// Largest device/pin name accepted; a longer pin is ignored and
 /// auto-discovery is used instead.

@@ -64,13 +64,13 @@ const action_entries = [_]struct { key: []const u8, action: types.Action }{
 
 const action_map: std.StaticStringMap(types.Action) = blk: {
     @setEvalBranchQuota(10000);
-    const fields = @typeInfo(types.Action).@"union".fields;
-    var kvs: [fields.len + action_entries.len]struct { []const u8, types.Action } = undefined;
+    const info = @typeInfo(types.Action).@"union";
+    var kvs: [info.field_names.len + action_entries.len]struct { []const u8, types.Action } = undefined;
     var n: usize = 0;
     // Void tag names auto-generated from union fields.
-    for (fields) |f| {
-        if (f.type == void) {
-            kvs[n] = .{ f.name, @field(types.Action, f.name) };
+    for (info.field_names, info.field_types) |name, T| {
+        if (T == void) {
+            kvs[n] = .{ name, @field(types.Action, name) };
             n += 1;
         }
     }

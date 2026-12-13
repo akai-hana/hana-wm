@@ -78,7 +78,7 @@ pub const Config = struct {
     /// Consumed by seed.seedParamsFromConfig, so the last-wins rule lives in one
     /// place.
     pub fn masterCountLookup(self: *const Config) [model.max_workspaces]?u8 {
-        var lookup: [model.max_workspaces]?u8 = .{null} ** model.max_workspaces;
+        var lookup: [model.max_workspaces]?u8 = @splat(null);
         for (self.workspace_master_count_overrides.items) |o| {
             // One validity notion, not a second inline range test.
             if (o.workspace_idx.isValid())
@@ -99,7 +99,7 @@ pub const Config = struct {
     /// Consumed by seed.seedParamsFromConfig, so the last-wins rule lives in one
     /// place.
     pub fn workspaceLayoutLookup(self: *const Config) [model.max_workspaces]?usize {
-        var lookup: [model.max_workspaces]?usize = .{null} ** model.max_workspaces;
+        var lookup: [model.max_workspaces]?usize = @splat(null);
         for (self.workspace_layout_overrides.items, 0..) |o, oi| {
             if (o.workspace_idx.isValid())
                 lookup[o.workspace_idx.index] = oi;

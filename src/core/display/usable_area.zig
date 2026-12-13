@@ -51,7 +51,7 @@ pub const DockClaim = struct {
     bottom: u16 = 0,
 };
 
-var dock_claims: [max_dock_claims]?DockClaim = .{null} ** max_dock_claims;
+var dock_claims: [max_dock_claims]?DockClaim = @splat(null);
 
 /// The X window id of the chrome surface (the bar), registered by that surface
 /// at init/deinit. Lets core recognize "this window is chrome" without naming

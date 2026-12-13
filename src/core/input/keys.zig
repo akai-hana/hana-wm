@@ -32,7 +32,7 @@ const key_profile = profile.WindowedProfiler(
 /// X-facing handlers only feed it keycodes, so the transition rule is unit-testable
 /// headless.
 pub const PressedKeys = struct {
-    down: [256]bool = .{false} ** 256,
+    down: [256]bool = @splat(false),
 
     /// Records a press of `keycode`; returns true when the action should fire (a fresh
     /// press, or any press when repeat is allowed).
@@ -49,7 +49,7 @@ pub const PressedKeys = struct {
 
     /// Clears every held keycode (a full reset; the set has no other writer).
     pub fn reset(self: *PressedKeys) void {
-        self.down = .{false} ** 256;
+        self.down = @splat(false);
     }
 };
 

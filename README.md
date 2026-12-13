@@ -190,7 +190,7 @@ zig build run   # or launch zig-out/bin/hana from your X startup file
 <br>
 
 - Linux
-- Zig 0.16.0
+- Zig 0.17.1
 - An X11 server (e.g. Xorg)
 - libxcb, with its randr and XKB extensions
 - xcb-util-cursor (custom cursor)

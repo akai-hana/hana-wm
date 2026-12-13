@@ -7,12 +7,13 @@ const composed = @import("composed");
 const scaling = @import("scaling");
 const build_options = @import("build_options");
 
-// Centralized here to avoid repeated @cImport translation across compilation units.
+// Re-exported from the x11 leaf, whose C bindings come from the build-generated
+// `c_xcb` translation unit.
 const xcbmod = @import("xcb");
 const log = std.log.scoped(.core);
 pub const xcb = xcbmod.xcb;
 
-/// X11 keysym constants, matching <X11/keysymdef.h>. Cast to xcb_keysym_t with @intFromEnum.
+/// X11 keysym constants, matching <X11/keysymdef.h>. Cast to xcb_keysym_t with @backingInt.
 pub const XK = enum(u32) {
     BackSpace = 0xff08,
     Tab = 0xff09,
@@ -32,7 +33,7 @@ pub const Connection = xcbmod.Connection;
 pub const Screen = xcbmod.Screen;
 
 /// Narrows a queued `*anyopaque` event to its concrete xcb event type. Lives
-/// in the x11 leaf beside the cImport; re-exported here because both callers
+/// in the x11 leaf beside the translation unit; re-exported here because both callers
 /// (event loop, display/hz.zig) already speak through `core`.
 pub const eventCast = xcbmod.eventCast;
 

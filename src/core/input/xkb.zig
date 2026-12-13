@@ -9,7 +9,7 @@ const core = @import("core");
 
 const log = std.log.scoped(.xkb);
 
-/// Single @cImport owner for libxkbcommon lives in keymap.zig.
+/// The single libxkbcommon translation unit is re-exported by keymap.zig.
 const keymap = @import("keymap");
 const xkb = keymap.xkb;
 

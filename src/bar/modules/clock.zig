@@ -16,7 +16,7 @@ const segmod = @import("segment");
 const contract = @import("bar.contract");
 
 const core = @import("core");
-const c = @cImport(@cInclude("time.h"));
+const c = @import("c_libc");
 
 const ns_per_s = std.time.ns_per_s;
 

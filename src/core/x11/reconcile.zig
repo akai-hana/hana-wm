@@ -316,7 +316,7 @@ const Plan = struct {
     /// `pl_of_slot[i]` = index into `placements` of the placement for store
     /// slot `i`, or null when that window has none. Built alongside the layout
     /// compute, so the fused store loop resolves placements in O(1).
-    pl_of_slot: [model.store_capacity]?usize = [_]?usize{null} ** model.store_capacity,
+    pl_of_slot: [model.store_capacity]?usize = @splat(null),
 };
 
 /// One full reconcile: plan (work area + winner + layout), seed the raise
@@ -418,7 +418,7 @@ fn resizeParkedForWorkspaces(m: *const model.Model, ctx: *Ctx) void {
         // Covered workspaces compute no placements; skip the compute outright.
         if (model.coveringOccupantOn(m, ws, .anchored_or_visible) != null) continue;
         plan.placements = .{};
-        plan.pl_of_slot = [_]?usize{null} ** model.store_capacity;
+        plan.pl_of_slot = @splat(null);
         computeLayoutForWs(m, ctx, &plan, ws);
         for (plan.placements.constSlice()) |pl| {
             const e = m.store.get(pl.win) orelse continue;

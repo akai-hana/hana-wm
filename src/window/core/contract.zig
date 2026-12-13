@@ -262,12 +262,12 @@ pub const WindowModule = struct {
     pub const single_binder_hooks = blk: {
         @setEvalBranchQuota(20_000);
         var count: usize = 0;
-        for (families) |fam| count += std.meta.fields(fam[1]).len;
+        for (families) |fam| count += @typeInfo(fam[1]).@"struct".field_names.len;
         var out: [count][]const u8 = undefined;
         var i: usize = 0;
         for (families) |fam| {
-            for (std.meta.fields(fam[1])) |f| {
-                out[i] = f.name;
+            for (@typeInfo(fam[1]).@"struct".field_names) |name| {
+                out[i] = name;
                 i += 1;
             }
         }
@@ -304,8 +304,8 @@ pub const WindowModule = struct {
     pub fn hookFamily(comptime hook: []const u8) ?usize {
         @setEvalBranchQuota(20_000);
         for (families, 0..) |fam, i| {
-            for (std.meta.fields(fam[1])) |f| {
-                if (std.mem.eql(u8, f.name, hook)) return i;
+            for (@typeInfo(fam[1]).@"struct".field_names) |name| {
+                if (std.mem.eql(u8, name, hook)) return i;
             }
         }
         return null;
@@ -345,12 +345,12 @@ comptime {
     // "added a hook, forgot to classify it" and "classified it as both"; a
     // field in `non_hook_fields` skips the check and is held to the inverse
     // assert below.
-    for (std.meta.fields(WindowModule)) |f| {
-        if (dispatch.isListed(&WindowModule.non_hook_fields, f.name)) continue;
-        const s = dispatch.isListed(&WindowModule.single_binder_hooks, f.name);
-        const m = dispatch.isListed(&WindowModule.multi_binder_hooks, f.name);
+    for (@typeInfo(WindowModule).@"struct".field_names) |name| {
+        if (dispatch.isListed(&WindowModule.non_hook_fields, name)) continue;
+        const s = dispatch.isListed(&WindowModule.single_binder_hooks, name);
+        const m = dispatch.isListed(&WindowModule.multi_binder_hooks, name);
         if (s == m) @compileError(
-            "WindowModule hook '" ++ f.name ++ "' must be listed in EXACTLY one of " ++
+            "WindowModule hook '" ++ name ++ "' must be listed in EXACTLY one of " ++
                 "single_binder_hooks / multi_binder_hooks (single=" ++
                 (if (s) "yes" else "no") ++ ", multi=" ++ (if (m) "yes" else "no") ++
                 "); it is the dispatch cardinality, not a detail",

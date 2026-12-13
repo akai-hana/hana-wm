@@ -56,7 +56,7 @@ const log = std.log.scoped(.main);
 // aborts with no trace, and a release build cannot SEE config warnings --
 // which is why `--check-config` refuses to answer there instead of claiming a
 // config is clean.
-const log_warn_available = builtin.mode == .Debug;
+const log_warn_available = builtin.mode == .debug;
 
 /// Config-family scopes whose warn sites a `-Dconfig-warn` release build
 /// retains (D1). Debug already logs everything via `log_level = .debug`, so

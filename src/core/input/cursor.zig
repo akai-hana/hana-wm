@@ -13,7 +13,7 @@ const mouse = @import("mouse");
 const build_options = @import("build_options");
 
 /// libxcb-cursor declarations, hand-written because `xcb_cursor_load_cursor` is
-/// a static inline function in the C header, which cImport cannot bind.
+/// a static inline function in the C header, which translate-c cannot bind.
 const Context = opaque {};
 
 extern fn xcb_cursor_context_new(
