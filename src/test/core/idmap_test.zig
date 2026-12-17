@@ -131,6 +131,21 @@ test "IdMap: clear drops live entries and tombstones" {
     try testing.expectEqual(@as(?u32, 90), m.get(9));
 }
 
+test "IdMap: overwrite at capacity preserves slot; full put is untouched" {
+    var m = IdMap(u32, 7){};
+    var id: u32 = 1;
+    while (id <= 7) : (id += 1) try testing.expect(m.put(id, id));
+
+    const ptr = m.getPtr(5).?;
+    try testing.expect(m.put(5, 55)); // overwrite works at capacity
+    try testing.expectEqual(@as(u32, 55), ptr.*);
+
+    try testing.expect(!m.put(99, 0)); // refused: no room, table untouched
+    try testing.expectEqual(@as(*u32, ptr), m.getPtr(5).?);
+    try testing.expectEqual(@as(?u32, null), m.get(99));
+    try testing.expectEqual(@as(usize, 7), m.count());
+}
+
 test "idmap iterator visits every live entry" {
     var m = IdMap(u32, 8){};
     // Scattered ids: put hashes them across the table, so a forward scan of

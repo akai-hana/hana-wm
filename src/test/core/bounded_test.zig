@@ -68,6 +68,35 @@ test "bounded: insert clamps index and refuses when full" {
     try std.testing.expectEqualSlices(u32, &.{ 5, 10, 20 }, list.constSlice());
 }
 
+test "bounded: pushFrontEvictingTail keeps newest first and drops exact tail" {
+    var list = bounded.BoundedList(u32, 3){};
+    try std.testing.expect(list.pushFrontEvictingTail(1));
+    try std.testing.expect(list.pushFrontEvictingTail(2));
+    try std.testing.expect(list.pushFrontEvictingTail(3));
+    try std.testing.expectEqualSlices(u32, &.{ 3, 2, 1 }, list.constSlice());
+
+    try std.testing.expect(list.pushFrontEvictingTail(4));
+    try std.testing.expectEqualSlices(u32, &.{ 4, 3, 2 }, list.constSlice());
+
+    var zero_cap = bounded.BoundedList(u32, 0){};
+    try std.testing.expect(!zero_cap.pushFrontEvictingTail(1));
+    try std.testing.expectEqual(@as(usize, 0), zero_cap.len);
+}
+
+test "bounded: removeValue and clear preserve/empty as documented" {
+    var list = bounded.BoundedList(u32, 4){};
+    _ = list.append(1);
+    _ = list.append(2);
+    _ = list.append(3);
+
+    try std.testing.expect(list.removeValue(2));
+    try std.testing.expect(!list.removeValue(2));
+    try std.testing.expectEqualSlices(u32, &.{ 1, 3 }, list.constSlice());
+
+    list.clear();
+    try std.testing.expectEqual(@as(usize, 0), list.len);
+}
+
 test "bounded: removeById acts on the key field" {
     var rows = bounded.BoundedList(Row, 4){};
     _ = rows.append(.{ .win = 1, .value = 1 });

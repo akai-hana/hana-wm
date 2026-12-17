@@ -305,6 +305,9 @@ fn pipelinedRefreshRateFromOutputs(
     }
 
     // Collect the crtc replies in priority order and resolve the active mode.
+    // Every pipelined cookie must be drained even after the first match, or
+    // the unread replies remain outstanding on the connection.
+    var found: ?f64 = null;
     for (probes[0..n_probes]) |*p| {
         const info = p.info orelse continue;
         if (info.crtc == 0) continue;
@@ -312,10 +315,10 @@ fn pipelinedRefreshRateFromOutputs(
             continue;
         const mode_id = crtc_info.*.mode;
         std.c.free(crtc_info);
-        if (mode_id == 0) continue;
-        if (rateForModeId(mode_id)) |rate| return rate;
+        if (found != null or mode_id == 0) continue;
+        if (rateForModeId(mode_id)) |rate| found = rate;
     }
-    return null;
+    return found;
 }
 
 fn subscribeRandrNotify(conn: core.Connection, root: xcb.xcb_window_t) void {

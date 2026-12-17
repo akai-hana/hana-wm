@@ -42,6 +42,9 @@ const ConfigureWire = struct { mask: u16, values: [6]u32 };
 /// Assembles the configure request body (pure, no X connection); values pack
 /// in mask-bit order, skipping unset fields (see ConfigureWire).
 pub fn configureWire(c: Configure) ConfigureWire {
+    // `rect` and `size` are mutually exclusive wire shapes; a caller setting
+    // both would silently drop `size` in the else-if below.
+    std.debug.assert(c.rect == null or c.size == null);
     var mask: u16 = 0;
     var values = [_]u32{ 0, 0, 0, 0, 0, 0 };
     var n: usize = 0;

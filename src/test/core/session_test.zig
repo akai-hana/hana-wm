@@ -287,6 +287,25 @@ test "F10: a pre-all-view state file (no view fields) restores and seeds on entr
     try testing.expectEqual(@as(f32, 0.35), restored.all_view_params.primary_width);
 }
 
+test "F10: applyModelLevel clears focus when the persisted focused window is gone" {
+    var src = helpers.makeModel();
+    try buildFixtureModel(&src);
+    // Focus was on the floating window 4, which does not survive restore.
+    src.focused = 4;
+
+    var f = try scratch.TmpFile.init("apply_missing_focus");
+    defer f.deinit();
+    try session.save(testing.allocator, &src, f.path());
+    try testing.expect(session.loadToGlobal(page_alloc, f.path()));
+
+    var restored = helpers.makeModel();
+    try registerSurvivors(&restored);
+    restored.focused = 1; // stale focus the restore must clear
+
+    session.applyModelLevel(&restored);
+    try testing.expectEqual(@as(?model.WindowId, null), restored.focused);
+}
+
 test "F10: applyModelLevel drops duplicate tiled_order and mru entries" {
     var src = helpers.makeModel();
     try buildFixtureModel(&src);

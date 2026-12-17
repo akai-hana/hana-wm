@@ -85,11 +85,11 @@ pub fn loadConfigDefault(allocator: std.mem.Allocator, source: *DefaultSource, a
                 snapshot_mod.rememberGoodSource(allocator, env, true);
                 source.* = .user;
                 return cfg;
-            } else |err| switch (err) {
-                error.FileNotFound, error.NotDir, error.ConfigParseFailed => {
-                    log.warn("Re-exec config snapshot {s} unusable ({s}); falling back to the user's config", .{ env, @errorName(err) });
-                },
-                else => return err,
+            } else |err| {
+                const unusable = err == error.FileNotFound or err == error.NotDir or
+                    discover.isFatalLoadError(err);
+                if (!unusable) return err;
+                log.warn("Re-exec config snapshot {s} unusable ({s}); falling back to the user's config", .{ env, @errorName(err) });
             }
         }
     }
@@ -228,7 +228,12 @@ fn loadFallbackConfig(allocator: std.mem.Allocator) !composed.Config {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         var empty = parser.Document.init(arena.allocator());
-        return try composed.parse(allocator, &empty);
+        var cfg = try composed.parse(allocator, &empty);
+        snapshot_mod.publishReadFiles(&.{}) catch |err| {
+            cfg.deinit(allocator);
+            return err;
+        };
+        return cfg;
     };
     // The auto_terminal substitution happens in parseAction, so the embedded
     // fallback and a user config go through the identical path.

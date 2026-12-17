@@ -45,7 +45,9 @@ pub fn callAll(
     comptime field: std.meta.FieldEnum(T),
     args: anytype,
 ) void {
-    for (registry) |m| if (@field(m, @tagName(field))) |f| @call(.auto, f, args);
+    for (registry) |*module| {
+        if (@field(module.*, @tagName(field))) |f| @call(.auto, f, args);
+    }
 }
 
 /// True when `name` appears in `list`; called at comptime by the checks below.

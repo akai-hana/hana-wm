@@ -115,8 +115,11 @@ pub fn BoundedList(comptime T: type, comptime capacity: usize) type {
         /// `insert(0, item)` invites getting the order wrong.
         pub fn pushFrontEvictingTail(self: *Self, item: T) bool {
             if (capacity == 0) return false;
-            if (self.len == capacity) self.orderedRemove(self.len - 1);
-            _ = self.insert(0, item);
+            if (self.len < capacity) self.len += 1;
+            // One shift moves every retained entry right by one and drops the
+            // old tail in place when full.
+            std.mem.copyBackwards(T, self.items[1..self.len], self.items[0 .. self.len - 1]);
+            self.items[0] = item;
             return true;
         }
 
@@ -273,14 +276,10 @@ pub fn Store(comptime K: type, comptime V: type, comptime capacity: usize) type 
             return .{ .store = self };
         }
 
-        /// Indexed accessor: `seq` beyond count() clamps to the last stored
-        /// row (real check, not a debug-only assert), so an off-by-one index
-        /// can't OOB the backing arrays in ReleaseFast. Empty map → row 0.
+        /// Indexed accessor: requires count() > 0 (callers check it; asserted
+        /// in safety-checked builds). `seq` beyond the last row clamps to it,
+        /// so an off-by-one index cannot index out of bounds in ReleaseFast.
         pub fn at(self: *const Self, seq: usize) Item {
-            // An empty map has no row to return: a clamp would hand back
-            // whatever sits in the fixed-capacity storage. Every caller already
-            // checks len > 0, so make the precondition loud instead of
-            // fabricating an entry.
             std.debug.assert(self.len > 0);
             const idx = @min(seq, self.len -| 1);
             return .{ .key = self.keys[idx], .val = &self.vals[idx] };

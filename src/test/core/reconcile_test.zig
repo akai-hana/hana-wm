@@ -676,6 +676,32 @@ test "concern/visibility: parked-drift repair re-parks with ONE park, no map" {
     try fx.rec.expectLen(0);
 }
 
+test "concern/visibility: parked-drift repair of a never-shown window does not re-map" {
+    var fx: Fixture = undefined;
+    fx.init();
+    defer fx.deinit();
+
+    // A window on an inactive workspace starts parked with no visible history:
+    // the first park maps it so it can receive focus/configure.
+    try window_state_ops.register(&fx.m, 951, model.WSId.fromIndex(1));
+    fx.reconcile(.{});
+    try fx.rec.expectLen(2);
+    try fx.rec.expectMap(0, 951);
+    try fx.rec.expectPark(1, 951);
+
+    // The client moved itself while parked; the repair re-parks it. It was
+    // already mapped by the first park, so only the park request is sent.
+    recon.markParkedDirty(951);
+    fx.rec.clear();
+    fx.reconcile(.{});
+    try fx.rec.expectLen(1);
+    try fx.rec.expectPark(0, 951);
+
+    fx.rec.clear();
+    fx.reconcile(.{});
+    try fx.rec.expectLen(0);
+}
+
 test "concern/borders: a border-width-only change sends one bw configure, no raise" {
     var fx: Fixture = undefined;
     fx.init();

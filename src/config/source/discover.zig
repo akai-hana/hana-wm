@@ -172,9 +172,15 @@ pub fn mergeIncludes(
     // would otherwise flag it as a typo).
     dst.root.markConsumed("include");
     const inc_val = src_doc.root.get("include") orelse return;
-    const includes = inc_val.asArray() orelse return;
+    const includes = inc_val.asArray() orelse {
+        log.warn("include must be an array of .toml paths; ignoring", .{});
+        return;
+    };
     for (includes) |item| {
-        const rel = item.asScalar([]const u8) orelse continue;
+        const rel = item.asScalar([]const u8) orelse {
+            log.warn("include entries must be strings; skipping", .{});
+            continue;
+        };
         if (!std.mem.endsWith(u8, rel, ".toml")) {
             log.warn("include '{s}': path must end in .toml; skipping", .{rel});
             continue;
@@ -282,18 +288,18 @@ pub fn warnEntrylessDir(allocator: std.mem.Allocator, dir_path: []const u8) void
 /// warning. One list shared by the dir and file loops so they cannot drift.
 /// (NotDir is inert for a single-file path, which is why one set fits both.)
 ///
-/// The pinned-snapshot branch in `loadConfigDefault` keeps its own switch on
-/// purpose: there a parse failure is ALSO non-fatal -- a broken snapshot must
-/// not swap the embedded fallback over an otherwise-fine user config --
-/// opposite of the search, where a parse failure must reach the caller.
+/// The pinned-snapshot branch in `loadConfigDefault` also treats fatal load
+/// errors as non-fatal: a broken snapshot must not swap the embedded fallback
+/// over an otherwise-fine user config, so it falls through to the normal
+/// search instead of propagating them.
 const silent_missing = [_]anyerror{ error.FileNotFound, error.NotDir };
 
 /// Load failures that mean "this config cannot be used", as opposed to "there
 /// is nothing here". Handled identically at both ends: `load` (boot) falls
 /// back to the embedded config; the reload path lets them propagate so the
-/// live config is kept. Named so the search's hard-fail list and boot's
-/// fallback list cannot drift apart -- same policy, spelled twice.
-fn isFatalLoadError(err: anyerror) bool {
+/// live config is kept. Named so the search's hard-fail list, boot's fallback
+/// list, and the pinned-snapshot fall-through cannot drift apart.
+pub fn isFatalLoadError(err: anyerror) bool {
     return switch (err) {
         // InvalidConfig is part of the list: a fragment's validate fails
         // inside composed.parse, so an out-of-range value must propagate

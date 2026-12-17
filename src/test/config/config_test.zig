@@ -478,6 +478,22 @@ test "a sibling .toml loads only when config.toml includes it" {
     try testing.expectEqual(@as(u8, 33), cfg2.workspaces.count);
 }
 
+test "a non-array include is warned instead of silently ignored" {
+    const alloc = testing.allocator;
+    var box = try snapshot_test.Sandbox.init(alloc, "include-scalar");
+    defer box.deinit(alloc);
+    const env = try box.redirectEnv(alloc);
+    defer alloc.free(env[0]);
+    defer alloc.free(env[1]);
+    defer config.deinitGoodSource(alloc);
+
+    try box.write("hana/config.toml", "include = \"other.toml\"\n");
+    var bag: diagnostics.Diagnostics = .{ .allocator = alloc };
+    defer bag.deinit();
+    try config.checkConfig(alloc, &bag);
+    try testing.expect(bag.contains("include must be an array"));
+}
+
 // P1-43 acceptance: a typo in an INCLUDED file is attributed to that file
 // (file:line), not to the entry config.toml -- the whole point of Entry.file.
 // Real files through the real load: config.toml includes theme.toml, the

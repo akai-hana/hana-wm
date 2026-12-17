@@ -1,6 +1,12 @@
 //! Fixed-capacity, allocation-free open-addressed map keyed by u32 window ID.
-//! O(1) expected lookup/insert under fixed capacity; uses tombstones with in-place
-//! rehash on fill, entries never moved (pointers remain stable). XCB-free.
+//! O(1) expected lookup/insert under fixed capacity; uses tombstones with
+//! in-place rehash on fill. XCB-free.
+//!
+//! Pointer stability: `getPtr` and iterator values point into the slot array.
+//! They stay valid across `get` and overwrites of an existing key, but `remove`
+//! invalidates the removed entry and a new-key `put` that triggers `rehash`
+//! relocates every live entry. A caller holding a pointer or slice across a
+//! possible new-key `put` must re-fetch it.
 
 const std = @import("std");
 
@@ -24,7 +30,8 @@ pub fn IdMap(comptime V: type, comptime capacity: usize) type {
 
         /// Window IDs are never 0, so it is the "never used" sentinel.
         const empty: u32 = 0;
-        /// Marks a deleted slot that probing must step over.
+        /// Marks a deleted slot that probing must step over. Both sentinels
+        /// lie outside the 29-bit XID space.
         const tomb: u32 = std.math.maxInt(u32);
 
         keys: [slots]u32 = @splat(empty),
@@ -42,6 +49,7 @@ pub fn IdMap(comptime V: type, comptime capacity: usize) type {
         /// slot (tombstones are stepped over). Bounded by `slots` probes so it
         /// total-returns even if the always-one-empty-slot invariant is lost.
         fn find(self: *const Self, id: u32) ?usize {
+            std.debug.assert(id != empty and id != tomb);
             var i = home(id);
             var probes: usize = 0;
             while (probes < slots) : (probes += 1) {
@@ -73,29 +81,35 @@ pub fn IdMap(comptime V: type, comptime capacity: usize) type {
 
         /// Inserts or overwrites. Returns false (table untouched) when
         /// `capacity` live entries are already held.
+        ///
+        /// Overwriting an existing key keeps its slot. Inserting a new key may
+        /// trigger `rehash`, which relocates every live entry (see the
+        /// pointer-stability note at the top of the file).
         pub fn put(self: *Self, id: u32, value: V) bool {
-            if (self.find(id)) |i| {
-                self.vals[i] = value;
-                return true;
-            }
-            // No empty slot left because tombstones consumed it: reclaim first.
-            if (self.len + self.tombstones == slots) self.rehash();
-            if (self.len == capacity) return false;
-
+            std.debug.assert(id != empty and id != tomb);
+            // One probe pass handles both overwrite and insertion: remember
+            // the first tombstone on the probe chain so an absent key can
+            // reuse it instead of scanning the chain a second time.
             var i = home(id);
             var first_tomb: ?usize = null;
             var probes: usize = 0;
             while (probes < slots) : (probes += 1) {
                 const k = self.keys[i];
+                if (k == id) {
+                    self.vals[i] = value;
+                    return true;
+                }
                 if (k == empty) {
+                    if (self.len == capacity) return false;
                     const slot = first_tomb orelse i;
                     if (first_tomb != null) self.tombstones -= 1;
+                    self.len += 1;
                     self.keys[slot] = id;
                     self.vals[slot] = value;
-                    self.len += 1;
                     // The insert may have consumed the last empty slot while a
-                    // tombstone survived: then every slot is live-or-tomb and the
-                    // next find/put spins forever. Rehash to drop tombstones.
+                    // tombstone survived: then every slot is live-or-tomb and
+                    // the next find/put spins forever. Rehash to drop
+                    // tombstones.
                     if (self.len + self.tombstones == slots) self.rehash();
                     return true;
                 }
@@ -167,6 +181,7 @@ pub fn IdMap(comptime V: type, comptime capacity: usize) type {
         }
 
         /// Drops tombstones in place by re-inserting the live entries.
+        /// Relocates every live entry, invalidating outstanding pointers.
         fn rehash(self: *Self) void {
             const old_keys = self.keys;
             const old_vals = self.vals;
@@ -176,8 +191,9 @@ pub fn IdMap(comptime V: type, comptime capacity: usize) type {
             for (old_keys, old_vals) |k, v| {
                 if (k == empty or k == tomb) continue;
                 var i = home(k);
-                var probes: usize = 0;
-                while (self.keys[i] != empty and probes < slots) : (probes += 1) i = (i + 1) & slot_mask;
+                // len <= capacity < slots, so a fresh table always has an empty
+                // slot for every live entry.
+                while (self.keys[i] != empty) i = (i + 1) & slot_mask;
                 self.keys[i] = k;
                 self.vals[i] = v;
                 self.len += 1;

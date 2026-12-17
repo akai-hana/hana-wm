@@ -229,27 +229,29 @@ pub const ScopedGrab = struct {
     c: ?*reconcile.Ctx,
     s: sink.Sink,
 
-    /// Releases the grab and flushes. Asserts rather than tolerating a double release:
+    /// Releases the grab and flushes. Panics rather than tolerating a double release:
     /// an extra release would ungrab a grab this token does not own.
     pub fn deinit(self: ScopedGrab) void {
-        assertGrab(grab_depth > 0);
+        if (grab_depth == 0) @panic("ScopedGrab.deinit: grab already released");
         grab_depth -= 1;
         self.s.ungrabAndFlush();
     }
 
     /// Flushless reconcile inside this bracket, against this token's ctx. `o` passes
-    /// through to `reconcile.run`. Asserts the token was taken with a ctx, so a grabbed
-    /// caller cannot reconcile against a ctx its geometry writes are not bracketed by.
+    /// through to `reconcile.run`. Panics if the token was taken with `grabOnly`, so a
+    /// grabbed caller cannot reconcile against a ctx its geometry writes are not
+    /// bracketed by.
     pub fn reconcileNow(self: ScopedGrab, o: reconcile.Opts) void {
-        assertGrab(self.c != null);
+        const c = self.c orelse
+            @panic("ScopedGrab.reconcileNow: token has no reconcile ctx (use grabScoped)");
         // Refresh the screen-derived fields from LIVE state immediately before geometry is
         // emitted: a surface can change what it claims of the screen while the grab is held
         // (the fullscreen bar unmaps inside the same grab), and a pre-change ctx would tile
         // into an already-invalidated work area. Only these two fields are refreshed, NOT
         // the whole ctx (see `ctx` for why).
-        self.c.?.workarea = usable_area.workArea(core.getState().screen);
-        self.c.?.bar_win = usable_area.mappedSurfaceWindow();
-        reconcile.run(&instance, self.c.?, o);
+        c.workarea = usable_area.workArea(core.getState().screen);
+        c.bar_win = usable_area.mappedSurfaceWindow();
+        reconcile.run(&instance, c, o);
         model_mod.debugCheckInvariants(&instance);
     }
 };
@@ -298,15 +300,17 @@ pub inline fn reconcileGrab(o: reconcile.Opts) void {
     defer if (retile_prof.enabled) retile_prof.note(core.monotonicNs() - t0);
     const g = grabScoped();
     defer g.deinit();
-    reconcile.run(&instance, g.c.?, o);
-    model_mod.debugCheckInvariants(&instance);
+    g.reconcileNow(o);
 }
 
 /// Grab server, run the focus transition, reconcile, then ungrabAndFlush (or the reverse
 /// order) atomically. Focus lands before geometry (most actions), or after (mapRequest).
 /// `duty` (usually null) runs inside the grab after the focus protocol and before the
-/// reconcile WHEN FOCUS LANDS FIRST. It runs ONLY on the `.before` leg -- asserted
-/// below, because a `.after` caller's duty would otherwise drop silently.
+/// reconcile WHEN FOCUS LANDS FIRST. It runs ONLY on the `.before` leg.
+///
+/// Deliberately does NOT bump the window fact: focus-only transitions bump the focus
+/// fact, and callers that changed visible window state own a `core.window.bump()` (or
+/// route through `reconcile_tails.retile`, which owns both shapes).
 pub const FocusOrder = enum {
     before,
     after,
@@ -318,15 +322,17 @@ pub inline fn reconcileGrabFocus(
     order: FocusOrder,
     duty: ?*const fn () void,
 ) void {
-    // Only ever invoked on the `.before` leg (see below).
-    std.debug.assert(!(order == .after and duty != null));
+    // A `.after` caller's duty would drop silently; reject the contract
+    // violation in every build profile (the check folds away at inline sites
+    // that pass literals).
+    if (order == .after and duty != null)
+        @panic("reconcileGrabFocus: duty is only supported with FocusOrder.before");
     const g = grabScoped();
     defer g.deinit();
     if (order == .before) {
         focus.applyPendingFocus(t);
         if (duty) |d| d();
     }
-    reconcile.run(&instance, g.c.?, o);
+    g.reconcileNow(o);
     if (order == .after) focus.applyPendingFocus(t);
-    model_mod.debugCheckInvariants(&instance);
 }
