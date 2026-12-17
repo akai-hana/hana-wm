@@ -23,58 +23,6 @@ const log = std.log.scoped(.requests);
 
 // Geometry <-> wire conversions
 
-/// Last OUTBOUND SEQUENCE per window, for type-0 error attribution. Unchecked
-/// requests never produce a reply, so their only trace is the error
-/// pseudo-event (type 0), which carries the failed request's sequence but,
-/// unless resource_id happens to be the window, nothing naming WHICH window
-/// the send was for. Every send site records its cookie sequence here at send
-/// time. Best-effort by contract:
-/// only the LAST sequence per window is kept (a batched earlier failure may
-/// miss and fall back to the anonymous line), and a full ledger drops new
-/// entries silently.
-var last_outbound: model.Store(model.WindowId, u16, model.store_capacity) = .{};
-
-/// Record that `win`'s most recent outbound request took sequence `seq`. XCB
-/// cookies are `unsigned int` while error events echo only the low 16 bits,
-/// so the tracker stores the same `@truncate` both sides compare on.
-pub fn noteSequence(win: model.WindowId, seq: u32) void {
-    const seq16: u16 = @truncate(seq);
-    if (last_outbound.getPtr(win)) |p| {
-        p.* = seq16;
-        return;
-    }
-    _ = last_outbound.put(win, seq16) catch return;
-}
-
-/// The sequence of the last request sent to `win`, or null when nothing has
-/// been sent (or the ledger was reset). Test seam.
-pub fn lastSequence(win: model.WindowId) ?u16 {
-    return last_outbound.get(win);
-}
-
-/// Reverse lookup for the type-0 handler: which window's last outbound
-/// request carried `seq`? First match wins -- the sequence space is 16-bit and
-/// wraps, so a collision can only mislabel diagnostics, never state.
-pub fn windowForSequence(seq: u16) ?model.WindowId {
-    var it = last_outbound.iterator();
-    while (it.next()) |item| {
-        if (item.val.* == seq) return item.key;
-    }
-    return null;
-}
-
-/// Drop `win`'s record. X ids recycle: a stale sequence could mislabel a
-/// future window's error. Called from reconcile.forget so both stores live and
-/// die together.
-pub fn forgetSequence(win: model.WindowId) void {
-    _ = last_outbound.remove(win);
-}
-
-/// Test seam: re-arm between tests, like reconcile.init for its ledger.
-pub fn resetOutboundTracking() void {
-    last_outbound = .{};
-}
-
 /// Builds a model.Rect from a get_geometry reply. Deliberately on the xcb
 /// side of the boundary so `model.Rect` stays xcb-free for the pure layers.
 pub inline fn rectFromXcb(reply: *const xcb.xcb_get_geometry_reply_t) model.Rect {
@@ -90,15 +38,13 @@ pub inline fn rectFromXcb(reply: *const xcb.xcb_get_geometry_reply_t) model.Rect
 // Configure/raise/park primitives
 
 pub inline fn raiseWindow(conn: Connection, win: u32) void {
-    const ck = xcb.xcb_configure_window(conn, win, xcb.XCB_CONFIG_WINDOW_STACK_MODE, &[_]u32{xcb.XCB_STACK_MODE_ABOVE});
-    noteSequence(win, ck.sequence);
+    _ = xcb.xcb_configure_window(conn, win, xcb.XCB_CONFIG_WINDOW_STACK_MODE, &[_]u32{xcb.XCB_STACK_MODE_ABOVE});
 }
 
 pub inline fn setBorderPixel(conn: Connection, win: u32, pixel: u32) void {
     // Config colors are packed 0xAARRGGBB, but client windows use a 24-bit
     // visual: drop the alpha byte before handing the value to XCB.
-    const ck = xcb.xcb_change_window_attributes(conn, win, xcb.XCB_CW_BORDER_PIXEL, &[_]u32{pixel & 0x00FF_FFFF});
-    noteSequence(win, ck.sequence);
+    _ = xcb.xcb_change_window_attributes(conn, win, xcb.XCB_CW_BORDER_PIXEL, &[_]u32{pixel & 0x00FF_FFFF});
 }
 
 // X server grab state: grabServer/ungrabServer bracket every reconcile batch
@@ -202,13 +148,10 @@ pub fn claimWindowManagerRole(conn: Connection, root: u32) !void {
         // mislabeling a dead server as one sends the user hunting a process
         // that no longer exists.
         if (xcb.xcb_connection_has_error(conn) != 0) {
-            log.err("X11 connection failed while claiming the WM role (stream error_code={d})", .{err.*.error_code});
+            log.err("X11 connection failed while claiming the WM role", .{});
             return error.X11ConnectionFailed;
         }
-        log.err(
-            "Another window manager is already running (error_code={d}, type={d})",
-            .{ err.*.error_code, err.*.response_type },
-        );
+        log.err("Another window manager is already running", .{});
         return error.AnotherWMRunning;
     }
 }

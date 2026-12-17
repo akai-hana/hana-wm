@@ -187,16 +187,14 @@ pub const XcbSink = struct {
     }
 
     fn mapShim(ptr: *anyopaque, win: u32) void {
-        const ck = xcb.xcb_map_window(XcbSink.fromPtr(ptr).conn, win);
-        requests.noteSequence(win, ck.sequence);
+        _ = xcb.xcb_map_window(XcbSink.fromPtr(ptr).conn, win);
     }
 
     fn configureShim(ptr: *anyopaque, win: u32, c: Configure) void {
         const w = configureWire(c);
         // All-zero mask: a no-op request at best, a protocol error at worst.
         if (w.mask == 0) return;
-        const ck = xcb.xcb_configure_window(XcbSink.fromPtr(ptr).conn, win, w.mask, &w.values);
-        requests.noteSequence(win, ck.sequence);
+        _ = xcb.xcb_configure_window(XcbSink.fromPtr(ptr).conn, win, w.mask, &w.values);
     }
 
     fn borderPixelShim(ptr: *anyopaque, win: u32, pixel: u32) void {
@@ -211,7 +209,7 @@ pub const XcbSink = struct {
     /// HEIGHT and MOVE/RESIZE the window to whatever the caller believed its
     /// geometry was. The park call site has no trustworthy rect to assert.
     fn parkShim(ptr: *anyopaque, win: u32) void {
-        const ck = xcb.xcb_configure_window(
+        _ = xcb.xcb_configure_window(
             XcbSink.fromPtr(ptr).conn,
             win,
             xcb.XCB_CONFIG_WINDOW_X | xcb.XCB_CONFIG_WINDOW_STACK_MODE,
@@ -220,7 +218,6 @@ pub const XcbSink = struct {
                 xcb.XCB_STACK_MODE_BELOW,
             },
         );
-        requests.noteSequence(win, ck.sequence);
     }
 
     fn stackOnlyShim(ptr: *anyopaque, win: u32, s: Stack) void {

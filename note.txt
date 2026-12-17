@@ -1,5 +1,0 @@
-remove error codes, major and minor, resource ids, etc. pointless.
-
-simplify brightness and volume two-direction fallback logic into a single, generic, unambiguous, all-working path.
-
-when fullscreening into one window in a workspace with multiple windows, the other windows should not resize to adapt to the lack of a bar, and instead should be sent out of the screen's view (as they already are) without any resizing. un-fullscreening should bring them back regularly. Currently, they get resized since on fullscreen the bar is disabled, and get resized again when i un-fullscreen because of the same reason, creating a flickering effect with specific programs. Avoiding resizing at all would preserve the same visual behavior and get rid of this flickering issue.

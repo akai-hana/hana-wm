@@ -88,6 +88,7 @@ test "probeDecision: a reachability FLIP is the re-probe trigger" {
 test "write: with no backend nothing moves the display" {
     volume.latchStubForTest(null);
     volume.setDisplayForTest(7, false);
+    try std.testing.expect(!volume.sub.writable());
     volume.sub.write(.preview, 40);
     volume.sub.write(.apply, 40);
     try std.testing.expectEqual(@as(?u8, 7), volume.sub.level.?());
@@ -119,6 +120,20 @@ test "parsePercent extracts first N%" {
     try std.testing.expectEqual(@as(?u8, 7), volume.parsePercent("vol 7%"));
     try std.testing.expectEqual(@as(?u8, null), volume.parsePercent("no percent here"));
     try std.testing.expectEqual(@as(?u8, null), volume.parsePercent(""));
+}
+
+test "parsePercent accepts values above 255 and truncates decimals" {
+    try std.testing.expectEqual(@as(?u8, 100), volume.parsePercent("vol 500%"));
+    try std.testing.expectEqual(@as(?u8, 100), volume.parsePercent("65536%"));
+    try std.testing.expectEqual(@as(?u8, 42), volume.parsePercent("Volume: 42.5%"));
+    try std.testing.expectEqual(@as(?u8, 0), volume.parsePercent("0.9%"));
+    try std.testing.expectEqual(@as(?u8, 12), volume.parsePercent("volume 12% extra 40%"));
+}
+
+test "write: a latched stub makes the control writable" {
+    volume.latchStubForTest(false);
+    defer volume.latchStubForTest(null);
+    try std.testing.expect(volume.sub.writable());
 }
 
 test "label honors configuration" {

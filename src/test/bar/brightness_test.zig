@@ -245,3 +245,60 @@ test "label default format" {
     try std.testing.expectEqualStrings("BRT 33%", brightness.label(&bar_config.Config{}, &buf).text);
     try std.testing.expectEqualStrings("33%", valueSpan(brightness.label(&bar_config.Config{}, &buf)));
 }
+
+test "findDevice scans symlinked sysfs class entries" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "devices/panel0");
+    try tmp.dir.writeFile(io, .{ .sub_path = "devices/panel0/max_brightness", .data = "100\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "devices/panel0/brightness", .data = "25\n" });
+    try tmp.dir.createDirPath(io, "class/backlight");
+    try tmp.dir.symLink(io, "../../devices/panel0", "class/backlight/panel0", .{});
+
+    var base: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &base);
+    const base_path = base[0..base_len];
+
+    var cls: brightness.Class = .backlight;
+    var dev: [64]u8 = undefined;
+    const n = brightness.findDevice(base_path, "", &cls, &dev) orelse return error.NoDevice;
+    try std.testing.expectEqualStrings("panel0", dev[0..n]);
+    try std.testing.expect(cls == .backlight);
+    try std.testing.expectEqual(@as(?u8, 25), brightness.readPctFrom(base_path, cls, dev[0..n]));
+}
+
+test "findDevice respects a short output buffer and ignores over-long pins" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeAttr(tmp.dir, "backlight", "aaa", "max_brightness", "100\n");
+    try writeAttr(tmp.dir, "backlight", "aaa", "brightness", "50\n");
+    try writeAttr(tmp.dir, "backlight", "bb", "max_brightness", "100\n");
+    try writeAttr(tmp.dir, "backlight", "bb", "brightness", "20\n");
+
+    var base: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &base);
+    const base_path = base[0..base_len];
+
+    var cls: brightness.Class = .backlight;
+    var small: [2]u8 = undefined;
+    const n = brightness.findDevice(base_path, "", &cls, &small) orelse return error.NoDevice;
+    try std.testing.expectEqualStrings("bb", small[0..n]);
+
+    // A pin longer than max_dev_len is ignored rather than truncated: the scan
+    // still finds the lexicographically smallest device.
+    var long_pin: [65]u8 = undefined;
+    @memset(&long_pin, 'x');
+    var dev: [64]u8 = undefined;
+    const m = brightness.findDevice(base_path, &long_pin, &cls, &dev) orelse return error.NoDevice;
+    try std.testing.expectEqualStrings("aaa", dev[0..m]);
+}
+
+test "classify maps permission and read-only errors to denied only" {
+    try std.testing.expectEqual(brightness.WriteResult.denied, brightness.classify(.ACCES));
+    try std.testing.expectEqual(brightness.WriteResult.denied, brightness.classify(.PERM));
+    try std.testing.expectEqual(brightness.WriteResult.denied, brightness.classify(.ROFS));
+    try std.testing.expectEqual(brightness.WriteResult.transient, brightness.classify(.NOENT));
+    try std.testing.expectEqual(brightness.WriteResult.transient, brightness.classify(.IO));
+}

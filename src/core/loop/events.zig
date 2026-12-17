@@ -23,7 +23,6 @@ const focus = @import("focus");
 
 const pipeline = @import("pipeline");
 const reconcile = @import("reconcile");
-const requests = @import("requests");
 const session = @import("session");
 const spawn = @import("spawn");
 const build_options = @import("build_options");
@@ -271,21 +270,9 @@ pub fn routeFor(event_type: u8) Route {
 fn dispatch(event_type: u8, event: *anyopaque) void {
     // Type 0 is an X error pseudo-event produced for a failed *unchecked*
     // request. Nothing else in this codebase subscribes to type-0, so without
-    // this branch such errors would be silently dropped, making real-world
-    // X11 failures (bad grabs, stale window ids, wrong atoms) undiagnosable.
+    // this branch such errors would be silently dropped.
     if (event_type == 0) {
-        const e = core.eventCast(*xcb.xcb_generic_error_t, event);
-        // P1-18: the failed request's sequence matches the last outbound
-        // sequence recorded for exactly the window it went to (send sites
-        // note their cookie at queue time -- see requests.noteSequence), so
-        // a hit names the window this otherwise anonymous error belongs to.
-        // A miss (older-than-last send to that window, or a non-window
-        // resource) falls back to the generic line.
-        if (requests.windowForSequence(e.sequence)) |win| {
-            log.warn("Unchecked XCB request failed: code={} major={} minor={} resource={x}: last outbound to window {x} @ seq {}", .{ e.error_code, e.major_code, e.minor_code, e.resource_id, win, e.sequence });
-        } else {
-            log.warn("Unchecked XCB request failed: code={} major={} minor={} resource={x}", .{ e.error_code, e.major_code, e.minor_code, e.resource_id });
-        }
+        log.warn("Unchecked XCB request failed", .{});
         return;
     }
 
@@ -351,10 +338,10 @@ pub fn eventWindowFor(t: u8, event: *anyopaque) u32 {
     // 33 | 0x80, and without this every such event reads as an unknown type
     // (and reports no_window).
     const code = masks.coreEventType(t);
-    // Offset comes from the one event table (P2-48): MappingNotify carries no
-    // window, errors carry a bad resource id, and codes hana never listed
-    // (past the table or only ever dispatched) all read null here -- return a
-    // value no watch can hold rather than whatever bytes happen to be there.
+    // Offset comes from the one event table (P2-48): MappingNotify and
+    // errors carry no window, and codes hana never listed (past the table or
+    // only ever dispatched) all read null here -- return a value no watch can
+    // hold rather than whatever bytes happen to be there.
     const base: usize = if (code < window_offset_table.len)
         window_offset_table[code] orelse return no_window
     else

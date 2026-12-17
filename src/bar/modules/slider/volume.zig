@@ -4,16 +4,15 @@
 //! slider core owns the shared render shell, interaction, poll and commit
 //! clock.
 //!
-//! Backends are `Rung`s, tried in this order:
+//! Backends are a generic ladder (`ladder.zig`), tried in this order:
 //!   1. `pactl`  -- PulseAudio and PipeWire (`pipewire-pulse`).
 //!   2. `amixer` -- ALSA, when alsa-utils is installed.
 //!   3. `/dev/snd/controlC*` ioctls (`native_alsa.zig`) -- the ALSA floor.
-//! The first rung that answers a read is LATCHED: later reads, writes and
-//! mute toggles go straight to it until a read fails, which unlatches it and
-//! walks the ladder again. A ladder that found nothing is negative-cached so
-//! a dead daemon cannot cost a pair of subprocesses on every poll; the cache
-//! is undone by a daemon-reachability flip or a slow deadline, so a daemon
-//! that starts later is still picked up.
+//! The first backend that answers a read is latched; reads, writes and mute
+//! toggles all go through that one path. A failed operation drops the latch
+//! and walks the ladder again, so a dead daemon or card falls through in
+//! every direction. A ladder that found nothing is negative-cached until the
+//! slow deadline or a Pulse socket reachability flip.
 //!
 //! `commit_cost` is per-rung: in-process ioctls are `.immediate`, spawned
 //! commands are `.rate_limited` by the slider core's throttle.
@@ -22,6 +21,7 @@ const std = @import("std");
 const log = std.log.scoped(.volume);
 const bar_config = @import("bar.config");
 const slider = @import("slider");
+const ladder = @import("bar.ladder");
 const drawing = @import("drawing");
 const spawn_capture = @import("spawn_capture");
 const core = @import("core");
@@ -35,17 +35,10 @@ const default_muted_format = "MUTE";
 pub const reprobe_interval_ms: i64 = 15_000;
 
 const Reading = struct { pct: u8, muted: bool };
+const Ladder = ladder.Ladder(Reading);
+const Backend = Ladder.Backend;
 
-/// One way of talking to the mixer. `read` returns null when the rung cannot
-/// answer (tool missing, device absent, unparsable output).
-const Rung = struct {
-    read: *const fn () ?Reading,
-    set: *const fn (u8) void,
-    toggle_mute: *const fn () void,
-    immediate: bool = false,
-};
-
-/// A rung driven through a shell command. `mute_get` is the command whose
+/// A backend driven through shell commands. `mute_get` is the command whose
 /// output carries the mute state, or empty when `get` already reports it.
 fn shellRung(
     comptime get: []const u8,
@@ -53,7 +46,7 @@ fn shellRung(
     comptime muted_token: []const u8,
     comptime set_fmt: []const u8,
     comptime toggle: []const u8,
-) Rung {
+) Backend {
     return .{
         .read = struct {
             fn f() ?Reading {
@@ -64,16 +57,16 @@ fn shellRung(
                 return .{ .pct = pct, .muted = std.mem.indexOf(u8, out, muted_token) != null };
             }
         }.f,
-        .set = struct {
-            fn f(pct: u8) void {
+        .write = struct {
+            fn f(r: Reading) bool {
                 var buf: [64]u8 = undefined;
-                const cmd = std.fmt.bufPrint(&buf, set_fmt, .{pct}) catch return;
-                _ = spawn_capture.runOk(cmd);
+                const cmd = std.fmt.bufPrint(&buf, set_fmt, .{r.pct}) catch return false;
+                return spawn_capture.runOk(cmd);
             }
         }.f,
-        .toggle_mute = struct {
-            fn f() void {
-                _ = spawn_capture.runOk(toggle);
+        .secondary = struct {
+            fn f(_: Reading) bool {
+                return spawn_capture.runOk(toggle);
             }
         }.f,
     };
@@ -81,48 +74,89 @@ fn shellRung(
 
 var alsa: ?native_alsa.Master = null;
 
-const alsa_rung: Rung = .{
-    .read = struct {
-        fn f() ?Reading {
-            if (alsa == null) alsa = native_alsa.openMaster();
-            const m = alsa orelse return null;
-            return .{ .pct = m.readVolumePct() orelse return null, .muted = m.readMuted() orelse false };
-        }
-    }.f,
-    .set = struct {
-        fn f(pct: u8) void {
-            if (alsa) |m| _ = m.setVolumePct(pct);
-        }
-    }.f,
-    .toggle_mute = struct {
-        fn f() void {
-            if (alsa) |m| _ = m.setMuted(!g.muted);
-        }
-    }.f,
+fn closeAlsa() void {
+    if (alsa) |m| {
+        m.close();
+        alsa = null;
+    }
+}
+
+fn alsaRead() ?Reading {
+    if (pulseReachable()) {
+        closeAlsa();
+        return null;
+    }
+    if (alsa == null) alsa = native_alsa.openMaster();
+    const m = alsa orelse return null;
+    const pct = m.readVolumePct() orelse {
+        closeAlsa();
+        return null;
+    };
+    const has_switch = m.switch_numid != 0 and m.switch_count != 0;
+    const muted = if (has_switch) (m.readMuted() orelse {
+        closeAlsa();
+        return null;
+    }) else false;
+    return .{ .pct = pct, .muted = muted };
+}
+
+fn alsaWrite(r: Reading) bool {
+    if (pulseReachable()) {
+        closeAlsa();
+        return false;
+    }
+    const m = alsa orelse return false;
+    if (!m.setVolumePct(r.pct)) {
+        closeAlsa();
+        return false;
+    }
+    return true;
+}
+
+fn alsaToggle(_: Reading) bool {
+    if (pulseReachable()) {
+        closeAlsa();
+        return false;
+    }
+    const m = alsa orelse return false;
+    if (m.switch_numid == 0 or m.switch_count == 0) return false;
+    const muted = m.readMuted() orelse {
+        closeAlsa();
+        return false;
+    };
+    if (!m.setMuted(!muted)) {
+        closeAlsa();
+        return false;
+    }
+    return true;
+}
+
+const alsa_rung: Backend = .{
+    .read = alsaRead,
+    .write = alsaWrite,
+    .secondary = alsaToggle,
     .immediate = true,
 };
 
-const rungs = [_]Rung{
+const rungs = [_]Backend{
     shellRung("pactl get-sink-volume @DEFAULT_SINK@", "pactl get-sink-mute @DEFAULT_SINK@", "Mute: yes", "pactl set-sink-volume @DEFAULT_SINK@ {d}%", "pactl set-sink-mute @DEFAULT_SINK@ toggle"),
     shellRung("amixer get Master", "", "[off]", "amixer set Master {d}%", "amixer set Master toggle"),
     alsa_rung,
 };
 
 var g: struct {
-    rung: ?*const Rung = null,
     pct: u8 = 0,
     muted: bool = false,
     has_value: bool = false,
-    failed_at_ms: ?i64 = null,
+    warned: bool = false,
     recheck_at_ms: i64 = 0,
     reachable: ?bool = null,
-    warned: bool = false,
 } = .{};
 
 pub const Probe = struct { walk: bool };
 
-/// Whether a failed ladder is walked again now: after the slow deadline, or
-/// when the daemon's reachability flipped since the last recheck window.
+/// Pure re-probe policy: whether a failed ladder is walked again now, given
+/// the failure time, recheck window, and Pulse reachability observation.
 pub fn probeDecision(now: i64, failed_at_ms: ?i64, recheck_at_ms: i64, last_reachable: ?bool, reachable: bool) Probe {
     const failed_at = failed_at_ms orelse return .{ .walk = true };
     if (now -| failed_at >= reprobe_interval_ms) return .{ .walk = true };
@@ -130,7 +164,7 @@ pub fn probeDecision(now: i64, failed_at_ms: ?i64, recheck_at_ms: i64, last_reac
     return .{ .walk = false };
 }
 
-/// Cheap "is a PulseAudio/PipeWire socket there" check: the re-probe trigger.
+/// Cheap "is a PulseAudio/PipeWire socket there" check.
 fn pulseReachable() bool {
     var rt: [64]u8 = undefined;
     var path: [256]u8 = undefined;
@@ -139,27 +173,43 @@ fn pulseReachable() bool {
     return c.access(p, c.F_OK) == 0;
 }
 
-fn probeDue() bool {
-    const now = core.realtimeMs();
-    const window = now >= g.recheck_at_ms;
-    const reachable = window and pulseReachable();
-    const walk = probeDecision(now, g.failed_at_ms, g.recheck_at_ms, g.reachable, reachable).walk;
-    if (window) {
+/// Early-walk hook for the ladder: re-ask reachability only inside the
+/// recheck window, and let the pure policy decide whether a flip grants a
+/// walk before the slow retry deadline.
+fn pulseEarly(now: i64, failed_at_ms: i64, _: i64) bool {
+    if (g.reachable == null) {
+        g.reachable = pulseReachable();
         g.recheck_at_ms = now + reprobe_interval_ms;
-        g.reachable = reachable;
+        return false;
     }
+    if (now < g.recheck_at_ms) return false;
+    const reachable = pulseReachable();
+    const walk = probeDecision(now, failed_at_ms, g.recheck_at_ms, g.reachable, reachable).walk;
+    g.recheck_at_ms = now + reprobe_interval_ms;
+    g.reachable = reachable;
     return walk;
 }
 
-/// First `N%` in `out`, clamped to 100.
+var chain: Ladder = .{
+    .backends = &rungs,
+    .retry_ms = reprobe_interval_ms,
+    .tolerance = 1,
+    .early = pulseEarly,
+};
+
+/// First `%` numeric token in `out`, clamped to 100. Accepts decimals by
+/// truncating the fractional part and saturates values above 100.
 pub fn parsePercent(out: []const u8) ?u8 {
     for (out, 0..) |ch, i| {
         if (ch != '%') continue;
-        var j = i;
-        while (j > 0 and std.ascii.isDigit(out[j - 1])) j -= 1;
-        if (j == i) continue;
-        const v = std.fmt.parseUnsigned(u8, out[j..i], 10) catch continue;
-        return @min(v, 100);
+        var start = i;
+        while (start > 0 and (std.ascii.isDigit(out[start - 1]) or out[start - 1] == '.')) start -= 1;
+        if (start == i) continue;
+        var token = out[start..i];
+        if (std.mem.indexOfScalar(u8, token, '.')) |dot| token = token[0..dot];
+        if (token.len == 0) continue;
+        const v = std.fmt.parseUnsigned(u32, token, 10) catch continue;
+        return @intCast(@min(v, 100));
     }
     return null;
 }
@@ -175,45 +225,51 @@ fn accept(r: Reading) bool {
 }
 
 fn readVolume() bool {
-    if (g.rung) |rung| {
-        if (rung.read()) |r| return accept(r);
-        g.rung = null;
-    }
-    if (!probeDue()) return false;
-    for (&rungs) |*rung| {
-        if (rung.read()) |r| {
-            g.rung = rung;
-            g.failed_at_ms = null;
-            return accept(r);
+    const reading = chain.read(core.monotonicMs()) orelse {
+        if (!g.warned) log.warn(
+            "volume: no usable backend (pactl, amixer and /dev/snd/controlC* all failed); {s}",
+            .{if (g.has_value) "clearing the reading" else "showing MUTE"},
+        );
+        g.warned = true;
+        if (g.has_value and chain.retry_at_ms != 0) {
+            g.has_value = false;
+            return true;
         }
-    }
-    g.failed_at_ms = core.realtimeMs();
-    if (!g.warned) log.warn(
-        "volume: no usable backend (pactl, amixer and /dev/snd/controlC* all failed); {s}",
-        .{if (g.has_value) "keeping the last reading" else "showing MUTE"},
-    );
-    g.warned = true;
-    return false;
+        return false;
+    };
+    return accept(reading);
 }
 
 fn commitCost() slider.CommitCost {
-    const rung = g.rung orelse return .rate_limited;
-    return if (rung.immediate) .immediate else .rate_limited;
+    return if (chain.isImmediate()) .immediate else .rate_limited;
 }
 
 /// `.preview` moves only the display, `.commit` only the sink, `.apply` both.
 /// With no backend there is no sink to write, so nothing moves: the display
 /// must never show a level the sink did not accept.
 fn write(w: slider.Write, v: u8) void {
-    const rung = g.rung orelse return;
     const pct = slider.clampPct(v);
-    if (w != .preview) rung.set(pct);
-    if (w != .commit) g.pct = pct;
+    if (w == .preview) {
+        if (chain.writable()) g.pct = pct;
+        return;
+    }
+    const had_active = chain.active != null;
+    const ok = chain.write(.{ .pct = pct, .muted = g.muted });
+    if (ok) {
+        if (w == .apply) g.pct = pct;
+        return;
+    }
+    if (!had_active) return;
+    // A failed write never accepted the optimistic value: re-read the real
+    // sink, or clear presence when the ladder cannot answer.
+    if (!readVolume() and chain.active == null and g.has_value) g.has_value = false;
 }
 
 fn toggleMute() void {
-    const rung = g.rung orelse return;
-    rung.toggle_mute();
+    if (chain.active == null) return;
+    _ = chain.secondary(.{ .pct = g.pct, .muted = g.muted });
+    // Re-read whether the toggle succeeded or fell through, so the display
+    // follows the sink and clears presence if no backend answers.
     _ = readVolume();
 }
 
@@ -236,19 +292,27 @@ pub fn clearValueForTest() void {
     g.has_value = false;
 }
 
-/// Latches a rung that writes nothing, so `write`/`commit_cost` can be driven
-/// without a mixer; null unlatches.
+/// Latches a backend that writes nothing, so `write`/`commit_cost` can be
+/// driven without a mixer; null unlatches.
 pub fn latchStubForTest(immediate: ?bool) void {
-    const stub = struct {
-        fn read() ?Reading {
+    const Stub = struct {
+        fn stubRead() ?Reading {
             return null;
         }
-        fn set(_: u8) void {}
-        fn toggle() void {}
-        var imm: Rung = .{ .read = read, .set = set, .toggle_mute = toggle, .immediate = true };
-        var lazy: Rung = .{ .read = read, .set = set, .toggle_mute = toggle };
+        fn stubWrite(_: Reading) bool {
+            return true;
+        }
+        fn stubSecondary(_: Reading) bool {
+            return true;
+        }
+        const imm: Backend = .{ .read = stubRead, .write = stubWrite, .secondary = stubSecondary, .immediate = true };
+        const lazy: Backend = .{ .read = stubRead, .write = stubWrite, .secondary = stubSecondary };
     };
-    g.rung = if (immediate) |i| (if (i) &stub.imm else &stub.lazy) else null;
+    if (immediate) |i| {
+        chain.latch(if (i) &Stub.imm else &Stub.lazy);
+    } else {
+        chain.reset();
+    }
 }
 
 fn currentLevel() ?u8 {
@@ -256,7 +320,7 @@ fn currentLevel() ?u8 {
 }
 
 fn writable() bool {
-    return g.has_value;
+    return chain.writable();
 }
 
 fn readIntervalMsFromConfig() i64 {

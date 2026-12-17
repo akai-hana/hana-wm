@@ -3,20 +3,23 @@
 //! TRUTH -- sysfs discovery, reads, writes, display format -- while the
 //! slider core owns the shared render shell, interaction, poll, commit clock.
 //!
-//! Backend: kernel sysfs (`/sys/class/backlight/<dev>/brightness` plus
-//! `max_brightness`), which is what tools like `brightnessctl` wrap. With a
-//! write policy (user in `video`, the shipped udev rule) a commit is one tiny
-//! file write, so drags need no throttle. A `brightnessctl` subprocess is
-//! used only as a fallback when a direct write is denied (EACCES/EROFS) or
-//! when no sysfs device exists; reads prefer sysfs. The backend flips to the
-//! spawn path permanently on the FIRST denied write. When no backend can
-//! write, the level still displays but interactions no-op (`g.read_only`).
+//! Backends are a generic ladder (`ladder.zig`):
+//!   1. kernel sysfs (`/sys/class/backlight/<dev>/brightness` plus
+//!      `max_brightness`), one tiny file write when the user may write it;
+//!   2. `brightnessctl`, used when sysfs cannot write (EACCES/EPERM/EROFS) or
+//!      no sysfs device answers.
+//! The ladder latches one backend for every direction: after a denied sysfs
+//! write it moves to `brightnessctl` for reads and writes alike, and stays
+//! there. When only sysfs can read (no writable backend), the level still
+//! displays and interactions no-op (`writable` is false). A total failure is
+//! negative-cached by the ladder.
 //!
-//! Device selection: auto-discovery scans `/sys/class/backlight/*` and picks
-//! the lexicographically smallest device with a positive `max_brightness`.
-//! The optional `brightness_device` config pin selects a specific backlight,
-//! or -- with a `led:` prefix -- an LED-class device, the only route to
-//! LED-class panels so a status LED is never picked up accidentally.
+//! Device selection: auto-discovery scans `/sys/class/backlight/*` (accepting
+//! sysfs symlinks) and picks the lexicographically smallest device with a
+//! positive `max_brightness`. The optional `brightness_device` config pin
+//! selects a specific backlight, or -- with a `led:` prefix -- an LED-class
+//! device. The pin is read from live config before the first read and any
+//! change resets the resolved path.
 //!
 //! The sysfs I/O helpers take an explicit `base` root ("" = the real `/`),
 //! so tests can point them at a fabricated tree.
@@ -25,6 +28,7 @@ const std = @import("std");
 const core = @import("core");
 const bar_config = @import("bar.config");
 const slider = @import("slider");
+const ladder = @import("bar.ladder");
 const drawing = @import("drawing");
 const spawn_capture = @import("spawn_capture");
 
@@ -36,31 +40,19 @@ const max_dev_len: usize = 64;
 
 const default_format = "BRT {pct}%";
 
-const Backend = enum { unknown, sysfs, brightnessctl };
 pub const Class = enum { backlight, leds };
 
-/// Consecutive total failures tolerated before the module counts itself
-/// absent. Mirrors systatus': a single transient miss must not freeze the
-/// readout for a whole backoff.
+/// Consecutive total failures tolerated before the ladder negative-caches.
 const miss_tolerance: u8 = 3;
-
-/// How long an absent module goes unattempted before one more try. Without
-/// this, a machine with no backlight pays a device-tree scan plus two
-/// `brightnessctl` spawns every 1 s all session. With it the absent module
-/// is silent but not abandoned: one slow re-probe keeps a hot-plugged panel
-/// or a since-boot missing tool visible.
+/// How long an absent module goes unattempted before one more try.
 const absent_reprobe_ms: i64 = 30_000;
 
-/// Owner state (P2-58): resolved backend/device, miss/backoff bookkeeping,
-/// the owned pin copy, and the display value. Resolution mirrors the volume
-/// sub: sysfs first, brightnessctl fallback, `unknown` while nothing has
-/// answered. `misses` resets by first success; `absent_until_ms` is armed
-/// when misses exhausts the tolerance. `pin` is `brightness_device` copied
-/// from config (config slices are freed on reload).
+const Ladder = ladder.Ladder(u8);
+const Backend = Ladder.Backend;
+
+/// Owner state: resolved device, pin copy, display value, and whether sysfs
+/// has proven itself unwritable (permission-denied / read-only filesystem).
 const BrightnessState = struct {
-    backend: Backend = .unknown,
-    misses: u8 = 0,
-    absent_until_ms: i64 = 0,
     class: Class = .backlight,
     dev: [max_dev_len]u8 = undefined,
     dev_len: usize = 0,
@@ -68,7 +60,7 @@ const BrightnessState = struct {
     pin_len: usize = 0,
     pct: u8 = 0,
     has_value: bool = false,
-    read_only: bool = false,
+    sysfs_denied: bool = false,
 };
 var g: BrightnessState = .{};
 
@@ -117,13 +109,12 @@ fn readRawValue(base: []const u8, class: Class, dev: []const u8) ?u32 {
 }
 
 /// Maps a raw level onto the 0-100 scale; null when the device is unusable.
-/// The linear map itself is the shared `slider.pctFromRaw` (nearest-rounding).
 pub fn pctFromRaw(raw: u32, max: u32) ?u8 {
     if (max == 0) return null;
     return slider.pctFromRaw(u32, raw, 0, max);
 }
 
-/// Maps a 0-100 percent onto the device's raw scale (shared nearest-rounding).
+/// Maps a 0-100 percent onto the device's raw scale.
 pub fn rawFromPct(pct: u8, max: u32) u32 {
     return slider.rawFromPct(u32, pct, 0, max);
 }
@@ -137,24 +128,21 @@ pub fn readPctFrom(base: []const u8, class: Class, dev: []const u8) ?u8 {
     return pctFromRaw(raw, max);
 }
 
-/// Why a sysfs write did not happen. `denied` is the ONLY outcome that says
+/// Why a sysfs write did not happen. `denied` is the only outcome that says
 /// something about this user's authority on the node; every other failure is
 /// transient and must not latch the module read-only.
 pub const WriteResult = enum { ok, denied, transient };
 
-/// Maps an errno to the two failure classes. EACCES/EPERM mean the kernel
-/// refused this user; anything else is a condition that can differ on the
-/// very next commit.
-fn classify(err: std.posix.E) WriteResult {
+/// Maps an errno to the two failure classes. EACCES/EPERM/EROFS mean the
+/// kernel refused this user's write; anything else can differ next commit.
+pub fn classify(err: std.posix.E) WriteResult {
     return switch (err) {
-        .ACCES, .PERM => .denied,
+        .ACCES, .PERM, .ROFS => .denied,
         else => .transient,
     };
 }
 
 /// Writes `val` into a sysfs text attribute, reporting ok/denied/transient.
-/// Raw POSIX I/O: the node must be written as-is, and O_TRUNC keeps
-/// file-backed lookalikes (used by tests) from keeping stale tail bytes.
 fn writeU32File(path: []const u8, val: u32) WriteResult {
     var pz: [std.fs.max_path_bytes]u8 = undefined;
     if (path.len >= pz.len) return .transient;
@@ -162,7 +150,7 @@ fn writeU32File(path: []const u8, val: u32) WriteResult {
     pz[path.len] = 0;
     var vbuf: [16]u8 = undefined;
     const txt = std.fmt.bufPrint(&vbuf, "{d}", .{val}) catch return .transient;
-    const fd = c.open(&pz, c.O_WRONLY | c.O_TRUNC);
+    const fd = c.open(&pz, c.O_WRONLY | c.O_TRUNC | c.O_CLOEXEC);
     if (fd < 0) return classify(std.posix.errno(fd));
     defer _ = c.close(fd);
     var off: usize = 0;
@@ -192,6 +180,7 @@ pub fn applyPctTo(base: []const u8, class: Class, dev: []const u8, pct: u8) Writ
 /// lexicographically smallest usable backlight entry (deterministic
 /// regardless of readdir order). Null when nothing is usable.
 pub fn findDevice(base: []const u8, pin: []const u8, out_class: *Class, out_dev: []u8) ?usize {
+    const limit = @min(max_dev_len, out_dev.len);
     if (pin.len != 0) {
         var class: Class = .backlight;
         var dev: []const u8 = pin;
@@ -199,7 +188,7 @@ pub fn findDevice(base: []const u8, pin: []const u8, out_class: *Class, out_dev:
             class = .leds;
             dev = dev[4..];
         }
-        if (dev.len != 0 and dev.len <= out_dev.len) {
+        if (dev.len != 0 and dev.len <= limit) {
             if (readMaxOf(base, class, dev)) |max| if (max != 0) {
                 @memcpy(out_dev[0..dev.len], dev);
                 out_class.* = class;
@@ -218,8 +207,9 @@ pub fn findDevice(base: []const u8, pin: []const u8, out_class: *Class, out_dev:
     var best_len: usize = 0;
     var it = dir.iterate();
     while (it.next(io) catch null) |e| {
-        if (e.kind != .directory) continue;
-        if (e.name.len == 0 or e.name.len > max_dev_len) continue;
+        // sysfs class entries are symlinks; fabricated test trees may use
+        // directories. Validate by reading max_brightness, not by dirent kind.
+        if (e.name.len == 0 or e.name.len > limit) continue;
         if (e.name[0] == '.') continue;
         const max = readMaxOf(base, .backlight, e.name) orelse continue;
         if (max == 0) continue;
@@ -238,57 +228,38 @@ fn discoverDevice(base: []const u8) void {
     g.dev_len = findDevice(base, g.pin[0..g.pin_len], &g.class, &g.dev) orelse 0;
 }
 
-/// Re-reads the level from the live backend (sysfs preferred, brightnessctl
-/// as the no-sysfs fallback). Returns true when this read changed the state.
-fn readBrightness() bool {
-    const had_value = g.has_value;
-    const old_pct = g.pct;
-
-    // Absent backoff: while the last attempts total-failed past tolerance,
-    // skip discovery and both fallback spawns until the slow re-probe is due.
-    if (core.realtimeMs() < g.absent_until_ms) return false;
-
-    // Re-discover while the device is unresolved and we are not already on
-    // the brightnessctl fallback; the scan cost is a handful of tiny reads.
-    if (g.dev_len == 0 and g.backend != .brightnessctl) discoverDevice("");
-    if (g.dev_len != 0) {
-        if (readPctFrom("", g.class, g.dev[0..g.dev_len])) |p| {
-            g.backend = .sysfs;
-            g.pct = p;
-            g.has_value = true;
-            noteProbe(true);
-            return !had_value or g.pct != old_pct;
-        }
-    }
-    if (brightnessctlRead()) |p| {
-        g.backend = .brightnessctl;
-        g.pct = p;
-        g.has_value = true;
-        noteProbe(true);
-        return !had_value or g.pct != old_pct;
-    }
-    g.backend = .unknown;
+fn sysfsRead() ?u8 {
+    if (g.dev_len == 0) discoverDevice("");
+    if (g.dev_len == 0) return null;
+    if (readPctFrom("", g.class, g.dev[0..g.dev_len])) |p| return p;
+    // The device vanished (or its attributes became unreadable); let the next
+    // walk re-discover rather than pinning a dead path forever.
     g.dev_len = 0;
-    noteProbe(false);
-    return false;
+    return null;
 }
 
-/// Miss accounting after one whole read attempt: a success resets the absent
-/// window; failures arm the slow re-probe once the tolerance is exhausted, so
-/// a permanently backlight-less machine settles into one try per
-/// `absent_reprobe_ms` instead of a spawn per second.
-fn noteProbe(ok: bool) void {
-    if (ok) {
-        g.misses = 0;
-        g.absent_until_ms = 0;
-        return;
+fn sysfsWrite(pct: u8) bool {
+    if (g.dev_len == 0) discoverDevice("");
+    if (g.dev_len == 0) return false;
+    switch (applyPctTo("", g.class, g.dev[0..g.dev_len], pct)) {
+        .ok => {
+            g.sysfs_denied = false;
+            return true;
+        },
+        .denied => {
+            g.sysfs_denied = true;
+            return false;
+        },
+        .transient => return false,
     }
-    if (g.misses < std.math.maxInt(u8)) g.misses += 1;
-    if (g.misses >= miss_tolerance) g.absent_until_ms = core.realtimeMs() + absent_reprobe_ms;
 }
 
-/// Reads the level through `brightnessctl` when no sysfs device answers
-/// (`get` + `max` both parse and max is positive).
+fn sysfsWritable() bool {
+    return !g.sysfs_denied;
+}
+
+/// Reads the level through `brightnessctl` (`get` + `max` both parse and max
+/// is positive).
 fn brightnessctlRead() ?u8 {
     var buf: [64]u8 = undefined;
     const raw_s = spawn_capture.runOut(bt_get_cmd, &buf);
@@ -301,100 +272,130 @@ fn brightnessctlRead() ?u8 {
     } else |_| return null;
 }
 
-/// Applies a level through `brightnessctl` (the per-write fallback for
-/// permission-denied sysfs nodes).
-fn brightnessctlApply(pct: u8) bool {
+fn brightnessctlWrite(pct: u8) bool {
     var buf: [64]u8 = undefined;
     const cmd = std.fmt.bufPrint(&buf, "brightnessctl set {d}%", .{slider.clampPct(pct)}) catch return false;
     return spawn_capture.runOk(cmd);
 }
 
-/// The latency class of one commit: a direct sysfs write is microseconds
-/// and needs no window, while the `brightnessctl` fallback is a fork+exec
-/// that does (see `slider.CommitCost`).
-fn commitCost() slider.CommitCost {
-    return if (g.backend == .sysfs) .immediate else .rate_limited;
+const backends = [_]Backend{
+    .{
+        .read = sysfsRead,
+        .write = sysfsWrite,
+        .writable = sysfsWritable,
+        .immediate = true,
+    },
+    .{
+        .read = brightnessctlRead,
+        .write = brightnessctlWrite,
+        .immediate = false,
+    },
+};
+
+var chain: Ladder = .{
+    .backends = &backends,
+    .retry_ms = absent_reprobe_ms,
+    .tolerance = miss_tolerance,
+};
+
+/// Copies the config's `brightness_device` pin into the owned buffer (config
+/// slices are freed on reload). A pin change resets the resolved device,
+/// backend latch, denied state, backoff, and display presence so the new pin
+/// is probed immediately; an over-long pin is ignored (empty pin).
+fn syncPin(pin_opt: ?[]const u8) void {
+    const pin = pin_opt orelse "";
+    const new_len: usize = if (pin.len > max_dev_len) 0 else pin.len;
+    const changed = g.pin_len != new_len or !std.mem.eql(u8, g.pin[0..g.pin_len], pin[0..new_len]);
+    if (!changed) return;
+    g.pin_len = new_len;
+    @memcpy(g.pin[0..g.pin_len], pin[0..g.pin_len]);
+    g.dev_len = 0;
+    g.sysfs_denied = false;
+    g.has_value = false;
+    chain.reset();
 }
 
-/// Applies a level to whatever backend can write: sysfs when live (one tiny
-/// file write, un-throttled), otherwise a `brightnessctl` spawn. `g.read_only`
-/// is set only when every path fails. Scheduled by the slider core's throttle.
-fn commitPct(v: u8) void {
-    const pct = slider.clampPct(v);
-    const direct = g.backend == .sysfs;
-    const wrote: WriteResult = if (direct) applyPctTo("", g.class, g.dev[0..g.dev_len], pct) else .transient;
-    var ok = wrote == .ok;
-    if (!ok) {
-        // Fall back to the spawn, and remember the flip so every later
-        // commit spawns and stays rate-limited (once per window, not per event).
-        if (brightnessctlApply(pct)) {
-            if (direct) g.backend = .brightnessctl;
-            ok = true;
+fn syncConfigPin() void {
+    if (!core.isReady()) return;
+    syncPin(core.getState().config.bar.brightness_device);
+}
+
+const ReadOutcome = enum { unchanged, changed, missing };
+
+/// Re-reads the level through the ladder. Once the failure tolerance is
+/// exhausted the control counts itself absent (`has_value = false`) rather
+/// than leaving a stale interactive reading on screen; a shorter transient
+/// miss only drops `writable()` (the latch is cleared by the ladder).
+fn pollBrightness() ReadOutcome {
+    syncConfigPin();
+    const had_value = g.has_value;
+    const old_pct = g.pct;
+    const pct = chain.read(core.monotonicMs()) orelse {
+        if (g.has_value and chain.retry_at_ms != 0) {
+            g.has_value = false;
+            return .changed;
         }
-    }
-    // Latch read-only ONLY on a permission denial the fallback could not work
-    // around: a transient EIO, or the brightness node briefly vanishing while
-    // a driver rebounds, must not turn the module into a permanent silent
-    // no-op while the segment still renders a level the user cannot change.
-    g.read_only = !ok and wrote == .denied;
+        return .missing;
+    };
+    g.pct = pct;
+    g.has_value = true;
+    return if (!had_value or pct != old_pct) .changed else .unchanged;
+}
+
+/// Ladder poll hook: true when the displayed state changed.
+fn readBrightness() bool {
+    return pollBrightness() == .changed;
+}
+
+/// A failed commit leaves any optimistic preview unproven: reconcile with the
+/// device when possible, or clear presence when no backend can answer.
+fn recoverAfterFailedWrite() void {
+    if (pollBrightness() == .missing) g.has_value = false;
+}
+
+/// The latency class of one commit: sysfs is microseconds and unthrottled;
+/// any spawned fallback passes through the core throttle window.
+fn commitCost() slider.CommitCost {
+    return if (chain.isImmediate()) .immediate else .rate_limited;
 }
 
 /// One-shot apply (press, drag end): commit then re-read so the display
-/// follows the device immediately. The single write entry point: each mode
-/// names its difference, so there is one copy of the clamp and one of the
-/// display update, and they cannot drift.
+/// follows the device immediately.
 fn write(w: slider.Write, v: u8) void {
+    const pct = slider.clampPct(v);
     switch (w) {
-        // Scroll/drag motion: the label follows immediately, the backend
-        // write is the core scheduler's business.
-        .preview => g.pct = slider.clampPct(v),
-        .commit => commitPct(v),
+        .preview => {
+            if (chain.writable()) g.pct = pct;
+        },
+        .commit => {
+            if (chain.active != null and !chain.write(pct)) recoverAfterFailedWrite();
+        },
         .apply => {
-            commitPct(v);
-            _ = readBrightness();
+            if (chain.active == null) return;
+            if (chain.write(pct)) {
+                _ = readBrightness();
+            } else {
+                recoverAfterFailedWrite();
+            }
         },
     }
 }
 
-/// Renders the display string into `buf`, substituting every `{pct}`
-/// placeholder; a truncated tail is still a complete, scan-safe string.
+/// Renders the display string into `buf`, substituting every `{pct}`.
 fn renderDisplay(config: *const bar_config.Config, pct: u8, buf: []u8) drawing.Label {
     const fmt = config.brightness_format orelse default_format;
     return drawing.renderLineValue(fmt, pct, null, buf);
 }
 
-/// Copies the config's `brightness_device` pin into the owned buffer (config
-/// slices are freed on reload). A pin change also drops the absent backoff: a
-/// reload naming a different device must be probed immediately.
-fn cacheConfigPin(config: *const bar_config.Config) void {
-    const pin = config.brightness_device orelse "";
-    const new_len = @min(pin.len, max_dev_len);
-    const changed = g.pin_len != new_len or !std.mem.eql(u8, g.pin[0..g.pin_len], pin[0..new_len]);
-    g.pin_len = new_len;
-    @memcpy(g.pin[0..g.pin_len], pin[0..g.pin_len]);
-    if (changed) {
-        g.misses = 0;
-        g.absent_until_ms = 0;
-    }
-}
-
-/// Idle label hook: the slider core renders this during the segment's draw.
-/// Test-only seam: the display state `label` reads is module-private, and its
-/// tests live in `src/test/bar/brightness_test.zig`, which needs this to set
-/// their state: this harness runs tests from the test ROOT, so an inline test
-/// in an imported module is never even ANALYZED. A plain `pub` on the global
-/// would export mutable state to every importer; this scopes the write to an
-/// obviously test-shaped name.
+/// Test-only seam: the display state `label` reads is module-private.
 pub fn setDisplayForTest(pct: u8) void {
     g.pct = pct;
 }
 
 pub fn label(config: *const bar_config.Config, buf: []u8) drawing.Label {
-    cacheConfigPin(config);
+    syncPin(config.brightness_device);
     return renderDisplay(config, g.pct, buf);
 }
-
-// Current level / presence / write-gate hooks for the core.
 
 /// The displayed level, or null while no backlight device has answered.
 fn currentLevel() ?u8 {
@@ -402,7 +403,7 @@ fn currentLevel() ?u8 {
 }
 
 fn writable() bool {
-    return !g.read_only;
+    return chain.writable();
 }
 
 pub const sub: slider.Sub = .{
