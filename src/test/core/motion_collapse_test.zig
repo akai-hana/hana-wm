@@ -3,9 +3,9 @@
 //! `collapseMotionRun` is the shared coalescing kernel behind both drain
 //! paths: a run of MotionNotify events collapses to its LAST member before
 //! dispatch (drag paths only need the freshest pointer position). It frees
-//! every superseded motion, charges each drained motion into `budget` exactly
+//! every superseded motion, charges each adopted motion into `budget` exactly
 //! once, and stashes the terminating non-motion UNDELIVERED and UNCHARGED so
-//! the caller re-pulls it (or dispatches it as the cap-hit tail).
+//! the caller charges and dispatches it after the motion.
 //!
 //! Those three properties -- newest-wins, single-charge, pause-undelivered --
 //! are order-sensitive and free-sensitive, so they are pinned with synthetic

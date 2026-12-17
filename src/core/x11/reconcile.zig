@@ -32,8 +32,9 @@
 //! normal pass computes only the current one), deliberately NOT by the
 //! fullscreen-driven bar hide/show. Rationale at `Opts.resize_parked`.
 //!
-//! The SENT LEDGER is a write-only record of what was actually sent (field
-//! semantics: `SentEntry`). Exactly five reads of it are behavioral contract:
+//! The SENT LEDGER is a record of what was actually sent (field semantics:
+//! `SentEntry`). Besides the per-field delta-send comparisons (`planShow`),
+//! five reads of it are behavioral contract:
 //!   0. OFF-WORKSPACE FAST PATH: `parked` elides provably parked windows.
 //!   1. Multi-tag orphans keep their previous real geometry rather than
 //!      parking; a history-less orphan parks.
@@ -183,8 +184,8 @@ pub fn markSentVisible(e: *SentEntry, rect: model.Rect, bw: u16, pixel: u32) voi
     e.* = .{ .rect = rect, .has_rect = true, .parked = false, .bw = bw, .pixel = pixel };
 }
 
-fn visibleSent(win: model.WindowId) ?SentEntry {
-    const e = sentGet(win) orelse return null;
+fn visibleSent(win: model.WindowId) ?*const SentEntry {
+    const e = st.sent.getPtr(win) orelse return null;
     if (!e.has_rect or e.parked) return null;
     return e;
 }
@@ -241,6 +242,10 @@ pub fn floatRaise(win: model.WindowId) void {
     st.float_order[st.float_len] = win;
     st.float_len += 1;
 }
+
+/// Shared blank record for the ledger-full fallback (see `sendAll`): reads
+/// against a lost record see a fresh unsent state.
+const blank_sent: SentEntry = SentEntry.blank();
 
 /// Scratch for the opt-in X trace line; only ever written when tracing is
 /// armed for this window, so the common path never touches it.
@@ -326,7 +331,7 @@ pub fn run(m: *const model.Model, ctx: *Ctx, opts: Opts) void {
     var winner = seedWinner(m, &plan);
     // The one condition that arms the re-assert below (see sendAll).
     const reassert = sendAll(m, ctx, opts, &plan, &winner);
-    if (reassert) reassertFloats(m, ctx, &plan);
+    if (reassert) reassertFloats(m, ctx, plan.fs_win);
     if (opts.resize_parked) resizeParkedForWorkspaces(m, ctx);
 
     // force_restack additionally raises bar/top, always AFTER the float
@@ -419,9 +424,10 @@ fn resizeParkedForWorkspaces(m: *const model.Model, ctx: *Ctx) void {
         plan.pl_of_slot = @splat(null);
         computeLayoutForWs(m, ctx, &plan, ws);
         for (plan.placements.constSlice()) |pl| {
-            const e = m.store.get(pl.win) orelse continue;
+            const slot = m.store.indexOf(pl.win) orelse continue;
+            const e = m.store.at(slot).val;
             // Visible right now: the current-workspace pass owns its geometry.
-            if (model.visibleEntry(m, &e, m.current)) continue;
+            if (model.visibleEntry(m, e, m.current)) continue;
             // Minimized or covering; neither is ours to resize.
             if (e.presence != .present) continue;
             const last = sentGet(pl.win) orelse continue;
@@ -453,9 +459,9 @@ fn seedWinner(m: *const model.Model, plan: *const Plan) ?model.WindowId {
     if (plan.fs_win) |fs| return fs;
     const f = m.focused orelse return null;
     const slot = m.store.indexOf(f) orelse return null;
-    const fe = m.store.at(slot).val.*;
+    const fe = m.store.at(slot).val;
     const placement = placementOfSlot(&plan.placements, &plan.pl_of_slot, slot);
-    const on_cur = model.visibleEntry(m, &fe, m.current);
+    const on_cur = model.visibleEntry(m, fe, m.current);
     if (fe.presence == .present and desireIsNonParked(fe, plan.fs_win, placement, false, on_cur))
         return f;
     return null;
@@ -470,8 +476,9 @@ fn seedWinner(m: *const model.Model, plan: *const Plan) ?model.WindowId {
 /// The ledger reads inside are contract, not optimization (file header): the
 /// orphan branch keeps the last real geometry (read 1), raise triggers derive
 /// from rect/parked comparisons (read 2), and everything written here feeds
-/// lastRectFor/truthRect (read 3). Sends never consult the ledger to SKIP
-/// anything. `winner` arrives seeded and is still mutable here.
+/// lastRectFor/truthRect (read 3). `planShow` also diffs each field against
+/// the ledger to elide unchanged requests. `winner` arrives seeded and is
+/// still mutable here.
 ///
 /// Returns whether the float re-assert must run (see `armReassert`).
 fn sendAll(
@@ -485,6 +492,8 @@ fn sendAll(
     const placements = &plan.placements;
     const pl_of_slot = &plan.pl_of_slot;
 
+    // Resolve the opt-in trace gate once per pass, not per window.
+    const tracing_enabled = trace.enabled();
     const count = m.store.count();
     // One warn per reconcile when a record couldn't be written, not one per
     // window (the condition is structural: ledger at store_capacity).
@@ -502,10 +511,10 @@ fn sendAll(
         // One get-or-create per window: the same record backs the pre-send
         // contract reads AND the post-send write, read before any send and
         // written after, so raises derive from what we last sent. When the
-        // ledger is full, `gop` is null: reads see a fresh blank, the write is
-        // lost (warned once), sends unaffected.
+        // ledger is full, `gop` is null: reads see the shared blank, the write
+        // is lost (warned once), sends unaffected.
         const gop = sentGetOrPut(win);
-        const last = (if (gop) |g| g.* else SentEntry.blank());
+        const last: *const SentEntry = if (gop) |g| g else &blank_sent;
 
         // OFF-WORKSPACE FAST PATH (file header read 0): provably parked and
         // already parked in the ledger needs no recompute and no send.
@@ -530,7 +539,7 @@ fn sendAll(
         const parked = desire.parked;
         const is_winner = winner.* == win;
 
-        const tracing = trace.enabled() and trace.watches(win);
+        const tracing = tracing_enabled and trace.watches(win);
         if (parked) {
             sendParkTransition(ctx.sink, win, last, tracing);
         } else {
@@ -586,7 +595,7 @@ const ShowPlan = struct {
     need_geom: bool,
 };
 
-fn planShow(last: SentEntry, rect: model.Rect, bw: u16, pixel: u32, is_winner: bool, force_restack: bool) ShowPlan {
+fn planShow(last: *const SentEntry, rect: model.Rect, bw: u16, pixel: u32, is_winner: bool, force_restack: bool) ShowPlan {
     const first_send = !last.has_rect;
     const moved = first_send or !last.rect.eqlGeom(rect);
     const unpark = last.parked;
@@ -623,13 +632,15 @@ fn armReassert(e: *const model.Entry, win: model.WindowId, p: ShowPlan, reassert
 /// Visibility concern: the park transition. Re-send on the transition OR when
 /// the client moved itself while parked (`last.parked` stays true across the
 /// drift). Already parked and clean sends nothing.
-fn sendParkTransition(snk: sink.Sink, win: model.WindowId, last: SentEntry, tracing: bool) void {
+fn sendParkTransition(snk: sink.Sink, win: model.WindowId, last: *const SentEntry, tracing: bool) void {
     if (!last.parked or last.parked_dirty) {
         if (tracing) trace.outbound(win, "park", "unpark-then-park");
         // Map before park: a fresh window's own map request was redirected by
         // SubstructureRedirect, so the offscreen park would leave it unmapped
-        // and a focus issued for it would fail with BadMatch.
-        if (!last.has_rect) snk.map(win);
+        // and a focus issued for it would fail with BadMatch. Only a never-parked
+        // window needs it: `last.parked` implies an earlier park already mapped
+        // (or the window was previously visible and mapped).
+        if (!last.has_rect and !last.parked) snk.map(win);
         snk.park(win);
     } else if (tracing) {
         // "hana said nothing BECAUSE it skipped the window" is a different
@@ -686,21 +697,22 @@ fn sendConfigure(
 /// Under a fullscreen winner the layer narrows to pinned floats, replayed
 /// above the cover; covered siblings park offscreen. Floats not yet in the
 /// order are adopted at the top first.
-fn reassertFloats(m: *const model.Model, ctx: *Ctx, plan: *const Plan) void {
+fn reassertFloats(m: *const model.Model, ctx: *Ctx, fs_win: ?model.WindowId) void {
     // Adopt: every float in this pass's layer holds a slot before the replay
     // reads the order (one pass; no wire traffic of its own).
     const count = m.store.count();
     for (0..count) |i| {
         const it = m.store.at(i);
         const e: *const model.Entry = it.val;
-        if (!inFloatLayer(m, e, it.key, plan.fs_win)) continue;
+        if (!inFloatLayer(m, e, it.key, fs_win)) continue;
         if (!floatContains(it.key)) floatRaise(it.key);
     }
 
     // Replay bottom -> top, so the order list's last entry ends topmost.
     for (floatOrder()) |win| {
-        const e = m.store.get(win) orelse continue;
-        if (!inFloatLayer(m, &e, win, plan.fs_win)) continue;
+        const slot = m.store.indexOf(win) orelse continue;
+        const e = m.store.at(slot).val;
+        if (!inFloatLayer(m, e, win, fs_win)) continue;
         ctx.sink.stackOnly(win, .above);
     }
 }
@@ -752,14 +764,14 @@ fn markParked(bw: *u16, pixel: *u32, parked: *bool) void {
 /// on-workspace visibility AND a kept last-sent rect. Shared by the winner
 /// seed and computeDesire.
 fn desireIsNonParked(
-    e: model.Entry,
+    e: *const model.Entry,
     fs_win: ?model.WindowId,
     placement: ?port.Placement,
     has_kept_rect: bool,
     on_current: bool,
 ) bool {
     if (fs_win != null) {
-        return model.isPinnedFloat(e) and on_current;
+        return model.isPinnedFloat(e.*) and on_current;
     }
     switch (e.anchor) {
         .floating => return on_current,
@@ -778,7 +790,7 @@ fn computeDesire(
     fs_win: ?model.WindowId,
     placement: ?port.Placement,
     winner: *?model.WindowId,
-    last: SentEntry,
+    last: *const SentEntry,
     on_current: bool,
 ) Desire {
     var rect: model.Rect = port.parked_rect;
@@ -811,7 +823,7 @@ fn computeDesire(
         // stays on screen above the cover.
         .present => {
             // Parked-ness comes from the shared predicate (desireIsNonParked).
-            parked = !desireIsNonParked(e.*, fs_win, placement, last.has_rect, on_current);
+            parked = !desireIsNonParked(e, fs_win, placement, last.has_rect, on_current);
             switch (e.anchor) {
                 .floating => |r| rect = r,
                 .tiled => if (placement) |p| {

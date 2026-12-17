@@ -395,27 +395,17 @@ fn handleReexec() !void {
 
 /// One comptime-parameterized drain shared by the batch poll loop and the
 /// post-batch queued drain (they differ only in pull function and cap).
-/// Each iteration pulls from the caller's `pending` slot first, so a
-/// coalesced non-motion stashed there is re-pulled (and charged) on the
-/// following iteration, preserving order across batches. The terminating
-/// non-motion of a motion run is stashed the same way; when the drain stops
-/// on it (cap hit), the caller dispatches the leftover `pending` itself.
-/// One stash policy everywhere: both call sites read identically.
+/// A motion run collapses to its newest member; the terminating non-motion
+/// `collapseMotionRun` returns uncharged is charged and dispatched immediately
+/// after the motion, preserving order without carrying it across the loop.
 fn drainEvents(
-    pending: *?*xcb.xcb_generic_event_t,
     conn: core.Connection,
     budget: *usize,
     comptime cap: usize,
     comptime pull: anytype,
 ) void {
     while (budget.* < cap) {
-        const event = blk: {
-            if (pending.*) |p| {
-                pending.* = null;
-                break :blk p;
-            }
-            break :blk pull(conn) orelse break;
-        };
+        const event = pull(conn) orelse break;
         budget.* += 1;
         if (!isMotion(event)) {
             dispatchOwned(event);
@@ -425,7 +415,12 @@ fn drainEvents(
         var pause: ?*xcb.xcb_generic_event_t = null;
         collapseMotionRun(&newest, &pause, conn, budget, cap, pull);
         dispatchOwned(newest);
-        if (pause) |p| pending.* = p;
+        if (pause) |p| {
+            // Stashing does not charge budget, so the collapse could only
+            // return `p` while budget is still below the cap.
+            budget.* += 1;
+            dispatchOwned(p);
+        }
     }
 }
 
@@ -439,12 +434,12 @@ fn isMotion(e: *xcb.xcb_generic_event_t) bool {
 /// Shared motion-run collapse used by both the batch loop and the queued
 /// drain. `newest` is the run's newest motion so far (caller-owned; a
 /// superseding motion frees it). Reads ahead with `pull` while `budget.*`
-/// stays below `cap`, charging each drained motion into `budget` the same way
-/// the caller's outer loop charges. The first non-motion ends the run and is
-/// stashed to `pause` UNDELIVERED and UNCHARGED -- the drain loop re-pulls it
-/// from `pending` and charges it there (or, at the cap, the caller dispatches
-/// it as the leftover tail), so `newest`-before-`pause` ordering holds
-/// either way. Exactly one charge policy: pull-when-re-pulled.
+/// stays below `cap`, charging each adopted motion into `budget`; the caller
+/// charged the initial motion. The first non-motion ends the run and is
+/// returned in `pause` UNDELIVERED and UNCHARGED, for the caller to charge and
+/// dispatch immediately after `newest` (stashing it leaves budget below the
+/// cap, so it always fits). Exactly one charge policy: every adopted or
+/// returned event is charged once by its caller.
 /// `pub` for the display-free coalescing test (motion_collapse_test); only
 /// drainEvents and that test call it.
 pub fn collapseMotionRun(
@@ -487,28 +482,17 @@ fn handleXcbEvents() void {
     // Motion coalescing: a run of MotionNotify events collapses to its LAST
     // member before dispatch (drag paths only need the freshest pointer
     // position, and every extra dispatched motion costs a reconcile). The
-    // first non-motion event is held in `pending` (it counts against the
-    // batch cap via the drain's pull-from-pending) so ordering is preserved.
-    var pending: ?*xcb.xcb_generic_event_t = null;
+    // first non-motion event ends the run and is dispatched immediately after
+    // it, so ordering is preserved.
     var dispatched: usize = 0;
-    // Charge each pulled event exactly when it is pulled. A motion run lets
-    // the counter reach cap precisely (motions are charged during the
-    // collapse); a trailing non-motion stashed against a full cap is
-    // dispatched uncharged by the tail below -- never cap+1.
+    // Charge each pulled event exactly when it is pulled; a motion run lets
+    // the counter reach cap precisely and never cap+1.
     drainEvents(
-        &pending,
         conn,
         &dispatched,
         max_events_per_batch,
         xcb.xcb_poll_for_event,
     );
-
-    // A cap exit can leave a non-motion event held in `pending` (stashed
-    // during motion coalescing). It was pulled BEFORE anything the queued
-    // drain below will read, so dispatch it now to preserve order: carrying it
-    // to the next batch would put it after the (hundreds of) later events the
-    // drain surfaces. On the normal (socket-empty) exit path `pending` is null.
-    if (pending) |p| dispatchOwned(p);
 
     // Drain remaining events from XCB's internal event queue. When the
     // batch cap is hit above, events already buffered inside XCB (but not
@@ -519,22 +503,14 @@ fn handleXcbEvents() void {
     // events immediately. Motion runs collapse here too (a motion-heavy
     // read-ahead buffer — the very stream that cap-exited the batch above —
     // collapses to its newest member instead of dispatching up to 256
-    // individual reconciles); its terminating non-motion is stashed to
-    // `queued_pending` like the batch drain's -- one stash policy.
-    var queued_pending: ?*xcb.xcb_generic_event_t = null;
+    // individual reconciles).
     var extra: usize = 0;
     drainEvents(
-        &queued_pending,
         conn,
         &extra,
         max_queued_drain,
         xcb.xcb_poll_for_queued_event,
     );
-
-    // Leftover tail of the queued drain: a terminating non-motion stashed
-    // against its cap is delivered here, before post-batch housekeeping --
-    // the same tail rule as the batch drain's `pending` dispatch above.
-    if (queued_pending) |p| dispatchOwned(p);
 
     // Drain any spawn pipes that became readable during this event batch.
     // This catches the common case where SIGCHLD and the MapRequest arrive in

@@ -306,6 +306,7 @@ fn atomicWrite(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8
         };
         break :blk attempt;
     };
+    errdefer std.Io.Dir.deleteFileAbsolute(io, tmp) catch {};
     defer file.close(io);
     try file.writeStreamingAll(io, bytes);
     // Flush BEFORE the rename. Rename is atomic w.r.t. the NAME, not the
@@ -481,6 +482,9 @@ pub fn applyModelLevel(m: *model.Model) void {
 
     if (f.current < MAX_WS) m.current = model.WSId.fromIndex(f.current);
     m.all_view_active = f.all_view_active;
+    // Focus is authoritative: clear it when the persisted focus is absent or
+    // its window did not survive, never leave whatever the caller had.
+    m.focused = null;
     if (f.focused) |w| {
         if (m.store.has(w)) m.focused = w;
     }

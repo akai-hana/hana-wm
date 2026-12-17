@@ -381,16 +381,16 @@ pub const Model = struct {
     all_view_params: LayoutParams = .{},
     all_view_params_seeded: bool = false,
 
-    pub inline fn isManaged(self: *Model, win: WindowId) bool {
+    pub inline fn isManaged(self: *const Model, win: WindowId) bool {
         return self.store.has(win);
     }
-    pub inline fn getFocused(self: *Model) ?WindowId {
+    pub inline fn getFocused(self: *const Model) ?WindowId {
         return self.focused;
     }
-    pub inline fn getCurrentWorkspace(self: *Model) WSId {
+    pub inline fn getCurrentWorkspace(self: *const Model) WSId {
         return self.current;
     }
-    pub inline fn isAllViewActive(self: *Model) bool {
+    pub inline fn isAllViewActive(self: *const Model) bool {
         return self.all_view_active;
     }
     /// The params the currently shown view lays out with: the active

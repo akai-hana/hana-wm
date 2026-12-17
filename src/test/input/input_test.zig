@@ -79,6 +79,30 @@ test "KeybindResolver: a later binding on the same key wins" {
     try testing.expectEqual(types.Action.dump_state, actionTag(resolver.lookup(.{ .super = true }, 0x0071, test_gen).?));
 }
 
+test "KeybindResolver: shadow conflict reports the superseded earlier binding" {
+    var resolver = keybinds.KeybindResolver{};
+    defer resolver.deinit(testing.allocator);
+
+    var diag: diagnostics.Diagnostics = .{ .allocator = testing.allocator };
+    defer diag.deinit();
+    const prev = diagnostics.diagnostics;
+    diagnostics.diagnostics = &diag;
+    defer diagnostics.diagnostics = prev;
+
+    var binds = [_]types.Keybind{
+        .{ .modifiers = masks.mod_super, .keysym = 0x0071, .action = .{ .close_window = {} } },
+        .{ .modifiers = masks.mod_super, .keysym = 0x0071, .action = .{ .dump_state = {} } },
+        .{ .modifiers = masks.mod_super, .keysym = 0x0071, .action = .{ .reload_config = {} } },
+    };
+    resolver.rebuildDispatchMap(&binds, testing.allocator, test_gen);
+
+    try testing.expectEqual(types.Action.reload_config, actionTag(resolver.lookup(.{ .super = true }, 0x0071, test_gen).?));
+    try testing.expectEqual(@as(usize, 2), diag.count());
+    try testing.expect(diag.contains("binding #1"));
+    try testing.expect(diag.contains("binding #2"));
+    try testing.expect(!diag.contains("binding #3"));
+}
+
 test "KeybindResolver: lookup returns a pointer into the live binding slice" {
     var resolver = keybinds.KeybindResolver{};
     defer resolver.deinit(testing.allocator);
@@ -291,8 +315,8 @@ test "mouse bind shadowing: last entry wins and every shadowed entry is reported
     try testing.expect(m.bind != null);
     try testing.expectEqual(types.Action.reload_config, m.bind.?.action);
     try testing.expectEqual(@as(usize, 2), m.shadowed_len);
-    try testing.expectEqual(@as(usize, 1), shadowed[0]);
-    try testing.expectEqual(@as(usize, 2), shadowed[1]);
+    try testing.expectEqual(@as(usize, 0), shadowed[0]);
+    try testing.expectEqual(@as(usize, 1), shadowed[1]);
 
     // Production channel: the dispatch-path scan logs the same two conflicts.
     var diag: diagnostics.Diagnostics = .{ .allocator = testing.allocator };
@@ -304,8 +328,8 @@ test "mouse bind shadowing: last entry wins and every shadowed entry is reported
     const found = mouse.findMouseBind(&binds, masks.mod_super, B1).?;
     try testing.expectEqual(types.Action.reload_config, found.action);
 
-    // Two shadowed entries (#2 and #3, 1-based), so two reports -- not one per
-    // lookup, and not one total.
+    // Two shadowed entries (#1 and #2, 1-based), so two reports -- not one per
+    // lookup, and not one total. The final winning entry is never reported.
     try testing.expectEqual(@as(usize, 2), diag.count());
     try testing.expect(diag.contains("Mouse binding conflict"));
     try testing.expect(diag.contains("button=0x1"));

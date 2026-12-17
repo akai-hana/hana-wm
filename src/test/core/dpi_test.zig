@@ -88,3 +88,9 @@ test "scaleBarHeight clamps huge authored values instead of trapping" {
     try testing.expectEqual(dpi.bar_height_policy.max_px, dpi.scaleBarHeight(types.ScalableValue.absolute(1e30), 1080));
     try testing.expectEqual(dpi.bar_height_policy.min_px, dpi.scaleBarHeight(types.ScalableValue.absolute(-1e30), 1080));
 }
+
+test "NaN scalable values clamp to the minimum instead of trapping" {
+    const nan = std.math.nan(f32);
+    try testing.expectEqual(@as(u16, 1), dpi.scaleFontSizeForHeight(types.ScalableValue.percentage(nan), 1080));
+    try testing.expectEqual(dpi.bar_height_policy.min_px, dpi.scaleBarHeight(types.ScalableValue.absolute(nan), 1080));
+}

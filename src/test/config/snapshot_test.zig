@@ -444,6 +444,40 @@ test "P2-66: an unwritable runtime dir logs the failed refresh" {
     try testing.expect(diag.contains("keeping the previous snapshot"));
 }
 
+test "an empty user config clears any stale snapshot" {
+    const alloc = testing.allocator;
+    var box = try Sandbox.init(alloc, "empty");
+    defer box.deinit(alloc);
+    const env = try box.redirectEnv(alloc);
+    defer alloc.free(env[0]);
+    defer alloc.free(env[1]);
+
+    try box.write("hana/config.toml", "[binds]\nMod = \"Mod4\"\n");
+    defer config.deinitGoodSource(alloc);
+    var source: config.DefaultSource = .fallback;
+    var cfg = try config.loadConfigDefault(alloc, &source, false);
+    defer cfg.deinit(alloc);
+    config.refreshSnapshot(alloc);
+
+    const snap = try box.snapshotDir(alloc);
+    defer alloc.free(snap);
+    // The first config froze a snapshot.
+    const first = try Sandbox.treeFiles(alloc, snap);
+    defer freeTree(alloc, first);
+    try testing.expectEqual(@as(usize, 1), first.len);
+
+    // Emptying the user config must not leave the old snapshot in place for
+    // a re-exec to boot from.
+    try box.write("hana/config.toml", "");
+    var source2: config.DefaultSource = .fallback;
+    var cfg2 = try config.loadConfigDefault(alloc, &source2, false);
+    defer cfg2.deinit(alloc);
+    config.refreshSnapshot(alloc);
+    const after = try Sandbox.treeFiles(alloc, snap);
+    defer freeTree(alloc, after);
+    try testing.expectEqual(@as(usize, 0), after.len);
+}
+
 test "an include outside the config root is not snapshotted" {
     const alloc = testing.allocator;
     var box = try Sandbox.init(alloc, "outside");

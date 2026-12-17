@@ -270,15 +270,19 @@ pub fn drainPendingSpawns() void {
             }
         }
 
-        // The pipe closing is not a deadline. A stuck entry (pipe open,
-        // or closed with the child never reaped) is dropped once it is older
-        // than spawn_timeout_ms, so 16 stuck entries cannot wedge `exec`
-        // forever behind SpawnQueueFull.
-        if (entry.started_ms != 0 and now_ms - entry.started_ms > spawn_timeout_ms) {
+        // The pipe closing is not a deadline: an entry whose pipe just closed
+        // falls through to finishSpawn below even if the loop was stalled past
+        // the deadline. Only a pipe STILL OPEN past spawn_timeout_ms is stuck;
+        // dropping it closes the fd (and makes one last reaping attempt) so 16
+        // stuck entries cannot wedge `exec` behind SpawnQueueFull or leak fds.
+        if (entry.spawn_fd != null and entry.started_ms != 0 and
+            now_ms - entry.started_ms > spawn_timeout_ms)
+        {
             log.warn("spawn stuck for {d}ms, dropping: '{s}'", .{
                 spawn_timeout_ms,
                 entry.command(),
             });
+            _ = c.close(entry.spawn_fd.?);
             entry.spawn_fd = null;
             if (entry.pid > 0) {
                 // One last WNOHANG reap so a gone-but-unsignaled child leaves no zombie.

@@ -174,8 +174,12 @@ pub fn execNext(handoff: Handoff) noreturn {
         log.err("restart: setenv failed", .{});
         std.process.exit(1);
     }
-    if (handoff.config_snapshot) |snap_z|
-        _ = c.setenv(config_dir_env, snap_z, 1);
+    if (handoff.config_snapshot) |snap_z| {
+        if (c.setenv(config_dir_env, snap_z, 1) != 0) {
+            log.err("restart: setenv failed for config snapshot", .{});
+            std.process.exit(1);
+        }
+    }
     _ = c.execv(self_z, @ptrCast(&[_:null]?[*:0]const u8{ self_z, null }));
     // Only reachable when exec failed; the X connection is already closed.
     log.err("restart: execv failed", .{});
@@ -368,6 +372,7 @@ pub fn plan() Plan {
 /// Creates the signal self-pipe and installs the dispositions `plan` describes.
 pub fn setup() !void {
     signal_pipe = try spawn.makePipe();
+    errdefer deinit();
     setSignalWriteFd(signal_pipe[pipe_write]);
     try install(plan());
 }

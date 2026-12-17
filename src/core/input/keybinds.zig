@@ -141,6 +141,8 @@ const DispatchEntry = struct {
     /// which is why the resolver is a sorted slice, not a hash map.
     key: u64,
     action: *const types.Action,
+    /// Config-order index of the binding this entry came from, for conflict logs.
+    binding_index: usize,
 };
 
 /// Owns the (modifiers, keysym) -> Action dispatch map resolved from a config's
@@ -194,9 +196,10 @@ pub const KeybindResolver = struct {
             const entry: DispatchEntry = .{
                 .key = dispatchKey(kb.modifiers, kb.keysym),
                 .action = &kb.action,
+                .binding_index = i,
             };
             // A later binding with the same effective key wins: replacing the existing
-            // entry does exactly that.
+            // entry does exactly that, and the replaced entry is the shadowed one.
             var shadowed: ?usize = null;
             for (self.entries.items, 0..) |e, j| {
                 if (e.key == entry.key) {
@@ -205,7 +208,7 @@ pub const KeybindResolver = struct {
                 }
             }
             if (shadowed) |idx| {
-                logShadowConflict("Keybinding", i, kb.modifiers, "keysym", kb.keysym);
+                logShadowConflict("Keybinding", self.entries.items[idx].binding_index, kb.modifiers, "keysym", kb.keysym);
                 self.entries.items[idx] = entry;
                 continue;
             }
@@ -420,9 +423,9 @@ pub fn undeliverableMouseBindReason(mb: types.MouseBind, grab: MouseGrabSpec) ?[
     if (std.mem.indexOfScalar(u8, grab.buttons, mb.button) == null) {
         return "the root grab covers Button1-5 only";
     }
-    if (mb.modifiers & ~grab.lock_bits & ~grab.modifiers != 0)
+    if ((mb.modifiers & ~grab.lock_bits & ~grab.modifiers) != 0)
         return "the root grab is taken with Super+Button only, with no other modifier";
-    if (mb.modifiers & grab.modifiers == 0)
+    if ((mb.modifiers & grab.modifiers) == 0)
         return "the root grab is taken with Super held";
     return null;
 }

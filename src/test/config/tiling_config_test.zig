@@ -11,6 +11,7 @@ const testing = std.testing;
 
 const parser = @import("parser");
 const tiling_config = @import("tiling.config");
+const diagnostics = @import("diagnostics");
 
 fn load(a: std.mem.Allocator, cfg: *tiling_config.Config, src: []const u8) !void {
     var doc = try parser.parse(a, src, "<tiling-config-test>");
@@ -195,6 +196,56 @@ test "master counts: valid rows land, every invalid row skips" {
     const m1 = cfg.workspace_master_count_overrides.items[1];
     try testing.expectEqual(@as(u8, 4), m1.workspace_idx.index);
     try testing.expectEqual(@as(u8, 0), m1.count);
+}
+
+test "master counts: alias counts tables both land and a reparse clears stale rows" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var cfg: tiling_config.Config = .{};
+    defer cfg.deinit(testing.allocator);
+    try load(arena.allocator(), &cfg,
+        \\[tiling]
+        \\
+        \\[tiling.layouts.master.counts]
+        \\1 = 3
+        \\
+        \\[tiling.layouts.MASTER-STACK.counts]
+        \\2 = 4
+    );
+    try testing.expectEqual(@as(usize, 2), cfg.workspace_master_count_overrides.items.len);
+
+    // Reparsing without a counts table must not keep the previous rows.
+    try load(arena.allocator(), &cfg,
+        \\[tiling]
+    );
+    try testing.expectEqual(@as(usize, 0), cfg.workspace_master_count_overrides.items.len);
+}
+
+test "sub-table variant keys normalize case and warn on wrong type" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var cfg: tiling_config.Config = .{};
+    defer cfg.deinit(testing.allocator);
+
+    var bag: diagnostics.Diagnostics = .{ .allocator = testing.allocator };
+    defer bag.deinit();
+    const prev = diagnostics.diagnostics;
+    diagnostics.diagnostics = &bag;
+    defer diagnostics.diagnostics = prev;
+
+    try load(arena.allocator(), &cfg,
+        \\[tiling]
+        \\master_variant = 42
+        \\
+        \\[tiling.layouts.Master-Stack]
+        \\variants = "x"
+        \\
+        \\[tiling.layouts.GRID]
+        \\variants = 7
+    );
+    try testing.expectEqual(@as(usize, 1), cfg.variants.count());
+    try testing.expectEqualStrings("x", cfg.variants.get("master").?);
+    try testing.expect(bag.contains("expects a string"));
 }
 
 test "counts tables of non-master layouts are ignored entirely" {

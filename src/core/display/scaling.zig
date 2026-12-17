@@ -27,8 +27,11 @@ pub fn scaleBorderWidth(value: anytype, reference_dimension: u16) u16 {
 }
 
 /// Rounds `v` to the nearest integer and clamps it into [min, maxInt(u16)].
+/// NaN maps to `min` instead of reaching `@intFromFloat`.
 pub inline fn roundToU16(v: f32, min: f32) u16 {
-    const clamped = std.math.clamp(@round(v), min, @as(f32, std.math.maxInt(u16)));
+    const rounded = @round(v);
+    const finite = if (std.math.isNan(rounded)) min else rounded;
+    const clamped = std.math.clamp(finite, min, @as(f32, std.math.maxInt(u16)));
     return @intFromFloat(clamped);
 }
 

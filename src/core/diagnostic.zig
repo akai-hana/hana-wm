@@ -39,7 +39,7 @@ pub fn dumpState() void {
         }
     }
 
-    if (build_options.has_tiling and core.tilingEnabled()) {
+    if (core.tilingEnabled()) {
         const m = pipeline.state();
         log.info("Tiling enabled: true", .{});
         log.info("Tiling layout:  {s}", .{layout.nameFor(pipeline.getCurrentLayout())});

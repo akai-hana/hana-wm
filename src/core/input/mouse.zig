@@ -239,20 +239,24 @@ fn scanMouseBind(
     shadowed_out: ?[]usize,
 ) ScanResult {
     var found: ?*const types.MouseBind = null;
+    var found_index: usize = 0;
     var shadowed_len: usize = 0;
     for (binds, 0..) |*mb, i| {
         if (mb.modifiers != mods or mb.button != button) continue;
         if (found != null) {
+            // The previous match is the one that becomes shadowed; report its
+            // index, not the index of the winning entry that replaced it.
             if (shadowed_out) |out| {
                 if (shadowed_len < out.len) {
-                    out[shadowed_len] = i;
+                    out[shadowed_len] = found_index;
                     shadowed_len += 1;
                 }
             } else {
-                keybinds.logShadowConflict("Mouse binding", i, mods, "button", button);
+                keybinds.logShadowConflict("Mouse binding", found_index, mods, "button", button);
             }
         }
         found = mb;
+        found_index = i;
     }
     return .{ .bind = found, .shadowed_len = shadowed_len };
 }
@@ -291,8 +295,10 @@ fn tryConfigMouseBind(mods: u16, button: u8, win: u32, ts: u32) bool {
     // against id 0 (a silent no-op).
     switch (mb.action) {
         .toggle_floating_window => {
-            const target = if (win != 0) win else focus.getFocused() orelse return true;
-            dispatch.grafted(.toggle_floating_window, dispatch.toggleFloatingWindow, target);
+            const target = if (win != 0) win else focus.getFocused();
+            // A scroll bind with no focused window has nothing to toggle, but
+            // the grab still must be released below or both devices stay frozen.
+            if (target) |t| dispatch.grafted(.toggle_floating_window, dispatch.toggleFloatingWindow, t);
         },
         else => dispatch.executeAction(&mb.action),
     }

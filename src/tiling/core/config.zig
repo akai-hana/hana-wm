@@ -291,6 +291,7 @@ pub fn parseTilingStructures(
     const section = doc.getSection(types.section_tiling) orelse return;
     types.freeStrings(&cfg.layouts, allocator, types.keep_capacity);
     cfg.clearWorkspaceLayoutOverrides(allocator);
+    cfg.workspace_master_count_overrides.clearRetainingCapacity();
     types.freeStringMap(&cfg.variants, allocator, types.keep_capacity);
     if (section.getAsOrWarn([]const parser.Value, "layouts")) |arr| try parseLayoutsArray(allocator, arr, cfg) else {
         const layout_str = section.getAsOrWarn([]const u8, "layout") orelse types.canon_master_layout;
@@ -326,13 +327,20 @@ fn setTilingVariant(
     try cfg.variants.put(allocator, key, val);
 }
 
+/// Canonicalizes a layout name from a `[tiling.layouts.*]` section header the same
+/// way the layouts array does: lowercase, then fold the master aliases.
+fn canonicalLayoutSectionName(buf: *[layout_names.max_layout_name]u8, raw: []const u8) ?[]const u8 {
+    const lowered = layout_names.normalizeLayoutName(buf, raw) orelse return null;
+    return layout_names.canonicalLayoutName(lowered);
+}
+
 /// The `[tiling.layouts.*]` sub-table family, scanned once: a bare
 /// `[tiling.layouts.<name>]` table carries a per-layout `variants` string; a
 /// `[tiling.layouts.<name>.counts]` one carries per-workspace master-count overrides
 /// (workspace_number (1-based) = count; only meaningful with global_layout = false,
-/// and only the master family can carry counts). Keys canonicalize so master alias
-/// spellings resolve the same table; the flat `[tiling] *_variant` keys feed the map
-/// too, and no validity check happens on variant strings (layout modules own their
+/// and only the master family can carry counts). Keys canonicalize so case and master
+/// alias spellings resolve the same table; the flat `[tiling] *_variant` keys feed the
+/// map too, and no validity check happens on variant strings (layout modules own their
 /// meaning at seed time).
 fn parseTilingLayoutSubtables(
     allocator: std.mem.Allocator,
@@ -340,7 +348,7 @@ fn parseTilingLayoutSubtables(
     cfg: *Config,
 ) !void {
     if (doc.getSection(types.section_tiling)) |sec| for (flat_variant_keys) |fk|
-        if (sec.getAs([]const u8, fk.key)) |v| try setTilingVariant(allocator, cfg, fk.canon, v);
+        if (sec.getAsOrWarn([]const u8, fk.key)) |v| try setTilingVariant(allocator, cfg, fk.canon, v);
 
     const prefix = types.section_prefix_tiling_layouts;
     const suffix = ".counts";
@@ -352,11 +360,15 @@ fn parseTilingLayoutSubtables(
         // counts table is master-family only, and its keys are 1-based workspace
         // numbers -> [0,max_master_count] master counts.
         const tail = sec_name[prefix.len..];
+        var name_buf: [layout_names.max_layout_name]u8 = undefined;
         if (std.mem.endsWith(u8, tail, suffix)) {
             const seg = tail[0 .. tail.len - suffix.len];
-            if (std.mem.eql(u8, layout_names.canonicalLayoutName(seg), types.canon_master_layout)) {
+            const canon = canonicalLayoutSectionName(&name_buf, seg) orelse {
+                log.warn("[tiling.layouts.*]: layout name '{s}' is longer than the {d}-byte limit, skipping", .{ seg, layout_names.max_layout_name });
+                continue;
+            };
+            if (std.mem.eql(u8, canon, types.canon_master_layout)) {
                 const counts_sec = entry.value_ptr;
-                cfg.workspace_master_count_overrides.clearRetainingCapacity();
                 var inner = counts_sec.orderedIterator();
                 while (inner.next()) |p| {
                     if (tryParseWsToken(p.key, model.max_workspaces, "master-stack.counts: invalid workspace key '{s}', skipping", .{p.key})) |ws_1based| {
@@ -375,10 +387,14 @@ fn parseTilingLayoutSubtables(
                 }
             }
         } else if (std.mem.indexOfScalar(u8, tail, '.') == null) {
-            // Direct "<prefix><name>" keys canonicalize so master alias spellings
-            // resolve the same variant entry.
-            if (entry.value_ptr.getAs([]const u8, "variants")) |v|
-                try setTilingVariant(allocator, cfg, layout_names.canonicalLayoutName(tail), v);
+            // Direct "<prefix><name>" keys canonicalize so case and master alias
+            // spellings resolve the same variant entry.
+            const canon = canonicalLayoutSectionName(&name_buf, tail) orelse {
+                log.warn("[tiling.layouts.*]: layout name '{s}' is longer than the {d}-byte limit, skipping", .{ tail, layout_names.max_layout_name });
+                continue;
+            };
+            if (entry.value_ptr.getAsOrWarn([]const u8, "variants")) |v|
+                try setTilingVariant(allocator, cfg, canon, v);
         }
     }
 }

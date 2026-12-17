@@ -212,8 +212,11 @@ fn relativeTo(allocator: std.mem.Allocator, root: []const u8, path: []const u8) 
     if (!std.mem.startsWith(u8, path, root)) return null;
     // A bare prefix is not containment: root "/x/hana" must not claim
     // "/x/hana2/shared.toml". The next byte has to be a separator (or the
-    // path has to end exactly at root, which is not a file inside it).
-    if (path.len == root.len or !std.fs.path.isSep(path[root.len])) return null;
+    // path has to end exactly at root, which is not a file inside it). A root
+    // that already ends in a separator (the filesystem root "/") needs no
+    // second one after it.
+    if (path.len <= root.len) return null;
+    if (!std.fs.path.isSep(root[root.len - 1]) and !std.fs.path.isSep(path[root.len])) return null;
     var rel = path[root.len..];
     while (rel.len != 0 and std.fs.path.isSep(rel[0])) rel = rel[1..];
     if (rel.len == 0) return null;
@@ -290,7 +293,13 @@ pub fn refreshSnapshot(allocator: std.mem.Allocator) void {
     defer allocator.free(snap);
     // A re-exec boot whose own source IS the snapshot has nothing to copy.
     if (std.mem.eql(u8, g.path, snap)) return;
-    if (g.files.len == 0) return;
+    // An empty user config consumes no files; drop any stale snapshot from an
+    // earlier config so a re-exec does not boot the old config instead of the
+    // live (empty) tree.
+    if (g.files.len == 0) {
+        deleteTreeAbsolute(io, snap);
+        return;
+    }
 
     // Scratch for the resolved-to-snapshot path mapping; outlives no call here.
     var scratch = std.heap.ArenaAllocator.init(allocator);
@@ -337,18 +346,41 @@ pub fn refreshSnapshot(allocator: std.mem.Allocator) void {
         log.err("Snapshot: out of memory; keeping the previous snapshot", .{});
         return;
     };
+    const backup = std.fmt.allocPrint(sa, "{s}.old", .{snap}) catch {
+        log.err("Snapshot: out of memory; keeping the previous snapshot", .{});
+        return;
+    };
     deleteTreeAbsolute(io, staging);
+    deleteTreeAbsolute(io, backup);
     if (!writeSnapshot(io, src, staging, files.items)) {
         deleteTreeAbsolute(io, staging);
         log.err("Snapshot: copy failed (staging '{s}'); keeping the previous snapshot", .{staging});
         return;
     }
-    deleteTreeAbsolute(io, snap);
+    // Swap beside the old snapshot rather than deleting it first: a rename
+    // over a non-empty directory fails, so move the old one aside and restore
+    // it if installing the new snapshot fails.
+    const had_old = if (std.Io.Dir.openDirAbsolute(io, snap, .{})) |d| blk: {
+        d.close(io);
+        break :blk true;
+    } else |_| false;
+    if (had_old) {
+        std.Io.Dir.renameAbsolute(snap, backup, io) catch |e| {
+            deleteTreeAbsolute(io, staging);
+            log.err("Snapshot: cannot move the previous snapshot aside ({s}); keeping it", .{@errorName(e)});
+            return;
+        };
+    }
     std.Io.Dir.renameAbsolute(staging, snap, io) catch |e| {
+        if (had_old) {
+            std.Io.Dir.renameAbsolute(backup, snap, io) catch |restore_err|
+                log.err("Snapshot: cannot restore the previous snapshot ({s})", .{@errorName(restore_err)});
+        }
         deleteTreeAbsolute(io, staging);
         log.err("Snapshot: cannot install the new snapshot ({s}); keeping the previous snapshot", .{@errorName(e)});
         return;
     };
+    if (had_old) deleteTreeAbsolute(io, backup);
 
     // Remember what was frozen so the next unchanged reload can skip all of
     // it. `g.files` shares its backing with `last_good_source`, so stamping

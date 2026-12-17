@@ -33,6 +33,7 @@ pub fn WindowedProfiler(
         }
 
         pub fn flush() void {
+            if (count == 0) return;
             const avg: f64 = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(count));
             logFn(fmt, .{ count, avg, min_ns, max_ns });
             count = 0;
