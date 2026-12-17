@@ -21,10 +21,10 @@ info: [diagnostic]   WS4: 0 windows
 info: [diagnostic] Tiling enabled: true
 info: [diagnostic] Tiling layout:  master
 info: [diagnostic] Tiled windows:  3
-warning: [events] Unchecked XCB request failed: code=3 major=29 minor=0 resource=W02
-warning: [events] Unchecked XCB request failed: code=3 major=28 minor=0 resource=W02
-warning: [events] Unchecked XCB request failed: code=3 major=29 minor=0 resource=W01
-warning: [events] Unchecked XCB request failed: code=3 major=28 minor=0 resource=W01
+warning: [events] Unchecked XCB request failed
+warning: [events] Unchecked XCB request failed
+warning: [events] Unchecked XCB request failed
+warning: [events] Unchecked XCB request failed
 info: [diagnostic] ========== STATE DUMP ==========
 info: [diagnostic] Focused:        W03
 info: [diagnostic] Total windows:  1

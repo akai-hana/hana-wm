@@ -35,6 +35,7 @@ const c = @import("c_libc");
 const SNDRV_CTL_ELEM_IFACE_MIXER = 2;
 const SNDRV_CTL_ELEM_TYPE_BOOLEAN = 1;
 const SNDRV_CTL_ELEM_TYPE_INTEGER = 2;
+const SNDRV_CTL_ELEM_ACCESS_READ: c_uint = 0x0001;
 const SNDRV_CTL_ELEM_ACCESS_WRITE: c_uint = 0x0002;
 const SNDRV_CTL_ELEM_ACCESS_INACTIVE: c_uint = 0x0008;
 
@@ -132,7 +133,7 @@ fn devctl(fd: c_int, request: c_ulong, ptr: anytype) c_int {
 /// `components`. Declared here rather than imported because the module's whole
 /// point is to work without libasound headers installed -- and a kernel UAPI
 /// struct is not something that can be present or absent.
-const CardInfo = extern struct {
+pub const CardInfo = extern struct {
     card: c_int,
     pad: c_int,
     id: [16]u8,
@@ -147,7 +148,7 @@ const CardInfo = extern struct {
 /// `SNDRV_CTL_IOCTL_CARD_INFO` -- note the request number is 0x01, not 0x80
 /// (0x80 is the *element* ioctl family) and the size is the 376-byte struct
 /// above, both of which the kernel validates.
-const CARD_INFO = ioc(2, 0x01, CardInfo);
+pub const CARD_INFO = ioc(2, 0x01, CardInfo);
 
 /// PipeWire's and PulseAudio's ALSA exposure (`libpipewire-module-alsa`, the
 /// old `module-alsa-sink`) register *userspace* control cards that mimic a
@@ -221,9 +222,17 @@ pub const Master = struct {
     max: c_long,
     /// `Master Playback Switch` numid; 0 when the card has no such control.
     switch_numid: c_uint,
+    /// Channel count of the switch element (0 when switch_numid is 0).
+    switch_count: u32,
+
+    /// Closes the control device. The volume sub reopens on its next probe.
+    pub fn close(self: *const Master) void {
+        _ = c.close(self.fd);
+    }
 
     /// Applies a 0-100 level to every channel of the volume control.
     pub fn setVolumePct(self: *const Master, pct: u8) bool {
+        if (self.count == 0) return false;
         const target = rawFromPct(slider.clampPct(pct), self.min, self.max);
         const n = @min(@as(usize, self.count), 128);
         var values: [128]c_long = undefined;
@@ -240,25 +249,26 @@ pub const Master = struct {
     }
 
     /// Current mute state; null when no switch control or the read failed.
+    /// Any muted channel reports muted so a partially muted control cannot
+    /// masquerade as on.
     pub fn readMuted(self: *const Master) ?bool {
-        if (self.switch_numid == 0) return null;
+        if (self.switch_numid == 0 or self.switch_count == 0) return null;
         var values: [128]c_long = undefined;
         if (!readElem(self.fd, self.switch_numid, &values)) return null;
-        // ALSA Playback Switch: 1 = on (unmuted), 0 = off (muted). The
-        // amixer rung treats "[off]" as muted on the same hardware, so a
-        // 0 element must report MUTED -- the previous `values[0] != 0` had
-        // the semantics inverted (a right-click unmuted a muted sink).
-        return values[0] == 0;
+        const n = @min(@as(usize, self.switch_count), 128);
+        for (values[0..n]) |v| if (v == 0) return true;
+        return false;
     }
 
-    /// Applies a mute state to the switch control. False when the card
-    /// has no switch control or the write failed -- the caller then
-    /// cannot honor the request (the subprocess rungs `toggle` blindly,
-    /// the native rungs can only set). One `ELEM_WRITE` ioctl.
+    /// Applies a mute state to every channel of the switch control. False
+    /// when the card has no switch control or the write failed.
     pub fn setMuted(self: *const Master, muted: bool) bool {
-        if (self.switch_numid == 0) return false;
+        if (self.switch_numid == 0 or self.switch_count == 0) return false;
         const v: c_long = if (muted) 0 else 1;
-        return writeElem(self.fd, self.switch_numid, &[_]c_long{v});
+        const n = @min(@as(usize, self.switch_count), 128);
+        var values: [128]c_long = undefined;
+        for (0..n) |i| values[i] = v;
+        return writeElem(self.fd, self.switch_numid, values[0..n]);
     }
 };
 
@@ -267,8 +277,8 @@ pub const Master = struct {
 const max_elem_scan: usize = 512;
 
 /// The kernel's own card name for this fd, or null when the kernel declines to
-/// report one. `snd_ctl_card_info` is a 96-byte struct whose `name` field is
-/// `char[16]` at offset 12; anything unreadable is treated as "not a shim",
+/// report one. `snd_ctl_card_info` is a 376-byte struct whose `name` field is
+/// `char[32]` at offset 40; anything unreadable is treated as "not a shim",
 /// because refusing to guess keeps a card whose name we cannot read usable,
 /// and only the two known shim families are rejected.
 fn cardName(fd: c_int) ?[]const u8 {
@@ -291,9 +301,10 @@ fn cardIsShim(fd: c_int) bool {
     return isShimCard(name);
 }
 
-/// A control we can drive: right element type, writable, not inactive.
+/// A control we can drive: right element type, readable and writable, active.
 fn usable(info: ElemInfo, typ: c_int) bool {
     return info.type == typ and
+        (info.access & SNDRV_CTL_ELEM_ACCESS_READ) != 0 and
         (info.access & SNDRV_CTL_ELEM_ACCESS_WRITE) != 0 and
         (info.access & SNDRV_CTL_ELEM_ACCESS_INACTIVE) == 0;
 }
@@ -319,21 +330,26 @@ fn masterOn(fd: c_int) ?Master {
 
     const vol = find(elems, "Master Playback Volume") orelse find(elems, "Master") orelse return null;
     const vi = elemInfo(fd, vol) orelse return null;
-    if (!usable(vi, SNDRV_CTL_ELEM_TYPE_INTEGER) or vi.count == 0) return null;
+    if (!usable(vi, SNDRV_CTL_ELEM_TYPE_INTEGER) or vi.count == 0 or vi.count > 128) return null;
 
-    const switch_numid: c_uint = blk: {
-        const sw = find(elems, "Master Playback Switch") orelse break :blk 0;
-        const si = elemInfo(fd, sw) orelse break :blk 0;
-        if (!usable(si, SNDRV_CTL_ELEM_TYPE_BOOLEAN) or si.count == 0) break :blk 0;
-        break :blk si.id.numid;
-    };
+    var switch_numid: c_uint = 0;
+    var switch_count: u32 = 0;
+    if (find(elems, "Master Playback Switch")) |sw| {
+        if (elemInfo(fd, sw)) |si| {
+            if (usable(si, SNDRV_CTL_ELEM_TYPE_BOOLEAN) and si.count > 0 and si.count <= 128) {
+                switch_numid = si.id.numid;
+                switch_count = si.count;
+            }
+        }
+    }
     return .{
         .fd = fd,
         .numid = vi.id.numid,
-        .count = @min(vi.count, 128),
+        .count = vi.count,
         .min = vi.value.integer.min,
         .max = vi.value.integer.max,
         .switch_numid = switch_numid,
+        .switch_count = switch_count,
     };
 }
 

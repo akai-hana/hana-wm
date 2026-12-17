@@ -43,8 +43,8 @@ fn setupRoot(conn: core.Connection, screen: core.Screen) void {
         &[_]u32{cursor},
     );
     if (xcb.xcb_request_check(conn, cookie)) |err| {
-        log.err("Failed to set root cursor: error_code={}", .{err.*.error_code});
         std.c.free(err);
+        log.err("Failed to set root cursor", .{});
     }
 
     // The server reference-counts cursors; freeing our handle is safe;

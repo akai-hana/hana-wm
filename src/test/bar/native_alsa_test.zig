@@ -92,3 +92,10 @@ test "card name extraction stops at the NUL and tolerates a full field" {
     const padded = [_]u8{ 'H', 'D', 'A', 0, 0, 0 };
     try std.testing.expectEqualStrings("HDA", native_alsa.clipToFirstNul(&padded));
 }
+
+test "CardInfo matches the 376-byte UAPI layout and CARD_INFO encoding" {
+    try std.testing.expectEqual(@as(usize, 376), @sizeOf(native_alsa.CardInfo));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(native_alsa.CardInfo, "name"));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(@TypeOf(@as(native_alsa.CardInfo, undefined).name)));
+    try std.testing.expectEqual(@as(c_ulong, 0x81785501), native_alsa.CARD_INFO);
+}

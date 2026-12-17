@@ -424,6 +424,18 @@ pub fn fullscreenSetWindow(win: model.WindowId, want: ?bool) void {
     var ft: focus.FocusTransition = .none;
     if (kind != .exit and !was_focused) ft = focus.prepareAndSetFocus(m, win, .user_command);
 
+    // Leaving fullscreen restores the bar's screen claim, which changes the
+    // workarea the layout runs against. Re-derive it BEFORE the reconcile's
+    // ctx and pre-reconcile duties are built: otherwise the exit pass lays the
+    // returning siblings out against the bar-less screen, then the bar's
+    // fact reaction resizes them AGAIN when the bar maps -- the double resize
+    // slow clients flicker on. With the claim already restored, the unpark
+    // replays the pre-fullscreen geometry in one pass. (Enter needs no such
+    // pre-pass: the covering winner skips layout and parks siblings at their
+    // existing geometry; the bar hide below keeps its post-reconcile order so
+    // the entrant is already screen-sized when the bar unmaps.)
+    if (kind == .exit) surfaces.updateBarVisibilityForWorkspace(m.current.index);
+
     // Atomic transition: reconcile, focus handoff, EWMH writes and bar
     // hide/show all land inside the same server grab, so geometry, stacking,
     // input focus and the bar's claim can never be observed half-applied.
@@ -460,17 +472,13 @@ pub fn fullscreenSetWindow(win: model.WindowId, want: ?bool) void {
         // Bar hide/show inside the grab, no separate grab/reconcile cycle.
         // ENTER: unmap the bar immediately -- the fullscreen client is
         // already mapped+raised+screen-sized, so it covers the bar before the
-        // unmap lands. EXIT: arm the deferred show, confirmed by the client's
-        // ConfigureNotify.
+        // unmap lands. EXIT: the bar was already restored before the
+        // reconcile; still arm the show intent so its deterministic
+        // resolution below retires any pending bar op for this window.
         if (kind != .exit) {
             // Immediate bar unmap when fullscreen claims the usable area.
             surfaces.hideBarForFullscreen();
         } else {
-            // Exit: deferred bar show, keyed to the window whose
-            // ConfigureNotify confirms the transition. When the exit RESTORED
-            // a suspended cover the bump below re-derives the bar as hidden
-            // (that cover now owns the screen), so the arm is resolved without
-            // ever publishing a visible bar.
             registry.dispatchAll(.armPendingBarShow, .{win});
         }
     }
@@ -479,7 +487,9 @@ pub fn fullscreenSetWindow(win: model.WindowId, want: ?bool) void {
     // the toggle lands, so bump now. The deferred show alone is not enough --
     // it waits for a non-fullscreen ConfigureNotify, which never arrives when
     // the restored anchor IS the screen size. Resolving the arm here keeps
-    // this bump the ONLY one (no second answer republishing an identical bar).
+    // this bump the ONLY one (no second answer republishing an identical bar);
+    // and since the bar was pre-restored above, its fact reaction sees no
+    // visibility change and runs no second reconcile.
     if (kind == .exit) {
         registry.dispatchAll(.resolvePendingBarNow, .{win});
         core.fullscreen.bump();
