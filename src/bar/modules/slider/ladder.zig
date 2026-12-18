@@ -77,9 +77,11 @@ pub fn Ladder(comptime Reading: type) type {
             return true;
         }
 
-        /// True when the active backend's commits are in-process.
+        /// True when the active backend's commits are in-process. A null or
+        /// display-only latch has no immediate write path.
         pub fn isImmediate(self: *const Self) bool {
             const backend = self.active orelse return false;
+            if (!isWritable(backend)) return false;
             return backend.immediate;
         }
 

@@ -45,8 +45,12 @@ const bar_config = @import("bar.config");
 const input_events = @import("input_events");
 const masks = @import("masks");
 const clock = @import("bar.clock");
+const title = @import("bar.title");
 const title_geom = @import("bar.geom");
+const vocab = @import("bar.vocab");
+const contract = @import("bar.contract");
 const xcb = core.xcb;
+const barwin = @import("win");
 
 const bar_w: u16 = 480;
 const bar_h: u16 = 24;
@@ -353,6 +357,36 @@ test "paintRowPlan records each clickable bound exactly once at the solved posit
     try testing.expectEqual(plan.slots[4].w, s.clock.segs[ti].width);
 }
 
+test "a zero-width repaintable slot still advances past its gap" {
+    var fx = try Fixture.setup();
+    defer fx.teardown();
+    const s = fx.s;
+    var ctx = frameCtxOf(fx);
+    // No workspace cells: workspaces draws Painted.nothing at its reserved
+    // width, which must still leave the inter-segment spacing for the next
+    // left slot.
+    ctx.frame.workspace_has_windows = &.{};
+    const spacing = state.renderBar().scaledSpacing(bar_h);
+    const ws_id = segmod.segId("workspaces").?;
+    const layout_id = segmod.segId("layout").?;
+    var plan: render.RowPlan = .{};
+    plan.cluster.scaled_spacing = spacing;
+    plan.slots[0] = .{
+        .id = ws_id,
+        .w = 30,
+        .repaintable = true,
+    };
+    plan.slots[1] = .{
+        .id = layout_id,
+        .w = 40,
+        .repaintable = true,
+    };
+    plan.len = 2;
+    render.paintRowPlan(s, &ctx, &plan, false);
+    const bound = render.recordedBound(s, layout_id).?;
+    try testing.expectEqual(@as(u16, 30 + spacing), bound.x);
+}
+
 test "dirty span unions a leftward extension with the old right edge" {
     var fx = try Fixture.setup();
     defer fx.teardown();
@@ -451,7 +485,10 @@ test "P2-59 width-stable fast path: one dirty segment blits only its slot; fact 
     const s = fx.s;
 
     // Establish a laid-out baseline so every segment has a recorded bound and
-    // a valid last_ctx (the scoped path reuses it).
+    // a valid last_ctx (the scoped path reuses it). A second full frame settles
+    // live readout widths (systatus re-reads on first draw) so the next solve
+    // records the same width it measures instead of escalating to a reflow.
+    renderFull(fx);
     renderFull(fx);
     try testing.expect(!s.dirty.flag);
     try testing.expect(s.frame.ctx_valid);
@@ -610,6 +647,7 @@ test "handleButtonPress dispatches left/right presses to the segment's onClick" 
     try testing.expectEqual(clock.cycledMode(before, true), clock.displayMode());
 
     var rel: xcb.xcb_button_release_event_t = std.mem.zeroes(xcb.xcb_button_release_event_t);
+    rel.detail = masks.mouse_button_left;
     input_events.handleButtonRelease(&rel);
     try testing.expect(s.drag_segment == null);
 
@@ -845,4 +883,302 @@ test "compositor probe backoff doubles from the initial delay to the cap" {
         @as(i32, 1000),
         surface.nextCompositorProbeMs(std.math.maxInt(i32)),
     );
+}
+
+test "handleButtonRelease ignores non-left buttons during a left drag" {
+    var fx = try Fixture.setup();
+    defer fx.teardown();
+    const s = fx.s;
+    renderFull(fx);
+
+    const id = segmod.segId("clock").?;
+    const b = render.recordedBound(s, id).?;
+    var press: xcb.xcb_button_press_event_t = std.mem.zeroes(xcb.xcb_button_press_event_t);
+    press.event_x = @intCast(b.x);
+    press.detail = masks.mouse_button_left;
+    input_events.handleButtonPress(&press);
+    try testing.expectEqual(id, s.drag_segment.?);
+
+    var rel: xcb.xcb_button_release_event_t = std.mem.zeroes(xcb.xcb_button_release_event_t);
+    rel.detail = masks.mouse_button_right;
+    input_events.handleButtonRelease(&rel);
+    try testing.expectEqual(id, s.drag_segment.?);
+
+    rel.detail = masks.mouse_button_scroll_up;
+    input_events.handleButtonRelease(&rel);
+    try testing.expectEqual(id, s.drag_segment.?);
+
+    rel.detail = masks.mouse_button_left;
+    input_events.handleButtonRelease(&rel);
+    try testing.expect(s.drag_segment == null);
+}
+
+test "redrawScopedSegment prefers the active scroll target over a drag anchor" {
+    var fx = try Fixture.setup();
+    defer fx.teardown();
+    const s = fx.s;
+    renderFull(fx);
+
+    const drag_id = segmod.segId("workspaces").?;
+    const scroll_id = segmod.segId("clock").?;
+    try testing.expect(render.recordedBound(s, drag_id) != null);
+    try testing.expect(render.recordedBound(s, scroll_id) != null);
+
+    s.dirty.segments[drag_id] = true;
+    s.dirty.segments[scroll_id] = true;
+    s.drag_segment = drag_id;
+    s.scroll_segment = scroll_id;
+    render.redrawScopedSegment();
+    try testing.expect(s.dirty.segments[scroll_id] == false);
+    try testing.expect(s.dirty.segments[drag_id] == true);
+
+    s.scroll_segment = null;
+    render.redrawScopedSegment();
+    try testing.expect(s.dirty.segments[drag_id] == false);
+}
+
+test "SegBound.contains uses a widened upper bound" {
+    const b: state.SegBound = .{ .id = 0, .x = 1, .w = std.math.maxInt(u16) };
+    try testing.expect(b.contains(1));
+    try testing.expect(b.contains(std.math.maxInt(u16)));
+    try testing.expect(!b.contains(0));
+}
+
+test "singleCell derives focus, minimized and title from entry 0" {
+    var ms: std.AutoHashMapUnmanaged(u32, void) = .{};
+    defer ms.deinit(testing.allocator);
+
+    const empty = vocab.TitleSnapshot{
+        .focused_window = null,
+        .entries = &.{},
+        .minimized_set = &ms,
+    };
+    try testing.expect(title.singleCell(empty) == null);
+
+    const entries = [_]vocab.TitleEntry{
+        .{ .window = 41, .title = "solo", .geom = segmod.offscreen_rect },
+        .{ .window = 42, .title = "other", .geom = segmod.offscreen_rect },
+    };
+    const active = vocab.TitleSnapshot{
+        .focused_window = 41,
+        .entries = entries[0..1],
+        .minimized_set = &ms,
+    };
+    const focused_cell = title.singleCell(active).?;
+    try testing.expectEqual(@as(u32, 41), focused_cell.window);
+    try testing.expectEqualStrings("solo", focused_cell.title);
+    try testing.expect(focused_cell.focused);
+    try testing.expect(!focused_cell.minimized);
+
+    // Null focus and focus on another window both leave the lone entry
+    // unfocused: the cell always names entries[0], matching the click target.
+    const none = vocab.TitleSnapshot{
+        .focused_window = null,
+        .entries = entries[0..1],
+        .minimized_set = &ms,
+    };
+    try testing.expect(!title.singleCell(none).?.focused);
+    const other = vocab.TitleSnapshot{
+        .focused_window = 42,
+        .entries = entries[0..1],
+        .minimized_set = &ms,
+    };
+    const other_cell = title.singleCell(other).?;
+    try testing.expectEqual(@as(u32, 41), other_cell.window);
+    try testing.expectEqualStrings("solo", other_cell.title);
+    try testing.expect(!other_cell.focused);
+
+    try ms.put(testing.allocator, 41, {});
+    try testing.expect(title.singleCell(active).?.minimized);
+}
+
+const title_test_text = "A focused window title long enough to overflow the title slot";
+
+/// Slot width whose title text area is `avail_w` pixels, mirroring
+/// `title.titleTextGeom`: `2 * padding + title_lead_px + avail_w`.
+fn titleSlotWidth(config: *const bar_config.Config, avail_w: u16) u16 {
+    const padding = config.scaledSegmentPadding(bar_h);
+    return 2 * padding + 4 + avail_w;
+}
+
+/// Drives the title segment's production draw hook without a full bar layout,
+/// so tests control the slot width directly. Lifecycle reset runs before and
+/// after to keep the carousel's singleton state from leaking across tests.
+const TitleDrawHarness = struct {
+    fx: Fixture,
+    seg: *const contract.Segment,
+    minimized: std.AutoHashMapUnmanaged(u32, void) = .{},
+
+    fn init(fx: Fixture) TitleDrawHarness {
+        const seg = segmod.segmentAt(state.title_id.?);
+        if (seg.invalidate) |f| f();
+        return .{ .fx = fx, .seg = seg };
+    }
+
+    fn deinit(self: *TitleDrawHarness) void {
+        if (self.seg.invalidate) |f| f();
+        self.minimized.deinit(testing.allocator);
+    }
+
+    fn draw(self: *TitleDrawHarness, width: u16, entries: []const vocab.TitleEntry, focused: ?u32) !void {
+        var ctx: segmod.DrawCtx = .{
+            .dc = self.fx.dc,
+            .config = state.renderBar(),
+            .height = bar_h,
+            .conn = self.fx.s.win.conn,
+            .allocator = self.fx.s.render.allocator,
+            .width = width,
+            .name = "title",
+            .frame = .{},
+            .focused_window = focused,
+            .current_ws_entries = entries,
+            .minimized_set = &self.minimized,
+        };
+        _ = try self.seg.draw.?(@ptrCast(&ctx), 0);
+    }
+
+    fn active(self: *TitleDrawHarness) bool {
+        return if (self.seg.needsRepaint) |f| f() else false;
+    }
+
+    fn poll(self: *TitleDrawHarness) i32 {
+        return if (self.seg.pollTimeoutMs) |f| f() else -1;
+    }
+};
+
+test "title production draw keeps carousel hysteresis across slot jitter" {
+    if (comptime !title.has_scroller) return error.SkipZigTest;
+    var fx = try Fixture.setup();
+    defer fx.teardown();
+    var h = TitleDrawHarness.init(fx);
+    defer h.deinit();
+
+    const config = state.renderBar();
+    const text_w = fx.dc.measureTextWidth(title_test_text);
+    try testing.expect(text_w > 0);
+    const entries = [_]vocab.TitleEntry{
+        .{ .window = 101, .title = title_test_text, .geom = segmod.offscreen_rect },
+    };
+
+    // Overflow by one pixel: the title passes only config.carousel_enabled,
+    // so the carousel activates despite no caller-side overflow gate.
+    try h.draw(titleSlotWidth(config, text_w - 1), &entries, 101);
+    try testing.expect(h.active());
+    try testing.expect(h.poll() >= 1);
+
+    // The slot grows past text_w but within the exit slack: continuation keeps
+    // the marquee active instead of snapping to static/ellipsis mid-scroll.
+    try h.draw(titleSlotWidth(config, text_w + 7), &entries, 101);
+    try testing.expect(h.active());
+    try testing.expect(h.poll() >= 1);
+
+    // At text_w + 8 the exit slack is reached and the cell becomes static.
+    try h.draw(titleSlotWidth(config, text_w + 8), &entries, 101);
+    try testing.expect(!h.active());
+    try testing.expectEqual(@as(i32, -1), h.poll());
+}
+
+test "title lifecycle resets retire the scroller and clear repaint/poll gates" {
+    if (comptime !title.has_scroller) return error.SkipZigTest;
+    var fx = try Fixture.setup();
+    defer fx.teardown();
+    var h = TitleDrawHarness.init(fx);
+    defer h.deinit();
+
+    const config = state.renderBar();
+    const text_w = fx.dc.measureTextWidth(title_test_text);
+    try testing.expect(text_w > 0);
+    const entries = [_]vocab.TitleEntry{
+        .{ .window = 101, .title = title_test_text, .geom = segmod.offscreen_rect },
+    };
+    const overflow_width = titleSlotWidth(config, text_w - 1);
+
+    const hooks = [_]?*const fn () void{ h.seg.invalidate, h.seg.invalidateReloadCaches };
+    for (hooks) |maybe_hook| {
+        try h.draw(overflow_width, &entries, 101);
+        try testing.expect(h.active());
+        try testing.expect(h.poll() >= 1);
+
+        maybe_hook.?();
+        try testing.expect(!h.active());
+        try testing.expectEqual(@as(i32, -1), h.poll());
+    }
+
+    // A later overflowing draw re-arms motion and pacing.
+    try h.draw(overflow_width, &entries, 101);
+    try testing.expect(h.active());
+    try testing.expect(h.poll() >= 1);
+}
+
+test "title draw retires the scroller when slot or focused cell disappears" {
+    if (comptime !title.has_scroller) return error.SkipZigTest;
+    var fx = try Fixture.setup();
+    defer fx.teardown();
+    var h = TitleDrawHarness.init(fx);
+    defer h.deinit();
+
+    const config = state.renderBar();
+    const text_w = fx.dc.measureTextWidth(title_test_text);
+    try testing.expect(text_w > 0);
+    const entries = [_]vocab.TitleEntry{
+        .{ .window = 101, .title = title_test_text, .geom = segmod.offscreen_rect },
+    };
+    const overflow_width = titleSlotWidth(config, text_w - 1);
+    const no_entries: []const vocab.TitleEntry = &.{};
+
+    // Zero-width reservation: nothing was drawn, so motion must stop.
+    try h.draw(overflow_width, &entries, 101);
+    try testing.expect(h.active());
+    try h.draw(0, &entries, 101);
+    try testing.expect(!h.active());
+    try testing.expectEqual(@as(i32, -1), h.poll());
+
+    // Empty workspace: same retirement.
+    try h.draw(overflow_width, &entries, 101);
+    try testing.expect(h.active());
+    try h.draw(overflow_width, no_entries, 101);
+    try testing.expect(!h.active());
+    try testing.expectEqual(@as(i32, -1), h.poll());
+
+    // An unfocused lone cell never scrolls and clears any prior motion.
+    try h.draw(overflow_width, &entries, 101);
+    try testing.expect(h.active());
+    try h.draw(overflow_width, &entries, null);
+    try testing.expect(!h.active());
+    try testing.expectEqual(@as(i32, -1), h.poll());
+}
+
+test "title narrow split cells with avail_w == 0 draw nothing and retire motion" {
+    if (comptime !title.has_scroller) return error.SkipZigTest;
+    var fx = try Fixture.setup();
+    defer fx.teardown();
+    var h = TitleDrawHarness.init(fx);
+    defer h.deinit();
+
+    const config = state.renderBar();
+    const padding = config.scaledSegmentPadding(bar_h);
+    const text_w = fx.dc.measureTextWidth(title_test_text);
+    try testing.expect(text_w > 0);
+    const entries = [_]vocab.TitleEntry{
+        .{ .window = 101, .title = title_test_text, .geom = segmod.offscreen_rect },
+        .{ .window = 102, .title = title_test_text, .geom = segmod.offscreen_rect },
+    };
+
+    // Arm a single-cell marquee first so retirement is observable.
+    try h.draw(titleSlotWidth(config, text_w - 1), entries[0..1], 101);
+    try testing.expect(h.active());
+
+    // Each split tile is exactly 2*padding + title_lead_px wide, leaving
+    // avail_w == 0: the focused tile must not draw past its edge or scroll.
+    const narrow_width: u16 = 2 * (2 * padding + 4);
+    try h.draw(narrow_width, &entries, 102);
+    try testing.expect(!h.active());
+    try testing.expectEqual(@as(i32, -1), h.poll());
+}
+
+test "calcBarYPos clamps extreme screen heights into i16" {
+    try testing.expectEqual(@as(i16, 0), barwin.calcBarYPos(.top, 65535, 24));
+    try testing.expectEqual(@as(i16, std.math.maxInt(i16)), barwin.calcBarYPos(.bottom, 65535, 24));
+    try testing.expectEqual(@as(i16, 0), barwin.calcBarYPos(.bottom, 24, 24));
+    try testing.expectEqual(@as(i16, -10), barwin.calcBarYPos(.bottom, 24, 34));
 }

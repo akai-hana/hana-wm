@@ -19,8 +19,6 @@
 bar             bar composition/draw root; reached via the bar module registry tests and e2e S25 pixel goldens
 bindings        bar render column bindings; needs the cairo surface, covered by e2e bar pixels
 client_events   ConfigureRequest/ClientMessage/Crossing handlers; X-event paths covered by e2e S11/S18/S24
-bar.completion      prompt completion; needs the chrome overlay fixture (e2e bar scenarios)
-contract_dispatch  comptime providerOf/callAll over module contracts; exercised via the registries (tiling sweep, window/bar modules)
 cursor          one startup X call (root cursor theme); the pure mouse-bind report is mouse's (mouse_test)
 diagnostic      dumpState over live core state; covered by the e2e STATE DUMP log assertions
 dispatch        action execution against live model/X; covered by e2e and the X-gated action tests through seams
@@ -38,10 +36,8 @@ tiling.monocle         layout module; reached through the registry sweep (tiling
 bar.overlay         prompt overlay chrome; needs the bar surface fixture
 profile         opt-in latency instrumentation; compiled out unless -Dprofile-key/-Dbench
 reconcile_tails window-layer sync tails; reached via reconcile/borders tests through the window seam and e2e
-bar.shell           slider shell segment; reached via the bar module registry and e2e bar scenarios
 snapshot        re-exported through config; its API is driven by the config snapshot tests via config.*
 bar.workspaces    bar workspaces segment; reached via the bar module registry and e2e bar scenarios
 trace           debug tracing instrumentation; compiled out by default
 bar.variants        bar layout-variants segment; reached via the bar module registry
-win             bar wire window list; reached via the bar module registry and e2e
 window.contract window-module contract vocabulary; reached via the window module tests and registries

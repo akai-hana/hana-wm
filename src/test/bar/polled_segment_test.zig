@@ -171,3 +171,17 @@ test "paint-style policies raise the dirty flag on the painted-width change" {
     try std.testing.expect(Paint.consumeRedrawRequestFor(0));
     try std.testing.expect(!Paint.consumeRedrawRequestFor(0));
 }
+
+test "disarm stops polling and drops debt until the slot is re-armed" {
+    reset(0);
+    Consume.arm(0);
+    g_states[0].changed = true;
+    Consume.onPollWakeupFor(0);
+    Consume.disarmFor(0);
+    try std.testing.expectEqual(@as(i32, -1), Consume.pollDeadlineMsFor(0));
+    Consume.onPollWakeupFor(0);
+    try std.testing.expect(!Consume.consumeRedrawRequestFor(0));
+    const reads_before = g_states[0].reads;
+    Consume.arm(0);
+    try std.testing.expectEqual(reads_before + 1, g_states[0].reads);
+}

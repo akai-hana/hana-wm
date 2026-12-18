@@ -27,4 +27,4 @@ fn draw(dc: *drawing.DrawContext, config: *const bar_config.Config, height: u16,
     return segmod.drawAndStore("layout", dc, config, height, start_x, getIcon());
 }
 
-pub const module = segmod.module("layout", draw, window.cycleLayoutKind, .{ .mode = .measured_no_relayout });
+pub const module = segmod.module("layout", draw, window.cycleLayoutKind, .{ .mode = .measured_relayout });

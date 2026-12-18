@@ -278,7 +278,7 @@ fn naturalWidthHook(f: *const contract.Frame, _: u16) u16 {
         // u16 * u16 arithmetic would overflow (and panic in Debug) on a
         // very large font at a very wide cell; the reservation is a bar
         // width, so clamp to the representable max instead.
-        const total: u32 = @as(u32, f.workspace_count) * @as(u32, cell_w);
+        const total: u64 = @as(u64, f.workspace_count) * @as(u64, cell_w);
         return @intCast(@min(total, std.math.maxInt(u16)));
     }
     return fallback_width;
@@ -311,6 +311,7 @@ pub const module = segmod.module("workspaces", draw, null, .{
     .mode = .self_measured,
     .dirty_sources = .{ .frame = true },
     .invalidate = invalidate,
+    .invalidateReloadCaches = invalidate,
     .natural_width = naturalWidthHook,
     .on_click = onClickHook,
 });

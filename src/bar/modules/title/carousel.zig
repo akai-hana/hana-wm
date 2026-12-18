@@ -22,6 +22,7 @@ pub const addon: title_mod.Scroller = .{
     .offsetFor = offsetFor,
     .pivot = pivot,
     .pollDeadlineMs = pollDeadlineMs,
+    .retire = retire,
 };
 
 /// How much a scrolling cell's slot must GROW before that cell is allowed
@@ -43,13 +44,14 @@ const scroll_exit_slack_px: u16 = 8;
 /// paces `pollDeadlineMs`; deliberately NOT `anchor_ms` + offset, because
 /// after a `pivot` that sum no longer names the last draw.
 ///
-/// `scrolling` is whether the tracked cell overflows RIGHT NOW; it is
-/// assigned `overflows` (which conjoins the `enabled` policy draw passes
-/// in), so `pollDeadlineMs` needs no separate policy channel.
+/// `scrolling` is whether the tracked cell overflows RIGHT NOW under the
+/// `enabled` overflow permission; it is assigned `overflows`, so
+/// `pollDeadlineMs` needs no separate policy channel. `retire` clears the
+/// whole struct when no focused cell is drawn or the bar lifecycle resets.
 ///
-/// `pivot_next_frame` is set when the bar re-appears after a hide or config
-/// changed: consumed by the next offsetFor, which rebases its clock at
-/// `now` instead of integrating the whole gap.
+/// `pivot_next_frame` is set when the bar re-appears after a hide or the
+/// overlay closes: consumed by the next offsetFor, which rebases its clock
+/// at `now` instead of integrating the whole gap.
 const CarouselState = struct {
     anchor_ms: i64 = 0,
     shown_off_px: f32 = 0,
@@ -65,6 +67,11 @@ var g: CarouselState = .{};
 /// returns the SUB-PIXEL offset the text should be drawn at (0 is the
 /// title's head at its resting position). Returns 0 and deactivates when
 /// disabled or the text fits its slot.
+///
+/// `enabled` is the config's overflow permission only; overflow and the
+/// exit hysteresis are decided here, never pre-gated by the caller.
+/// `active` is true on the first overflowing frame too (at offset 0), so
+/// the renderer never falls through to a truncated ellipsis frame.
 pub fn offsetFor(
     win: u32,
     title: []const u8,
@@ -98,7 +105,7 @@ pub fn offsetFor(
 
     // `cycle` is text_w + gap, so it is zero only if both are; `@mod` by
     // zero is undefined rather than an error, so this is guarded.
-    const cycle: f32 = @as(f32, @floatFromInt(text_w)) + @as(f32, gap_px);
+    const cycle: f32 = @as(f32, @floatFromInt(text_w)) + @as(f32, @floatFromInt(gap_px));
 
     // One transition, two reasons: the text fits (or the feature is off),
     // or this is the FIRST frame of an overflowing cell. Either way the
@@ -117,7 +124,7 @@ pub fn offsetFor(
     const speed: f32 = @floatFromInt(speed_px_s);
 
     if (pivoting) {
-        // The bar was hidden between frames, or config changed. The new
+        // The bar was hidden between frames, or the overlay closed. The new
         // speed and width change what a cycle even is, so evaluating
         // `mod((now - anchor) * speed, cycle)` now would teleport the
         // marquee to an arbitrary point of the NEW cycle. Re-anchor so the
@@ -139,11 +146,11 @@ pub fn offsetFor(
 }
 
 /// Milliseconds until the next marquee frame, for the bar's poll-timeout
-/// minimum: one display period at `hz`, rounded up so wakes never land
-/// past a scanout. Returns -1 when inactive (no wakeup contribution),
-/// mirroring prompt.blinkPollTimeoutMs. `scrolling` alone answers "is
-/// there motion to pace" because it is assigned `overflows`, which
-/// conjoins `enabled`.
+/// minimum: one display period at the display refresh rate `hz`, rounded up
+/// so wakes never land past a scanout. Returns -1 when inactive (no wakeup
+/// contribution), mirroring prompt.blinkPollTimeoutMs. `scrolling` alone
+/// answers "is there motion to pace" because it is assigned `overflows`,
+/// which conjoins `enabled`.
 pub fn pollDeadlineMs(now_ms: i64, hz: f64) i32 {
     if (!g.scrolling) return -1;
     const period_ms: i64 = @intFromFloat(@ceil(1000.0 / @max(hz, 1.0)));
@@ -153,14 +160,21 @@ pub fn pollDeadlineMs(now_ms: i64, hz: f64) i32 {
 
 /// Rebase the elapsed-time clock at the next `offsetFor` call, so motion
 /// continues from the last shown offset instead of integrating the whole
-/// gap that passed while nothing was drawn. Two callers, one operation:
-/// the bar showing again after a hide, and a config reload.
+/// gap that passed while nothing was drawn. Callers: the bar showing again
+/// after a hide, and the prompt overlay closing.
 pub fn pivot() void {
     g.pivot_next_frame = true;
+}
+
+/// Stops the marquee immediately: clears identity, motion and pivot state so
+/// `pollDeadlineMs` returns -1 and the next overflowing title starts from the
+/// head. Called when no focused title cell was drawn and on lifecycle resets.
+pub fn retire() void {
+    g = .{};
 }
 
 /// Clears all marquee state. Test hook: the state is a module-global owner
 /// struct by design (single bar, main thread only).
 pub fn resetForTesting() void {
-    g = .{};
+    retire();
 }

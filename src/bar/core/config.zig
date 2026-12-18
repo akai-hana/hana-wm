@@ -672,6 +672,10 @@ fn putSegmentEntry(
     seg_key: []const u8,
     item: V,
 ) !void {
+    if (map.getPtr(seg_key)) |slot| {
+        slot.* = item;
+        return;
+    }
     const k = try allocator.dupe(u8, seg_key);
     errdefer allocator.free(k);
     try map.put(allocator, k, item);
@@ -987,14 +991,15 @@ fn segmentsSource(section: *parser.Section) struct { file: []const u8, line: usi
     return .{ .file = "<input>", .line = 0 };
 }
 
-/// Load-time rejection of an unknown segment name in a `[bar.layout.<anchor>]`
-/// column. Consumers skip unresolvable names, so a typo would render nothing
-/// unless rejected here with the file:line of the `segments` declaration.
-/// The registry is comptime, so this knows at load time. Both guards are
-/// comptime so a tree without segment dispatch or with no registered
-/// segments (the "all segments removed" modularity scenario, whose fallback
-/// layout lists names that no longer exist) compiles the check away rather
-/// than failing to boot. Every unknown name is reported before returning.
+/// Load-time rejection of an unknown segment name (or an overlay-only
+/// provider such as `prompt`) in a `[bar.layout.<anchor>]` column. Consumers
+/// skip unresolvable names, so a typo would render nothing unless rejected
+/// here with the file:line of the `segments` declaration. The registry is
+/// comptime, so this knows at load time. Both guards are comptime so a tree
+/// without segment dispatch or with no registered segments (the "all
+/// segments removed" modularity scenario, whose fallback layout lists names
+/// that no longer exist) compiles the check away rather than failing to boot.
+/// Every bad name is reported before returning.
 fn rejectUnknownSegments(
     section: *parser.Section,
     anchor: []const u8,
@@ -1013,12 +1018,21 @@ fn rejectUnknownSegments(
     var bad = false;
     for (seg_arr) |v| {
         const name = v.asScalar([]const u8) orelse continue;
-        if (segmod.segId(name) != null) continue;
-        log.err(
-            "Bar: segment '{s}' in [bar.layout.{s}] is not registered in this build ({s}:{d}); rejecting the config (check the spelling, or whether this build includes the segment's module)",
-            .{ name, anchor, src.file, src.line },
-        );
-        bad = true;
+        const id = segmod.segId(name) orelse {
+            log.err(
+                "Bar: segment '{s}' in [bar.layout.{s}] is not registered in this build ({s}:{d}); rejecting the config (check the spelling, or whether this build includes the segment's module)",
+                .{ name, anchor, src.file, src.line },
+            );
+            bad = true;
+            continue;
+        };
+        if (segmod.segmentAt(id).overlay != null) {
+            log.err(
+                "Bar: segment '{s}' in [bar.layout.{s}] is an overlay-only provider and has no measurable layout slot ({s}:{d}); rejecting the config (it activates as a runtime overlay on its host segment)",
+                .{ name, anchor, src.file, src.line },
+            );
+            bad = true;
+        }
     }
     if (bad) return error.InvalidConfig;
 }

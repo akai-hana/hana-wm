@@ -50,6 +50,18 @@ test "a segment that painted zero is the no-measurement state, not a zero span" 
     try std.testing.expectEqual(@as(u16, 20), W.resolved(20));
 }
 
+test "invalidate drops the cached width back to the probe" {
+    const W = segmod.widthState("test:width_state:invalidate");
+    W.store(90);
+    try std.testing.expectEqual(@as(u16, 90), W.resolved(140));
+    W.invalidate();
+    try std.testing.expectEqual(@as(u16, 0), W.measured());
+    try std.testing.expectEqual(@as(u16, 140), W.resolved(140));
+    try std.testing.expect(!W.consumeRedrawRequest());
+    W.store(95);
+    try std.testing.expect(W.consumeRedrawRequest());
+}
+
 test "a width change owes exactly one redraw, and re-storing does not" {
     const W = segmod.widthState("test:width_state:redraw");
     try std.testing.expect(!W.consumeRedrawRequest());

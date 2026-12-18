@@ -246,6 +246,14 @@ fn pollDeadlineMsFor(comptime idx: usize) i32 {
     return Lifecycle.pollDeadlineMsFor(idx);
 }
 
+/// Config reload: disarm the poll lifecycle so a readout removed from the
+/// layout stops waking the loop; a surviving readout re-arms on its next draw.
+/// The cached painted width stays so the recreated bar's first layout does not
+/// collapse every readout to zero before repainting.
+fn invalidateFor(comptime idx: usize) void {
+    Lifecycle.disarmFor(idx);
+}
+
 fn onPollWakeupFor(comptime idx: usize) void {
     Lifecycle.onPollWakeupFor(idx);
 }
@@ -310,10 +318,15 @@ pub fn segmentFor(comptime i: usize) contract.Segment {
         fn onPainted(width: u16) void {
             Lifecycle.onPaintedFor(i, width);
         }
+        fn invalidate() void {
+            invalidateFor(i);
+        }
     };
     return .{
         .name = subs[i].name,
         .clickable = false,
+        .invalidate = Hooks.invalidate,
+        .invalidateReloadCaches = Hooks.invalidate,
         .pollTimeoutMs = Hooks.poll,
         .onPollWakeup = Hooks.wakeup,
         .consumeRedrawRequest = Hooks.redraw,

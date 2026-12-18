@@ -61,11 +61,12 @@ pub fn previousFocusCandidate(m: *const model_mod.Model, ws: model_mod.WSId, foc
 }
 
 /// Minimize-fallback target policy. Tier order on workspace `ws`: focus MRU
-/// (newest first), reversed tiled_order, then any visible floating-base
-/// window not in tiled_order. First `visibleOn(ws)` candidate wins; null
-/// when nothing qualifies. `excluded` is a candidate the caller already
-/// rejected (e.g. a no_input window that can never hold X focus) — it is
-/// skipped across all tiers so the caller can re-scan.
+/// (newest first), reversed tiled layout order (local members plus foreign
+/// pinned tiled windows, see `model.tiledOrderOnWs`), then any visible
+/// floating-base window not in the tiled layout. First `visibleOn(ws)`
+/// candidate wins; null when nothing qualifies. `excluded` is a candidate the
+/// caller already rejected (e.g. a no_input window that can never hold X
+/// focus) — it is skipped across all tiers so the caller can re-scan.
 pub fn fallbackFocusCandidate(m: *const model_mod.Model, ws: model_mod.WSId, excluded: ?model_mod.WindowId) ?model_mod.WindowId {
     // 1. focus MRU, newest first (mru[0] is the MOST RECENT focus, so
     //    minimizing the focused window falls back to the previously focused
@@ -76,15 +77,17 @@ pub fn fallbackFocusCandidate(m: *const model_mod.Model, ws: model_mod.WSId, exc
     for (mru.constSlice()) |cand| {
         if (qualifies(m, cand, ws, excluded)) return cand;
     }
-    // 2. reversed tiled_order.
-    var j = ws_state.tiled_order.len;
+    // 2. reversed tiled layout order. Foreign pinned tiled windows are laid
+    //    out here too even though their single home list is elsewhere.
+    var tiled_buf: [model_mod.store_capacity]model_mod.WindowId = undefined;
+    var j = model_mod.tiledOrderOnWs(m, ws, &tiled_buf);
     while (j > 0) {
         j -= 1;
-        const cand = ws_state.tiled_order.items[j];
+        const cand = tiled_buf[j];
         if (qualifies(m, cand, ws, excluded)) return cand;
     }
-    // 3. any floating window on the workspace (base geometry, not in
-    //    tiled_order). A covering window owns the screen, so it is not a
+    // 3. any floating window on the workspace (base geometry, not in the
+    //    tiled layout). A covering window owns the screen, so it is not a
     //    fallback target. Linear membership check per floating entry; adequate
     //    for <50 windows.
     var it = m.store.iterator();

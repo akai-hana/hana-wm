@@ -97,24 +97,34 @@ pub fn tagRemove(m: *model.Model, win: model.WindowId, ws: model.WSId) bool {
     const e = m.store.getPtr(win) orelse return false;
     if (@popCount(e.mask) <= 1) return false;
     if (!model.taggedOn(e.*, ws)) return false; // tag wasn't set: true no-op
-    e.mask &= ~model.bit(ws);
+    const new_mask = e.mask & ~model.bit(ws);
+    const home = model.findHome(m, win);
+    const home_removed = if (home) |hw| hw.eql(ws) else false;
+    const dest = if (home_removed and e.anchor == .tiled)
+        model.lowestBit(new_mask) orelse unreachable
+    else
+        null;
+    // Refuse-before-mutate: removing the home tag of a tiled window must move
+    // its seat to the lowest surviving tag; a full destination cancels the
+    // whole tag removal rather than stranding the seat.
+    if (dest) |d| {
+        if (m.ws[d.index].tiled_order.len >= model.max_tiled_per_ws) return false;
+    }
+    e.mask = new_mask;
     // Model query (see transferFullscreenOnMove).
     if (model.isCoveringOn(m, win, ws)) {
-        const dest = model.lowestBit(e.mask) orelse unreachable;
-        retargetOrDropFullscreen(m, win, dest);
+        const cover_dest = model.lowestBit(e.mask) orelse unreachable;
+        retargetOrDropFullscreen(m, win, cover_dest);
     }
     // Removing the home tag must not strand the seat: the window can no
     // longer be placed on its old home workspace, so its tiled_order entry
     // has to move to a surviving tag (or the seat drops and reconcile parks
     // the unplaced window). Leaving it would inflate the old list's len and
     // feed capacity refusals while the window never returns to a layout.
-    if (model.findHome(m, win)) |hw| {
-        if (hw.eql(ws)) {
-            model.removeValue(&m.ws[hw.index].tiled_order, win);
-            if (e.anchor == .tiled) {
-                if (model.lowestBit(e.mask)) |h| _ = m.ws[h.index].tiled_order.append(win);
-            }
-        }
+    if (home_removed) {
+        const hw = home.?;
+        model.removeValue(&m.ws[hw.index].tiled_order, win);
+        if (dest) |d| _ = m.ws[d.index].tiled_order.append(win);
     }
     return true;
 }
@@ -127,7 +137,24 @@ pub fn tagAdd(m: *model.Model, win: model.WindowId, ws: model.WSId, protect_curr
 
 pub fn pinToggle(m: *model.Model, win: model.WindowId) void {
     const e = m.store.getPtr(win) orelse return;
-    e.mask = if (model.isPinned(e.*)) model.bit(m.current) else model.ALL_MASK;
+    if (!model.isPinned(e.*)) {
+        e.mask = model.ALL_MASK;
+        return;
+    }
+    // Unpin collapses the mask to the current workspace. A tiled window homed
+    // elsewhere must move its seat too, or it would be visible on current
+    // with no layout slot while its old list keeps a stale id.
+    const home = model.findHome(m, win);
+    const need_seat_move = e.anchor == .tiled and
+        (home == null or !home.?.eql(m.current));
+    if (need_seat_move and m.ws[m.current.index].tiled_order.len >= model.max_tiled_per_ws) return;
+
+    transferFullscreenOnMove(m, win, m.current);
+    e.mask = model.bit(m.current);
+    if (need_seat_move) {
+        if (home) |h| model.removeValue(&m.ws[h.index].tiled_order, win);
+        _ = m.ws[m.current.index].tiled_order.append(win);
+    }
 }
 
 pub fn allViewToggle(m: *model.Model) bool {
@@ -185,8 +212,17 @@ pub fn setDesktop(win: model.WindowId, target: ?u8) void {
 
     if (target) |ws_idx| {
         if (!core.isValidWorkspaceIndex(ws_idx)) return;
-        // A specific-desktop request also leaves all-desktops mode.
-        if (model.isPinned(e.*)) e.mask = model.bit(m.current);
+        const dest = model.WSId.fromIndex(ws_idx);
+        // A specific-desktop request also leaves all-desktops mode. Only
+        // clear the pin once the move is known to be admissible: clearing it
+        // first and then refusing a full destination would strand the window
+        // on the current workspace with no move applied.
+        if (model.isPinned(e.*)) {
+            const home = model.findHome(m, win);
+            const relist = if (home) |h| !h.eql(dest) else false;
+            if (relist and m.ws[dest.index].tiled_order.len >= model.max_tiled_per_ws) return;
+            e.mask = model.bit(m.current);
+        }
         moveToWorkspace(win, ws_idx);
         return;
     }

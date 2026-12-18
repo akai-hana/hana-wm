@@ -38,7 +38,7 @@ const self_ticking_ids = segmod.self_ticking_ids;
 const collect_hidden_set = window.hide.providerOf(.collectHiddenSet);
 
 /// Fills the shared per-frame DrawCtx the bar hands to every segment's
-/// draw hook, including the title snapshot slots.
+/// draw hook, including the title snapshot slots and per-entry annotations.
 pub fn fillDrawCtx(s: *State, ctx: *segmod.DrawCtx) void {
     ctx.frame = s.frame.frame;
     ctx.frame.workspace_has_windows = s.frame.ws_has_windows[0..s.frame.frame.workspace_count];
@@ -55,25 +55,7 @@ pub fn fillDrawCtx(s: *State, ctx: *segmod.DrawCtx) void {
         e.title = title_cache.peekTitle(e.window);
         e.geom = titleGeom(e.window, s.title_data.minimized.contains(e.window));
     }
-    // Only the first entry's title seeds the title slot; minimized state is
-    // already in the set for every entry above.
-    const first_minimized = entries.len > 0 and s.title_data.minimized.contains(entries[0].window);
-    ctx.minimized_title = if (first_minimized) entries[0].title else "";
     ctx.focused_window = focus.getFocused();
-    // Copy, do not borrow: `peekTitle` returns a slice of the cache's own
-    // storage, and this ctx outlives the draw through `frame.last_ctx`.
-    if (ctx.focused_window) |fw| {
-        // The focused window is usually entries[0]; reuse the title already
-        // peeked for it instead of hashing the cache lookup a second time.
-        const src = if (entries.len > 0 and entries[0].window == fw)
-            entries[0].title
-        else
-            title_cache.peekTitle(fw);
-        @memcpy(s.title_data.focused_title_buf[0..src.len], src);
-        ctx.focused_title = s.title_data.focused_title_buf[0..src.len];
-    } else {
-        ctx.focused_title = "";
-    }
     ctx.current_ws_entries = entries;
     ctx.minimized_set = &s.title_data.minimized;
 }
@@ -117,7 +99,7 @@ pub fn scanLiveFrame(s: *State) void {
                 s.frame.entries[s.frame.entries_len] = .{
                     .window = entry.win,
                     .title = "",
-                    .geom = null,
+                    .geom = segmod.offscreen_rect,
                 };
                 s.frame.entries_len += 1;
             }
@@ -131,7 +113,7 @@ pub fn scanLiveFrame(s: *State) void {
 /// Canonical title-slot geometry for `win`: the off-screen sentinel while
 /// minimized, else the sync truth-rect with the sentinel for windows never
 /// placed (parked/unsent) -- no xcb_get_geometry round-trip.
-fn titleGeom(win: u32, minimized: bool) ?model.Rect {
+fn titleGeom(win: u32, minimized: bool) model.Rect {
     if (minimized) return segmod.offscreen_rect;
     return reconcile.truthRect(pipeline.state(), win) orelse segmod.offscreen_rect;
 }
@@ -457,25 +439,29 @@ pub fn requestFullRedraw() void {
 /// (markDirtySource) are a separate path, untouched here.
 pub fn foldModuleRedraw(s: *State) bool {
     if (comptime !segmod.hasRegisteredSegments()) return false;
-    var any = false;
-    var width_changed = false;
-    for (segmod.all(), 0..) |seg, i| {
-        const cr = seg.consumeRedrawRequest orelse continue;
-        if (!cr()) continue;
-        any = true;
-        // Width-stability read without consuming anything extra (the module's
-        // hook drained it); a missing bound escalates so first paint is full.
-        const cur = measureSegmentWidth(s, &s.frame.frame, @as(?usize, i));
-        const rec = recordedBound(s, i);
-        if (rec == null or rec.?.w != cur) {
-            width_changed = true;
-        } else {
-            s.dirty.segments[i] = true;
+    const Fold = struct {
+        s: *State,
+        width_changed: bool = false,
+
+        fn onPending(self: *@This(), i: usize) void {
+            // Width-stability read without consuming anything extra (the
+            // module's hook drained it); a missing bound escalates so first
+            // paint is full.
+            const cur = measureSegmentWidth(self.s, &self.s.frame.frame, @as(?usize, i));
+            const rec = recordedBound(self.s, i);
+            if (rec == null or rec.?.w != cur) {
+                self.width_changed = true;
+            } else {
+                self.s.dirty.segments[i] = true;
+            }
         }
-    }
-    if (!any) return false;
+    };
+    var probes: [segmod.all().len]?*const fn () bool = undefined;
+    for (segmod.all(), 0..) |seg, i| probes[i] = seg.consumeRedrawRequest;
+    var fold: Fold = .{ .s = s };
+    if (!segmod.foldProbes(&fold, &probes, Fold.onPending)) return false;
     s.dirty.flag = true;
-    if (width_changed) @memset(&s.dirty.segments, true);
+    if (fold.width_changed) @memset(&s.dirty.segments, true);
     return true;
 }
 
@@ -522,6 +508,10 @@ fn redrawSlotScoped(s: *State, id: usize, x: u16, bound_w: u16, pinned_w: ?u16, 
     // Shared harness: catches/logs draw errors; a segment that painted nothing
     // reports width 0 and skips the blit, rather than the bar inferring it.
     const drawn = drawSegment(s, &ctx, id, x, pinned_w);
+    // A failed draw stays dirty so the next frame retries it; a successful
+    // zero-width paint still consumed its request and clears the bit.
+    if (!drawn.ok) return;
+    clearSegmentDirty(s, id);
     if (!drawn.drew) return;
     const blit_w = @max(bound_w, drawn.painted.width);
     if (flush_blit) {
@@ -529,14 +519,16 @@ fn redrawSlotScoped(s: *State, id: usize, x: u16, bound_w: u16, pinned_w: ?u16, 
     } else {
         s.render.dc.queueBlit(x, blit_w);
     }
-    clearSegmentDirty(s, id);
 }
 
-/// Scoped repaint of the in-flight scrub/scroll target (`drag_segment` or
-/// `scroll_segment`), so a drag or wheel sweep never forces full-bar redraws.
+/// Scoped repaint of the in-flight scrub/scroll target (`scroll_segment` or
+/// `drag_segment`), so a drag or wheel sweep never forces full-bar redraws.
+/// Scroll wins while its dispatch is active: a wheel over another segment
+/// during a drag must repaint the segment whose value just changed, not the
+/// dragged one.
 pub fn redrawScopedSegment() void {
     const s = state.gBar.state orelse return;
-    const id = s.drag_segment orelse s.scroll_segment orelse return;
+    const id = s.scroll_segment orelse s.drag_segment orelse return;
     redrawSegmentScoped(s, id);
 }
 
@@ -612,11 +604,14 @@ pub const RowPlan = struct {
 
 // Drawing
 
-/// One segment's draw result: what it painted + whether that counts as a paint.
-/// They differ only in the zero-width case -- the point of returning both.
+/// One segment's draw result: what it painted, whether that counts as a paint,
+/// and whether the draw call succeeded. `drew` and `ok` differ in the zero-width
+/// case: a successful empty paint has ok = true, drew = false; a caught error or
+/// missing draw hook has ok = false so callers keep the segment dirty for retry.
 const Drawn = struct {
     painted: contract.Painted,
     drew: bool,
+    ok: bool,
 };
 
 /// Unknown/draw-less name: nothing painted, row falls back to the reservation.
@@ -635,9 +630,9 @@ inline fn reportDrewNothing(x: u16, s: *State, id: ?usize) contract.Painted {
 /// DrawContext and X connection (untested in practice), and a segment that
 /// forgets its drawn width stays locked onto its startup width.
 fn drawSegment(s: *State, ctx: *segmod.DrawCtx, id: ?usize, x: u16, width: ?u16) Drawn {
-    const i = id orelse return .{ .painted = reportDrewNothing(x, s, null), .drew = false };
+    const i = id orelse return .{ .painted = reportDrewNothing(x, s, null), .drew = false, .ok = false };
     const seg = segmod.segmentAt(i);
-    if (seg.draw == null) return .{ .painted = reportDrewNothing(x, s, id), .drew = false };
+    if (seg.draw == null) return .{ .painted = reportDrewNothing(x, s, id), .drew = false, .ok = false };
     // Pin reserved width + name into the shared DrawCtx immediately before the
     // draw so width-reading renderers advance and modules resolve their colors.
     ctx.name = seg.name;
@@ -649,13 +644,16 @@ fn drawSegment(s: *State, ctx: *segmod.DrawCtx, id: ?usize, x: u16, width: ?u16)
             log.warn("Best-effort op failed (bar drawSegment): {}", .{e});
         // A caught error is a broken segment, not one with nothing to show: both
         // paint nothing, but a zero-width PAINT would collapse a one-off failure.
-        return .{ .painted = contract.Painted.nothing(x), .drew = false };
+        return .{ .painted = contract.Painted.nothing(x), .drew = false, .ok = false };
     };
     return .{
         .painted = painted,
         .drew = segmod.finishDraw(seg, painted),
+        .ok = true,
     };
 }
+
+const RowAdvance = struct { end_x: u16, drawn: Drawn };
 
 /// Draws one segment of a left-to-right row, painting the inter-segment gap and
 /// advancing `x`; `omit_gap` seats the next segment flush after a title.
@@ -667,13 +665,25 @@ fn drawRowSegment(
     w: u16,
     omit_gap: bool,
     scaled_spacing: u16,
-) u16 {
+) RowAdvance {
     const drawn = drawSegment(s, ctx, id, x, w);
-    if (!drawn.drew) return x + w;
+    if (!drawn.drew) {
+        // A zero-width paint or caught error still reserves its slot and the
+        // inter-segment gap; dropping the gap shifted every following left
+        // segment by one spacing compared with solveRowPlan.
+        if (!omit_gap) clearRegion(s, x + w, scaled_spacing);
+        return .{
+            .end_x = x + w + (if (omit_gap) 0 else scaled_spacing),
+            .drawn = drawn,
+        };
+    }
     // Segment says whether it painted (not bar guessing from "did x move?"); a
     // zero-width draw and a caught error both consume the reserved `w`.
     if (!omit_gap) clearRegion(s, drawn.painted.end_x, scaled_spacing);
-    return drawn.painted.end_x + (if (omit_gap) 0 else scaled_spacing);
+    return .{
+        .end_x = drawn.painted.end_x + (if (omit_gap) 0 else scaled_spacing),
+        .drawn = drawn,
+    };
 }
 
 /// Solves the frame's row geometry and paints it through one `RowPlan`: solve
@@ -853,16 +863,19 @@ pub fn paintRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *const RowPlan, is_fu
             // New right layout starts a fresh gap run: layouts are spaced by
             // right_total, not a painted gap; a pending gap would clear twice.
             if (slot.right_layout_start) pending_gap = false;
-            const drew = drawSegment(s, ctx, slot.id, slot.x, slot.w).drew;
-            if (drew and pending_gap) clearRegion(s, slot.x +| slot.w, scaled_spacing);
+            const drawn = drawSegment(s, ctx, slot.id, slot.x, slot.w);
+            if (drawn.drew and pending_gap) clearRegion(s, slot.x +| slot.w, scaled_spacing);
             // A failed draw still occupies its slot as empty space so the
             // next leftward segment gets the same gap solve computed.
             pending_gap = true;
+            // Failed draws keep the dirty bit so the next frame retries.
+            if (drawn.ok) clearSegmentDirty(s, slot.id);
         } else {
             const x_before = x;
-            x = drawRowSegment(s, ctx, slot.id, x, slot.w, slot.omit_gap, scaled_spacing);
+            const advance = drawRowSegment(s, ctx, slot.id, x, slot.w, slot.omit_gap, scaled_spacing);
+            x = advance.end_x;
             if (x != x_before) extendDirtySpan(s, x_before, x - x_before);
+            if (advance.drawn.ok) clearSegmentDirty(s, slot.id);
         }
-        clearSegmentDirty(s, slot.id);
     }
 }

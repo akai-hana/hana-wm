@@ -9,7 +9,6 @@
 
     .links = .{
         "xcb",
-        "xcb-keysyms",
         "xkbcommon-x11",
         "xcb-xkb",
         "xcb-cursor",

@@ -311,10 +311,11 @@ fn setTitle(wd: *WindowData, title: []const u8) void {
 ///
 /// The returned slice ALIASES the cache's own `title_buf` for `win`. It is
 /// valid until the next `storeTitle`/`setTitle` for that SAME window, and
-/// nothing in the type says so, which is why the bar copies instead of
-/// retaining (see `focused_title_buf`). A caller that needs the title to
-/// survive a cache write must copy it — there is no ownership transfer
-/// here and the "" for an unknown window is a static string.
+/// nothing in the type says so. The bar refreshes `frame.entries` from
+/// `peekTitle` before each synchronous frame draw and hit-testing does not
+/// read entry titles afterward; any caller that retains a slice across cache
+/// writes must copy it. There is no ownership transfer here and the "" for an
+/// unknown window is a static string.
 pub fn peekTitle(win: u32) []const u8 {
     const wd = cache.getPtr(win) orelse return "";
     return wd.title();

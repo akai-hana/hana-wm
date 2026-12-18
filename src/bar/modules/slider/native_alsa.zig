@@ -32,12 +32,12 @@ const slider = @import("slider");
 
 const c = @import("c_libc");
 
-const SNDRV_CTL_ELEM_IFACE_MIXER = 2;
-const SNDRV_CTL_ELEM_TYPE_BOOLEAN = 1;
-const SNDRV_CTL_ELEM_TYPE_INTEGER = 2;
-const SNDRV_CTL_ELEM_ACCESS_READ: c_uint = 0x0001;
-const SNDRV_CTL_ELEM_ACCESS_WRITE: c_uint = 0x0002;
-const SNDRV_CTL_ELEM_ACCESS_INACTIVE: c_uint = 0x0008;
+pub const SNDRV_CTL_ELEM_IFACE_MIXER = 2;
+pub const SNDRV_CTL_ELEM_TYPE_BOOLEAN = 1;
+pub const SNDRV_CTL_ELEM_TYPE_INTEGER = 2;
+pub const SNDRV_CTL_ELEM_ACCESS_READ: c_uint = 0x0001;
+pub const SNDRV_CTL_ELEM_ACCESS_WRITE: c_uint = 0x0002;
+pub const SNDRV_CTL_ELEM_ACCESS_INACTIVE: c_uint = 0x0008;
 
 pub const ElemId = extern struct {
     numid: c_uint,
@@ -47,7 +47,7 @@ pub const ElemId = extern struct {
     name: [44]u8,
     index: c_uint,
 
-    fn matches(self: *const ElemId, name: []const u8) bool {
+    pub fn matches(self: *const ElemId, name: []const u8) bool {
         if (self.iface != SNDRV_CTL_ELEM_IFACE_MIXER) return false;
         return std.mem.eql(u8, clipToFirstNul(&self.name), name);
     }
@@ -185,6 +185,16 @@ pub fn pctFromRaw(raw: c_long, min: c_long, max: c_long) u8 {
     return slider.pctFromRaw(c_long, raw, min, max);
 }
 
+/// Maximum channels representable by the fixed `snd_ctl_elem_value` buffer
+/// (128 integer/boolean entries).
+pub const max_channels: u32 = 128;
+
+/// True when an element channel count can be read and written through the
+/// fixed 128-entry `ElemValue` buffer without dropping channels.
+pub fn validChannelCount(count: u32) bool {
+    return count > 0 and count <= max_channels;
+}
+
 /// Reads the current value of element `numid` into `out` (up to `*count`
 /// entries). Performs one `ELEM_READ` ioctl.
 fn readElem(fd: c_int, numid: c_uint, out: []c_long) bool {
@@ -193,6 +203,22 @@ fn readElem(fd: c_int, numid: c_uint, out: []c_long) bool {
     if (devctl(fd, ELEM_READ, &v) != 0) return false;
     @memcpy(out, v.value.integer[0..@min(out.len, v.value.integer.len)]);
     return true;
+}
+
+/// Fills `out[0..min(count, out.len)]` with `value` and returns that slice.
+/// Used for every channel of a multi-channel volume or switch element so the
+/// kernel never sees zero-filled trailing channels.
+pub fn fillChannels(out: []c_long, count: usize, value: c_long) []c_long {
+    const n = @min(count, out.len);
+    @memset(out[0..n], value);
+    return out[0..n];
+}
+
+/// True when any channel value is zero (off/muted). A partially muted
+/// multi-channel switch therefore reads as muted.
+pub fn anyChannelMuted(values: []const c_long) bool {
+    for (values) |v| if (v == 0) return true;
+    return false;
 }
 
 /// Writes `values` to element `numid`. Performs one `ELEM_WRITE` ioctl.
@@ -216,7 +242,8 @@ pub const Master = struct {
     fd: c_int,
     /// Volume element numid on the control device.
     numid: c_uint,
-    /// Channel count of the volume element (1 for mono, 2 for stereo).
+    /// Channel count of the volume element (1 for mono, 2 for stereo;
+    /// `masterOn` rejects controls with more than 128 channels).
     count: u32,
     min: c_long,
     max: c_long,
@@ -232,18 +259,16 @@ pub const Master = struct {
 
     /// Applies a 0-100 level to every channel of the volume control.
     pub fn setVolumePct(self: *const Master, pct: u8) bool {
-        if (self.count == 0) return false;
+        if (!validChannelCount(self.count)) return false;
         const target = rawFromPct(slider.clampPct(pct), self.min, self.max);
-        const n = @min(@as(usize, self.count), 128);
-        var values: [128]c_long = undefined;
-        for (0..n) |i| values[i] = target;
-        return writeElem(self.fd, self.numid, values[0..n]);
+        var values: [max_channels]c_long = undefined;
+        return writeElem(self.fd, self.numid, fillChannels(&values, @as(usize, self.count), target));
     }
 
     /// Reads the level as 0-100 (channel 0).
     pub fn readVolumePct(self: *const Master) ?u8 {
-        if (self.count == 0) return null;
-        var values: [128]c_long = undefined;
+        if (!validChannelCount(self.count)) return null;
+        var values: [max_channels]c_long = undefined;
         if (!readElem(self.fd, self.numid, &values)) return null;
         return pctFromRaw(values[0], self.min, self.max);
     }
@@ -252,23 +277,20 @@ pub const Master = struct {
     /// Any muted channel reports muted so a partially muted control cannot
     /// masquerade as on.
     pub fn readMuted(self: *const Master) ?bool {
-        if (self.switch_numid == 0 or self.switch_count == 0) return null;
-        var values: [128]c_long = undefined;
+        if (self.switch_numid == 0 or !validChannelCount(self.switch_count)) return null;
+        var values: [max_channels]c_long = undefined;
         if (!readElem(self.fd, self.switch_numid, &values)) return null;
-        const n = @min(@as(usize, self.switch_count), 128);
-        for (values[0..n]) |v| if (v == 0) return true;
-        return false;
+        const n: usize = @min(@as(usize, self.switch_count), values.len);
+        return anyChannelMuted(values[0..n]);
     }
 
     /// Applies a mute state to every channel of the switch control. False
     /// when the card has no switch control or the write failed.
     pub fn setMuted(self: *const Master, muted: bool) bool {
-        if (self.switch_numid == 0 or self.switch_count == 0) return false;
+        if (self.switch_numid == 0 or !validChannelCount(self.switch_count)) return false;
         const v: c_long = if (muted) 0 else 1;
-        const n = @min(@as(usize, self.switch_count), 128);
-        var values: [128]c_long = undefined;
-        for (0..n) |i| values[i] = v;
-        return writeElem(self.fd, self.switch_numid, values[0..n]);
+        var values: [max_channels]c_long = undefined;
+        return writeElem(self.fd, self.switch_numid, fillChannels(&values, @as(usize, self.switch_count), v));
     }
 };
 
@@ -302,14 +324,14 @@ fn cardIsShim(fd: c_int) bool {
 }
 
 /// A control we can drive: right element type, readable and writable, active.
-fn usable(info: ElemInfo, typ: c_int) bool {
+pub fn usable(info: ElemInfo, typ: c_int) bool {
     return info.type == typ and
         (info.access & SNDRV_CTL_ELEM_ACCESS_READ) != 0 and
         (info.access & SNDRV_CTL_ELEM_ACCESS_WRITE) != 0 and
         (info.access & SNDRV_CTL_ELEM_ACCESS_INACTIVE) == 0;
 }
 
-fn find(elems: []const ElemId, name: []const u8) ?ElemId {
+pub fn find(elems: []const ElemId, name: []const u8) ?ElemId {
     for (elems) |id| if (id.matches(name)) return id;
     return null;
 }
@@ -330,13 +352,13 @@ fn masterOn(fd: c_int) ?Master {
 
     const vol = find(elems, "Master Playback Volume") orelse find(elems, "Master") orelse return null;
     const vi = elemInfo(fd, vol) orelse return null;
-    if (!usable(vi, SNDRV_CTL_ELEM_TYPE_INTEGER) or vi.count == 0 or vi.count > 128) return null;
+    if (!usable(vi, SNDRV_CTL_ELEM_TYPE_INTEGER) or !validChannelCount(vi.count)) return null;
 
     var switch_numid: c_uint = 0;
     var switch_count: u32 = 0;
     if (find(elems, "Master Playback Switch")) |sw| {
         if (elemInfo(fd, sw)) |si| {
-            if (usable(si, SNDRV_CTL_ELEM_TYPE_BOOLEAN) and si.count > 0 and si.count <= 128) {
+            if (usable(si, SNDRV_CTL_ELEM_TYPE_BOOLEAN) and validChannelCount(si.count)) {
                 switch_numid = si.id.numid;
                 switch_count = si.count;
             }

@@ -29,8 +29,8 @@ const RenderState = struct {
 
     is_blink_visible: bool = true,
 
-    // Caret geometry cached after the first insert-mode draw. Font metrics
-    // and bar height are constant between reloads, so these never need clearing.
+    // Caret geometry cached after the first insert-mode draw; dropped by
+    // invalidateReloadCaches (font metrics / bar height can change on reload).
     cached_caret_top: ?u16 = null,
     cached_caret_h: ?u16 = null,
 
@@ -54,13 +54,10 @@ const RenderState = struct {
 var g: RenderState = .{};
 
 /// Invalidates every cache derived from config/font metrics or bar height.
-/// Called from bar.applyReload: built against the OLD config's fonts/height.
+/// Called from bar.applyReload and prompt init/reinit: built against OLD
+/// fonts/height.
 pub fn invalidateReloadCaches() void {
-    g.cached_prompt_w = null;
-    g.cached_mode_w = @splat(null);
-    g.cached_caret_top = null;
-    g.cached_caret_h = null;
-    g.layout_dirty = true;
+    g = .{};
 }
 
 /// Overlay repaint query (contract.BarOverlay.needsRepaint): true while a
@@ -97,17 +94,26 @@ const WidthRel = enum { ge, gt };
 
 /// Binary search: first byte offset where `measureTextWidth(text[0..offset])`
 /// is `>= t` (ge) or `> t` (gt), else `text.len`: a pixel scroll offset maps
-/// to a character boundary (ge), or the first index overflowing a cap (gt).
+/// to a character boundary (ge), or the first boundary overflowing a cap
+/// (gt). Probes are snapped to UTF-8 codepoint boundaries so Pango never sees
+/// a split codepoint; the predicate is constant between boundaries, so
+/// lower-bound still converges on a boundary.
 fn measureBound(dc: *drawing.DrawContext, text: []const u8, t: u16, comptime rel: WidthRel) usize {
     var lo: usize = 0;
     var hi: usize = text.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        const w = dc.measureTextWidth(text[0..mid]);
+        const probe = editor.boundaryFloor(text, mid);
+        const w = dc.measureTextWidth(text[0..probe]);
         const past = if (rel == .ge) w >= t else w > t;
         if (!past) lo = mid + 1 else hi = mid;
     }
-    return lo;
+    return editor.boundaryFloor(text, lo);
+}
+
+/// Previous UTF-8 boundary strictly before boundary `i`.
+inline fn prevBoundary(text: []const u8, i: usize) usize {
+    return if (i == 0) 0 else editor.boundaryFloor(text, i - 1);
 }
 
 /// On-screen origin of a `w`-wide span at pen `px` clipped to the visible
@@ -158,14 +164,23 @@ inline fn drawScrollSpan(
     // Clip the visible suffix to the available width on the right; when no left
     // clip occurred and the text fits, the measured `w` skips the binary search.
     const suffix = text[start..];
-    const visible = if (start == 0 and w <= available)
-        text
-    else blk: {
-        const sb = measureBound(dc, suffix, available, .gt);
-        break :blk if (sb < suffix.len) suffix[0 .. sb - 1] else suffix;
-    };
-    if (visible.len > 0)
-        dc.drawText(draw_x, baseline, visible, color);
+    if (start == 0 and w <= available) {
+        dc.drawText(draw_x, baseline, text, color);
+        return;
+    }
+    const sb = measureBound(dc, suffix, available, .gt);
+    // `sb == suffix.len` is ambiguous: lower-bound only probes proper prefixes,
+    // so it means either the whole suffix fits or only the final codepoint
+    // overflows. Measure the full suffix in that case rather than drawing an
+    // overflowing tail.
+    const end: usize = if (sb < suffix.len)
+        prevBoundary(suffix, sb)
+    else if (start == 0 or dc.measureTextWidth(suffix) > available)
+        prevBoundary(suffix, suffix.len)
+    else
+        suffix.len;
+    if (end > 0)
+        dc.drawText(draw_x, baseline, suffix[0..end], color);
 }
 
 const CursorStyle = struct {
@@ -254,14 +269,14 @@ fn refreshLayoutCache(
     // so cached_pre_w remains valid.
     g.cached_caret_w = if (vim_state.mode == .insert)
         cursor_width
-    else
-        @max(
-            dc.measureTextWidth(if (vim_state.cursor < vim_state.len)
-                vim_state.buf[vim_state.cursor .. vim_state.cursor + 1]
-            else
-                " "),
-            min_cursor_px,
-        );
+    else blk: {
+        const content = vim_state.buf[0..vim_state.len];
+        const cur = @min(vim_state.cursor, vim_state.len);
+        const lo = editor.boundaryFloor(content, cur);
+        const hi = editor.codepointEnd(content, lo);
+        const text = if (hi > lo) content[lo..hi] else " ";
+        break :blk @max(dc.measureTextWidth(text), min_cursor_px);
+    };
 
     var scroll_x: u16 = 0;
     const cursor_right = prompt_w +| g.cached_pre_w +| g.cached_caret_w;
@@ -317,7 +332,12 @@ fn drawPill(
     // hint, the text region gets the full width.
     const show_pill = mode_w > 0;
     const pill_w: u16 = mode_w +| pill_h_pad *| 2;
-    const pill_fits = text_end_x >= pill_w;
+    // Compare against the available text span, not the slot's absolute right
+    // edge: an offset/right-anchored slot can have text_end_x >= pill_w while
+    // the slot itself is narrower than the pill. Strict so at least one pixel
+    // of text area remains; an exactly-filling pill is dropped instead of
+    // blanking the prompt.
+    const pill_fits = text_end_x -| text_left_x > pill_w;
 
     // Reserve the pill width on the right; the scrollable region ends here.
     // When the label cannot fit we drop the pill but still give the text
@@ -350,6 +370,7 @@ fn drawInsertMode(
     baseline: u16,
     text_left_x: u16,
     scroll_end_x: u16,
+    post_clip_end_x: u16,
     px: *i32,
     vim_state: *const editor.EditorState,
     accent: types.Color,
@@ -361,10 +382,10 @@ fn drawInsertMode(
         dc.fillRect(@intCast(px.*), caret_top, cursor_width, caret_h, accent);
     }
 
-    // Ghost text (only when cursor is at end).
+    // Ghost text (only when cursor is at end); same ink-clip edge as post text.
     const ghost = completion.ghost();
     if (ghost.len > 0 and vim_state.cursor == vim_state.len)
-        try drawScrollSpan(true, dc, px, text_left_x, scroll_end_x, baseline, ghost, null, accent);
+        try drawScrollSpan(true, dc, px, text_left_x, post_clip_end_x, baseline, ghost, null, accent);
 }
 
 /// NORMAL: full-character block cursor. Post-cursor text is drawn by the
@@ -380,7 +401,10 @@ fn drawNormalMode(
     accent: types.Color,
     bg: types.Color,
 ) !void {
-    const cur_hi = @min(vim_state.cursor + @intFromBool(vim_state.mode != .insert), vim_state.len);
+    const content = vim_state.buf[0..vim_state.len];
+    const cur = @min(vim_state.cursor, vim_state.len);
+    const lo = editor.boundaryFloor(content, cur);
+    const hi = editor.codepointEnd(content, lo);
 
     const style: CursorStyle = .{ .text_left_x = text_left_x, .scroll_end_x = scroll_end_x, .baseline = baseline, .height = height, .accent = accent, .bg = bg };
     drawBlockCursor(
@@ -388,8 +412,8 @@ fn drawNormalMode(
         px,
         style,
         vim_state.buf,
-        vim_state.cursor,
-        cur_hi,
+        lo,
+        hi,
         g.cached_caret_w,
     );
 }
@@ -435,7 +459,12 @@ pub fn drawActive(
 
     // In INSERT mode the caret doesn't consume its character; post_text
     // starts at cursor and caret_w is `cursor_width`; others use a block.
-    const pre_cur_text = vim_state.buf[0..vim_state.cursor];
+    // Slices are snapped to UTF-8 boundaries so a mid-codepoint cursor never
+    // hands Pango invalid bytes.
+    const content = vim_state.buf[0..vim_state.len];
+    const cursor = @min(vim_state.cursor, vim_state.len);
+    const pre_end = editor.boundaryFloor(content, cursor);
+    const pre_cur_text = content[0..pre_end];
     refreshLayoutCache(dc, height, prompt, prompt_w, vim_state, pre_cur_text, max_scroll_px);
 
     // Draw prompt.
@@ -450,12 +479,15 @@ pub fn drawActive(
     // Mode-specific caret/ghost rendering; post-cursor text is common to both
     // (block cursor advances px in NORMAL, caret consumes none), drawn once.
     switch (vim_state.mode) {
-        .insert => try drawInsertMode(dc, baseline, text_left_x, scroll_end_x, &px, vim_state, accent),
+        .insert => try drawInsertMode(dc, baseline, text_left_x, scroll_end_x, post_clip_end_x, &px, vim_state, accent),
         else => try drawNormalMode(dc, height, baseline, text_left_x, scroll_end_x, &px, vim_state, accent, bg),
     }
 
-    const post_start = @min(vim_state.cursor + @intFromBool(vim_state.mode != .insert), vim_state.len);
-    try drawScrollSpan(true, dc, &px, text_left_x, post_clip_end_x, baseline, vim_state.buf[post_start..vim_state.len], null, fg);
+    const post_start = if (vim_state.mode == .insert)
+        editor.boundaryCeil(content, cursor)
+    else
+        editor.codepointEnd(content, pre_end);
+    try drawScrollSpan(true, dc, &px, text_left_x, post_clip_end_x, baseline, content[post_start..], null, fg);
 
     // No blitRegion here: the prompt draws as a segment inside performDraw,
     // whose end-of-batch queueBlit copies the whole frame (and the caller

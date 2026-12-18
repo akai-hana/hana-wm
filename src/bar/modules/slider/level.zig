@@ -43,26 +43,32 @@ pub fn snapHalfVisible(half: u16, dir: i8, shown: u8) u16 {
     return target;
 }
 
-/// Maps a pointer offset to 0-100 % of the slot spanning
-/// [slot_x, slot_x+slot_w). Saturating at both ends. `offset` is relative
-/// to the segment start -- pass the same `slot_x` the slot was drawn at.
+/// Maps a pointer offset to 0-100 % of the slot spanning `slot_w` pixels
+/// [slot_x, slot_x + slot_w). Both ends are inclusive for pointer pixels:
+/// the first pixel maps to 0 % and the last clickable pixel (`slot_x +
+/// slot_w - 1`) maps to 100 %, matching the hit-test's accepted range
+/// `offset < bound`. Offsets past the far edge saturate at 100 %.
 ///
-/// The zero-width case is why this is shared: before a slider's first draw
-/// there is no painted width, yet the first press still has to map. A naive
-/// `base * 100 / w` divides by zero; the denominator is clamped to 1, so
+/// The zero/one-width cases are why this is shared: before a slider's first
+/// draw there is no painted width, yet the first press still has to map, and
+/// a 1px slot has a single pixel at offset 0. The span is clamped to 1, so
 /// any offset saturates instead of trapping or wrapping.
 pub fn pctFromSlot(slot_x: u16, slot_w: u16, offset: u16) u8 {
-    const w: u32 = @max(slot_w, 1);
     const base: u32 = @as(u32, offset) -| @as(u32, slot_x);
-    const v: u32 = base * 100 / w;
+    const span: u32 = if (slot_w > 1) @as(u32, slot_w - 1) else 1;
+    const clamped: u32 = @min(base, span);
+    const v: u32 = clamped * 100 / span;
     return @intCast(@min(v, 100));
 }
 
-/// The inverse: the pixel offset within a slot that a 0-100 level sits at.
+/// The fill-boundary map: the pixel offset within a slot where a 0-100 level
+/// ends (the fill rectangle's edge).
 ///
 /// Rounds rather than truncating, so the midpoint of a slot is 50 % and not
 /// 49 -- the same nearest-rounding rule `pctFromRaw` uses, and the reason a
-/// 50 % fill lines up with the pointer that set it.
+/// 50 % fill lines up with the pointer that set it. This is a boundary in
+/// [slot_x, slot_x + slot_w], not a clickable pixel index: a 100 % fill ends
+/// at the slot's right edge, one past its last pixel.
 ///
 /// What needs clamping is the u32 -> u16 narrowing: two u16 slot arguments
 /// can sum past u16, and an unchecked @intCast is a panic in a safe build

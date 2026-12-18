@@ -32,7 +32,8 @@ pub fn titleIdBound(s: *State) ?SegBound {
 
 /// Routes one click at `offset` pixels into segment `id` to its onClick hook
 /// (not present -> no-op). `is_left`/`is_right` select the module's click
-/// semantics. Exported as a `BarHandlers.dispatchClick`-shaped trampoline.
+/// semantics. Module-level entry point used by this file's button routing,
+/// bar.zig's overlay toggle, and the render tests.
 pub fn dispatchClick(s: *State, id: usize, offset: u16, is_left: bool, is_right: bool) void {
     if (segmod.segmentAt(id).onClick) |oc| {
         // Named, not inline `&.{}`: the temporary only lives to the end of
@@ -151,8 +152,12 @@ pub fn handleButtonMotion(event: *const xcb.xcb_motion_notify_event_t) void {
 }
 
 /// Ends a press-hold scrub: clears the drag anchor, lets the segment settle
-/// (flush a throttled commit, leave its drag render mode).
-pub fn handleButtonRelease(_: *const xcb.xcb_button_release_event_t) void {
+/// (flush a throttled commit, leave its drag render mode). Only the left
+/// button ends the drag: a right/scroll release delivered during a left scrub
+/// (X's implicit grab routes all buttons on the bar window here) must leave
+/// the anchor intact until button 1 is released.
+pub fn handleButtonRelease(event: *const xcb.xcb_button_release_event_t) void {
+    if (event.detail != masks.mouse_button_left) return;
     const s = state.gBar.state orelse return;
     const id = s.drag_segment orelse return;
     s.drag_segment = null;

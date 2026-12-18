@@ -53,6 +53,19 @@ pub fn Lifecycle(comptime P: type) type {
             return segmod.widthState(P.name(idx));
         }
 
+        /// Drop this slot's cached painted width (bar reuse/reload).
+        pub fn invalidateWidthFor(comptime idx: usize) void {
+            widthStateFor(idx).invalidate();
+        }
+
+        /// Clear this slot's poll/redraw lifecycle (config reload): a segment
+        /// removed from the layout stays unconfigured instead of continuing to
+        /// wake the loop and drain redraws forever; a surviving segment re-arms
+        /// on its next draw.
+        pub fn disarmFor(idx: usize) void {
+            state(idx).core = .{};
+        }
+
         /// First draw arms the slot: prime the value before its own cadence,
         /// then start the deadline. A no-op once armed.
         pub fn arm(idx: usize) void {
@@ -61,7 +74,7 @@ pub fn Lifecycle(comptime P: type) type {
             st.armed = true;
             P.onArm(idx);
             _ = P.read(idx);
-            st.next_read_ms = core.realtimeMs() + P.intervalMs(idx);
+            st.next_read_ms = core.monotonicMs() + P.intervalAfterRead(idx);
         }
 
         /// Milliseconds until the loop should wake this slot, or -1 while
@@ -73,7 +86,7 @@ pub fn Lifecycle(comptime P: type) type {
             if (!st.armed) return -1;
             var deadline = st.next_read_ms;
             if (P.extraDeadlineMs(idx)) |extra| deadline = @min(deadline, extra);
-            const left = deadline - core.realtimeMs();
+            const left = deadline - core.monotonicMs();
             if (left <= 0) return 0;
             return @intCast(@min(left, P.deadlineCapMs(idx)));
         }
@@ -87,7 +100,7 @@ pub fn Lifecycle(comptime P: type) type {
             const st = &state(idx).core;
             if (!st.armed) return;
             P.beforeRead(idx);
-            const now = core.realtimeMs();
+            const now = core.monotonicMs();
             if (now < st.next_read_ms) return;
             const changed = P.read(idx);
             st.next_read_ms = now + P.intervalAfterRead(idx);

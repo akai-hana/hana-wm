@@ -613,6 +613,14 @@ run_scenarios() {
         "bar segment: -slider package" \
         "src/bar/modules/slider"
 
+    # Both bound slider controls removed while the slider core/shell remain:
+    # the generated registry is empty and must still compile (the contract
+    # lives in a leaf module, not `subs[0]`).
+    run_scenario \
+        "bar segment: -slider controls" \
+        "src/bar/modules/slider/volume.zig" \
+        "src/bar/modules/slider/brightness.zig"
+
     emit_manifest_row all_segments "bar segment: all segments removed"
 
     # Tier 5: Bar internals

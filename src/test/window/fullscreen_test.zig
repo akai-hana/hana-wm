@@ -371,6 +371,45 @@ test "move/tag retarget tracks covering_ws to the new workspace" {
     try testing.expectEqual(@as(?WindowId, null), model.coveringOccupantOn(&m, WSId.fromIndex(0), .anchored_or_visible));
 }
 
+test "pinToggle unpin retargets covering intent and seat to current" {
+    var m = makeModel();
+
+    regCur(&m, 94); // home workspace 0
+    workspaces.pinToggle(&m, 94);
+    _ = fullscreen.toggleFullscreen(&m, 94); // covering workspace 0 while pinned
+    workspaces.switchTo(&m, WSId.fromIndex(2));
+
+    workspaces.pinToggle(&m, 94); // unpin onto workspace 2
+
+    const e = m.store.get(94).?;
+    try testing.expectEqual(model.bit(WSId.fromIndex(2)), e.mask);
+    try testing.expectEqual(@as(?WSId, WSId.fromIndex(2)), e.covering_ws);
+    try testing.expect(e.presence == .covering);
+    try testing.expectEqual(WSId.fromIndex(2), model.findHome(&m, 94).?);
+    try testing.expectEqual(@as(?WindowId, null), model.coveringOccupantOn(&m, WSId.fromIndex(0), .anchored_or_visible));
+    try testing.expectEqual(@as(?WindowId, 94), model.coveringOccupantOn(&m, WSId.fromIndex(2), .anchored_or_visible));
+}
+
+test "pinToggle unpin capacity refusal leaves covering intent and seat untouched" {
+    var m = makeModel();
+
+    regCur(&m, 95); // home workspace 0
+    workspaces.pinToggle(&m, 95);
+    _ = fullscreen.toggleFullscreen(&m, 95); // covering workspace 0
+    workspaces.switchTo(&m, WSId.fromIndex(1));
+    for (0..model.max_tiled_per_ws) |i| {
+        try testing.expect(m.ws[1].tiled_order.append(@intCast(0x3000 + i)));
+    }
+
+    workspaces.pinToggle(&m, 95); // refused: workspace 1 is full
+
+    const e = m.store.get(95).?;
+    try testing.expectEqual(model.ALL_MASK, e.mask);
+    try testing.expectEqual(@as(?WSId, WSId.fromIndex(0)), e.covering_ws);
+    try testing.expect(e.presence == .covering);
+    try testing.expectEqual(WSId.fromIndex(0), model.findHome(&m, 95).?);
+}
+
 test "Deferred bar pending is per-window, not a single slot" {
     if (!build_options.has_fullscreen) return error.SkipZigTest;
     const Table = fullscreen.PendingBarTable;

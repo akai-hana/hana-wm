@@ -70,6 +70,10 @@ pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) void {
 
     const mods = masks.normalizeModifiers(event.state);
     const keysym = state.keycodeToKeysym(event.detail);
+    // Text-entry/prompt resolution is stateful: track the key in the XKB
+    // state (layout-group toggles) and resolve the layout/lock-aware keysym.
+    state.noteKeyDown(event.detail);
+    const resolved_keysym = state.keysymForEvent(event.detail, event.state);
 
     // O(1) dispatch via the (modifiers << 32 | keysym) map from keybinds.buildKeybinds.
     const matched = keybinds.lookupAction(mods, keysym, core.config_rev.rev());
@@ -78,7 +82,7 @@ pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) void {
     // (input flows in, true = consumed, before keybind dispatch). No `has_bar` guard:
     // `chromeHandleKeypress` is a no-op returning false when no surface module is
     // compiled in, so a flag test would duplicate a decision `surfaces` already made.
-    if (surfaces.chromeHandleKeypress(event, matched)) return;
+    if (surfaces.chromeHandleKeypress(event, resolved_keysym, matched)) return;
 
     if (matched) |action| {
         // Transition gate: `key_repeat = false` (default) fires only on the false→true
@@ -107,5 +111,6 @@ pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) void {
 /// release is only ever a real one.)
 pub fn handleKeyRelease(event: *const xcb.xcb_key_release_event_t) void {
     pressed.release(event.detail);
+    if (xkb.getXkbState()) |state| state.noteKeyUp(event.detail);
     focus.setLastEventTime(event.time);
 }

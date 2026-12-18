@@ -21,8 +21,8 @@ pub const xk_right = @backingInt(XK.Right);
 pub const xk_home = @backingInt(XK.Home);
 pub const xk_end = @backingInt(XK.End);
 
-/// 256 input chars fits a full `.desktop` file path plus arguments, the
-/// longest payload a run-segment entry can produce.
+/// 256 input bytes; insertion reserves the final byte for the NUL appended on
+/// the spawn path, so at most `default_max_input - 1` bytes are accepted.
 pub const default_max_input: usize = 256;
 
 pub const Action = enum { none, deactivate, spawn };
@@ -137,6 +137,36 @@ pub fn overwriteAt(es: *EditorState, pos: usize, bytes: []const u8) void {
 
 pub inline fn isPrintableAscii(sym: xcb.xcb_keysym_t) bool {
     return sym >= 0x20 and sym <= 0x7e;
+}
+
+/// True for a UTF-8 continuation byte (10xxxxxx).
+pub inline fn isContinuationByte(b: u8) bool {
+    return b & 0xC0 == 0x80;
+}
+
+/// Largest UTF-8 codepoint boundary `<= i` (clamped to `text.len`). Display
+/// slicing goes through here so a scroll/caret cut never splits a codepoint
+/// and hands Pango invalid UTF-8.
+pub fn boundaryFloor(text: []const u8, i: usize) usize {
+    var j = @min(i, text.len);
+    while (j > 0 and j < text.len and isContinuationByte(text[j])) j -= 1;
+    return j;
+}
+
+/// Smallest UTF-8 codepoint boundary `>= i` (clamped to `text.len`).
+pub fn boundaryCeil(text: []const u8, i: usize) usize {
+    var j = @min(i, text.len);
+    while (j < text.len and isContinuationByte(text[j])) j += 1;
+    return j;
+}
+
+/// End (exclusive) of the codepoint starting at boundary `start`, or
+/// `text.len` when `start` is at/past the end. Invalid leading bytes count
+/// as one byte so malformed history entries still terminate.
+pub fn codepointEnd(text: []const u8, start: usize) usize {
+    if (start >= text.len) return text.len;
+    const n = std.unicode.utf8ByteSequenceLength(text[start]) catch 1;
+    return @min(start + n, text.len);
 }
 
 /// Deletes the word immediately before the cursor (readline Ctrl-W

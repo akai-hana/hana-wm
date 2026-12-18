@@ -136,6 +136,26 @@ test "a float pinned to every workspace stays above the cover and keeps its colo
     try std.testing.expect(behind(&m, 51, ws0, true));
 }
 
+test "a pinned tiled window uses the current workspace's cover, not its home's" {
+    var m = try modelWithTiled(ws0); // 10 homed on ws0
+    m.store.getPtr(10).?.mask = model.ALL_MASK;
+
+    // Cover on the home workspace only: showing ws1 (uncovered) keeps the
+    // pinned tiled window's border, even though findHome resolves ws0.
+    try window_state_ops.register(&m, 40, ws0);
+    setCovering(&m, 40, ws0);
+    try std.testing.expect(behind(&m, 10, ws0, true));
+    try std.testing.expect(!behind(&m, 10, ws1, true));
+
+    // Cover on the shown workspace instead: home is uncovered, but the
+    // window is behind the cover where it is actually displayed.
+    window_state_ops.unregister(&m, 40);
+    try window_state_ops.register(&m, 41, ws1);
+    setCovering(&m, 41, ws1);
+    try std.testing.expect(behind(&m, 10, ws1, true));
+    try std.testing.expect(!behind(&m, 10, ws0, true));
+}
+
 // The pure cores of the two live reads borders_test covers. The item asked
 // for the borders_test assertions to move here headless; taken literally that
 // is impossible, because `core.borderWidth()` and

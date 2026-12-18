@@ -110,26 +110,38 @@ fn logFn(
 /// never the thing a reader has to reconstruct.
 const check_line_buf = 1024;
 
-/// True when `name` appears among the process arguments (argv[0] excluded).
-/// Shared by the pre-X11 modes so both scan the command line the same way.
-fn argRequested(args: std.process.Args, comptime name: []const u8) bool {
-    var it = std.process.Args.Iterator.init(args);
-    _ = it.skip(); // argv[0]
-    while (it.next()) |arg| {
-        if (std.mem.eql(u8, arg, name)) return true;
+/// The pre-X11 command-line modes. Both are checked before any connection or
+/// WM-role claim: a CI check has no display, and the schema dump is comptime
+/// data useful precisely where no display exists.
+const EarlyMode = enum {
+    none,
+    /// Validate config and stop; `--check-config` deserves a clean exit code
+    /// wherever there is no display (CI, docs pipelines).
+    check_config,
+    /// Print the composed knob inventory and stop; `--dump-config-schema`
+    /// loads no config and reads no file.
+    dump_config_schema,
+
+    /// Scans argv once (excluding argv[0]). If both flags are present,
+    /// `--check-config` keeps precedence, as it historically ran first.
+    fn fromArgs(args: std.process.Args) EarlyMode {
+        var check_config = false;
+        var dump_schema = false;
+        var it = std.process.Args.Iterator.init(args);
+        _ = it.skip(); // argv[0]
+        while (it.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--check-config")) check_config = true;
+            if (std.mem.eql(u8, arg, "--dump-config-schema")) dump_schema = true;
+        }
+        if (check_config) return .check_config;
+        if (dump_schema) return .dump_config_schema;
+        return .none;
     }
-    return false;
-}
+};
 
-/// True when the process was asked to validate its config and stop. Checked
-/// before ANY X11 work on purpose: a config check that needs a display (or
-/// claims a window-manager role) is unusable from CI, which is the only place
-/// it earns its keep.
-fn checkConfigRequested(args: std.process.Args) bool {
-    return argRequested(args, "--check-config");
-}
-
-fn runCheckConfig() !void {
+/// Runs `--check-config` and exits: 0 clean, 1 diagnostics found, 2 the
+/// check could not validate (diagnostics compiled out or config unreadable).
+fn runCheckConfig() noreturn {
     // Outside Debug (and outside a `-Dconfig-warn` build), `log_level`
     // comptime-elides every warn site, so the bag below would always be empty
     // and this would exit 0 on a config the WM would reject. Refuse instead:
@@ -170,21 +182,13 @@ fn runCheckConfig() !void {
     std.process.exit(if (n == 0) 0 else 1);
 }
 
-/// True when the process was asked to dump the knob schema and stop. Checked
-/// before ANY X11 work, like `--check-config`: the dump is a print of a
-/// comptime constant, useful precisely where no display exists (CI, docs
-/// pipelines).
-fn dumpSchemaRequested(args: std.process.Args) bool {
-    return argRequested(args, "--dump-config-schema");
-}
-
 /// Prints the composed knob inventory as JSON on stdout and exits 0 (P1-44).
 /// The inventory is the comptime constant `composed.knob_schema_json`, so
 /// this loads no config, reads no file, and needs no display and no
 /// diagnostics -- unlike `--check-config`, it works in EVERY build mode (the
 /// plan's Debug/`-Dconfig-warn` parenthetical covers where the tables behind
 /// it are warn-validated, not where the dump answers).
-fn runDumpConfigSchema() void {
+fn runDumpConfigSchema() noreturn {
     const io = std.Options.debug_io;
     var buf: [4096]u8 = undefined;
     var w = std.Io.File.stdout().writer(io, &buf);
@@ -197,8 +201,11 @@ fn runDumpConfigSchema() void {
 }
 
 pub fn main(init: std.process.Init) !void {
-    if (checkConfigRequested(init.minimal.args)) try runCheckConfig();
-    if (dumpSchemaRequested(init.minimal.args)) runDumpConfigSchema();
+    switch (EarlyMode.fromArgs(init.minimal.args)) {
+        .none => {},
+        .check_config => runCheckConfig(),
+        .dump_config_schema => runDumpConfigSchema(),
+    }
 
     const x = try connectToX();
     defer x.deinit();
@@ -250,6 +257,13 @@ pub fn main(init: std.process.Init) !void {
     // core.init() takes ownership of config_ptr; must run before any
     // core.getState() call.
     core.init(x.conn, x.screen, x.root, alloc, config_ptr, dpi);
+    // Drop the Config internals and the heap box core owns. Registered right
+    // after ownership transfers so every later boot error path releases it;
+    // keybinds' deinit registered below runs first (LIFO), before the config
+    // its entries borrow is freed. No identity guard: a reload goes through
+    // core.replaceOwnedConfig, which releases the displaced box there and
+    // leaves the new one to this defer, so exactly one call frees each box.
+    defer core.deinitOwnedConfig();
 
     // Arm refresh-rate detection once at boot: a display feature (the
     // rate serves bar render pacing and the floating drag throttle),
@@ -268,6 +282,9 @@ pub fn main(init: std.process.Init) !void {
     // state exist. Owned by core/input/keybinds.zig; rebuilt on every
     // reload. Its entries borrow Actions from the live config.
     keybinds.buildKeybinds(config_ptr.core.keybindings.items);
+    // Registered after the config-deinit defer, so (LIFO) the resolver's map
+    // is released before the keybindings its entries borrow are freed.
+    defer keybinds.deinitKeybinds();
 
     // Arm the unified reload: resolve the exec path before any reload/reexec
     // request can arrive (process.init). Infallible by contract (returns
@@ -277,15 +294,6 @@ pub fn main(init: std.process.Init) !void {
     // freed, so the unpaired init is deliberate: process.deinit below pairs
     // with process.setup's signal pipe alone.
     process.init();
-
-    // Drop the Config internals and the heap box core owns. No identity guard:
-    // a reload goes through core.replaceOwnedConfig, which releases the
-    // displaced box there and leaves the new one to this defer, so exactly one
-    // call frees each box.
-    defer core.deinitOwnedConfig();
-    // Registered AFTER the config-deinit defer, so (LIFO) the resolver's map
-    // is released before the keybindings its entries borrow are freed.
-    defer keybinds.deinitKeybinds();
 
     requests.advertiseEwmhSupport(x.conn, x.screen, x.root);
 

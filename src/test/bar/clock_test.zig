@@ -104,6 +104,12 @@ test "staleness keys on the format's bytes, not its address" {
     try std.testing.expect(clock.stalenessFor(7, 7, .date_time, .time, "%H:%M", "%H:%M"));
 }
 
+test "an un-laid-out clock contributes no deadline or staleness" {
+    clock.module.invalidate.?();
+    try std.testing.expectEqual(@as(i32, -1), clock.module.pollTimeoutMs.?());
+    try std.testing.expect(!clock.module.secondsElapsed.?("%H:%M"));
+}
+
 test "unrenderable formats compare on their clipped prefix" {
     // formatTime rejects a format of fmt_limit bytes or more, so such a
     // format never paints; the record keeps only its clip. Two of them

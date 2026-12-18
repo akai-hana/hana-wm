@@ -83,8 +83,6 @@ pub const DrawCtx = struct {
 
     // Title snapshot (filled by bar each frame)
     focused_window: ?u32 = null,
-    focused_title: []const u8 = "",
-    minimized_title: []const u8 = "",
     current_ws_entries: []const vocab.TitleEntry = &.{},
     minimized_set: *const std.AutoHashMapUnmanaged(u32, void) = &.{},
 
@@ -118,8 +116,6 @@ pub const DrawCtx = struct {
     pub fn titleSnapshot(self: *const DrawCtx) vocab.TitleSnapshot {
         return .{
             .focused_window = self.focused_window,
-            .focused_title = self.focused_title,
-            .minimized_title = self.minimized_title,
             .entries = self.current_ws_entries,
             .minimized_set = self.minimized_set,
         };
@@ -133,7 +129,9 @@ pub const title_min_width: u16 = 100;
 /// cap (whole batch, per-window scratch, and title gather all bound to it).
 pub const max_visible_windows = model.max_tiled_windows;
 
-/// Off-screen sentinel: sorts last in position, drawing is skipped.
+/// Off-screen sentinel: sorts last among same-minimized entries. The split
+/// view still paints every tile by index, so sentinel geometry remains a
+/// real cell (minimized/never-placed) rather than a skipped entry.
 pub const offscreen_rect: model.Rect = .{
     .x = std.math.maxInt(i16),
     .y = std.math.maxInt(i16),
@@ -272,30 +270,27 @@ pub fn anyBoolHook(comptime hook: std.meta.FieldEnum(contract.Segment), args: an
     return false;
 }
 
-/// Consume-all fold over an explicit probe list: every probe is called, each one
-/// that answers true has consumed its own request by returning it, and the result
-/// is whether ANY fired. The opposite drain policy of `anyBoolHook`'s short
-/// circuit on purpose: short-circuiting here would consume the first pending
-/// request and strand every later one, turning a five-module settle into five rounds.
-pub fn foldProbes(probes: []const ?*const fn () bool) bool {
+/// Consume-all walk over an explicit probe list: every probe is called, each
+/// one that answers true is reported through `on_pending(ctx, index)`, and the
+/// result is whether ANY fired. The opposite drain policy of `anyBoolHook`'s
+/// short circuit on purpose: short-circuiting here would consume the first
+/// pending request and strand every later one, turning a five-module settle into
+/// five rounds.
+pub fn foldProbes(
+    ctx: anytype,
+    probes: []const ?*const fn () bool,
+    comptime on_pending: fn (@TypeOf(ctx), usize) void,
+) bool {
     var any = false;
-    for (probes) |p| {
+    for (probes, 0..) |p, i| {
         if (p) |f| {
             if (f()) {
                 any = true;
+                on_pending(ctx, i);
             }
         }
     }
     return any;
-}
-
-/// The registry fold: `foldProbes` over every segment's no-arg bool `hook`, in
-/// registry order. Takes no args -- unlike `anyBoolHook` -- because the fold
-/// family only answers "is there pending work", never "did this event match".
-pub fn foldBoolHook(comptime hook: std.meta.FieldEnum(contract.Segment)) bool {
-    var probes: [bar_mods.len]?*const fn () bool = undefined;
-    for (bar_mods, 0..) |seg, i| probes[i] = @field(seg, @tagName(hook));
-    return foldProbes(&probes);
 }
 
 /// Segment-binding builder: width-state cache, the comptime `module` builder,
@@ -320,6 +315,13 @@ pub fn widthState(comptime tag: []const u8) type {
         pub fn store(new_width: u16) void {
             if (new_width != cached) redraw_pending = true;
             cached = new_width;
+        }
+        /// Drops the cached measurement so the next layout falls back to the
+        /// segment's reservation probe until it repaints (bar recreate/reload,
+        /// after a font or format change).
+        pub fn invalidate() void {
+            cached = 0;
+            redraw_pending = false;
         }
         /// Default naturalWidth: the last drawn width.
         pub fn naturalWidth(_: *const contract.Frame, _: u16) u16 {
@@ -391,8 +393,9 @@ const SlotMode = enum {
     /// row in the SAME batch, before the end-of-batch flush, or the gap never closes.
     measured_relayout,
     /// Measured width reported to the width state, but no re-layout request.
-    /// Right for a segment whose width only changes on a config reload: the bar
-    /// re-lays out for that anyway, so a request would be a duplicate.
+    /// Right for a segment whose painted width genuinely cannot change without
+    /// a config reload: the bar re-lays out for that anyway, so a request
+    /// would be a duplicate.
     measured_no_relayout,
     /// The module measures its OWN width, on its own cadence, and wants neither a
     /// report nor a request. The clock: its reservation is a deliberate per-mode
@@ -490,6 +493,21 @@ pub fn module(
     comptime opts: Opts,
 ) contract.Segment {
     const W = widthState(name);
+    // `.self_measured` opts out of `onPainted`, so without an explicit
+    // natural_width or measureString it has no reservation source and would
+    // silently reserve zero forever.
+    comptime {
+        if (opts.mode == .self_measured and opts.natural_width == null and opts.measureString == null)
+            @compileError("segment '" ++ name ++ "' is .self_measured and must supply .natural_width or .measureString");
+    }
+    const natural_width: ?NaturalWidth = switch (opts.mode) {
+        // Out of the width economy: the reservation probe stays
+        // whatever was supplied explicitly (normally nothing).
+        .unmeasured => opts.natural_width,
+        .self_measured => opts.natural_width orelse passthroughWidth,
+        .measured_relayout, .measured_no_relayout => opts.natural_width orelse
+            (if (opts.measureString != null) passthroughWidth else W.naturalWidth),
+    };
     return .{
         .name = name,
         .self_ticking = opts.self_ticking,
@@ -514,12 +532,7 @@ pub fn module(
         },
         .handleKeypress = opts.handleKeypress,
         .measureString = opts.measureString,
-        .naturalWidth = switch (opts.mode) {
-            // Out of the width economy: the reservation probe stays
-            // whatever was supplied explicitly (normally nothing).
-            .unmeasured => opts.natural_width,
-            else => opts.natural_width orelse (if (opts.measureString != null) passthroughWidth else W.naturalWidth),
-        },
+        .naturalWidth = natural_width,
         .draw = drawHook(draw),
         // The bar's post-draw width report lands in this module's own width
         // state, so the reservation the naturalWidth hook reads back is

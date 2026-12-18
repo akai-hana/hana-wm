@@ -210,6 +210,7 @@ test "ladder read-only backend is used for display only when no writable backend
     try std.testing.expectEqual(@as(?u8, 7), l.read(0));
     try std.testing.expect(l.active != null);
     try std.testing.expect(!l.writable());
+    try std.testing.expect(!l.isImmediate());
     try std.testing.expectEqual(@as(u32, 1), a_reads);
     try std.testing.expectEqual(@as(u32, 1), b_reads);
 
