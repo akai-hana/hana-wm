@@ -65,6 +65,13 @@ test "pctFromSlot maps an offset across a slot" {
     try std.testing.expectEqual(@as(u8, 1), level.pctFromSlot(10, 100, 11));
     try std.testing.expectEqual(@as(u8, 0), level.pctFromSlot(10, 100, 0));
     try std.testing.expectEqual(@as(u8, 0), level.pctFromSlot(0, 0, 0));
+    // The last clickable pixel reaches the top of the range; the far edge
+    // stays saturated rather than wrapping.
+    try std.testing.expectEqual(@as(u8, 100), level.pctFromSlot(0, 44, 43));
+    try std.testing.expectEqual(@as(u8, 100), level.pctFromSlot(0, 15, 14));
+    // A 1px slot's single pixel maps to 0 %; beyond it saturates.
+    try std.testing.expectEqual(@as(u8, 0), level.pctFromSlot(0, 1, 0));
+    try std.testing.expectEqual(@as(u8, 100), level.pctFromSlot(0, 1, 1));
 }
 
 test "offsetFromPct inverts pctFromSlot, with nearest rounding" {

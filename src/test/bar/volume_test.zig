@@ -122,18 +122,120 @@ test "parsePercent extracts first N%" {
     try std.testing.expectEqual(@as(?u8, null), volume.parsePercent(""));
 }
 
+test "PULSE_SERVER unix paths are probed and non-unix transports count as reachable" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "native", .data = "" });
+    var base: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &base);
+    const path = base[0..path_len];
+
+    var spec_buf: [512]u8 = undefined;
+    const unix_spec = try std.fmt.bufPrint(&spec_buf, "unix:{s}", .{path});
+    try std.testing.expect(volume.pulseServerReachable(unix_spec));
+    try std.testing.expect(volume.pulseServerReachable(path));
+    try std.testing.expect(volume.pulseServerReachable("unix:@abstract"));
+    try std.testing.expect(volume.pulseServerReachable("tcp:192.0.2.1:4713"));
+    try std.testing.expect(!volume.pulseServerReachable("unix:/nonexistent/pulse/native"));
+    try std.testing.expect(!volume.pulseServerReachable("unix:"));
+    try std.testing.expect(!volume.pulseServerReachable(""));
+
+    const list_spec = try std.fmt.bufPrint(&spec_buf, "unix:/nonexistent unix:{s}", .{path});
+    try std.testing.expect(volume.pulseServerReachable(list_spec));
+}
+
 test "parsePercent accepts values above 255 and truncates decimals" {
     try std.testing.expectEqual(@as(?u8, 100), volume.parsePercent("vol 500%"));
+    try std.testing.expectEqual(@as(?u8, 100), volume.parsePercent("vol 300%"));
     try std.testing.expectEqual(@as(?u8, 100), volume.parsePercent("65536%"));
+    try std.testing.expectEqual(@as(?u8, 100), volume.parsePercent("100.0%"));
     try std.testing.expectEqual(@as(?u8, 42), volume.parsePercent("Volume: 42.5%"));
     try std.testing.expectEqual(@as(?u8, 0), volume.parsePercent("0.9%"));
     try std.testing.expectEqual(@as(?u8, 12), volume.parsePercent("volume 12% extra 40%"));
+    try std.testing.expectEqual(@as(?u8, 50), volume.parsePercent("% 50%"));
+    try std.testing.expectEqual(@as(?u8, null), volume.parsePercent("%"));
+    try std.testing.expectEqual(@as(?u8, null), volume.parsePercent("..%"));
 }
 
 test "write: a latched stub makes the control writable" {
     volume.latchStubForTest(false);
     defer volume.latchStubForTest(null);
     try std.testing.expect(volume.sub.writable());
+}
+
+var scripted_read: ?volume.Reading = null;
+var scripted_write_ok: bool = false;
+var scripted_secondary_ok: bool = true;
+
+fn scriptedRead() ?volume.Reading {
+    return scripted_read;
+}
+fn scriptedWrite(_: volume.Reading) bool {
+    return scripted_write_ok;
+}
+fn scriptedSecondary(_: volume.Reading) bool {
+    return scripted_secondary_ok;
+}
+
+test "a failed write re-reads the sink and never leaves the optimistic level" {
+    scripted_read = .{ .pct = 10, .muted = false };
+    scripted_write_ok = false;
+    scripted_secondary_ok = true;
+    const scripted = [_]volume.Backend{.{
+        .read = scriptedRead,
+        .write = scriptedWrite,
+        .secondary = scriptedSecondary,
+    }};
+    volume.setRungsForTest(&scripted);
+    defer volume.restoreRungsForTest();
+
+    try std.testing.expect(volume.sub.read());
+    try std.testing.expectEqual(@as(?u8, 10), volume.sub.level.?());
+    try std.testing.expect(volume.sub.writable());
+
+    volume.sub.write(.apply, 50);
+    try std.testing.expectEqual(@as(?u8, 10), volume.sub.level.?());
+    try std.testing.expect(volume.sub.writable());
+}
+
+test "a failed write with no readable backend clears presence and writability" {
+    scripted_read = .{ .pct = 30, .muted = false };
+    scripted_write_ok = false;
+    scripted_secondary_ok = true;
+    const scripted = [_]volume.Backend{.{
+        .read = scriptedRead,
+        .write = scriptedWrite,
+        .secondary = scriptedSecondary,
+    }};
+    volume.setRungsForTest(&scripted);
+    defer volume.restoreRungsForTest();
+
+    try std.testing.expect(volume.sub.read());
+    try std.testing.expectEqual(@as(?u8, 30), volume.sub.level.?());
+    scripted_read = null;
+
+    volume.sub.write(.apply, 75);
+    try std.testing.expectEqual(@as(?u8, null), volume.sub.level.?());
+    try std.testing.expect(!volume.sub.writable());
+}
+
+test "a failed mute toggle re-reads the sink" {
+    scripted_read = .{ .pct = 20, .muted = false };
+    scripted_write_ok = true;
+    scripted_secondary_ok = false;
+    const scripted = [_]volume.Backend{.{
+        .read = scriptedRead,
+        .write = scriptedWrite,
+        .secondary = scriptedSecondary,
+    }};
+    volume.setRungsForTest(&scripted);
+    defer volume.restoreRungsForTest();
+
+    try std.testing.expect(volume.sub.read());
+    scripted_secondary_ok = false;
+    volume.sub.secondary.?();
+    try std.testing.expectEqual(@as(?u8, 20), volume.sub.level.?());
 }
 
 test "label honors configuration" {

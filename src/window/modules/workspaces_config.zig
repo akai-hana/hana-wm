@@ -122,8 +122,10 @@ fn addRule(
     class_name: []const u8,
     ws_1based: ?usize,
 ) !void {
+    const copy = try allocator.dupe(u8, class_name);
+    errdefer allocator.free(copy);
     try cfg.rules.append(allocator, .{
-        .class_name = try allocator.dupe(u8, class_name),
+        .class_name = copy,
         .workspace = if (ws_1based) |w| @intCast(w - 1) else 0,
         .float = (ws_1based == null),
     });

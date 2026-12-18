@@ -1095,7 +1095,7 @@ const surfaces_generated_source =
     \\fn noopBool() bool {
     \\    return false;
     \\}
-    \\fn noopKeypress(_: *const xcb.xcb_key_press_event_t, _: ?*const types.Action) bool {
+    \\fn noopKeypress(_: *const xcb.xcb_key_press_event_t, _: u32, _: ?*const types.Action) bool {
     \\    return false;
     \\}
     \\fn noopExpose(_: *const xcb.xcb_expose_event_t) void {}
@@ -3771,12 +3771,11 @@ const SystemLibraries = struct {
     }
 
     /// Links the system libraries declared in build.zig.zon, skipping those
-    /// that only a removable subsystem or build option needs. cairo/pango and
-    /// xcb-keysyms are bar-only; xcb-cursor is gated by `-Dcursor`.
+    /// that only a removable subsystem or build option needs. cairo/pango are
+    /// bar-only; xcb-cursor is gated by `-Dcursor`.
     fn link(root: *std.Build.Module, features: FeatureSet, cursor_enabled: bool) void {
         for (links) |lib| {
-            if (!features.has_bar and
-                (std.mem.eql(u8, lib, "pangocairo-1.0") or std.mem.eql(u8, lib, "xcb-keysyms"))) continue;
+            if (!features.has_bar and std.mem.eql(u8, lib, "pangocairo-1.0")) continue;
             if (!cursor_enabled and std.mem.eql(u8, lib, "xcb-cursor")) continue;
             root.linkSystemLibrary(lib, .{});
         }

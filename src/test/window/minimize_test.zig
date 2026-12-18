@@ -235,6 +235,25 @@ test "fallbackFocusCandidate exclusion skips to the next focusable" {
     try testing.expectEqual(@as(?WindowId, 21), focus.fallbackFocusCandidate(&m, WSId.fromIndex(0), null));
 }
 
+// The fallback scan covers the same tiled layout the reconciler and focus
+// cycle see: a pinned tiled window homed elsewhere is laid out on `ws` via
+// tiledOrderOnWs even though it is absent from ws.tiled_order.
+test "fallbackFocusCandidate finds a foreign-homed pinned tiled window" {
+    var m = makeModel();
+
+    try minimize.init();
+    defer minimize.deinit();
+    regCur(&m, 50); // homed on workspace 0
+    m.store.getPtr(50).?.mask = model.ALL_MASK;
+    const ws1 = WSId.fromIndex(1);
+    m.current = ws1;
+
+    // No MRU entry and no local tiled slot on ws1; the pinned tiled window
+    // must still be the fallback focus target there.
+    try testing.expectEqual(@as(?WindowId, 50), focus.fallbackFocusCandidate(&m, ws1, null));
+    try testing.expectEqual(@as(?WindowId, null), focus.fallbackFocusCandidate(&m, ws1, 50));
+}
+
 // Mod+Tab (swap_master focus_swap) asks for the most recent focus-MRU entry
 // that can still take focus: parked/minimized and off-workspace entries are
 // skipped instead of being focused behind the user's back.

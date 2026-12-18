@@ -25,9 +25,9 @@ test "a zero-width slot still maps an offset instead of dividing by zero" {
 }
 
 test "pctFromSlot is the same mapping the click hit-test bounds" {
-    // The hit-test rejects `offset >= bound` and the mapping saturates at
-    // offset == bound, so no in-range click can land outside 0-100 and no
-    // out-of-range click is accepted.
+    // The hit-test rejects `offset >= bound`, and the mapping now maps the
+    // last accepted pixel (`bound - 1`) to 100 %. No in-range click can land
+    // outside 0-100 and no out-of-range click is accepted.
     const bound: u16 = 80;
     for (0..@as(u32, bound) * 2) |raw| {
         const off: u16 = @intCast(raw);
@@ -36,7 +36,14 @@ test "pctFromSlot is the same mapping the click hit-test bounds" {
         try testing.expect(pct <= 100);
     }
     try testing.expectEqual(@as(u8, 0), slider.pctFromSlot(0, bound, 0));
+    try testing.expectEqual(@as(u8, 100), slider.pctFromSlot(0, bound, bound - 1));
     try testing.expectEqual(@as(u8, 100), slider.pctFromSlot(0, bound, bound));
+    // A 1px slot has one accepted pixel: offset 0 is the only in-range click
+    // and maps to 0 %; offsets past it saturate like any other slot.
+    try testing.expectEqual(@as(u8, 0), slider.pctFromSlot(0, 1, 0));
+    try testing.expectEqual(@as(u8, 100), slider.pctFromSlot(0, 1, 1));
+    // A 44px slot's rightmost clickable pixel (43) selects the maximum.
+    try testing.expectEqual(@as(u8, 100), slider.pctFromSlot(0, 44, 43));
 }
 
 test "a slider's reservation follows the width the bar reports" {

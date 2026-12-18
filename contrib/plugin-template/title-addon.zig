@@ -20,17 +20,18 @@
 //! the whole scroll decoration — offset, wrap period and the
 //! live-motion bit — so the three can never drift apart across the
 //! seam), plus the pivot (reset your motion anchor: overlay close,
-//! bar shown, reload) and the poll deadline (the marquee's next
-//! frame request, contributed through the bar's poll-timeout
-//! minimum). Motion should be elapsed-time-based — a pure function
-//! of the frame time against an anchor — so a duplicated draw is a
-//! no-op and a late frame shows where the decoration actually is;
+//! bar shown), the poll deadline (the marquee's next frame request,
+//! contributed through the bar's poll-timeout minimum), and `retire`
+//! (stop motion immediately when no focused cell is drawn or the bar
+//! lifecycle resets). Motion should be elapsed-time-based — a pure
+//! function of the frame time against an anchor — so a duplicated draw
+//! is a no-op and a late frame shows where the decoration actually is;
 //! the carousel addon is the reference implementation.
 //!
-//! Titles that fit their slot are drawn statically and the scroller
-//! stays inert (`active = false`); `enabled` is the config's
-//! scroll-enable bit, so an addon can decline to scroll without
-//! unregistering.
+//! `enabled` is only the config's scroll-enable bit: the scroller owns
+//! the overflow and hysteresis decision so a cell already scrolling
+//! does not restart when its slot jitters. Titles that fit their slot
+//! are drawn statically and the scroller stays inert (`active = false`).
 //!
 //! `check-plugin-template` compiles this file against the real title
 //! module, so contract drift self-fails on `zig build check`.
@@ -40,8 +41,10 @@ const title = @import("bar.title");
 /// The whole scroll decoration for one frame. `off` is the
 /// sub-pixel x offset of the title head (0 = resting position);
 /// `cycle` is the wrap period in px (the scrolled text run is
-/// [x0, x0 + cycle)); `active` is true while this frame produced
-/// live motion — the title's needsRepaint hook forwards exactly
+/// [x0, x0 + cycle)); `active` is true whenever this frame should
+/// render through the scroller — including the first overflowing
+/// frame at offset 0 — so the renderer never flashes a truncated
+/// ellipsis frame. The title's needsRepaint hook forwards exactly
 /// this bit, since marquee frames repaint moving pixels whose data
 /// has not changed.
 fn offsetFor(
@@ -68,20 +71,27 @@ fn offsetFor(
     return .{ .off = 0, .cycle = 0, .active = false };
 }
 
-/// Reset the motion anchor. Called on overlay close, bar shown and
-/// reload — the points where the frame-time base the offset is
-/// computed against is no longer meaningful.
+/// Reset the motion anchor. Called on overlay close and bar shown —
+/// the points where the frame-time base the offset is computed
+/// against is no longer meaningful.
 fn pivot() void {
     // TODO: reset your anchor (e.g. re-read the clock).
 }
 
+/// Stop motion immediately: clear your active/scroll state so no
+/// later poll deadline is armed until a draw re-activates it. Called
+/// when no focused cell was drawn or the bar lifecycle resets.
+fn retire() void {
+    // TODO: clear your motion state here.
+}
+
 /// The next frame deadline in ms, or -1 to defer to the bar's own
-/// cadence. `hz` is the title's configured scroll rate; a marquee
-/// requests its next frame here so redundant renders within one
-/// tick are harmless and event-driven redraws always show the
+/// cadence. `hz` is the display refresh rate (not the scroll speed);
+/// a marquee requests its next frame here so redundant renders within
+/// one tick are harmless and event-driven redraws always show the
 /// current position.
 fn pollDeadlineMs(now_ms: i64, hz: f64) i32 {
-    // TODO: now_ms + the interval your speed implies, as i32 ms.
+    // TODO: now_ms + one display period at hz, as i32 ms.
     _ = now_ms;
     _ = hz;
     return -1;
@@ -97,4 +107,5 @@ pub const addon: title.Scroller = .{
     .offsetFor = offsetFor,
     .pivot = pivot,
     .pollDeadlineMs = pollDeadlineMs,
+    .retire = retire,
 };

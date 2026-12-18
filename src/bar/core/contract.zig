@@ -48,6 +48,9 @@ pub const KeyPress = struct {
     state: u16,
     /// Keycode.
     detail: u8,
+    /// Layout/lock-aware keysym resolved by the core XKB state (honors the
+    /// active layout group, Shift/AltGr levels, and Caps Lock capitalization).
+    keysym: u32,
 };
 
 /// Which core fact-revisions repaint a segment. A segment opts into the
@@ -202,9 +205,10 @@ pub const Segment = struct {
     self_ticking: bool = false,
     /// Declares the segment claims a share of the reserved center slot (the
     /// title segment). A center row's center-slot segments split the
-    /// clamped center budget EVENLY, left-to-right in config order. The
-    /// first binder additionally owns the title-centric bar behaviors
-    /// (click-to-focus, chrome-overlay toggle).
+    /// clamped center budget EVENLY, left-to-right in layout config order.
+    /// The first binder in generated-registry order (`state.title_id`)
+    /// additionally owns the title-centric bar behaviors (click-to-focus,
+    /// chrome-overlay toggle).
     center_slot: bool = false,
     /// Which core fact-revisions repaint this segment (title: focus+frame;
     /// workspaces/tags: frame; everything else: none).

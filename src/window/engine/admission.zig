@@ -518,10 +518,15 @@ pub fn mapRequest(
     // unmanaged.
     window_state_ops.register(m, win, if (on_current) null else model_mod.WSId.fromIndex(target_ws)) catch {
         log.warn("mapRequest: capacity full; window 0x{x} left unmanaged", .{win});
-        // Evict, or a refused window's XID lingers in the cache forever: XIDs
+        // Evict, or a refused window's XID lingers in the caches forever: XIDs
         // are recycled, so the next client to be handed this id would inherit
-        // a stale title/child entry and read the wrong window.
+        // a stale title/focus entry and read the wrong window. The admission
+        // drain already populated the focus cache and the caller may already
+        // have published this dock's strut claim; neither belongs to an
+        // unmanaged window.
         title_cache.removeWindow(win);
+        focus.evict(win);
+        _ = struts.release(win);
         return;
     };
     // Install the admission drain's WM_NORMAL_HINTS on the fresh entry (no

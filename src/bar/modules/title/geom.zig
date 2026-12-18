@@ -37,8 +37,11 @@ const WindowInfo = struct {
     minimized: bool,
 };
 
-/// Sort order for the split-view: non-minimized first, on-screen (x>=0)
-/// before off-screen, then LTR-by-x then TTB-by-y, tie-break by window ID.
+/// Sort order for the split-view: minimized last, non-negative x before
+/// negative x, then LTR-by-x then TTB-by-y, tie-break by window ID. The
+/// off-screen sentinel uses maxInt(i16) x/y, so it is retained and sorts last
+/// among same-minimized entries; the split view still paints every tile by
+/// index rather than skipping sentinel geometry.
 /// Focus is NOT a sort key: a focus tie-break would reorder shared-coordinate
 /// segments and make the bar jump; the focused window is accent-coloured.
 fn compareWindows(_: void, a: WindowInfo, b: WindowInfo) bool {
@@ -54,14 +57,16 @@ pub const GatherScratch = struct {
     window_infos: [max_visible_windows]WindowInfo = undefined,
 
     /// Builds the sorted WindowInfo list from the snapshot's per-window
-    /// entries. Nothing here touches the wire; unknown geometries are dropped.
+    /// entries. Nothing here touches the wire; every entry is annotated with
+    /// a geometry by draw time (minimized or never-placed windows carry the
+    /// off-screen sentinel).
     pub fn gather(
         self: *GatherScratch,
         snapshot: TitleSnapshot,
     ) ?[]WindowInfo {
         var info_count: usize = 0;
         for (snapshot.entries[0..@min(snapshot.entries.len, max_visible_windows)]) |entry| {
-            const wgeom = entry.geom orelse continue;
+            const wgeom = entry.geom;
             self.window_infos[info_count] = .{
                 .window = entry.window,
                 .x = wgeom.x,

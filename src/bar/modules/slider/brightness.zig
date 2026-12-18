@@ -63,6 +63,12 @@ const BrightnessState = struct {
     sysfs_denied: bool = false,
 };
 var g: BrightnessState = .{};
+/// Test-only sysfs root override ("" => the real `/`).
+var test_base: ?[]const u8 = null;
+
+fn fsBase() []const u8 {
+    return test_base orelse "";
+}
 
 const bt_get_cmd = "brightnessctl get";
 const bt_max_cmd = "brightnessctl max";
@@ -229,9 +235,9 @@ fn discoverDevice(base: []const u8) void {
 }
 
 fn sysfsRead() ?u8 {
-    if (g.dev_len == 0) discoverDevice("");
+    if (g.dev_len == 0) discoverDevice(fsBase());
     if (g.dev_len == 0) return null;
-    if (readPctFrom("", g.class, g.dev[0..g.dev_len])) |p| return p;
+    if (readPctFrom(fsBase(), g.class, g.dev[0..g.dev_len])) |p| return p;
     // The device vanished (or its attributes became unreadable); let the next
     // walk re-discover rather than pinning a dead path forever.
     g.dev_len = 0;
@@ -239,9 +245,9 @@ fn sysfsRead() ?u8 {
 }
 
 fn sysfsWrite(pct: u8) bool {
-    if (g.dev_len == 0) discoverDevice("");
+    if (g.dev_len == 0) discoverDevice(fsBase());
     if (g.dev_len == 0) return false;
-    switch (applyPctTo("", g.class, g.dev[0..g.dev_len], pct)) {
+    switch (applyPctTo(fsBase(), g.class, g.dev[0..g.dev_len], pct)) {
         .ok => {
             g.sysfs_denied = false;
             return true;
@@ -390,6 +396,22 @@ fn renderDisplay(config: *const bar_config.Config, pct: u8, buf: []u8) drawing.L
 /// Test-only seam: the display state `label` reads is module-private.
 pub fn setDisplayForTest(pct: u8) void {
     g.pct = pct;
+}
+
+/// Test-only seams: point sysfs I/O at a fabricated tree and drive the pin
+/// state machine without an initialized core.
+pub fn setBaseForTest(base: ?[]const u8) void {
+    test_base = base;
+}
+
+pub fn syncPinForTest(pin: ?[]const u8) void {
+    syncPin(pin);
+}
+
+pub fn resetForTest() void {
+    g = .{};
+    test_base = null;
+    chain.reset();
 }
 
 pub fn label(config: *const bar_config.Config, buf: []u8) drawing.Label {

@@ -109,6 +109,7 @@ pub fn pollTimeoutMs() ?i32 {
 /// overlay segment).
 pub fn chromeHandleKeypress(
     event: *const xcb.xcb_key_press_event_t,
+    resolved_keysym: u32,
     matched: ?*const types.Action,
 ) bool {
     // Project the xcb event onto the contract's X-free key facts here -- the
@@ -117,6 +118,7 @@ pub fn chromeHandleKeypress(
         .response_type = event.response_type,
         .state = event.state,
         .detail = event.detail,
+        .keysym = resolved_keysym,
     };
     return anyBoolHook(.handleKeypress, .{ &key_event, matched });
 }
@@ -149,7 +151,7 @@ const BarSetup = struct {
 fn createBar(m: Metrics, y_pos: i16) !BarSetup {
     const height = m.height;
     const cs = core.getState();
-    const setup = barwin.createBarWindow(height, y_pos, cs.config.bar.needsArgb());
+    const setup = try barwin.createBarWindow(height, y_pos, cs.config.bar.needsArgb());
     errdefer barwin.destroyBarWindow(cs.conn, setup.win_id, setup.colormap);
     barwin.setWindowProperties(setup.win_id, height);
     const dc = try barwin.createDrawContext(setup, height, m.font_size);
@@ -265,8 +267,13 @@ fn applyReload(old: *State, m: Metrics) !void {
     gBar.state = new_state;
     usable_area.setSurfaceWindow(new_bar.setup.win_id);
     syncScreenClaim();
-    render.submitDrawBlockingFull();
+    // Map before the first draw: a blit to an unmapped window is discarded,
+    // so drawing first would force an Expose-triggered re-blit/blank flash.
     if (new_state.vis.shown) _ = xcb.xcb_map_window(cs.conn, new_bar.setup.win_id);
+    render.submitDrawBlockingFull();
+    // Fold the first paint's width re-layout requests before returning so the
+    // recreated bar's settled row ships in the same frame, as in init().
+    if (render.foldModuleRedraw(new_state)) render.performDraw();
     // No explicit destroy: `deinit` owns the window and its colormap.
     old.render.dc.deinit();
     old.deinit();
@@ -327,10 +334,14 @@ fn dismissAfterPrompt() void {
     gBar.prompt_forced_visible = false;
     const current_ws = query.getCurrentWorkspace() orelse 0;
     const should_show = visibility.keepPromptOverride(pipeline.state(), current_ws, s.vis.preferred);
-    if (should_show) return; // conditions changed while the prompt was open; stay visible
-    s.vis.shown = false;
-    _ = xcb.xcb_unmap_window(s.win.conn, s.win.win_id);
-    _ = xcb.xcb_flush(s.win.conn);
+    if (!should_show) {
+        s.vis.shown = false;
+        _ = xcb.xcb_unmap_window(s.win.conn, s.win.win_id);
+    }
+    // Staying visible after the prompt (natural conditions changed while it
+    // was open) must publish the bar's screen claim now; hiding publishes 0.
+    syncScreenClaim();
+    if (!should_show) _ = xcb.xcb_flush(s.win.conn);
 }
 
 /// Applies a decided visibility change: updates `vis.shown`, draws when shown,
@@ -593,7 +604,7 @@ pub const Surfaces = struct {
     // Input routing. The chrome overlay pre-empts key handling (returns true when
     // it consumed the key), button presses on the surface window are routed to it,
     // and the three surface config actions mutate chrome state.
-    chromeHandleKeypress: *const fn (*const xcb.xcb_key_press_event_t, ?*const types.Action) bool,
+    chromeHandleKeypress: *const fn (*const xcb.xcb_key_press_event_t, u32, ?*const types.Action) bool,
     isBarWindow: *const fn (u32) bool,
     handleButtonPress: *const fn (*const xcb.xcb_button_press_event_t) void,
     /// Press-hold motion over the surface: X's implicit grab keeps delivering

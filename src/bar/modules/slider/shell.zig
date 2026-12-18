@@ -5,10 +5,11 @@
 //! it configures through the shared `engine/polled_segment.zig` helper.
 //!
 //! Sits BESIDE the package core (`slider.zig`), which keeps the `Sub`
-//! contract, the generated `subs` registry, and the `segmentFor(i)` binding.
-//! One-WAY dependency: the core imports this shell; the shell reads the
-//! contract THROUGH the registry (`slider_subs`) -- which is why the contract
-//! type is `@TypeOf(subs[0])` rather than `slider.Sub`.
+//! contract's re-exports, the generated `subs` registry, and the
+//! `segmentFor(i)` binding. Both files import the leaf contract (`sub.zig`),
+//! so the contract type exists even when the registry has zero controls. The
+//! core imports this shell; the shell never imports the core -- it reaches
+//! the bound controls through the generated registry (`bar.slider_subs`).
 //!
 //! Interaction: wheel steps snap to the 2.5 % detent grid (N0/N2.5/N5/N7.5),
 //! displayed as whole percent with the fraction truncated; left press /
@@ -26,15 +27,20 @@ const drawing = @import("drawing");
 const segmod = @import("segment");
 const polled = @import("polled_segment");
 const contract = @import("bar.contract");
+const submod = @import("sub");
 
 /// The generated registry, imported directly: this file never imports the
-/// package core (see header), so the contract is reached as the registry
-/// ELEMENT type.
+/// package core (see header), only the leaf contract and the controls.
 const subs = @import("bar.slider_subs").subs;
 
-/// The `Sub` contract type, named through the registry so the shell ->
-/// core edge stays out of the graph.
-const Sub = @TypeOf(subs[0]);
+/// The `Sub` contract type, from the leaf module both the core and this shell
+/// share. Never derived from the registry, which may be empty.
+const Sub = submod.Sub;
+
+/// Contract vocabulary re-exported for callers that name the shell directly;
+/// the package core re-exports the same types.
+pub const Write = submod.Write;
+pub const CommitCost = submod.CommitCost;
 
 const pctFromSlot = level.pctFromSlot;
 
@@ -52,45 +58,50 @@ fn readIntervalMs(s: Sub) i64 {
 /// event loop for ~1-5 ms, so a per-event spawn throttles the whole WM under
 /// a fast drag; coalescing keeps a sweep to one window (`immediate` ignores it).
 const throttle_ms: i64 = 80;
-/// What the caller wants a `write` to do. One hook with a named mode so the
-/// clamp and the display update each live in one place.
-pub const Write = enum {
-    /// Display only: advance the label now, write nothing. Scroll/drag motion.
-    preview,
-    /// Write to the backend. The 0-100 clamp is the control's single guard.
-    commit,
-    /// Write and show it: a press set, or the authoritative end of a scrub.
-    /// Not throttled -- dropping it would leave the backend short of the
-    /// value the user is looking at.
-    apply,
-};
-/// The latency class of ONE commit, as a value the scheduler switches on
-/// rather than a bare bool. Stays a function because the class is a per-BACKEND
-/// fact resolved at runtime (sysfs vs `brightnessctl`; pactl vs ALSA).
-pub const CommitCost = enum { immediate, rate_limited };
+
+/// Default clock: monotonic milliseconds, the core contract for deltas and
+/// deadlines. Injected so tests can drive the window without sleeping or
+/// depending on the wall clock.
+fn monotonicNow() i64 {
+    return core.monotonicMs();
+}
+
 /// Commit scheduler for scroll/drag events, shared by every slider control.
 pub const Throttle = struct {
     interval_ms: i64,
     /// Where a landed commit goes. Per control, so it belongs here rather
     /// than threaded through `apply`/`flushOwed`/`finish`.
     write: *const fn (Write, u8) void,
+    /// Time source; defaults to monotonic milliseconds.
+    clock: *const fn () i64 = monotonicNow,
     last_ms: i64 = 0,
-    pending: bool = false,
+    /// The newest value waiting for the window to open, or null when nothing
+    /// is owed. Storing the value (not just a flag) keeps a read between
+    /// preview and flush from replacing the target with stale backend truth.
+    pending_pct: ?u8 = null,
+    /// Count of landed commits, used by the shell to attribute the next
+    /// backend read to our own write rather than an external change.
+    lands: u32 = 0,
+
+    fn now(self: *const Throttle) i64 {
+        return self.clock();
+    }
 
     /// Commits `pct` through `write`, restarts the clock, clears any owed.
     fn land(self: *Throttle, pct: u8) void {
         self.write(.commit, pct);
-        self.last_ms = core.realtimeMs();
-        self.pending = false;
+        self.last_ms = self.now();
+        self.pending_pct = null;
+        self.lands +%= 1;
     }
 
     /// Decides one event: an in-process write lands every time; a spawn
     /// waits for its window.
     pub fn apply(self: *Throttle, cost: CommitCost, pct: u8) void {
-        if (cost == .immediate or core.realtimeMs() -| self.last_ms >= self.interval_ms) {
+        if (cost == .immediate or self.now() -| self.last_ms >= self.interval_ms) {
             self.land(pct);
         } else {
-            self.pending = true;
+            self.pending_pct = pct;
         }
     }
 
@@ -98,36 +109,44 @@ pub const Throttle = struct {
     /// one-shot (the press entering drag mode) so first motion doesn't
     /// double-send.
     pub fn reset(self: *Throttle) void {
-        self.last_ms = core.realtimeMs();
-        self.pending = false;
+        self.last_ms = self.now();
+        self.pending_pct = null;
     }
 
     /// Poll-loop sweep: flushes an owed commit whose window has elapsed.
-    pub fn flushOwed(self: *Throttle, pct: u8) void {
-        if (self.pending and core.realtimeMs() -| self.last_ms >= self.interval_ms) {
+    pub fn flushOwed(self: *Throttle) void {
+        const pct = self.pending_pct orelse return;
+        if (self.now() -| self.last_ms >= self.interval_ms) {
             self.land(pct);
         }
     }
 
     /// Drag end: force-lands the final owed value, regardless of the window.
-    pub fn finish(self: *Throttle, pct: u8) void {
-        if (self.pending) self.land(pct);
+    pub fn finish(self: *Throttle) void {
+        if (self.pending_pct) |pct| self.land(pct);
     }
 };
+
 /// One control's mutable state, indexed by registry position (segment i ==
 /// subs[i]). `&g_state[idx]` hands the whole lifecycle to a helper at once.
-const SubState = struct {
+/// Public so interaction tests can drive the same state machine with a fake
+/// Sub instead of a real backend.
+pub const SubState = struct {
     /// Shared arm/poll/redraw lifecycle.
     core: polled.CoreState = .{},
     /// Whether this control is currently scrubbed by a press-hold.
     drag: bool = false,
     /// Wheel cursor in half-percent units, so steps land on the 2.5 % grid
     /// even though the sub contract (and the label) speak whole percent.
-    /// `scroll_written` is the whole-percent value last handed to the sub
-    /// for this cursor: when the live level stops matching it, a drag or a
-    /// backend read moved the control and the cursor re-seeds from there.
     scroll_half: u16 = 0,
-    scroll_written: ?u8 = null,
+    /// True when the cursor must be re-seeded from the live level before the
+    /// next step: initially, after a drag/click set the level, or after a
+    /// backend read changed it externally. A read-back quantized from our
+    /// own commit (or a read while a commit is still owed) leaves the cursor
+    /// alone, so odd-span backends cannot pin the wheel at one value.
+    scroll_stale: bool = true,
+    /// `Throttle.lands` observed at the last read attributed to our own write.
+    scroll_seen_lands: u32 = 0,
     /// The control's commit scheduler, pointing at its own write hook.
     /// `subs` is comptime-generated, so the wiring is a comptime loop.
     throttle: Throttle,
@@ -169,14 +188,16 @@ const Policy = struct {
         return readIntervalMs(subs[idx]);
     }
     pub fn read(idx: usize) bool {
-        return subs[idx].read();
+        const changed = subs[idx].read();
+        noteReadResult(&g_state[idx], changed);
+        return changed;
     }
     pub fn beforeRead(idx: usize) void {
-        g_state[idx].throttle.flushOwed(subLevelOrZero(subs[idx]));
+        g_state[idx].throttle.flushOwed();
     }
     pub fn extraDeadlineMs(idx: usize) ?i64 {
         const th = &g_state[idx].throttle;
-        return if (th.pending) th.last_ms + th.interval_ms else null;
+        return if (th.pending_pct != null) th.last_ms + th.interval_ms else null;
     }
     pub fn deadlineCapMs(_: usize) i64 {
         return max_cadence_ms;
@@ -234,6 +255,51 @@ pub fn subLevel(sub: Sub) ?u8 {
 pub fn subLevelOrZero(sub: Sub) u8 {
     return subLevel(sub) orelse 0;
 }
+
+/// Attribute one backend read result: a commit that landed since the last
+/// observed read means this read reflects our own write (possibly quantized
+/// by a coarse backend range, so the wheel cursor must survive it). A read
+/// while a rate-limited commit is still owed likewise ran before our write
+/// reached the backend. Any other changed read moved the level externally
+/// (or via a drag, which already marks the cursor stale): re-seed next wheel.
+pub fn noteReadResult(st: *SubState, changed: bool) void {
+    const th = &st.throttle;
+    if (th.lands != st.scroll_seen_lands) {
+        st.scroll_seen_lands = th.lands;
+        return;
+    }
+    if (changed and th.pending_pct == null) {
+        st.scroll_stale = true;
+    }
+}
+
+/// One wheel step's state transition. Re-seeds the detent cursor from the
+/// live level only when it is stale; otherwise continues the 2.5 % grid from
+/// the previous step even if a read-back quantized the displayed value.
+pub const ScrollStep = enum { changed, unchanged };
+
+pub fn scrollStep(sub: Sub, st: *SubState, dir: i8) ScrollStep {
+    const current = subLevelOrZero(sub);
+    var half = st.scroll_half;
+    if (st.scroll_stale) half = @as(u16, current) * 2;
+    const target_half = level.snapHalfVisible(half, dir, current);
+    // The sub speaks whole percent: truncate the half step for the label and
+    // the backend, but keep the detent in the cursor so the next step
+    // continues from 2.5/7.5 instead of rounding the fraction away.
+    const pct: u8 = @intCast(target_half / 2);
+    st.scroll_half = target_half;
+    st.scroll_stale = false;
+    // Boundary: the clamped detent equals the current level, so this wheel
+    // step changes nothing. Claim it without writing or repainting --
+    // scrolling at 0/100 % is a true no-op, never backend traffic.
+    if (pct == current) return .unchanged;
+    // Optimistic display + throttled commit: the label follows immediately
+    // while the write is coalesced; truth arrives on the read cadence.
+    sub.write(.preview, pct);
+    st.throttle.apply(sub.commit_cost(), pct);
+    return .changed;
+}
+
 /// Preview the value optimistically and run it through the control's own
 /// commit scheduler (native un-throttled, spawn rate-limited).
 fn commitPreview(idx: usize, pct: u8) void {
@@ -259,8 +325,9 @@ pub fn naturalWidthFor(comptime idx: usize, frame: *const contract.Frame, fallba
 }
 
 /// Drag-mode loading bar for one control: track, fill, centered percentage.
-/// Returns the slot's far edge WITHOUT feeding the width state: the label
-/// width must survive the scrub so the drag-end redraw re-renders it in place.
+/// Returns the slot's far edge; the bar's `finishDraw` reports that painted
+/// span through `onPainted` as in text mode, so the scrub stores the same
+/// reserved width the drag denominator used.
 fn drawDragBar(dc: *segmod.DrawCtx, x: u16, slot: u16, pct: u8) u16 {
     const height = dc.height;
     // The slot was cleared to the bar background before the draw; only the
@@ -287,8 +354,9 @@ pub fn drawFor(comptime idx: usize, ctx: *contract.DrawCtx, x: u16) !contract.Pa
     const st = &g_state[idx];
     // First draw arms the control: fill its label before its own cadence.
     Lifecycle.arm(idx);
-    // Absent backend: zero-width slot, unclickable, never polled past arm;
-    // naturalWidth reports 0 so the layout leaves no gap.
+    // Absent backend: zero-width slot, unclickable; naturalWidth reports 0 so
+    // the layout leaves no gap. The control stays armed/polled on its cadence
+    // so a backend that appears later can come back.
     if (!subPresent(subs[idx])) return contract.Painted.nothing(x);
     // While scrubbed the control is a loading bar; the label resumes on the
     // drag-end redraw. The scrub fills the reserved slot, so the label width
@@ -319,8 +387,10 @@ pub fn onClickFor(idx: usize, ctx: *const contract.ClickCtx) bool {
     if (ctx.is_left) {
         if (!sub.writable()) return false;
         // Enter drag immediately; restart the commit clock so the first
-        // motion doesn't double-send.
+        // motion doesn't double-send. The press sets a level outside the
+        // wheel detent cursor, so the next wheel step re-seeds from it.
         st.drag = true;
+        st.scroll_stale = true;
         sub.write(.apply, pctAt(idx, ctx.offset));
         st.throttle.reset();
     } else {
@@ -338,27 +408,7 @@ pub fn onScrollFor(idx: usize, dir: i8, redraw: *const fn () void) bool {
     if (!st.core.armed) return false;
     if (!subPresent(subs[idx])) return false;
     if (!sub.writable()) return false;
-    const current = subLevelOrZero(subs[idx]);
-    // Re-seed the detent cursor when the live level no longer matches what
-    // the last wheel step wrote: a drag or a backend read moved the control.
-    var half = st.scroll_half;
-    if (st.scroll_written == null or st.scroll_written.? != current)
-        half = @as(u16, current) * 2;
-    const target_half = level.snapHalfVisible(half, dir, current);
-    // The sub speaks whole percent: truncate the half step for the label and
-    // the backend, but keep the detent in the cursor so the next step
-    // continues from 2.5/7.5 instead of rounding the fraction away.
-    const pct: u8 = @intCast(target_half / 2);
-    st.scroll_half = target_half;
-    st.scroll_written = pct;
-    // Boundary: the clamped detent equals the current level, so this wheel
-    // step changes nothing. Claim it without writing or repainting --
-    // scrolling at 0/100 % is a true no-op, never backend traffic.
-    if (pct == current) return true;
-    // Optimistic display + throttled commit: the label follows immediately
-    // while the write is coalesced; truth arrives on the read cadence.
-    commitPreview(idx, pct);
-    redraw();
+    if (scrollStep(sub, st, dir) == .changed) redraw();
     return true;
 }
 
@@ -374,6 +424,7 @@ pub fn onScrollFor(idx: usize, dir: i8, redraw: *const fn () void) bool {
 pub fn onDragMotionFor(idx: usize, offset: u16, redraw: *const fn () void) bool {
     if (!g_state[idx].drag) return false;
     if (!subs[idx].writable()) return false;
+    g_state[idx].scroll_stale = true;
     commitPreview(idx, pctAt(idx, offset));
     redraw();
     return true;
@@ -383,10 +434,10 @@ pub fn onDragMotionFor(idx: usize, offset: u16, redraw: *const fn () void) bool 
 /// label shows the truth, and repaint back to text mode.
 pub fn onDragEndFor(idx: usize, redraw: *const fn () void) void {
     const st = &g_state[idx];
-    st.throttle.finish(subLevelOrZero(subs[idx]));
+    st.throttle.finish();
     if (st.drag) {
         st.drag = false;
-        _ = subs[idx].read();
+        _ = Policy.read(idx);
         st.core.pending_redraw = true;
         redraw();
     }
@@ -396,4 +447,14 @@ pub fn onDragEndFor(idx: usize, redraw: *const fn () void) void {
 /// module's dirty flag.
 pub fn onPaintedFor(comptime idx: usize, width: u16) void {
     Lifecycle.onPaintedFor(idx, width);
+}
+
+/// Bar (re)creation / config reload: drop the cached painted width so the
+/// next layout reserves the control's probe until it repaints at the new
+/// font/format, mark the wheel cursor stale, and disarm the poll lifecycle so
+/// a control removed from the layout stops waking the loop until redrawn.
+pub fn invalidateFor(comptime idx: usize) void {
+    Lifecycle.invalidateWidthFor(idx);
+    Lifecycle.disarmFor(idx);
+    g_state[idx].scroll_stale = true;
 }

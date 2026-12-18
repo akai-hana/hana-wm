@@ -99,3 +99,86 @@ test "CardInfo matches the 376-byte UAPI layout and CARD_INFO encoding" {
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(@TypeOf(@as(native_alsa.CardInfo, undefined).name)));
     try std.testing.expectEqual(@as(c_ulong, 0x81785501), native_alsa.CARD_INFO);
 }
+
+fn elemId(numid: c_uint, name: []const u8) native_alsa.ElemId {
+    var id = std.mem.zeroes(native_alsa.ElemId);
+    id.numid = numid;
+    id.iface = native_alsa.SNDRV_CTL_ELEM_IFACE_MIXER;
+    @memcpy(id.name[0..name.len], name);
+    return id;
+}
+
+test "ElemId.matches compares the complete NUL-clipped name in the MIXER iface" {
+    const id = elemId(7, "Master");
+    try std.testing.expect(id.matches("Master"));
+    try std.testing.expect(!id.matches("Master Playback Switch"));
+    try std.testing.expect(!id.matches("Mast"));
+    try std.testing.expect(!id.matches("master"));
+    var wrong_iface = id;
+    wrong_iface.iface = 1;
+    try std.testing.expect(!wrong_iface.matches("Master"));
+}
+
+test "find skips prefix-lookalikes and picks the exact control in order" {
+    const elems = [_]native_alsa.ElemId{
+        elemId(1, "Master Playback Switch"),
+        elemId(2, "Master Mono Playback Volume"),
+        elemId(3, "Master"),
+        elemId(4, "Master Playback Volume"),
+    };
+    try std.testing.expectEqual(@as(c_uint, 4), native_alsa.find(&elems, "Master Playback Volume").?.numid);
+    try std.testing.expectEqual(@as(c_uint, 3), native_alsa.find(&elems, "Master").?.numid);
+    try std.testing.expectEqual(@as(c_uint, 1), native_alsa.find(&elems, "Master Playback Switch").?.numid);
+    try std.testing.expectEqual(@as(?native_alsa.ElemId, null), native_alsa.find(&elems, "Master Mono"));
+}
+
+test "usable requires READ, WRITE, active, and the requested element type" {
+    var info = std.mem.zeroes(native_alsa.ElemInfo);
+    info.type = native_alsa.SNDRV_CTL_ELEM_TYPE_INTEGER;
+    info.access = native_alsa.SNDRV_CTL_ELEM_ACCESS_READ | native_alsa.SNDRV_CTL_ELEM_ACCESS_WRITE;
+    try std.testing.expect(native_alsa.usable(info, native_alsa.SNDRV_CTL_ELEM_TYPE_INTEGER));
+    try std.testing.expect(!native_alsa.usable(info, native_alsa.SNDRV_CTL_ELEM_TYPE_BOOLEAN));
+
+    var write_only = info;
+    write_only.access = native_alsa.SNDRV_CTL_ELEM_ACCESS_WRITE;
+    try std.testing.expect(!native_alsa.usable(write_only, native_alsa.SNDRV_CTL_ELEM_TYPE_INTEGER));
+
+    var read_only = info;
+    read_only.access = native_alsa.SNDRV_CTL_ELEM_ACCESS_READ;
+    try std.testing.expect(!native_alsa.usable(read_only, native_alsa.SNDRV_CTL_ELEM_TYPE_INTEGER));
+
+    var inactive = info;
+    inactive.access |= native_alsa.SNDRV_CTL_ELEM_ACCESS_INACTIVE;
+    try std.testing.expect(!native_alsa.usable(inactive, native_alsa.SNDRV_CTL_ELEM_TYPE_INTEGER));
+}
+
+test "validChannelCount accepts 1..128 and rejects zero or over-cap counts" {
+    try std.testing.expect(!native_alsa.validChannelCount(0));
+    try std.testing.expect(native_alsa.validChannelCount(1));
+    try std.testing.expect(native_alsa.validChannelCount(2));
+    try std.testing.expect(native_alsa.validChannelCount(128));
+    try std.testing.expect(!native_alsa.validChannelCount(129));
+    try std.testing.expect(!native_alsa.validChannelCount(1000));
+}
+
+test "fillChannels fills every channel up to the 128-value ABI cap" {
+    var buf: [128]c_long = @splat(-1);
+    const two = native_alsa.fillChannels(&buf, 2, 42);
+    try std.testing.expectEqual(@as(usize, 2), two.len);
+    try std.testing.expectEqual(@as(c_long, 42), buf[0]);
+    try std.testing.expectEqual(@as(c_long, 42), buf[1]);
+    try std.testing.expectEqual(@as(c_long, -1), buf[2]);
+
+    var wide: [128]c_long = @splat(-1);
+    const clipped = native_alsa.fillChannels(&wide, 200, 7);
+    try std.testing.expectEqual(@as(usize, 128), clipped.len);
+    try std.testing.expect(std.mem.allEqual(c_long, clipped, 7));
+}
+
+test "anyChannelMuted treats a partially muted switch as muted" {
+    try std.testing.expect(!native_alsa.anyChannelMuted(&[_]c_long{ 1, 1 }));
+    try std.testing.expect(native_alsa.anyChannelMuted(&[_]c_long{ 1, 0 }));
+    try std.testing.expect(native_alsa.anyChannelMuted(&[_]c_long{ 0, 1 }));
+    try std.testing.expect(native_alsa.anyChannelMuted(&[_]c_long{0}));
+    try std.testing.expect(!native_alsa.anyChannelMuted(&[_]c_long{1}));
+}

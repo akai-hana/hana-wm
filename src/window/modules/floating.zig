@@ -715,15 +715,19 @@ pub fn toggleFloating(win: model.WindowId) void {
 }
 
 /// Defense in depth: repair a tiled-anchored window that has no home-list
-/// entry instead of leaving it tiling-invisible.
+/// entry instead of leaving it tiling-invisible. Seat it on the current
+/// workspace when its mask includes the current tag (always true for a pinned
+/// all-workspaces window), so toggling on an individual workspace homes it
+/// there; otherwise fall back to the lowest surviving tag.
 fn repairStrandedHome(m: *model.Model, e: *model.Entry, win: model.WindowId) bool {
     if (model.findHome(m, win) != null) return true;
-    if (model.lowestBit(e.mask)) |h| {
-        // Report a full list so the caller can revert the anchor --
-        // carrying on would strand the window anchored-tiled with no seat.
-        if (!m.ws[h.index].tiled_order.append(win)) return false;
-    }
-    return true;
+    const dest = if (model.taggedOn(e.*, m.current))
+        m.current
+    else
+        model.lowestBit(e.mask) orelse return true;
+    // Report a full list so the caller can revert the anchor -- carrying on
+    // would strand the window anchored-tiled with no seat.
+    return m.ws[dest.index].tiled_order.append(win);
 }
 
 pub const module: @import("window.contract").WindowModule = .{

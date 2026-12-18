@@ -1,5 +1,5 @@
-//! Inline command prompt for the bar. Embeds an interactive command
-//! runner into the bar's title segment.
+//! Command prompt overlay for the bar. Covers the title slot while active
+//! and embeds an interactive command runner.
 
 const std = @import("std");
 
@@ -47,6 +47,9 @@ pub const insertSlice = editor.insertSlice;
 pub const deleteRange = editor.deleteRange;
 pub const overwriteAt = editor.overwriteAt;
 pub const isPrintableAscii = editor.isPrintableAscii;
+pub const boundaryFloor = editor.boundaryFloor;
+pub const boundaryCeil = editor.boundaryCeil;
+pub const codepointEnd = editor.codepointEnd;
 pub const registerHandlers = editor.registerHandlers;
 // Completion re-exports: `wordAtCursor` is the pure token-under-cursor
 // split, pinned by completion_test.zig through the package core.
@@ -55,18 +58,6 @@ pub const historyCompletion = completion.historyCompletion;
 pub const CompletionSource = completion.CompletionSource;
 pub const handleInsertBasic = editor.handleInsertBasic;
 const default_max_input = editor.default_max_input;
-
-// XCB keysyms bindings (link with -lxcb-keysyms).
-
-const xcb_key_symbols_t = opaque {};
-
-extern fn xcb_key_symbols_alloc(conn: *xcb.xcb_connection_t) ?*xcb_key_symbols_t;
-extern fn xcb_key_symbols_free(syms: *xcb_key_symbols_t) void;
-extern fn xcb_key_symbols_get_keysym(
-    syms: *xcb_key_symbols_t,
-    code: xcb.xcb_keycode_t,
-    col: c_int,
-) xcb.xcb_keysym_t;
 
 /// Cursor blink half-period: visible for this many ms, then invisible for
 /// the same duration.
@@ -81,8 +72,6 @@ const PromptState = struct {
     /// Bar-provided service handles (present/dismiss/isBarWindow), set at
     /// init; prompt never imports the bar orchestrator.
     handlers: ?*const segmod.BarHandlers = null,
-
-    key_syms: ?*xcb_key_symbols_t = null,
 
     // Set by key handlers/`activate`/`deactivate` to notify the bar the
     // prompt needs redraw; `consumeRedrawRequest` clears it (one-way import).
@@ -135,26 +124,27 @@ fn consumeRedrawRequest() bool {
 }
 
 /// Initialises prompt state needed regardless of whether the prompt is
-/// ever opened: the bar service handles, vim engine, and key-symbol table.
+/// ever opened: the bar service handles and vim engine.
 fn init(
     allocator: std.mem.Allocator,
     conn: *const contract.Connection,
     bar_handlers: ?*const segmod.BarHandlers,
 ) !void {
+    // The keysym is resolved by the core XKB state before reaching the
+    // prompt (contract.KeyPress.keysym); no connection or private key table
+    // is needed here.
+    _ = conn;
     if (g.vim_state.buf.len != 0) return; // already initialised
+    // A disabled->enabled cycle never runs applyReload's cache invalidation;
+    // drop any font/height-derived overlay geometry before reuse.
+    render.invalidateReloadCaches();
     g.handlers = bar_handlers;
     g.allocator = allocator;
     g.vim_state = try EditorState.init(allocator, default_max_input);
     // A failed addon init must leave no half-built prompt behind: otherwise
     // the early "already initialised" return below would skip the addon on
-    // the next attempt, and the key-symbol/editor allocations would leak.
+    // the next attempt, and the editor allocation would leak.
     errdefer deinit(allocator);
-    // The contract carries the connection as the opaque `Connection` boundary
-    // value (it names no X type); the one segment that needs it casts back to
-    // the real handle.
-    g.key_syms = xcb_key_symbols_alloc(@ptrCast(@constCast(conn)));
-    if (g.key_syms == null)
-        log.warn("prompt: xcb_key_symbols_alloc failed: key input will not work", .{});
     // The addon lifecycle lives here: each registered engine binds its
     // handlers into this module's state on init and tears down on deinit.
     inline for (addons) |a| {
@@ -165,13 +155,14 @@ fn init(
 
 /// Releases all prompt resources including the keyboard grab and vim state.
 fn deinit(allocator: std.mem.Allocator) void {
+    // A disabled reload tears the bar down while the prompt may still be
+    // active: exit through the normal deactivate path first so the keyboard
+    // grab is dropped and the forced-visible bar state is restored.
+    if (g.is_active) deactivate();
     inline for (addons) |a| a.deinit(allocator);
-    if (g.key_syms) |ks| {
-        xcb_key_symbols_free(ks);
-        g.key_syms = null;
-    }
     if (g.vim_state.buf.len != 0) g.vim_state.deinit();
     g = .{};
+    render.invalidateReloadCaches();
 }
 
 fn toggle() void {
@@ -220,22 +211,13 @@ fn handlePromptKeypress(
 }
 
 /// Low-level key-press handler, called after all prompt-level routing.
+/// `event.keysym` is already resolved against the live XKB state (layout,
+/// Caps Lock, AltGr, mapping changes) by the core input path; only presses
+/// are routed here (releases go exclusively to keys.handleKeyRelease).
 fn handleKeyPress(event: *const contract.KeyPress) bool {
-    // Only process XCB_KEY_PRESS events: press and release share the same
-    // struct layout, so the loop sometimes casts a release and dispatches
-    // it here. Without this guard the Escape release is a trap:
-    // handleInsert switches to .normal on press, then handleNormal sees
-    // xk_escape with a clean pending and deactivates -- the prompt is gone
-    // before the next editing key arrives. Returning true keeps the
-    // release from falling through to WM keybind dispatch.
-    if (masks.coreEventType(event.response_type) != xcb.XCB_KEY_PRESS) return true;
+    const sym = event.keysym;
 
-    const syms = g.key_syms orelse return false;
-
-    const shift_held = event.state & xcb.XCB_MOD_MASK_SHIFT != 0;
     const ctrl_held = event.state & xcb.XCB_MOD_MASK_CONTROL != 0;
-    const col: c_int = if (shift_held) 1 else 0;
-    const sym = xcb_key_symbols_get_keysym(syms, event.detail, col);
 
     // Drop bare modifier key events (Shift, Ctrl, Alt, Super, Meta, Hyper).
     // XCB delivers a key event for every key including modifiers, so Shift
@@ -247,9 +229,12 @@ fn handleKeyPress(event: *const contract.KeyPress) bool {
 
     // Ctrl-modified keys. Route EVERY Ctrl key through the mode handler,
     // not just in vim mode: otherwise Ctrl-C (and Ctrl-W with vim on) is
-    // swallowed by the `.none` fallback and can't cancel the prompt.
+    // swallowed by the `.none` fallback and can't cancel the prompt. XKB
+    // applies Caps Lock to letter keysyms, so fold ASCII Ctrl letters back
+    // to lowercase before matching shortcuts.
     if (ctrl_held) {
-        const action = editor.handlers.handle_ctrl(&g.vim_state, sym);
+        const ctrl_sym: xcb.xcb_keysym_t = if (sym >= 'A' and sym <= 'Z') sym + ('a' - 'A') else sym;
+        const action = editor.handlers.handle_ctrl(&g.vim_state, ctrl_sym);
         // handleCtrl may have deleted text (Ctrl-W / Ctrl-U), so the ghost
         // is recomputed in the shared tail; the blink phase is untouched.
         return finishKeyPress(action, false);
@@ -284,11 +269,13 @@ fn finishKeyPress(action: Action, refresh_blink: bool) bool {
 }
 
 /// Inserts as much of the ghost completion as fits (clamped to the input
-/// limit), then finishes the key press, which recomputes the ghost.
+/// limit and to complete UTF-8 codepoints), then finishes the key press,
+/// which recomputes the ghost.
 fn acceptGhost() bool {
     const ghost = completion.ghost();
+    const room = g.vim_state.max_input -| 1 -| g.vim_state.len;
     const n_ghost: usize = if (ghost.len > 0 and g.vim_state.cursor == g.vim_state.len)
-        @min(ghost.len, g.vim_state.max_input - 1 - g.vim_state.len)
+        editor.boundaryFloor(ghost, @min(ghost.len, room))
     else
         0;
     if (n_ghost > 0) insertSlice(&g.vim_state, ghost[0..n_ghost]);
@@ -314,8 +301,14 @@ fn handleAction(action: Action) void {
         .deactivate => deactivate(),
         .spawn => {
             const cmd = g.vim_state.buf[0..g.vim_state.len];
-            if (cmd.len > 0) completion.spawnCommand(cmd);
-            deactivate();
+            if (cmd.len == 0 or completion.spawnCommand(cmd)) {
+                deactivate();
+            } else {
+                // Failed spawn keeps the prompt open with the typed buffer so
+                // the user can retry instead of losing the command.
+                log.warn("prompt: command spawn failed; keeping prompt active", .{});
+                g.redraw_pending = true;
+            }
         },
     }
 }
@@ -377,11 +370,12 @@ fn deactivate() void {
 }
 
 /// This module's bar-segment contribution. The prompt is a runtime overlay
-/// on the title slot, so a config's `[bar] segments` list does not carry it
-/// by default -- but `prompt` IS a valid entry (listing it renders the
-/// segment inline; the SEGMENT draw hook below is bound for that path): the
-/// prompt paints the full slot it was reserved, so its width is that slot.
+/// on the title slot only: its `.unmeasured` segment mode cannot reserve a
+/// row width, and bar config rejects listing an overlay provider in a layout.
+/// The draw hook still carries the overlay body's adapter and reports zero
+/// width while inactive.
 fn drawHook(ctx: *contract.DrawCtx, x: u16) !contract.Painted {
+    if (!g.is_active) return contract.Painted.nothing(x);
     const dc = segmod.castDraw(ctx);
     return contract.Painted.span(x, try draw(dc, x));
 }
@@ -406,6 +400,7 @@ pub const module = segmod.module(
         .onPollWakeup = blinkTick,
         .handleKeypress = handlePromptKeypress,
         .consumeRedrawRequest = consumeRedrawRequest,
+        .invalidate = invalidateReloadCaches,
         .invalidateReloadCaches = invalidateReloadCaches,
         .overlay = .{
             .is_active = isActive,

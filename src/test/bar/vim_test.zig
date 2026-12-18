@@ -437,3 +437,122 @@ test "overwriteAt at or past the end is a no-op" {
     try testing.expectEqualStrings("ab", es.buf[0..es.len]);
     try testing.expectEqual(@as(usize, 2), es.len);
 }
+
+test "paste parks the normal cursor on its last pasted character" {
+    var es = try prompt.EditorState.init(testing.allocator, 64);
+    defer es.deinit();
+    prompt.insertSlice(&es, "ab");
+    es.mode = .normal;
+    es.cursor = 0;
+    vim.onDeactivate(&es);
+
+    norm(&es, 'y');
+    norm(&es, 'y');
+    norm(&es, 'p');
+    try testing.expectEqualStrings("aabb", es.buf[0..es.len]);
+    try testing.expectEqual(@as(usize, 2), es.cursor); // second pasted 'b'
+
+    norm(&es, 'P');
+    try testing.expectEqualStrings("aaabbb", es.buf[0..es.len]);
+    try testing.expectEqual(@as(usize, 3), es.cursor); // last pasted 'b'
+}
+
+test "paste lands on the last pasted UTF-8 codepoint boundary" {
+    var es = try prompt.EditorState.init(testing.allocator, 64);
+    defer es.deinit();
+    prompt.insertSlice(&es, "xé");
+    es.mode = .normal;
+    es.cursor = 0;
+    vim.onDeactivate(&es);
+
+    norm(&es, 'y');
+    norm(&es, 'y');
+    norm(&es, 'P');
+    try testing.expectEqualStrings("xéxé", es.buf[0..es.len]);
+    // The pasted bytes occupy 0..3; the last codepoint starts at byte 1.
+    try testing.expectEqual(@as(usize, 1), es.cursor);
+}
+
+test "zero-width change operators still enter insert mode" {
+    var es = try prompt.EditorState.init(testing.allocator, 64);
+    defer es.deinit();
+    es.mode = .normal;
+    es.cursor = 0;
+    vim.onDeactivate(&es);
+
+    norm(&es, 'c');
+    norm(&es, 'c');
+    try testing.expectEqual(Mode.insert, es.mode);
+
+    es.mode = .normal;
+    vim.onDeactivate(&es);
+    norm(&es, 'C');
+    try testing.expectEqual(Mode.insert, es.mode);
+
+    es.mode = .normal;
+    vim.onDeactivate(&es);
+    norm(&es, 's');
+    try testing.expectEqual(Mode.insert, es.mode);
+}
+
+test "vim deinit clears the yank register, prefix, and reinit starts clean" {
+    if (yank_ready) {
+        vim.deinit(std.heap.page_allocator);
+        yank_ready = false;
+    }
+
+    {
+        try vim.init(testing.allocator, 64);
+        defer vim.deinit(testing.allocator);
+        var es = try prompt.EditorState.init(testing.allocator, 64);
+        defer es.deinit();
+        prompt.insertSlice(&es, "ab");
+        es.mode = .normal;
+        es.cursor = 0;
+        vim.onDeactivate(&es);
+        norm(&es, 'y');
+        norm(&es, 'y');
+        norm(&es, '2'); // arm a count prefix across teardown
+    }
+
+    {
+        try vim.init(testing.allocator, 64);
+        defer vim.deinit(testing.allocator);
+        var es = try prompt.EditorState.init(testing.allocator, 64);
+        defer es.deinit();
+        prompt.insertSlice(&es, "abc");
+        es.mode = .normal;
+        es.cursor = 0;
+        vim.onDeactivate(&es);
+
+        norm(&es, 'p'); // register was cleared by deinit/init
+        try testing.expectEqualStrings("abc", es.buf[0..es.len]);
+        try testing.expectEqual(@as(usize, 0), es.cursor);
+
+        norm(&es, 'x'); // stale count prefix must not delete two characters
+        try testing.expectEqualStrings("bc", es.buf[0..es.len]);
+    }
+}
+
+test "UTF-8 boundary helpers snap and clamp to codepoint edges" {
+    const text = "aé€"; // 1 + 2 + 3 bytes
+    try testing.expectEqual(@as(usize, 0), prompt.boundaryFloor(text, 0));
+    try testing.expectEqual(@as(usize, 1), prompt.boundaryFloor(text, 1));
+    try testing.expectEqual(@as(usize, 1), prompt.boundaryFloor(text, 2));
+    try testing.expectEqual(@as(usize, 3), prompt.boundaryFloor(text, 4));
+    try testing.expectEqual(@as(usize, 3), prompt.boundaryFloor(text, 5));
+    try testing.expectEqual(text.len, prompt.boundaryFloor(text, 99));
+
+    try testing.expectEqual(@as(usize, 1), prompt.boundaryCeil(text, 1));
+    try testing.expectEqual(@as(usize, 3), prompt.boundaryCeil(text, 2));
+    try testing.expectEqual(@as(usize, 3), prompt.boundaryCeil(text, 3));
+    try testing.expectEqual(@as(usize, 6), prompt.boundaryCeil(text, 4));
+    try testing.expectEqual(text.len, prompt.boundaryCeil(text, 99));
+
+    try testing.expectEqual(@as(usize, 1), prompt.codepointEnd(text, 0));
+    try testing.expectEqual(@as(usize, 3), prompt.codepointEnd(text, 1));
+    try testing.expectEqual(@as(usize, 6), prompt.codepointEnd(text, 3));
+    try testing.expectEqual(text.len, prompt.codepointEnd(text, 99));
+    // A malformed leading byte still terminates after one byte.
+    try testing.expectEqual(@as(usize, 1), prompt.codepointEnd("\xffa", 0));
+}

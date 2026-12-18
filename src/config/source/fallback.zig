@@ -49,14 +49,18 @@ const DirIterator = struct {
     }
 };
 
-/// True when `dir/name` resolves to an executable file. `buf` must have room
-/// for the joined path (and is reused by the caller for the next probe, so the
-/// whole scan stays allocation-free). A single faccessat X_OK checks existence
-/// and executability in one syscall; openFileAbsolute checks readability only,
-/// so a non-executable file named like a command is not misreported as
-/// "available" and left to fail later with EACCES.
+/// True when `dir/name` resolves to an executable regular file. `buf` must
+/// have room for the joined path (and is reused by the caller for the next
+/// probe, so the whole scan stays allocation-free). A single faccessat X_OK
+/// checks existence and executability in one syscall, while statFile (which
+/// follows symlinks) rejects directories and other non-files that X_OK also
+/// accepts. openFileAbsolute checks readability only, so a non-executable
+/// file named like a command is not misreported as "available" and left to
+/// fail later with EACCES.
 pub fn exeInDir(buf: []u8, dir: []const u8, name: []const u8) bool {
     const full_path = std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ dir, name }, 0) catch return false;
+    const st = std.Io.Dir.cwd().statFile(std.Options.debug_io, full_path, .{}) catch return false;
+    if (st.kind != .file) return false;
     const rc: isize = @bitCast(std.os.linux.faccessat(
         std.os.linux.AT.FDCWD,
         full_path,

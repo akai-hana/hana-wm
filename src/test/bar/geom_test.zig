@@ -24,8 +24,6 @@ fn snapOf(
 ) TitleSnapshot {
     return .{
         .focused_window = null,
-        .focused_title = "",
-        .minimized_title = "",
         .entries = entries,
         .minimized_set = ms,
     };
@@ -133,4 +131,30 @@ test "geom: split-view clicks land in the tile of the sorted window" {
     const t = geom.hitTest(s, 100, 66).?;
     try testing.expectEqual(@as(u32, 20), t.window);
     try testing.expect(t.minimized);
+}
+
+test "geom: off-screen sentinel entries are retained and sort last among unminimized" {
+    var ms: std.AutoHashMapUnmanaged(u32, void) = .{};
+    defer ms.deinit(testing.allocator);
+
+    const offscreen: @FieldType(TitleEntry, "geom") = .{
+        .x = std.math.maxInt(i16),
+        .y = std.math.maxInt(i16),
+        .width = 0,
+        .height = 0,
+    };
+    const entries = [_]TitleEntry{
+        .{ .window = 1, .title = "mid", .geom = .{ .x = 50, .y = 0, .width = 60, .height = 300 } },
+        .{ .window = 2, .title = "sentinel", .geom = offscreen },
+        .{ .window = 3, .title = "left", .geom = .{ .x = 10, .y = 0, .width = 60, .height = 300 } },
+    };
+    const s = snapOf(&ms, &entries);
+
+    // All unminimized entries stay in the sorted list; the sentinel's positive
+    // max x keeps it last rather than dropping it from the tiles.
+    try testing.expectEqual(@as(u32, 3), geom.hitTest(s, 90, 0).?.window);
+    try testing.expectEqual(@as(u32, 1), geom.hitTest(s, 90, 30).?.window);
+    const t = geom.hitTest(s, 90, 60).?;
+    try testing.expectEqual(@as(u32, 2), t.window);
+    try testing.expect(!t.minimized);
 }

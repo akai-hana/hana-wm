@@ -27,7 +27,10 @@ const query = @import("query");
 /// covering-mode reads for fullscreen-absent builds; `occupants` is the
 /// precomputed per-workspace table (`model.coveringOccupants`). A float pinned
 /// to every workspace is NOT behind the cover: the reconciler keeps it above,
-/// so it keeps its border.
+/// so it keeps its border. A tiled window pinned to every workspace is shown
+/// on `current` rather than only its home, so its cover occupancy follows
+/// `current` too (a cover on its distant home must not make it borderless on
+/// an uncovered workspace).
 pub fn isBehindCoveringWindowWith(
     m: *const model.Model,
     win: u32,
@@ -37,6 +40,9 @@ pub fn isBehindCoveringWindowWith(
 ) bool {
     const e = m.store.get(win) orelse return false;
     if (model.isPinnedFloat(e)) return false;
+    if (model.isPinned(e)) {
+        return has_fullscreen and current.index < occupants.len and occupants[current.index] != null;
+    }
     if (model.findHome(m, win)) |w| {
         if (w.index < occupants.len) return occupants[w.index] != null;
     }

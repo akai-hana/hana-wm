@@ -12,6 +12,7 @@ const testing = std.testing;
 const parser = @import("parser");
 const bar_config = @import("bar.config");
 const diagnostics = @import("diagnostics");
+const segmod = @import("segment");
 
 fn load(a: std.mem.Allocator, cfg: *bar_config.Config, src: []const u8) !void {
     var doc = try parser.parse(a, src, "<bar-config-test>");
@@ -128,6 +129,34 @@ test "an unknown layout segment name fails the load with the file:line, once per
     try testing.expect(diag.contains("[bar.layout.left]"));
     try testing.expect(diag.contains("<bar-config-test>:4"));
     try testing.expect(diag.count() >= 2);
+}
+
+test "an overlay-only provider in a layout column fails the load" {
+    // Prompt is a runtime overlay on its host segment, not a measurable
+    // layout slot. Skip in modularity builds where prompt is absent/not
+    // overlay-only.
+    const prompt_id = segmod.segId("prompt") orelse return;
+    if (segmod.segmentAt(prompt_id).overlay == null) return;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var cfg: bar_config.Config = .{};
+    defer cfg.deinit(testing.allocator);
+
+    var diag = diagnostics.Diagnostics{ .allocator = testing.allocator };
+    defer diag.deinit();
+    diagnostics.diagnostics = &diag;
+    defer diagnostics.diagnostics = null;
+
+    try testing.expectError(error.InvalidConfig, load(arena.allocator(), &cfg,
+        \\[bar]
+        \\
+        \\[bar.layout.left]
+        \\segments = ["prompt"]
+        \\
+    ));
+    try testing.expect(diag.contains("overlay-only"));
+    try testing.expect(diag.contains("[bar.layout.left]"));
 }
 
 test "fonts replace the previous list and silently drop non-string entries" {

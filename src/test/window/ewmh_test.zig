@@ -553,3 +553,34 @@ test "EWMH: _NET_WM_DESKTOP moves or pins a managed window; guards drop the rest
     fx.flush();
     try std.testing.expect(m.store.get(stranger) == null);
 }
+
+test "EWMH: _NET_WM_DESKTOP keeps a pin when the destination is full" {
+    var fx = try fixture.setUp("ewmh_test");
+    defer fx.deinit();
+    const m = pipeline.mut();
+
+    const w1 = fx.createWindow();
+    admit(w1);
+    fx.flush();
+
+    // Pin the window via the _NET_WM_DESKTOP all-desktops form.
+    var ev = pagerRequest(w1, "_NET_WM_DESKTOP");
+    ev.data.data32[0] = 0xFFFFFFFF;
+    window.handleClientMessage(&ev);
+    fx.flush();
+    try std.testing.expect(model.isPinned(m.store.get(w1) orelse return error.UnknownWindow));
+
+    // Fill the target tiled list with ids that hold no store entry. The move
+    // must refuse BEFORE clearing the pin, leaving the window everywhere.
+    for (0..model.max_tiled_per_ws) |i| {
+        try std.testing.expect(m.ws[1].tiled_order.append(@intCast(0x5000 + i)));
+    }
+    ev.data.data32[0] = 1;
+    window.handleClientMessage(&ev);
+    fx.flush();
+
+    const after = m.store.get(w1) orelse return error.UnknownWindow;
+    try std.testing.expect(model.isPinned(after));
+    try std.testing.expectEqual(model.WSId.fromIndex(0), model.findHome(m, w1).?);
+    try std.testing.expectEqual(@as(usize, model.max_tiled_per_ws), m.ws[1].tiled_order.len);
+}

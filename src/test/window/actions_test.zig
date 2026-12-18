@@ -33,6 +33,7 @@ const title_cache = @import("title_cache");
 const events = @import("events");
 const registry = @import("registry");
 const atoms = @import("atoms");
+const usable_area = @import("usable_area");
 test "actions: mapRequest admits, maps, and focuses a window" {
     var fx = try fixture.setUp("actions_test");
     defer fx.deinit();
@@ -1064,4 +1065,166 @@ test "actions: the withdraw route fires onWindowGone once; its later destroy add
     events.handleDestroyNotify(@ptrCast(&d));
     fx.flush();
     try std.testing.expectEqual(@as(usize, 1), registry.onWindowGone_fires);
+}
+
+/// Writes an 18-word WM_NORMAL_HINTS property on `win` the way a toolkit
+/// declares size constraints. `flags` is the ICCCM flags word; `values` fill
+/// fields[1..] (so PMaxSize lives at indices 7/8, PBaseSize at 15/16).
+fn setNormalHints(fx: *fixture.Fx, win: u32, flags: u32, values: []const u32) void {
+    var words: [18]u32 = @splat(0);
+    words[0] = flags;
+    for (values, 0..) |v, i| {
+        if (i + 1 < words.len) words[i + 1] = v;
+    }
+    _ = xcb.xcb_change_property(
+        fx.conn,
+        xcb.XCB_PROP_MODE_REPLACE,
+        win,
+        xcb.XCB_ATOM_WM_NORMAL_HINTS,
+        xcb.XCB_ATOM_WM_SIZE_HINTS,
+        32,
+        words.len,
+        &words,
+    );
+    fx.flush();
+}
+
+fn notifyNormalHints(fx: *fixture.Fx, win: u32) void {
+    var ev: xcb.xcb_property_notify_event_t = std.mem.zeroes(xcb.xcb_property_notify_event_t);
+    ev.response_type = xcb.XCB_PROPERTY_NOTIFY;
+    ev.window = win;
+    ev.atom = xcb.XCB_ATOM_WM_NORMAL_HINTS;
+    window.handlePropertyNotify(&ev);
+    window.flushPropertyRefresh();
+    fx.flush();
+}
+
+test "actions: WM_NORMAL_HINTS PropertyNotify updates, clears, and deletes constraints" {
+    var fx = try fixture.setUp("actions_hints");
+    defer fx.deinit();
+    const m = pipeline.state();
+
+    const win = fx.createWindow();
+    window.mapRequest(win, 0, true, null, null);
+    fx.flush();
+    const initial = fx.sentGeometry(win) orelse return error.NoLedgerEntry;
+    try std.testing.expect(m.store.get(win).?.size_hints.isEmpty());
+
+    // PMaxSize clamps the tiled slot on the next batch flush.
+    setNormalHints(fx, win, 0x20, &[_]u32{ 0, 0, 0, 0, 0, 0, 200, 150 });
+    var pev: xcb.xcb_property_notify_event_t = std.mem.zeroes(xcb.xcb_property_notify_event_t);
+    pev.response_type = xcb.XCB_PROPERTY_NOTIFY;
+    pev.window = win;
+    pev.atom = xcb.XCB_ATOM_WM_NORMAL_HINTS;
+    window.handlePropertyNotify(&pev);
+    try std.testing.expectEqual(@as(usize, 1), window.pendingPropertyRefreshCount());
+    window.flushPropertyRefresh();
+    fx.flush();
+
+    const clamped = fx.sentGeometry(win) orelse return error.NoLedgerEntry;
+    try std.testing.expectEqual(@as(u16, 200), m.store.get(win).?.size_hints.max_width);
+    try std.testing.expectEqual(@as(u16, 150), m.store.get(win).?.size_hints.max_height);
+    try std.testing.expectEqual(@as(u16, 200), clamped.width);
+    try std.testing.expectEqual(@as(u16, 150), clamped.height);
+
+    // Withdrawing the constraints (flags=0) clears the stored hints and
+    // restores the unconstrained slot.
+    setNormalHints(fx, win, 0, &[_]u32{});
+    notifyNormalHints(fx, win);
+    try std.testing.expect(m.store.get(win).?.size_hints.isEmpty());
+    const restored = fx.sentGeometry(win) orelse return error.NoLedgerEntry;
+    try std.testing.expectEqual(initial.width, restored.width);
+    try std.testing.expectEqual(initial.height, restored.height);
+
+    // A deleted property clears the hints too; leaving stale constraints
+    // would keep clamping geometry after the client withdrew them.
+    setNormalHints(fx, win, 0x20, &[_]u32{ 0, 0, 0, 0, 0, 0, 200, 150 });
+    notifyNormalHints(fx, win);
+    try std.testing.expectEqual(@as(u16, 200), fx.sentGeometry(win).?.width);
+
+    _ = xcb.xcb_delete_property(fx.conn, win, xcb.XCB_ATOM_WM_NORMAL_HINTS);
+    fx.flush();
+    notifyNormalHints(fx, win);
+    try std.testing.expect(m.store.get(win).?.size_hints.isEmpty());
+    const restored_after_delete = fx.sentGeometry(win) orelse return error.NoLedgerEntry;
+    try std.testing.expectEqual(initial.width, restored_after_delete.width);
+    try std.testing.expectEqual(initial.height, restored_after_delete.height);
+}
+
+test "actions: a capacity-refused mapRequest evicts focus cache and dock claim" {
+    var fx = try fixture.setUp("actions_refused");
+    defer fx.deinit();
+    const m = pipeline.mut();
+
+    const win = fx.createWindow();
+    defer _ = usable_area.releaseDockClaim(win);
+
+    // Fill the target (current) workspace tiled list so register refuses.
+    for (0..model.max_tiled_per_ws) |i| {
+        try std.testing.expect(m.ws[m.current.index].tiled_order.append(@intCast(0x6000 + i)));
+    }
+
+    // Simulate the admission drain side effects that precede register: the
+    // focus cache was seeded and a DOCK strut claim was published.
+    focus.put(win, .{ .accepts_input = true, .wm_delete = false, .take_focus = false });
+    try std.testing.expect(focus.peek(win) != null);
+    try std.testing.expect(usable_area.setDockClaim(win, 10, 0, 0, 0));
+    try std.testing.expect(usable_area.dockClaimOf(win) != null);
+
+    window.mapRequest(win, 0, true, null, null);
+    fx.flush();
+
+    // Refused and cleaned up: no model entry, no stale cache/claim for a
+    // recycled XID, and no work-area shrink from an unmanaged window.
+    try std.testing.expect(!m.store.has(win));
+    try std.testing.expect(focus.peek(win) == null);
+    try std.testing.expect(usable_area.dockClaimOf(win) == null);
+    try std.testing.expectEqual(@as(i16, 0), usable_area.workArea(core.getState().screen).y);
+}
+
+test "actions: a pinned float toggled tiled on one workspace stays focused everywhere" {
+    var fx = try fixture.setUp("actions_pinned_float_tiled");
+    defer fx.deinit();
+    const m = pipeline.mut();
+
+    const w = fx.createWindow();
+    const rect = model.Rect{ .x = 40, .y = 30, .width = 320, .height = 240 };
+    window.mapRequest(w, 0, true, rect, null);
+    fx.flush();
+
+    workspaces.pinWindow(w);
+    fx.flush();
+    try std.testing.expect(model.isPinned(m.store.get(w).?));
+
+    // Toggle it tiled while on workspace 1: its seat belongs to the workspace
+    // being viewed, not lowestBit(ALL_MASK) == workspace 0.
+    workspaces.switchWorkspace(1);
+    fx.flush();
+    try std.testing.expectEqual(w, m.focused.?);
+
+    floating.toggleFloating(w);
+    fx.flush();
+    const e = m.store.get(w) orelse return error.UnknownWindow;
+    try std.testing.expect(e.anchor == .tiled);
+    try std.testing.expectEqual(model.WSId.fromIndex(1), model.findHome(m, w).?);
+    try std.testing.expectEqual(@as(usize, 1), model.tiledCountOnWs(m, model.WSId.fromIndex(1)));
+    try fx.expectTiledGeometry(w);
+    try std.testing.expectEqual(w, m.focused.?);
+    try std.testing.expectEqual(w, fx.inputFocus());
+
+    // On another empty workspace the foreign-homed pinned tiled window is
+    // still a focus fallback candidate (not cleared to root) and stays laid
+    // out with its border width.
+    workspaces.switchWorkspace(2);
+    fx.flush();
+    try std.testing.expectEqual(w, m.focused.?);
+    try std.testing.expectEqual(w, fx.inputFocus());
+    try fx.expectTiledGeometry(w);
+
+    // Back on its home workspace it remains focused and tiled.
+    workspaces.switchWorkspace(1);
+    fx.flush();
+    try std.testing.expectEqual(w, m.focused.?);
+    try std.testing.expectEqual(w, fx.inputFocus());
+    try fx.expectTiledGeometry(w);
 }

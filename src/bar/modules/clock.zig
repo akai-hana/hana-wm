@@ -65,6 +65,10 @@ pub const fmt_limit: usize = 128;
 /// though the mode's width probe moved.
 const ClockState = struct {
     mode: DisplayMode = .date_time,
+    /// True while this segment is represented in the live bar layout (set by
+    /// draw, cleared by reload invalidation). Gates both the poll deadline and
+    /// staleness so a clock removed from the layout stops waking the loop.
+    on_screen: bool = false,
     rendered_sec: i64 = -1,
     rendered_mode: DisplayMode = .date_time,
     rendered_fmt_buf: [fmt_limit]u8 = undefined,
@@ -128,6 +132,7 @@ pub fn stalenessFor(
 /// of it and compares the mode itself. Drawing clears staleness as a side
 /// effect; a failed draw leaves it stale so the next boundary retries.
 fn secondElapsed(base_fmt: []const u8) bool {
+    if (!g.on_screen) return false;
     const sec = currentEpochSeconds();
     const fmt = effectiveFormatFor(base_fmt, g.mode);
     return stalenessFor(sec, g.rendered_sec, g.mode, g.rendered_mode, fmt, g.rendered_fmt_buf[0..g.rendered_fmt_len]);
@@ -150,9 +155,17 @@ pub fn deadlineFromMs(now_ms: i64) i32 {
     return @intCast(1000 - @mod(now_ms, 1000));
 }
 
-/// ms until the next whole-second boundary, via bar.pollTimeoutMs().
+/// ms until the next whole-second boundary, via bar.pollTimeoutMs(), or -1
+/// when the clock is not laid out (no wake is needed to render nothing).
 fn tickDeadlineMs() i32 {
+    if (!g.on_screen) return -1;
     return deadlineFromMs(core.realtimeMs());
+}
+
+/// Bar (re)creation / config reload: the next draw must re-establish that the
+/// clock is still in the layout; until then it contributes no timer.
+fn invalidateFor() void {
+    g.on_screen = false;
 }
 
 // Drawing
@@ -162,6 +175,7 @@ fn tickDeadlineMs() i32 {
 /// region-scoped repaint leaves no stale pixels.
 fn draw(dc: *drawing.DrawContext, config: *const bar_config.Config, height: u16, start_x: u16) !contract.Painted {
     var buf: [64]u8 = undefined;
+    g.on_screen = true;
     const sec = currentEpochSeconds();
     const fmt = effectiveFormatFor(drawing.clockFormat(config), g.mode);
     // Record the attempt BEFORE rendering. A persistent render failure
@@ -235,6 +249,8 @@ pub const module = segmod.module(
     null,
     .{
         .self_ticking = true,
+        .invalidate = invalidateFor,
+        .invalidateReloadCaches = invalidateFor,
         .on_click = onClickHook,
         .pollTimeoutMs = tickDeadlineMs,
         .secondsElapsed = secondElapsed,

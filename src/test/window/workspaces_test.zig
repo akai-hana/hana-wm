@@ -102,6 +102,39 @@ test "tagRemove clears a secondary tag" {
     try testing.expectEqual(model.bit(model.WSId.fromIndex(0)), m.store.get(601).?.mask);
 }
 
+test "tagRemove moves the tiled seat to the lowest surviving tag" {
+    var m = helpers.makeModel();
+    helpers.regCur(&m, 602); // home workspace 0
+    workspaces.tagAdd(&m, 602, model.WSId.fromIndex(2), false);
+
+    try testing.expect(workspaces.tagRemove(&m, 602, model.WSId.fromIndex(0)));
+
+    try testing.expectEqual(model.bit(model.WSId.fromIndex(2)), m.store.get(602).?.mask);
+    try testing.expectEqual(model.WSId.fromIndex(2), model.findHome(&m, 602).?);
+    try testing.expectEqual(@as(usize, 0), m.ws[0].tiled_order.len);
+    try testing.expectEqual(@as(usize, 1), m.ws[2].tiled_order.len);
+    try testing.expectEqual(@as(?usize, 0), m.ws[2].tiled_order.indexOfScalar(602));
+}
+
+test "tagRemove refuses when the surviving destination tiled list is full" {
+    var m = helpers.makeModel();
+    helpers.regCur(&m, 603); // home workspace 0
+    workspaces.tagAdd(&m, 603, model.WSId.fromIndex(1), false);
+    for (0..model.max_tiled_per_ws) |i| {
+        try testing.expect(m.ws[1].tiled_order.append(@intCast(0x2000 + i)));
+    }
+    const before_mask = m.store.get(603).?.mask;
+
+    try testing.expect(!workspaces.tagRemove(&m, 603, model.WSId.fromIndex(0)));
+
+    // Refused before any mutation: mask, home seat, and destination untouched.
+    try testing.expectEqual(before_mask, m.store.get(603).?.mask);
+    try testing.expectEqual(model.WSId.fromIndex(0), model.findHome(&m, 603).?);
+    try testing.expectEqual(@as(usize, 1), m.ws[0].tiled_order.len);
+    try testing.expectEqual(@as(?usize, 0), m.ws[0].tiled_order.indexOfScalar(603));
+    try testing.expectEqual(@as(usize, model.max_tiled_per_ws), m.ws[1].tiled_order.len);
+}
+
 test "tagAdd adds the target bit and optionally protects the current workspace" {
     var m = helpers.makeModel();
     helpers.regCur(&m, 701);
@@ -130,6 +163,40 @@ test "pinToggle toggles ALL_MASK; allViewToggle flips the flag" {
     try testing.expectEqual(model.ALL_MASK, m.store.get(801).?.mask);
     workspaces.pinToggle(&m, 801);
     try testing.expectEqual(model.bit(model.WSId.fromIndex(0)), m.store.get(801).?.mask);
+}
+
+test "pinToggle unpin moves a tiled seat from another workspace to current" {
+    var m = helpers.makeModel();
+    helpers.regCur(&m, 802); // home workspace 0
+    workspaces.pinToggle(&m, 802);
+    try testing.expectEqual(model.ALL_MASK, m.store.get(802).?.mask);
+
+    workspaces.switchTo(&m, model.WSId.fromIndex(2));
+    workspaces.pinToggle(&m, 802);
+
+    try testing.expectEqual(model.bit(model.WSId.fromIndex(2)), m.store.get(802).?.mask);
+    try testing.expectEqual(model.WSId.fromIndex(2), model.findHome(&m, 802).?);
+    try testing.expectEqual(@as(usize, 0), m.ws[0].tiled_order.len);
+    try testing.expectEqual(@as(usize, 1), m.ws[2].tiled_order.len);
+    try testing.expectEqual(@as(?usize, 0), m.ws[2].tiled_order.indexOfScalar(802));
+}
+
+test "pinToggle unpin refuses when the current workspace tiled list is full" {
+    var m = helpers.makeModel();
+    helpers.regCur(&m, 803); // home workspace 0
+    workspaces.pinToggle(&m, 803);
+    workspaces.switchTo(&m, model.WSId.fromIndex(1));
+    for (0..model.max_tiled_per_ws) |i| {
+        try testing.expect(m.ws[1].tiled_order.append(@intCast(0x3000 + i)));
+    }
+
+    workspaces.pinToggle(&m, 803);
+
+    // Refused: still pinned with its original seat, destination untouched.
+    try testing.expectEqual(model.ALL_MASK, m.store.get(803).?.mask);
+    try testing.expectEqual(model.WSId.fromIndex(0), model.findHome(&m, 803).?);
+    try testing.expectEqual(@as(usize, 1), m.ws[0].tiled_order.len);
+    try testing.expectEqual(@as(usize, model.max_tiled_per_ws), m.ws[1].tiled_order.len);
 }
 
 test "switchTo sets the current workspace" {

@@ -88,8 +88,9 @@ pub fn handleInsert(vs: *EditorState, sym: xcb.xcb_keysym_t) Action {
     return prompt.insertChar(vs, sym);
 }
 
-/// Arms an operator (d/c/y) on the first press, or; on a doubled press
-/// (dd/cc/yy): applies it to the whole line.
+/// Arms an operator (d/c/y) on the first press, or on a doubled press
+/// (dd/cc/yy) applies it to the whole (single-line) buffer. The prompt has
+/// only one line, so doubled operators ignore any count prefix.
 fn handleOperatorArm(vs: *EditorState, sym: xcb.xcb_keysym_t) Action {
     const op: u8 = @truncate(sym);
     if (g.prefix.op == 0) {
@@ -120,7 +121,12 @@ fn execNormalKey(vs: *EditorState, sym: xcb.xcb_keysym_t, cnt: u32) Action {
 
         'x', 'X', 'D', 'C', 's' => execDirectSym(vs, @truncate(sym), cnt),
 
-        'p', 'P' => if (g.yank_len > 0) for (0..cnt) |_| paste(vs, sym == 'p'),
+        'p', 'P' => {
+            const after = sym == 'p';
+            for (0..cnt) |_| {
+                if (!paste(vs, after)) break;
+            }
+        },
 
         '~' => for (0..cnt) |_| toggleCaseOnce(vs),
 
@@ -269,6 +275,7 @@ fn setCursor(vs: *EditorState, mr: MotionResult) void {
 fn yankRange(vs: *EditorState, from: usize, to: usize) void {
     if (from >= to or to > vs.len) return;
     const n = to - from;
+    if (n > g.yank_buf.len) return;
     @memcpy(g.yank_buf[0..n], vs.buf[from..to]);
     g.yank_len = n;
 }
@@ -287,14 +294,21 @@ fn clearAndYankAll(vs: *EditorState) void {
 /// `p` pastes after the cursor, `P` before it: the same insert, differing only
 /// in whether the cursor advances first. At end-of-buffer there is no "after"
 /// position, so `p` leaves the cursor where it is and the two coincide.
-fn paste(vs: *EditorState, after: bool) void {
-    if (g.yank_len == 0) return;
+/// On success the normal-mode cursor lands on the last pasted character;
+/// returns false when nothing could be inserted (register empty or buffer
+/// already at capacity).
+fn paste(vs: *EditorState, after: bool) bool {
+    if (g.yank_len == 0 or g.yank_len > g.yank_buf.len) return false;
     // A full buffer rejects the insert, so advancing first would move the
     // normal-mode cursor past the last character for a paste that never
     // happened.
-    if (vs.max_input == 0 or vs.len + 1 >= vs.max_input) return;
+    if (vs.max_input == 0 or vs.len + 1 >= vs.max_input) return false;
     if (after and vs.cursor < vs.len) vs.cursor += 1;
+    const before_len = vs.len;
     prompt.insertSlice(vs, g.yank_buf[0..g.yank_len]);
+    if (vs.len == before_len) return false;
+    vs.cursor = prompt.boundaryFloor(vs.buf[0..vs.len], vs.cursor -| 1);
+    return true;
 }
 
 inline fn toggleCaseChar(ch: u8) u8 {
@@ -323,7 +337,12 @@ fn applyOperator(vs: *EditorState, op: u8, mr: MotionResult) void {
         break :blk .{ mr.pos, @min(vs.cursor + inc, vs.len) };
     };
 
-    if (from >= to) return;
+    if (from >= to) {
+        // A zero-width range still enters INSERT for change operators, so
+        // cc on an empty buffer and C/s at a collapsed range behave as changes.
+        if (op == 'c') enterInsert(vs);
+        return;
+    }
 
     switch (op) {
         'd', 'c' => {
@@ -450,14 +469,17 @@ fn modeLabel(m: Mode) []const u8 {
 }
 
 pub fn init(allocator: std.mem.Allocator, max_input: usize) !void {
+    // Reset before allocating: a failed init must not leave a stale register
+    // length or prefix behind from an earlier lifecycle.
+    g = .{};
     g.yank_buf = try allocator.alloc(u8, max_input);
 }
 
 pub fn deinit(allocator: std.mem.Allocator) void {
-    if (g.yank_buf.len > 0) {
-        allocator.free(g.yank_buf);
-        g.yank_buf = &.{};
-    }
+    if (g.yank_buf.len > 0) allocator.free(g.yank_buf);
+    // Clear the whole owner state (length, prefix, last find), not just the
+    // freed slice: a later init must not paste stale or uninitialized bytes.
+    g = .{};
 }
 
 pub fn register() void {

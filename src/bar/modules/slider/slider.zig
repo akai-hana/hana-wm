@@ -5,11 +5,13 @@
 //! is no aggregate "slider" belt any more.
 //!
 //! This eponymous file is the package core:
-//!   - `Sub` is the surface contract every slider-like control binds.
-//!     `Write`/`CommitCost`/`Throttle` are DECLARED by the interaction shell
-//!     and re-exported here, so every control, test and the plugin template
-//!     keep naming one package (mode and latency class are contract-visible
-//!     vocabulary; the scheduler that switches on them is machinery).
+//!   - `Sub` and the `Write`/`CommitCost` vocabulary live in the leaf
+//!     `sub.zig`, shared by this core and the interaction shell, so the
+//!     contract never depends on the generated registry. `Throttle` is
+//!     declared by the shell and re-exported here so every control, test and
+//!     the plugin template keep naming one package (mode and latency class
+//!     are contract-visible vocabulary; the scheduler that switches on them
+//!     is machinery).
 //!   - `subs` comes from the generated `slider_subs` registry (file presence
 //!     + self-declared role: a sibling without `pub const sub` is a private
 //!     implementation file, never a bound addon).
@@ -35,10 +37,10 @@
 
 const std = @import("std");
 const bar_config = @import("bar.config");
-const drawing = @import("drawing");
 const contract = @import("bar.contract");
 const level = @import("level");
 const shell = @import("shell");
+const submod = @import("sub");
 
 /// Public for the unit tests: the registry is build-generated, and a test that
 /// hardcoded a control name would break whenever one is added or removed.
@@ -46,8 +48,10 @@ pub const subs = @import("bar.slider_subs").subs;
 
 /// The single pct↔range linear map shared by every control backend: maps a
 /// raw level on the control's [min..max] scale onto 0-100 percent (and back),
-/// nearest-rounding in both directions so a round trip is stable and 50 % of
-/// 0..87 lands on 44 (what `amixer set Master 50%` writes). A degenerate
+/// nearest-rounding in both directions. Nearest rounding is NOT lossless at
+/// odd spans: 50 % of 0..87 writes raw 44, which reads back as 51 %, and a
+/// 0..15 span maps small whole percents back onto the same raw value. Callers
+/// must not assume a written percent round-trips exactly. A degenerate
 /// (zero-length or inverted) range maps the range floor on write and 0 on
 /// read.
 pub fn rawFromPct(comptime T: type, pct: u8, min: T, max: T) T {
@@ -89,49 +93,7 @@ pub fn pctFromRaw(comptime T: type, raw: T, min: T, max: T) u8 {
 //     a bar segment named after the control -- comes from FILE PRESENCE plus
 //     self-declared role, so adding a control is drop a file.
 
-pub const Sub = struct {
-    /// Config identity ("volume", "brightness", ...): the name its bar
-    /// segment is selected by in `[bar.layout.*]`.
-    name: []const u8,
-    read_interval_ms: i64 = 5000,
-    /// Runtime override of the poll cadence: a control whose cadence is a
-    /// bar-config knob (volume's `volume_read_interval_ms`) supplies a hook
-    /// reading the live config; null keeps the static field.
-    read_interval_ms_of: ?*const fn () i64 = null,
-    /// The control's 0-100 level, or null while it has no answer (renders
-    /// nothing: zero-width slot, unclickable). Null HOOK = always present.
-    /// Absence is in the type, so a module cannot latch a level and forget
-    /// its presence flag.
-    level: ?*const fn () ?u8 = null,
-    /// True while the backend can write; while false interactions no-op but
-    /// the level still displays.
-    writable: *const fn () bool,
-    /// Refresh the control's live state; returns true when the displayed
-    /// state changed this call.
-    read: *const fn () bool,
-    /// Writes `pct`, or advances only the display -- see `Write`.
-    write: *const fn (Write, u8) void,
-    /// Latency class of one commit (see `CommitCost`). `immediate` commits
-    /// are cheap in-process writes and never coalesced; `rate_limited` ones
-    /// pass through the throttle window.
-    commit_cost: *const fn () CommitCost,
-    /// This control's own spawn-commit window in ms, or null to share the
-    /// core default (`throttle_ms`). Ignored for `immediate` commits.
-    commit_window_ms: ?i16 = null,
-    /// Renders the idle label into `buf` (control-scoped scratch) from the
-    /// control's own state and config, plus the label's numeric region;
-    /// valid until the next call.
-    label: *const fn (*const bar_config.Config, []u8) drawing.Label,
-    /// Right-click action (volume's mute toggle); null = reserved no-op.
-    secondary: ?*const fn () void = null,
-    /// Idle width when the control has never laid out (natural-reserve
-    /// fallback).
-    probeNaturalWidth: u16 = 44,
-};
-
-/// The registry-facing spelling of this contract: build.zig types the
-/// generated `slider_subs` array through it, so the generated module
-/// never names the concrete struct (`Sub`) or a sibling's import alias.
+pub const Sub = submod.Sub;
 pub const Binding = Sub;
 
 /// Linear slider mapping across a slot; defined in `level.zig`, which is not
@@ -141,12 +103,11 @@ pub const Binding = Sub;
 /// core keep the same entry point.
 pub const pctFromSlot = level.pctFromSlot;
 
-// Declared by the interaction shell and re-exported here: `Write` and
-// `CommitCost` are contract-visible vocabulary, and `Throttle` is what the
-// controls' commit tests drive directly. The shell OWNS them; the core
-// NAMES them so one package answers `slider.Write` for every caller.
-pub const Write = shell.Write;
-pub const CommitCost = shell.CommitCost;
+// Declared by the leaf contract module (`sub.zig`) and re-exported here,
+// alongside the shell's `Throttle`, so one package answers `slider.Sub`,
+// `slider.Write`, `slider.CommitCost` and `slider.Throttle` for every caller.
+pub const Write = submod.Write;
+pub const CommitCost = submod.CommitCost;
 pub const Throttle = shell.Throttle;
 
 /// Contract queries over one `Sub`, implemented in the shell (which owns the
@@ -200,6 +161,9 @@ pub fn segmentFor(comptime i: usize) contract.Segment {
         fn onDragEnd(request_redraw: *const fn () void) void {
             return shell.onDragEndFor(i, request_redraw);
         }
+        fn invalidate() void {
+            shell.invalidateFor(i);
+        }
     };
     return .{
         .name = subs[i].name,
@@ -214,5 +178,7 @@ pub fn segmentFor(comptime i: usize) contract.Segment {
         .onScroll = Hooks.onScroll,
         .onDragMotion = Hooks.onDragMotion,
         .onDragEnd = Hooks.onDragEnd,
+        .invalidate = Hooks.invalidate,
+        .invalidateReloadCaches = Hooks.invalidate,
     };
 }

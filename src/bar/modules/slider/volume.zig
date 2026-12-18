@@ -34,9 +34,9 @@ const default_muted_format = "MUTE";
 
 pub const reprobe_interval_ms: i64 = 15_000;
 
-const Reading = struct { pct: u8, muted: bool };
+pub const Reading = struct { pct: u8, muted: bool };
 const Ladder = ladder.Ladder(Reading);
-const Backend = Ladder.Backend;
+pub const Backend = Ladder.Backend;
 
 /// A backend driven through shell commands. `mute_get` is the command whose
 /// output carries the mute state, or empty when `get` already reports it.
@@ -149,6 +149,7 @@ var g: struct {
     muted: bool = false,
     has_value: bool = false,
     warned: bool = false,
+    write_warned: bool = false,
     recheck_at_ms: i64 = 0,
     reachable: ?bool = null,
 } = .{};
@@ -164,13 +165,38 @@ pub fn probeDecision(now: i64, failed_at_ms: ?i64, recheck_at_ms: i64, last_reac
     return .{ .walk = false };
 }
 
-/// Cheap "is a PulseAudio/PipeWire socket there" check.
 fn pulseReachable() bool {
+    if (c.getenv("PULSE_SERVER")) |raw| {
+        const server = std.mem.span(raw);
+        if (server.len != 0) return pulseServerReachable(server);
+    }
     var rt: [64]u8 = undefined;
     var path: [256]u8 = undefined;
     const dir = if (c.getenv("XDG_RUNTIME_DIR")) |e| std.mem.span(e) else std.fmt.bufPrint(&rt, "/run/user/{d}", .{c.getuid()}) catch return false;
     const p = std.fmt.bufPrintSentinel(&path, "{s}/pulse/native", .{dir}, 0) catch return false;
     return c.access(p, c.F_OK) == 0;
+}
+
+/// Checks a `PULSE_SERVER` list entry-by-entry. A `unix:` path (or a bare
+/// path) is probed for its socket node; abstract sockets and non-unix
+/// transports cannot be checked cheaply and count as reachable so a custom
+/// server still suppresses the raw-ALSA fallback.
+pub fn pulseServerReachable(server: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, server, " \t\r\n");
+    while (it.next()) |entry| {
+        var path = entry;
+        if (std.mem.startsWith(u8, entry, "unix:")) {
+            path = entry["unix:".len..];
+        } else if (std.mem.indexOfScalar(u8, entry, ':') != null) {
+            return true;
+        }
+        if (path.len == 0) continue;
+        if (path[0] == '@') return true;
+        var buf: [256]u8 = undefined;
+        const p = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch continue;
+        if (c.access(p, c.F_OK) == 0) return true;
+    }
+    return false;
 }
 
 /// Early-walk hook for the ladder: re-ask reachability only inside the
@@ -256,10 +282,15 @@ fn write(w: slider.Write, v: u8) void {
     const had_active = chain.active != null;
     const ok = chain.write(.{ .pct = pct, .muted = g.muted });
     if (ok) {
+        g.write_warned = false;
         if (w == .apply) g.pct = pct;
         return;
     }
     if (!had_active) return;
+    if (!g.write_warned) {
+        log.warn("volume: write failed; re-reading the sink", .{});
+        g.write_warned = true;
+    }
     // A failed write never accepted the optimistic value: re-read the real
     // sink, or clear presence when the ladder cannot answer.
     if (!readVolume() and chain.active == null and g.has_value) g.has_value = false;
@@ -267,7 +298,13 @@ fn write(w: slider.Write, v: u8) void {
 
 fn toggleMute() void {
     if (chain.active == null) return;
-    _ = chain.secondary(.{ .pct = g.pct, .muted = g.muted });
+    const ok = chain.secondary(.{ .pct = g.pct, .muted = g.muted });
+    if (ok) {
+        g.write_warned = false;
+    } else if (!g.write_warned) {
+        log.warn("volume: mute toggle failed; re-reading the sink", .{});
+        g.write_warned = true;
+    }
     // Re-read whether the toggle succeeded or fell through, so the display
     // follows the sink and clears presence if no backend answers.
     _ = readVolume();
@@ -290,6 +327,19 @@ pub fn setDisplayForTest(pct: u8, muted: bool) void {
 
 pub fn clearValueForTest() void {
     g.has_value = false;
+}
+
+/// Test-only: swaps the rung table so write/toggle failure and fallback paths
+/// can run against scripted backends instead of spawning pactl/amixer.
+pub fn setRungsForTest(backends: []const Backend) void {
+    chain.reset();
+    chain.backends = backends;
+}
+
+pub fn restoreRungsForTest() void {
+    chain.reset();
+    chain.backends = &rungs;
+    g = .{};
 }
 
 /// Latches a backend that writes nothing, so `write`/`commit_cost` can be

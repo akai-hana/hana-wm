@@ -9,7 +9,6 @@ const core = @import("core");
 const bar_config = @import("bar.config");
 const query = @import("query");
 const model = @import("model");
-const title_cache = @import("title_cache");
 const drawing = @import("drawing");
 const segmod = @import("segment");
 const vocab = @import("vocab");
@@ -22,8 +21,9 @@ const self_ticking_ids = segmod.self_ticking_ids;
 const center_slot_ids = segmod.center_slot_ids;
 
 /// Primary center-slot segment: the FIRST center-slot binder in registry order
-/// (config order within a center layout). Title-centric bar behaviors (click-to-
-/// focus, chrome-overlay toggle) route through it; several binders = leftmost.
+/// (the generated registry's sorted order, not config or on-screen leftmost
+/// order). Title-centric bar behaviors (click-to-focus, chrome-overlay toggle)
+/// route through it.
 pub const title_id: ?usize = if (center_slot_ids.len != 0) center_slot_ids[0] else null;
 
 /// Minimum spacing between two log lines for the SAME draw failure: a
@@ -101,7 +101,9 @@ pub const SegBound = struct {
     gen: u64 = 0,
 
     pub inline fn contains(self: SegBound, px: u16) bool {
-        return px >= self.x and px < self.x + self.w;
+        // Widen before adding: a pathological segment width near maxInt(u16)
+        // would otherwise wrap the exclusive upper bound.
+        return px >= self.x and @as(u32, px) < @as(u32, self.x) + self.w;
     }
 };
 
@@ -193,19 +195,14 @@ const FrameState = struct {
     ctx_valid: bool = false,
 };
 
-/// Title-data scratch: the minimized-set service plus the focused-title copy.
-/// Per-window title/geom annotations live on `frame.entries`, filled by fillDrawCtx
-/// from the WM-owned title cache -- never the wire, so no async fetch or X11.
+/// Title-data scratch: the minimized-set service and its graph. Per-window
+/// title/geom annotations live on `frame.entries`, filled by fillDrawCtx from
+/// the WM-owned title cache -- never the wire, so no async fetch or X11.
 const TitleScratch = struct {
     minimized: std.AutoHashMapUnmanaged(u32, void) = .{},
     /// Title addon's minimized-state service, cached from the DrawCtx after the
     /// first draw so scanLiveFrame can synthesize the set without naming the addon.
     minimized_api: segmod.MinimizedApi = .{},
-    /// Storage for the focused window's title. The per-window titles on
-    /// `frame.entries` borrow straight from the title_cache (refreshed every frame
-    /// before the draw); the focused title is copied instead, because a borrowed
-    /// slice would leave the DrawCtx pointing into a cache a title change overwrites.
-    focused_title_buf: [title_cache.max_title_len]u8 = undefined,
 };
 
 /// Last-seen core fact revisions. Each is diffed against the live core fact in
@@ -300,8 +297,9 @@ pub const State = struct {
             allocator.destroy(s);
         }
         // Width caches for size-varying segments reset per bar creation through
-        // their uniform invalidate hook (tags/workspaces); layout and variants bind
-        // none, keeping their last measured width so a re-measure never reserves 0.
+        // their uniform invalidate hook (tags/workspaces, slider). Layout,
+        // variants and systatus keep their last measured width so a re-measure
+        // never reserves 0 on the first layout; polled slots still disarm.
         segmod.runVoidHook(.invalidate);
         return s;
     }

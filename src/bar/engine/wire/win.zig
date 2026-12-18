@@ -5,6 +5,7 @@
 //! check-layers.sh Rule-1 allowlist. Atoms are owned on this module
 //! (resolved once in initAtoms), not by the bar orchestrator.
 
+const std = @import("std");
 const core = @import("core");
 const bar_config = @import("bar.config");
 const xcb = core.xcb;
@@ -28,6 +29,8 @@ const BarAtoms = struct {
 
 var atoms: BarAtoms = .{};
 
+const log = std.log.scoped(.bar);
+
 pub fn initAtoms() void {
     const entries = .{
         .{ "strut_partial", "_NET_WM_STRUT_PARTIAL" },
@@ -41,8 +44,13 @@ pub fn initAtoms() void {
         .{ "action_above", "_NET_WM_ACTION_ABOVE" },
         .{ "action_stick", "_NET_WM_ACTION_STICK" },
     };
-    inline for (entries) |e|
-        @field(atoms, e[0]) = atom.getAtomCached(e[1]) orelse 0;
+    var missing = false;
+    inline for (entries) |e| {
+        const id = atom.getAtomCached(e[1]) orelse 0;
+        @field(atoms, e[0]) = id;
+        if (id == 0) missing = true;
+    }
+    if (missing) log.warn("Bar atoms missing (atom cache uninitialized?); skipping EWMH properties", .{});
 }
 
 /// The bar window's top-edge y for a given position, size and screen height.
@@ -53,10 +61,12 @@ pub fn initAtoms() void {
 /// bottom) with no error to point at it. Pure in its arguments, so
 /// checkable without a display.
 pub fn calcBarYPos(position: bar_config.BarScreenPosition, screen_height_px: u16, height: u16) i16 {
-    return if (position == .bottom)
-        @intCast(@as(i32, screen_height_px) - height)
-    else
-        0;
+    if (position != .bottom) return 0;
+    // A u16 screen height can exceed i16's positive range (and a bar taller
+    // than the screen goes negative), so clamp into the X coordinate range
+    // instead of panicking or wrapping in the intCast.
+    const raw: i32 = @as(i32, screen_height_px) - @as(i32, height);
+    return @intCast(std.math.clamp(raw, std.math.minInt(i16), std.math.maxInt(i16)));
 }
 
 pub const BarWindowSetup = struct { win_id: u32, visual_id: u32, has_argb: bool, colormap: u32 };
@@ -118,23 +128,34 @@ pub fn destroyBarWindow(conn: core.Connection, win_id: u32, colormap: u32) void 
 /// from the live config so the window's visual, depth and colormap are all
 /// decided by the one value the caller was given, instead of re-deriving
 /// "is this bar opaque?" from config the caller may be about to replace.
-pub fn createBarWindow(height: u16, y_pos: i16, want_transparency: bool) BarWindowSetup {
+///
+/// Checked create requests so a colormap/window failure names the failed
+/// operation at startup/reload instead of surfacing later as a draw-context
+/// error. A successful colormap is freed if window creation fails.
+pub fn createBarWindow(height: u16, y_pos: i16, want_transparency: bool) !BarWindowSetup {
     const cs = core.getState();
     const argb_visual = if (want_transparency) surface.findVisualByDepth(cs.screen, 32) else null;
     const has_argb = argb_visual != null;
     const visual_id = argb_visual orelse cs.screen.root_visual;
     const depth: u8 = if (has_argb) 32 else xcb.XCB_COPY_FROM_PARENT;
-    const colormap: u32 = if (has_argb) blk: {
+    var colormap: u32 = 0;
+    errdefer freeColormap(cs.conn, colormap);
+    if (has_argb) {
         const cmap = xcb.xcb_generate_id(cs.conn);
-        _ = xcb.xcb_create_colormap(
+        const cookie = xcb.xcb_create_colormap_checked(
             cs.conn,
             xcb.XCB_COLORMAP_ALLOC_NONE,
             cmap,
             cs.screen.root,
             visual_id,
         );
-        break :blk cmap;
-    } else 0;
+        if (xcb.xcb_request_check(cs.conn, cookie)) |err| {
+            std.c.free(err);
+            log.err("Bar colormap creation failed", .{});
+            return error.BarColormapCreateFailed;
+        }
+        colormap = cmap;
+    }
     const win_id = xcb.xcb_generate_id(cs.conn);
     const value_mask = xcb.XCB_CW_BACK_PIXEL | xcb.XCB_CW_BORDER_PIXEL |
         xcb.XCB_CW_OVERRIDE_REDIRECT | xcb.XCB_CW_EVENT_MASK |
@@ -143,7 +164,7 @@ pub fn createBarWindow(height: u16, y_pos: i16, want_transparency: bool) BarWind
         xcb.XCB_EVENT_MASK_BUTTON_RELEASE | xcb.XCB_EVENT_MASK_BUTTON_MOTION;
     // value_list slot order must match the CW_* bit order in value_mask above.
     const value_list = [5]u32{ 0, 0, 1, base_events, colormap };
-    _ = xcb.xcb_create_window(
+    const win_cookie = xcb.xcb_create_window_checked(
         cs.conn,
         depth,
         win_id,
@@ -158,6 +179,11 @@ pub fn createBarWindow(height: u16, y_pos: i16, want_transparency: bool) BarWind
         @intCast(value_mask),
         &value_list,
     );
+    if (xcb.xcb_request_check(cs.conn, win_cookie)) |err| {
+        std.c.free(err);
+        log.err("Bar window creation failed", .{});
+        return error.BarWindowCreateFailed;
+    }
     return .{
         .win_id = win_id,
         .visual_id = visual_id,

@@ -329,14 +329,30 @@ test "disabled carousel stays inactive even when the text overflows" {
     try testing.expectEqual(@as(i32, -1), carousel.pollDeadlineMs(1000, 60.0));
 }
 
-test "a disabled frame retires an active marquee" {
+test "a disabled frame clears active scroll and deadline" {
     reset();
     _ = tick(5, 500, 100, 30, 1000);
     try testing.expect(carousel.pollDeadlineMs(1000, 60.0) >= 1);
 
-    // The title module calls this shape when the focused cell disappears:
-    // one disabled frame must clear both the scroll state and the deadline.
+    // One disabled frame must clear both the scroll state and the deadline.
     const stopped = carousel.offsetFor(0, "", 0, 0, false, 0, gap_px, 1100);
     try testing.expect(!stopped.active);
     try testing.expectEqual(@as(i32, -1), carousel.pollDeadlineMs(1100, 60.0));
+}
+
+test "retire stops the marquee immediately and restarts from the head" {
+    reset();
+    _ = tick(1, 500, 100, 30, 0);
+    try expectOffset(30, tick(1, 500, 100, 30, 1000));
+    try testing.expect(carousel.pollDeadlineMs(1000, 60.0) >= 1);
+
+    carousel.retire();
+    try testing.expectEqual(@as(i32, -1), carousel.pollDeadlineMs(1000, 60.0));
+
+    // The next overflowing frame starts a fresh run at the head rather than
+    // continuing the retired anchor.
+    const restarted = tickScroll(1, 500, 100, 30, 2000);
+    try testing.expect(restarted.active);
+    try expectOffset(0, restarted.off);
+    try expectOffset(30, tick(1, 500, 100, 30, 3000));
 }

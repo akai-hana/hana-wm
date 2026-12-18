@@ -513,7 +513,7 @@ pub fn handlePropertyNotify(event: *const xcb.xcb_property_notify_event_t) void 
     // update hints after map time (e.g. terminal emulators adjusting their
     // increment grid when the font changes).
     if (event.atom == xcb.XCB_ATOM_WM_NORMAL_HINTS) {
-        markPropertyDirty(event.window, prop_dirty_hints, refreshSizeHints);
+        markPropertyDirty(event.window, prop_dirty_hints, refreshHintsNow);
         return;
     }
 
@@ -570,17 +570,22 @@ fn refreshStrutsNow(win: u32) void {
     if (struts.refresh(core.getState().conn, win)) pipeline.reconcileGrab(.{});
 }
 
+fn refreshHintsNow(win: u32) void {
+    if (refreshSizeHints(win)) pipeline.reconcileGrab(.{});
+}
+
 /// Batch-end flush: one title refresh + one size-hints refresh + one dock
 /// strut re-read per window marked during the batch, then the set is
 /// cleared. A window unmapped or destroyed mid-batch (no longer managed at
 /// flush time) is dropped without a round trip -- the unmap path already
-/// cleared its title cache entry. Strut changes that moved the ledger
-/// coalesce into ONE reconcile after the loop (several docks rewriting in
-/// the same batch need one re-tile, not one each).
+/// cleared its title cache entry. Size-hint changes (geometry constraints)
+/// and strut changes that moved the ledger coalesce into ONE reconcile after
+/// the loop: several windows rewriting in the same batch need one re-tile,
+/// not one each.
 pub fn flushPropertyRefresh() void {
     if (prop_dirty.count() == 0) return;
     const conn = core.getState().conn;
-    var struts_changed = false;
+    var reflow = false;
     var it = prop_dirty.iterator();
     while (it.next()) |item| {
         const win = item.key;
@@ -589,15 +594,17 @@ pub fn flushPropertyRefresh() void {
         if (bits & prop_dirty_title != 0) {
             if (title_cache.refreshTitle(conn, win)) core.window.bump();
         }
-        if (bits & prop_dirty_hints != 0) refreshSizeHints(win);
+        if (bits & prop_dirty_hints != 0) {
+            if (refreshSizeHints(win)) reflow = true;
+        }
         if (bits & prop_dirty_strut != 0) {
-            if (struts.refresh(conn, win)) struts_changed = true;
+            if (struts.refresh(conn, win)) reflow = true;
         }
     }
     // Full clear after iteration (IdMap iteration is slot-walking; removing
     // mid-loop would tombstone slots it still walks).
     prop_dirty.clear();
-    if (struts_changed) pipeline.reconcileGrab(.{});
+    if (reflow) pipeline.reconcileGrab(.{});
 }
 
 /// Test seam: how many windows the live dirty set covers (pre-flush).
@@ -605,7 +612,12 @@ pub fn pendingPropertyRefreshCount() usize {
     return prop_dirty.count();
 }
 
-fn refreshSizeHints(win: u32) void {
+/// Refreshes a managed window's model size hints from WM_NORMAL_HINTS and
+/// reports whether the stored value changed (so the caller can reflow).
+/// A deleted, malformed, or constraint-free property CLEARS the hints (null
+/// parses to the empty default): leaving the old constraints behind would
+/// keep clamping geometry after the client withdrew them.
+fn refreshSizeHints(win: u32) bool {
     const conn = core.getState().conn;
     const cookie = icccm.firePropQuery(conn, win, xcb.XCB_ATOM_WM_NORMAL_HINTS, xcb.XCB_ATOM_WM_SIZE_HINTS, reply_mod.wm_normal_hints_long_length);
     // Always drain the reply (parseSizeHints consumes and frees it), then
@@ -614,10 +626,12 @@ fn refreshSizeHints(win: u32) void {
     // A reply that arrives with no entry to write has nothing to refresh --
     // the admission cookie drain re-reads the property for a window about to
     // be registered, so dropping the value here cannot lose hints.
-    const parsed = parseSizeHints(cookie) orelse return;
-    if (core.isModelReady()) {
-        if (pipeline.mut().store.getPtr(win)) |e| e.size_hints = parsed;
-    }
+    const parsed = parseSizeHints(cookie) orelse model_mod.SizeHints{};
+    if (!core.isModelReady()) return false;
+    const e = pipeline.mut().store.getPtr(win) orelse return false;
+    if (std.meta.eql(e.size_hints, parsed)) return false;
+    e.size_hints = parsed;
+    return true;
 }
 
 /// Parses a WM_NORMAL_HINTS reply into the model's SizeHints. Pure reply
@@ -625,7 +639,8 @@ fn refreshSizeHints(win: u32) void {
 /// path threads the value to mapRequest as a parameter (the model entry does
 /// not exist yet when the reply drains), and the PropertyNotify refresh path
 /// writes it into the registered entry. Null when the property is malformed
-/// or declares no constraint (the entry keeps the empty default).
+/// or declares no constraint (admission keeps the empty default; refresh
+/// clears the stored hints to it).
 pub fn parseSizeHints(
     cookie: xcb.xcb_get_property_cookie_t,
 ) ?model_mod.SizeHints {

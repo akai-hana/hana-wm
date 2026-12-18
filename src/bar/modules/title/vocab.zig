@@ -24,20 +24,19 @@ pub const TitleRenderContext = struct {
 /// One current-workspace window as the title segment sees it: id, borrowed
 /// title, and the sync truth-rect for the frame. The whole record travels as
 /// one value, so the snapshot cannot hand the draw one array's length and
-/// another's contents.
+/// another's contents. By draw time every entry has a geometry; minimized or
+/// never-placed windows carry the segment's off-screen sentinel rect.
 pub const TitleEntry = struct {
     window: u32,
     /// Borrowed from the WM-owned title cache (title_cache.peekTitle); the
     /// bar refreshes every entry each frame before the draw.
     title: []const u8,
-    geom: ?model.Rect,
+    geom: model.Rect,
 };
 
 /// Per-frame volatile snapshot captured before drawing.
 pub const TitleSnapshot = struct {
     focused_window: ?u32,
-    focused_title: []const u8,
-    minimized_title: []const u8,
     /// The current workspace's windows in frame order.
     entries: []const TitleEntry,
     minimized_set: *const std.AutoHashMapUnmanaged(u32, void),

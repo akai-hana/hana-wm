@@ -259,7 +259,8 @@ pub const DrawContext = struct {
     }
 
     /// Draws `text` ellipsized to `max_width` at (x, y); one-shot run, no
-    /// Pango state survives the call.
+    /// Pango state survives the call. Clipped to [x, x + max_width) so an
+    /// ellipsis or glyph cannot bleed past the cell; zero width paints nothing.
     pub fn drawTextEllipsis(
         self: *DrawContext,
         x: u16,
@@ -268,6 +269,17 @@ pub const DrawContext = struct {
         max_width: u16,
         color: types.Color,
     ) void {
+        if (max_width == 0) return;
+        bindings.cairo_save(self.surface.ctx);
+        defer bindings.cairo_restore(self.surface.ctx);
+        bindings.cairo_rectangle(
+            self.surface.ctx,
+            @floatFromInt(x),
+            0,
+            @floatFromInt(max_width),
+            @floatFromInt(self.surface.height),
+        );
+        bindings.cairo_clip(self.surface.ctx);
         self.drawTextImpl(x, y, text, max_width, color, .{});
     }
 

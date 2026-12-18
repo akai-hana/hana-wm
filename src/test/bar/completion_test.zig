@@ -18,6 +18,9 @@ const std = @import("std");
 const testing = std.testing;
 
 const prompt = @import("bar.prompt");
+const completion = @import("bar.completion");
+const libc = @import("c_libc");
+const io = std.Options.debug_io;
 const wordAtCursor = prompt.wordAtCursor;
 
 test "a single-word buffer is one token at offset 0" {
@@ -106,4 +109,71 @@ test "history completion matches the token under the cursor, not the first word"
     // not a completion just because the first word matches.
     try testing.expect(prompt.historyCompletion("checkout", "git checkout") == null);
     try testing.expect(prompt.historyCompletion("ch", "git commit") == null);
+}
+
+test "history load keeps file-newest first and reserves slots for later sources" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".local/share/drun");
+
+    // An overgrown run-history file: 140 distinct lines plus two entries that
+    // share a prefix, oldest first on disk.
+    var run_buf: [4096]u8 = undefined;
+    var run_len: usize = 0;
+    for (0..140) |i| {
+        const line = try std.fmt.bufPrint(run_buf[run_len..], "run{d:0>3}\n", .{i});
+        run_len += line.len;
+    }
+    for ([_][]const u8{ "prefix_old\n", "prefix_new\n" }) |line| {
+        @memcpy(run_buf[run_len..][0..line.len], line);
+        run_len += line.len;
+    }
+    const run_file = try tmp.dir.createFile(io, ".local/share/drun/history", .{});
+    defer run_file.close(io);
+    try run_file.writePositionalAll(io, run_buf[0..run_len], 0);
+
+    // A later source (bash) must still get a slot after the run file fills
+    // its reserved budget.
+    const bash_file = try tmp.dir.createFile(io, ".bash_history", .{});
+    defer bash_file.close(io);
+    try bash_file.writePositionalAll(io, "bash_unique_command\n", 0);
+
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home_len = try tmp.dir.realPath(io, &home_buf);
+    const home = try testing.allocator.dupeSentinel(u8, home_buf[0..home_len], 0);
+    defer testing.allocator.free(home);
+
+    const home_key: [:0]const u8 = "HOME";
+    const prior = std.c.getenv("HOME");
+    const prior_z: ?[:0]u8 = if (prior) |p| try testing.allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
+    defer {
+        if (prior_z) |v| {
+            _ = libc.setenv(home_key.ptr, v.ptr, 1);
+            testing.allocator.free(v);
+        } else {
+            _ = libc.unsetenv(home_key.ptr);
+        }
+    }
+    if (libc.setenv(home_key.ptr, home.ptr, 1) != 0) return error.SetenvFailed;
+
+    completion.loadHistory(testing.allocator);
+
+    var es = try prompt.EditorState.init(testing.allocator, 64);
+    defer es.deinit();
+
+    // Within one file, the newest entry wins (last line on disk).
+    prompt.insertSlice(&es, "prefix_");
+    completion.updateGhost(&es);
+    try testing.expectEqualStrings("new", completion.ghost());
+
+    prompt.EditorState.reset(&es);
+    prompt.insertSlice(&es, "run");
+    completion.updateGhost(&es);
+    try testing.expectEqualStrings("139", completion.ghost());
+
+    // The bash entry survived the run file's budget reservation.
+    prompt.EditorState.reset(&es);
+    prompt.insertSlice(&es, "bash_u");
+    completion.updateGhost(&es);
+    try testing.expectEqualStrings("nique_command", completion.ghost());
 }

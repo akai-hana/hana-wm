@@ -302,3 +302,29 @@ test "classify maps permission and read-only errors to denied only" {
     try std.testing.expectEqual(brightness.WriteResult.transient, brightness.classify(.NOENT));
     try std.testing.expectEqual(brightness.WriteResult.transient, brightness.classify(.IO));
 }
+
+test "pin is synced before the first read and a pin change invalidates the device" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeAttr(tmp.dir, "backlight", "aaa", "max_brightness", "100\n");
+    try writeAttr(tmp.dir, "backlight", "aaa", "brightness", "50\n");
+    try writeAttr(tmp.dir, "backlight", "bb", "max_brightness", "100\n");
+    try writeAttr(tmp.dir, "backlight", "bb", "brightness", "20\n");
+
+    var base: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &base);
+
+    brightness.resetForTest();
+    defer brightness.resetForTest();
+    brightness.setBaseForTest(base[0..base_len]);
+    brightness.syncPinForTest("bb");
+    try std.testing.expect(brightness.sub.read());
+    try std.testing.expectEqual(@as(?u8, 20), brightness.sub.level.?());
+
+    // A config reload changing the pin clears the resolved device and its
+    // presence before rediscovering the newly pinned device.
+    brightness.syncPinForTest("aaa");
+    try std.testing.expectEqual(@as(?u8, null), brightness.sub.level.?());
+    try std.testing.expect(brightness.sub.read());
+    try std.testing.expectEqual(@as(?u8, 50), brightness.sub.level.?());
+}

@@ -1,8 +1,9 @@
 //! The prompt's completion provider: the sorted `$PATH` executable table,
 //! the ghost-completion suffix, and the run-history ring (newest first,
-//! persisted append-only under `$HOME`). State lives in this module's global
-//! so no allocation or partial-OOM bookkeeping exists; the package core
-//! (`prompt.zig`) owns activation and key routing.
+//! persisted append-only under `$HOME`). The in-memory state lives in this
+//! module's fixed globals so hot lookups never allocate; history loading is
+//! the one allocating path (a bounded tail-read buffer plus a dedup map per
+//! file). The package core (`prompt.zig`) owns activation and key routing.
 
 const std = @import("std");
 
@@ -110,9 +111,9 @@ pub fn loadCompletions() void {
     }.lt);
 }
 
-/// True when `name` under `dir_path` is executable, so it can be offered as a
-/// command completion. Filters empty/oversized/dot-prefixed names and probes
-/// the executable bit on the joined path.
+/// True when `name` under `dir_path` is an executable regular file, so it can
+/// be offered as a command completion. Filters empty/oversized/dot-prefixed
+/// names and probes the joined path.
 fn isRunnableFile(dir_path: []const u8, name: []const u8) bool {
     if (name.len == 0 or name.len > max_completion_len) return false;
     if (name[0] == '.') return false;
@@ -190,7 +191,8 @@ pub const CompletionSource = enum {
     history,
     /// The sorted executable table, lower-bounded to the first entry >=
     /// `token`. The first entry past the bound that starts with the token and
-    /// is longer IS the shortest match, since the table is sorted.
+    /// is longer IS the lexicographically first match, since the table is
+    /// sorted (not necessarily the shortest extension).
     executables,
 };
 
@@ -217,11 +219,10 @@ pub fn historyCompletion(token: []const u8, entry: []const u8) ?[]const u8 {
     const target = wordAtCursor(entry, entry.len).token;
     if (target.len <= token.len) return null;
     if (!std.mem.startsWith(u8, target, token)) return null;
-    // The tail is the completion, but only up to the next space: completing
-    // the whole rest of the line would ghost in a trailing argument too.
+    // `target` is already split at the last space, so the rest of the token
+    // is the completion suffix.
     const rest = target[token.len..];
-    const tail = if (std.mem.indexOfScalar(u8, rest, ' ')) |sp| rest[0..sp] else rest;
-    return if (tail.len == 0) null else tail;
+    return if (rest.len == 0) null else rest;
 }
 
 fn completeFromHistory(token: []const u8) ?[]const u8 {
@@ -269,31 +270,38 @@ pub fn updateGhost(vim_state: *const editor.EditorState) void {
 }
 
 /// Prepend `cmd` to the in-memory history ring (newest at index 0), shifting
-/// entries right by one slot.
-/// Silently no-ops when cmd is empty or exceeds max_history_line.
-fn histPrepend(cmd: []const u8) void {
-    if (cmd.len == 0 or cmd.len > max_history_line) return;
+/// entries right by one slot. Returns true when the entry was inserted;
+/// empty, oversized, and consecutive-duplicate commands are no-ops.
+fn histPrepend(cmd: []const u8) bool {
+    if (cmd.len == 0 or cmd.len > max_history_line) return false;
     // Skip consecutive duplicates (shell convention): when the newest entry
     // already equals this command, re-running it must not stack the ring.
-    if (g.hist_count > 0 and std.mem.eql(u8, histEntry(0), cmd)) return;
+    if (g.hist_count > 0 and std.mem.eql(u8, histEntry(0), cmd)) return false;
 
     g.hist_head = if (g.hist_head == 0) max_history - 1 else g.hist_head - 1;
     const slot = &g.hist_entries[g.hist_head];
     @memcpy(slot[0..cmd.len], cmd);
     slot[cmd.len] = 0;
     if (g.hist_count < max_history) g.hist_count += 1;
+    return true;
 }
 
 fn histAppendToFile(cmd: []const u8) void {
     if (cmd.len == 0) return;
-    const home = std.mem.span(std.c.getenv("HOME") orelse return);
+    const home = std.mem.span(std.c.getenv("HOME") orelse {
+        log.warn("prompt: HOME unset; command history not persisted", .{});
+        return;
+    });
 
     var path_buf: [history_path_buf_len]u8 = undefined;
     const file_path = std.fmt.bufPrint(
         &path_buf,
         "{s}/{s}",
         .{ home, run_history_suffix },
-    ) catch return;
+    ) catch {
+        log.warn("prompt: history path exceeds {d} bytes; not persisted", .{history_path_buf_len});
+        return;
+    };
 
     const io = std.Options.debug_io;
     const parent = std.fs.path.dirname(file_path) orelse return;
@@ -301,19 +309,33 @@ fn histAppendToFile(cmd: []const u8) void {
         io,
         parent,
         @fromBackingInt(@intCast(0o700)),
-    ) catch return;
+    ) catch |err| {
+        log.warn("prompt: could not create history directory ({s}): {s}", .{ @errorName(err), parent });
+        return;
+    };
 
     // `truncate = false` appends: the create options have no append flag,
     // so the write offset comes from the current end of file.
     var file = std.Io.Dir.cwd().createFile(io, file_path, .{
         .truncate = false,
         .permissions = @fromBackingInt(@intCast(snapshot.restricted_file_mode)),
-    }) catch return;
+    }) catch |err| {
+        log.warn("prompt: could not open history file ({s}): {s}", .{ @errorName(err), file_path });
+        return;
+    };
     defer file.close(io);
 
-    const end = (file.stat(io) catch return).size;
-    file.writePositionalAll(io, cmd, end) catch return;
-    file.writePositionalAll(io, "\n", end + cmd.len) catch {};
+    const end = (file.stat(io) catch |err| {
+        log.warn("prompt: could not stat history file ({s}): {s}", .{ @errorName(err), file_path });
+        return;
+    }).size;
+    file.writePositionalAll(io, cmd, end) catch |err| {
+        log.warn("prompt: could not write history entry ({s}): {s}", .{ @errorName(err), file_path });
+        return;
+    };
+    file.writePositionalAll(io, "\n", end + cmd.len) catch |err| {
+        log.warn("prompt: could not terminate history entry ({s}): {s}", .{ @errorName(err), file_path });
+    };
 }
 
 /// Parse one line from a shell history file into `out`, returning its length
@@ -345,13 +367,16 @@ fn histParseLine(line: []const u8, out: []u8) usize {
 /// file must not push its newest entries out of reach of one bounded read.
 const hist_read_window: usize = 256 * 1024 - 1;
 
-/// Load history from `path` into the in-memory ring, processing lines in
-/// reverse so the newest entry ends up at index 0.
+/// Load the newest `budget` distinct entries from `path` into the in-memory
+/// ring. Entries are picked newest-first (so dedup keeps the most recent
+/// occurrence), then inserted oldest-first so `histPrepend` leaves the newest
+/// entry at index 0.
 /// One history-file line's span into the read window: written together
 /// on every scan step, read together when the line is consumed.
 const LineSpan = struct { start: usize, end: usize };
 
-fn histLoadFile(allocator: std.mem.Allocator, path: []const u8) void {
+fn histLoadFile(allocator: std.mem.Allocator, path: []const u8, budget: usize) void {
+    if (budget == 0 or g.hist_count >= max_history) return;
     const io = std.Options.debug_io;
     const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return;
     defer file.close(io);
@@ -375,9 +400,9 @@ fn histLoadFile(allocator: std.mem.Allocator, path: []const u8) void {
     }
 
     // Only the trailing max_lines lines are eligible: history consumers walk
-    // them back-to-front for newest-first priority, so dropping the head of
-    // an overgrown file keeps the freshest entries visible. The spans live in
-    // a ring indexed modulo max_lines.
+    // them newest-first, so dropping the head of an overgrown file keeps the
+    // freshest entries visible. The spans live in a ring indexed modulo
+    // max_lines.
     const max_lines = max_history * 2;
     var spans: [max_lines]LineSpan = undefined;
     var total: usize = 0;
@@ -401,25 +426,44 @@ fn histLoadFile(allocator: std.mem.Allocator, path: []const u8) void {
         seen.put(allocator, std.hash.Wyhash.hash(0, histEntry(di)), {}) catch {};
     }
 
-    // Walk the kept lines back-to-front so the newest entry ends up at index 0.
+    // Walk newest -> oldest so the most recent distinct entries survive dedup
+    // and any per-file budget cap.
+    const limit = @min(budget, max_history - g.hist_count);
+    const keep = @min(total, max_lines);
+    var picked: [max_history]LineSpan = undefined;
+    var picked_n: usize = 0;
     var li: usize = 0;
-    while (li < @min(total, max_lines)) : (li += 1) {
-        if (g.hist_count >= max_history) break;
+    while (li < keep and picked_n < limit) : (li += 1) {
         const ri = (total - 1 - li) % max_lines;
         const span = spans[ri];
-        const line = text[span.start..span.end];
-        const len = histParseLine(line, &out_line);
+        const len = histParseLine(text[span.start..span.end], &out_line);
         if (len == 0) continue;
         const h = std.hash.Wyhash.hash(0, out_line[0..len]);
         if (seen.contains(h)) continue;
-        histPrepend(out_line[0..len]);
         seen.put(allocator, h, {}) catch {};
+        picked[picked_n] = span;
+        picked_n += 1;
+    }
+
+    // Insert oldest -> newest: each histPrepend moves the entry to index 0,
+    // so the newest picked line finishes at index 0.
+    var pi: usize = picked_n;
+    while (pi > 0) {
+        pi -= 1;
+        const span = picked[pi];
+        const len = histParseLine(text[span.start..span.end], &out_line);
+        if (len == 0) continue;
+        _ = histPrepend(out_line[0..len]);
     }
 }
 
+/// Minimum slots reserved for each later history source so one overgrown file
+/// (typically the never-rotated run-history file) cannot starve the shells.
+const min_history_per_source: usize = 8;
+
 /// Load history from run -> bash -> zsh -> fish (load order).
-/// Because `histPrepend()` inserts at index 0, fish ends up with the highest
-/// suggestion priority in `updateGhost`.
+/// Because `histPrepend()` inserts at index 0, later files end up with the
+/// highest suggestion priority in `updateGhost`.
 pub fn loadHistory(allocator: std.mem.Allocator) void {
     g.is_hist_loaded = true;
     var path_buf: [history_path_buf_len]u8 = undefined;
@@ -431,21 +475,31 @@ pub fn loadHistory(allocator: std.mem.Allocator) void {
         ".zsh_history",
         ".local/share/fish/fish_history",
     };
-    for (history_suffixes) |suffix| {
-        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ home, suffix }) catch continue;
-        histLoadFile(allocator, path);
+    for (history_suffixes, 0..) |suffix, i| {
+        const remaining_sources = history_suffixes.len - 1 - i;
+        const reserve = remaining_sources * min_history_per_source;
+        const budget = max_history -| g.hist_count -| reserve;
+        if (budget == 0) continue;
+        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ home, suffix }) catch {
+            log.warn("prompt: history path for '{s}' exceeds {d} bytes; skipped", .{ suffix, history_path_buf_len });
+            continue;
+        };
+        histLoadFile(allocator, path, budget);
     }
 }
 
-/// Records the command in the run-history ring, then hands the exec to the
-/// global spawn facility (core/process/spawn.zig): WM-as-subreaper with a
-/// spawn-report pipe, plus workspace routing for any window the command opens
-/// (spawn-crossing suppression: it lands where the prompt was invoked).
-pub fn spawnCommand(cmd: []const u8) void {
-    histPrepend(cmd);
-    histAppendToFile(cmd);
-
+/// Records the command in the run-history ring and file on success, then hands
+/// the exec to the global spawn facility (core/process/spawn.zig):
+/// WM-as-subreaper with a spawn-report pipe, plus workspace routing for any
+/// window the command opens (spawn-crossing suppression: it lands where the
+/// prompt was invoked). Returns false when the spawn failed; failed commands
+/// are not recorded in history.
+pub fn spawnCommand(cmd: []const u8) bool {
     spawn.executeShellCommand(cmd) catch |err| {
         log.err("prompt: spawn failed ({s}): {s}", .{ @errorName(err), cmd });
+        return false;
     };
+    _ = histPrepend(cmd);
+    histAppendToFile(cmd);
+    return true;
 }
