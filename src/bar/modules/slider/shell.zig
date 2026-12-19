@@ -181,9 +181,6 @@ const Policy = struct {
     pub fn name(comptime idx: usize) []const u8 {
         return subs[idx].name;
     }
-    pub fn intervalMs(idx: usize) i64 {
-        return readIntervalMs(subs[idx]);
-    }
     pub fn intervalAfterRead(idx: usize) i64 {
         return readIntervalMs(subs[idx]);
     }
@@ -234,27 +231,11 @@ fn pctAt(idx: usize, offset: u16) u8 {
     return pctFromSlot(0, reservedWidth(idx), offset);
 }
 
-/// A control's presence, from the contract alone. Pure, so a fake `Sub` can
-/// exercise both directions without a backend -- the registry's own
-/// controls are all absent in a headless test.
-pub fn subPresent(sub: Sub) bool {
-    if (sub.level) |l| return l() != null;
-    return true;
-}
-
-/// A control's level, or null for "has not answered". Null HOOK means
-/// always present, and reports 0.
-pub fn subLevel(sub: Sub) ?u8 {
-    const l = sub.level orelse return 0;
-    return l();
-}
-
-/// The control's displayed level for the drag mapping, or 0 when it has not
-/// answered (the level an empty slider would draw, so a control that loses
-/// its backend mid-gesture settles at "nothing").
-pub fn subLevelOrZero(sub: Sub) u8 {
-    return subLevel(sub) orelse 0;
-}
+// Contract queries live on the leaf contract; re-exported here so callers
+// that reach the shell directly keep one name.
+pub const subPresent = submod.subPresent;
+pub const subLevel = submod.subLevel;
+pub const subLevelOrZero = submod.subLevelOrZero;
 
 /// Attribute one backend read result: a commit that landed since the last
 /// observed read means this read reflects our own write (possibly quantized
@@ -306,22 +287,6 @@ fn commitPreview(idx: usize, pct: u8) void {
     const sub = subs[idx];
     sub.write(.preview, pct);
     g_state[idx].throttle.apply(sub.commit_cost(), pct);
-}
-
-pub fn pollDeadlineMsFor(idx: usize) i32 {
-    return Lifecycle.pollDeadlineMsFor(idx);
-}
-
-pub fn onPollWakeupFor(idx: usize) void {
-    Lifecycle.onPollWakeupFor(idx);
-}
-
-pub fn consumeRedrawRequestFor(comptime idx: usize) bool {
-    return Lifecycle.consumeRedrawRequestFor(idx);
-}
-
-pub fn naturalWidthFor(comptime idx: usize, frame: *const contract.Frame, fallback: u16) u16 {
-    return Lifecycle.naturalWidthFor(idx, frame, fallback);
 }
 
 /// Drag-mode loading bar for one control: track, fill, centered percentage.
@@ -442,19 +407,48 @@ pub fn onDragEndFor(idx: usize, redraw: *const fn () void) void {
         redraw();
     }
 }
-/// Where the bar's painted-width report lands: the shared lifecycle hands it
-/// to this control's width state and folds a width-change request into the
-/// module's dirty flag.
-pub fn onPaintedFor(comptime idx: usize, width: u16) void {
-    Lifecycle.onPaintedFor(idx, width);
-}
-
 /// Bar (re)creation / config reload: drop the cached painted width so the
 /// next layout reserves the control's probe until it repaints at the new
 /// font/format, mark the wheel cursor stale, and disarm the poll lifecycle so
 /// a control removed from the layout stops waking the loop until redrawn.
-pub fn invalidateFor(comptime idx: usize) void {
+fn invalidateFor(comptime idx: usize) void {
     Lifecycle.invalidateWidthFor(idx);
     Lifecycle.disarmFor(idx);
     g_state[idx].scroll_stale = true;
+}
+
+/// The bar-module binding for control `idx` (comptime so each instantiation
+/// is a distinct segment with its own hooks into `subs[idx]`'s state): the
+/// shared lifecycle supplies poll/redraw/reservation, and the interaction
+/// hooks stay package-owned.
+pub fn segmentFor(comptime idx: usize) contract.Segment {
+    const Hooks = struct {
+        fn draw(ctx: *contract.DrawCtx, x: u16) anyerror!contract.Painted {
+            return drawFor(idx, ctx, x);
+        }
+        fn onClick(ctx: *const contract.ClickCtx) bool {
+            return onClickFor(idx, ctx);
+        }
+        fn onScroll(dir: i8, request_redraw: *const fn () void) bool {
+            return onScrollFor(idx, dir, request_redraw);
+        }
+        fn onDragMotion(offset: u16, request_redraw: *const fn () void) bool {
+            return onDragMotionFor(idx, offset, request_redraw);
+        }
+        fn onDragEnd(request_redraw: *const fn () void) void {
+            return onDragEndFor(idx, request_redraw);
+        }
+        fn invalidate() void {
+            invalidateFor(idx);
+        }
+    };
+    return Lifecycle.segmentFor(idx, .{
+        .name = subs[idx].name,
+        .clickable = true,
+        .draw = Hooks.draw,
+        .onClick = Hooks.onClick,
+        .onScroll = Hooks.onScroll,
+        .onDragMotion = Hooks.onDragMotion,
+        .onDragEnd = Hooks.onDragEnd,
+    }, Hooks.invalidate);
 }

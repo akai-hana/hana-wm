@@ -140,6 +140,7 @@ pub const FontBook = struct {
         self.measure_cache.deinit(self.allocator);
         if (self.sized_desc) |d| bindings.pango_font_description_free(d);
         if (self.current_font_desc) |desc| bindings.pango_font_description_free(desc);
+        bindings.g_object_unref(self.pango_layout);
     }
 
     pub fn loadFonts(self: *FontBook, font_names: []const []const u8) !void {
@@ -314,7 +315,6 @@ pub const FontBook = struct {
         const ctx = bindings.cairo_create(surface) orelse return null;
         defer bindings.cairo_destroy(ctx);
         var book = initBook(allocator, ctx, dpi) catch return null;
-        defer bindings.g_object_unref(book.pango_layout);
         defer book.deinit();
         if (font_names.len > 0) book.loadFonts(font_names) catch return null;
         const asc, const desc = book.getMetrics();

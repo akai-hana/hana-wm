@@ -453,7 +453,7 @@ pub fn fullscreenSetWindow(win: model.WindowId, want: ?bool) void {
         // registry.dispatchAll: that passes ONE argument set to every binder,
         // and this needs two calls with different arguments (clear the
         // previous winner, then set this one) plus a kind condition.
-        for (window_mods) |wm_mod| {
+        for (&window_mods) |*wm_mod| {
             if (wm_mod.setEwmhFullscreenState) |hook| {
                 if (kind == .switch_) {
                     if (prev_fs_win) |old| hook(old, false);

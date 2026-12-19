@@ -368,7 +368,7 @@ fn armFullscreenBarHideIfNeeded(
 /// deferred bar-hide when the restore opened a fresh claim.
 fn restoreTarget(m: *model.Model, win: model.WindowId) void {
     const had_occupant_before = reconcile_tails.currentOccupied(m);
-    registry.hide.callHook(.restoreWindow, .{ m, win });
+    restore(m, win);
     restoreAndFocus(m, win);
     armFullscreenBarHideIfNeeded(m, win, had_occupant_before);
 }
@@ -376,17 +376,14 @@ fn restoreTarget(m: *model.Model, win: model.WindowId) void {
 /// Restores a specific hidden window (title-bar click path).
 pub fn unminimize(win: model.WindowId) void {
     const m = pipeline.mut();
-    if (!registry.isMinimizedOnAnyWs(m, win)) return;
+    if (!isMinimized(m, win)) return;
     restoreTarget(m, win);
 }
 
 /// Slot-ordered single restore (LIFO/FIFO keybind paths).
 pub fn unminimizeOrdered(order: model.RestoreOrder) void {
     const m = pipeline.mut();
-    const win = (if (registry.hide.providerOf(.restoreCandidateOn)) |wm|
-        wm.hide.restoreCandidateOn.?(m, m.current, order)
-    else
-        null) orelse return;
+    const win = restoreCandidate(m, m.current, order) orelse return;
     restoreTarget(m, win);
 }
 
@@ -395,11 +392,10 @@ pub fn unminimizeOrdered(order: model.RestoreOrder) void {
 /// the same reconcile's covering branch).
 pub fn unminimizeAll() void {
     const m = pipeline.mut();
-    const wm = registry.hide.providerOf(.latestHiddenOnWs) orelse return;
     const ws = m.current;
-    const target = (wm.hide.latestHiddenOnWs.?(m, ws) orelse return);
+    const target = latestMinimizedBase(m, ws) orelse return;
     const had_occupant_before = reconcile_tails.currentOccupied(m);
-    registry.hide.callHook(.restoreOnWs, .{ m, ws });
+    restoreAllOnWs(m, ws);
     restoreAndFocus(m, target);
     if (model.coveringOccupantOn(m, m.current, .anchored_or_visible)) |occ|
         armFullscreenBarHideIfNeeded(m, occ, had_occupant_before);

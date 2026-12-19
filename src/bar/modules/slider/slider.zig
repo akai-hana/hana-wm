@@ -110,75 +110,14 @@ pub const Write = submod.Write;
 pub const CommitCost = submod.CommitCost;
 pub const Throttle = shell.Throttle;
 
-/// Contract queries over one `Sub`, implemented in the shell (which owns the
-/// registry elements they read through); wrappers keep the core's `Sub` in
-/// the signature so a fake sub still exercises both directions.
-pub fn subPresent(sub: Sub) bool {
-    return shell.subPresent(sub);
-}
+/// Contract queries over one `Sub`; the leaf owns them, pure and backend-free.
+pub const subPresent = submod.subPresent;
+pub const subLevel = submod.subLevel;
+pub const subLevelOrZero = submod.subLevelOrZero;
 
-pub fn subLevel(sub: Sub) ?u8 {
-    return shell.subLevel(sub);
-}
-
-pub fn subLevelOrZero(sub: Sub) u8 {
-    return shell.subLevelOrZero(sub);
-}
-
-/// The bar-module binding for control `i` (comptime so each instantiation is
-/// a distinct segment with its own hooks into `subs[i]`'s state). Emitted by
-/// build.zig per discovered control with a `pub const sub`, in the same
-/// alphabetical order as `subs`.
+/// The bar-module binding for control `i`: the shell owns the hook
+/// construction, while this wrapper keeps the package core's marker the
+/// generated segment registry discovers.
 pub fn segmentFor(comptime i: usize) contract.Segment {
-    const Hooks = struct {
-        fn poll() i32 {
-            return shell.pollDeadlineMsFor(i);
-        }
-        fn wakeup() void {
-            return shell.onPollWakeupFor(i);
-        }
-        fn redraw() bool {
-            return shell.consumeRedrawRequestFor(i);
-        }
-        fn naturalWidth(frame: *const contract.Frame, fallback: u16) u16 {
-            return shell.naturalWidthFor(i, frame, fallback);
-        }
-        fn draw(ctx: *contract.DrawCtx, x: u16) anyerror!contract.Painted {
-            return shell.drawFor(i, ctx, x);
-        }
-        fn onPainted(width: u16) void {
-            shell.onPaintedFor(i, width);
-        }
-        fn onClick(ctx: *const contract.ClickCtx) bool {
-            return shell.onClickFor(i, ctx);
-        }
-        fn onScroll(dir: i8, request_redraw: *const fn () void) bool {
-            return shell.onScrollFor(i, dir, request_redraw);
-        }
-        fn onDragMotion(offset: u16, request_redraw: *const fn () void) bool {
-            return shell.onDragMotionFor(i, offset, request_redraw);
-        }
-        fn onDragEnd(request_redraw: *const fn () void) void {
-            return shell.onDragEndFor(i, request_redraw);
-        }
-        fn invalidate() void {
-            shell.invalidateFor(i);
-        }
-    };
-    return .{
-        .name = subs[i].name,
-        .clickable = true,
-        .pollTimeoutMs = Hooks.poll,
-        .onPollWakeup = Hooks.wakeup,
-        .consumeRedrawRequest = Hooks.redraw,
-        .naturalWidth = Hooks.naturalWidth,
-        .draw = Hooks.draw,
-        .onPainted = Hooks.onPainted,
-        .onClick = Hooks.onClick,
-        .onScroll = Hooks.onScroll,
-        .onDragMotion = Hooks.onDragMotion,
-        .onDragEnd = Hooks.onDragEnd,
-        .invalidate = Hooks.invalidate,
-        .invalidateReloadCaches = Hooks.invalidate,
-    };
+    return shell.segmentFor(i);
 }

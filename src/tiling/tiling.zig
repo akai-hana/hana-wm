@@ -65,6 +65,8 @@ inline fn snapDimToIncrement(dim: u16, base: u16, inc: u16) u16 {
 // referring to `tiling.List` etc.
 pub const View = contract.View;
 pub const List = contract.List;
+pub const SplitEdge = port.SplitEdge;
+pub const SplitPlan = port.SplitPlan;
 /// Working context for a layout module pass: input view + output list, with the env's
 /// outer margins and min-pane dimension copied in so modules don't re-read `v.env`.
 pub const LayoutCtx = struct {
@@ -239,28 +241,28 @@ pub inline fn emitHidden(out: *List, win: model.WindowId) void {
     appendPlacement(out, win, contract.parked_rect, false);
 }
 
+/// Park every window in order (the degenerate-region fallback shared by layouts).
+pub inline fn emitAllHidden(out: *List, windows: []const model.WindowId) void {
+    for (windows) |win| emitHidden(out, win);
+}
+
 /// Region too small to subdivide (overflow share): place the focused window — falling
 /// back to the list head — on-screen inset by the doubled border, park every other
-/// window. Shared by fibonacci and leaf, whose "can't fit two children" fallbacks
-/// reduce to this shape.
+/// window. Walks `windows` in order so the emitted placements stay in View.order.
 pub inline fn emitOverflowShare(ctx: LayoutCtx, windows: []const model.WindowId, r: Region) void {
     // windows[0] is evaluated eagerly as focusedElse's fallback, so an empty slice
     // would trap before this case is even reachable.
     if (windows.len == 0) return;
     const top = focusedElse(ctx.v, windows, windows[0]);
     const margin = model.doubledBorder(ctx.m);
-    if (insetFits(r.w, r.h, margin)) {
-        emitView(ctx.v, ctx.out, top, insetRect(r.x, r.y, r.w, r.h, margin, ctx.min_dim));
-    } else {
-        // Region cannot hold even one pixel after the border: the min_dim floor would
-        // flare off the workarea, and parking is the honest rendering.
-        emitHidden(ctx.out, top);
-    }
-    // The "show one, hide the rest" fan-out. It appends unconditionally, which the
-    // monocle shape cannot use: monocle must land emitView for its top window at that
-    // window's own position in v.order.
+    const fits = insetFits(r.w, r.h, margin);
+    const rect = insetRect(r.x, r.y, r.w, r.h, margin, ctx.min_dim);
     for (windows) |w| {
-        if (w != top) emitHidden(ctx.out, w);
+        if (w == top and fits) {
+            emitView(ctx.v, ctx.out, w, rect);
+        } else {
+            emitHidden(ctx.out, w);
+        }
     }
 }
 
@@ -373,89 +375,11 @@ pub fn compute(kind: u8, v: *const View, out: *List) void {
     // layoutModule assigns `compute` unconditionally, so null can only be a misbuilt
     // registry entry — panic loudly instead of silently parking the whole workspace.
     const f = m.compute.?;
-    {
-        // The layout writes into SCRATCH; the engine emits into `out` in `v.order`
-        // position. Order is a property of the SINK (it consumes `out` positionally
-        // against a per-slot table from `order`), not something each layout can be
-        // trusted to reproduce: a traversal emitting `100 101 110 102..109` where the
-        // order said `100 101 102..110` hands each window another's rect -- a real
-        // screen bug no golden test can see (goldens identify windows by name).
-        var scratch: List = .{};
-        f(v, &scratch);
-        // The module-side half of the contract: one placement per window. emitInOrder
-        // REPAIRS a reordering but cannot invent a dropped window or split a doubled
-        // one, so those are caught HERE (debug; the raw-hook coverage check carries the
-        // same property into ReleaseFast tests).
-        std.debug.assert(scratchCoversOrder(v, &scratch));
-        emitInOrder(v, &scratch, out);
-    }
-    // One placement per window, in View.order order — emitInOrder's guarantee, pinned
-    // as a cheap invariant on the engine's own reordering pass (a failure is a bug in
-    // emitInOrder, not a layout module). Length first, then ids: a reordered `out` is
-    // the same wrong-screen outcome the repair exists to prevent.
+    f(v, out);
+    // Modules emit one placement per window in View.order; the sink consumes the
+    // list positionally against v.order, so a length/order violation is a bug.
     std.debug.assert(out.len == v.order.len);
     for (out.constSlice(), v.order) |p, win| std.debug.assert(p.win == win);
-}
-
-/// Whether `scratch` holds exactly one placement per window of `v.order` (count and
-/// set; order is emitInOrder's business). O(n^2), but only ever called under a debug
-/// assert.
-fn scratchCoversOrder(v: *const View, scratch: *const List) bool {
-    const ps = scratch.constSlice();
-    if (ps.len != v.order.len) return false;
-    for (v.order) |win| {
-        var seen: usize = 0;
-        for (ps) |p| {
-            if (p.win == win) seen += 1;
-        }
-        if (seen != 1) return false;
-    }
-    return true;
-}
-
-/// Re-emit `scratch` into `out` in `v.order` position.
-///
-/// Fast path: the layout already emitted in order (all registry layouts do — the only
-/// out-of-order shape still possible is emitOverflowShare's fan-out), so this is one
-/// comparison pass plus a copy. Otherwise each order position takes the placement
-/// naming its window, and `taken` stops a duplicate satisfying two positions —
-/// without it, a layout that emitted window 5 twice and dropped 4 would hand window
-/// 5's single rect to both positions: the same wrong-screen outcome wearing a
-/// passing length check.
-fn emitInOrder(v: *const View, scratch: *const List, out: *List) void {
-    const order = v.order;
-    const ps = scratch.constSlice();
-    if (ps.len == order.len) {
-        var already = true;
-        for (ps, order) |p, win| {
-            if (p.win != win) {
-                already = false;
-                break;
-            }
-        }
-        if (already) {
-            for (ps) |p| _ = out.append(p);
-            return;
-        }
-    }
-
-    var taken: [model.store_capacity]bool = @splat(false);
-    for (order) |win| {
-        var found = false;
-        for (ps, 0..) |p, k| {
-            if (taken[k] or p.win != win) continue;
-            taken[k] = true;
-            _ = out.append(p);
-            found = true;
-            break;
-        }
-        // No match: emit a placeholder so the placement COUNT still matches and the
-        // sink's positional indexing never runs off the end of `out`. A window is only
-        // missing when a module violated the one-placement-per-window contract —
-        // caught by the scratch coverage assert in debug; the placeholder keeps a
-        // release build degraded (one parked window) instead of misindexed.
-        if (!found) _ = out.append(.{ .win = win, .rect = contract.parked_rect, .visible = false });
-    }
 }
 
 /// Parses a layout variant VALUE-STRING into its ordinal slot: the index of the first
@@ -716,10 +640,9 @@ fn spawnHeadSlotOf(m: *const model.Model, home: model.WSId) ?usize {
     return 0;
 }
 
-/// Split plan for a tiled edge-drag. Only the master layout backs a split:
-/// left/right adjust the primary width, an interior stack divider adjusts the
-/// secondary balance. Any other layout (or no resolved layout) returns null so
-/// the caller falls back to float-detach.
+/// Split plan for a tiled edge-drag, dispatching to the layout's optional hook.
+/// A layout without one (or an unresolved kind) returns null so the caller falls
+/// back to float-detach.
 fn splitPlanOf(
     m: *const model.Model,
     win: model.WindowId,
@@ -730,38 +653,6 @@ fn splitPlanOf(
     kind: u8,
 ) ?port.SplitPlan {
     const md = contract.moduleOf(kind) orelse return null;
-    if (!std.mem.eql(u8, md.name, "master")) return null;
-    const p = m.viewParamsConst().*;
-    const base: port.SplitPlan = .{
-        .sign = if (primary_on_right) -1 else 1,
-        .start = 0,
-        .wa_w = @floatFromInt(wa.width),
-        .wa_h = @floatFromInt(wa.height),
-    };
-    switch (edge) {
-        .left, .right => {
-            var s = base;
-            s.knob = .primary;
-            s.start = p.primary_width;
-            return s;
-        },
-        .top, .bottom => {
-            // The slot index comes from the SAME order the layout places, so
-            // a foreign window shown by the all-view resolves too (its home
-            // list would not contain it).
-            var order_buf: [model.store_capacity]model.WindowId = undefined;
-            const order = order_buf[0..model.tiledOrderOnWs(m, m.current, &order_buf)];
-            const idx = std.mem.indexOfScalar(model.WindowId, order, win) orelse return null;
-            if (idx < p.primary_count) return null; // master rows: no knob
-            const outer = if (edge == .top)
-                rect.y <= wa.y
-            else
-                @as(i32, rect.y) + @as(i32, rect.height) >= wa.y + @as(i32, wa.height);
-            if (outer) return null;
-            var s = base;
-            s.knob = .balance;
-            s.start = p.secondary_balance;
-            return s;
-        },
-    }
+    const f = md.splitPlan orelse return null;
+    return f(m, win, edge, rect, wa, primary_on_right);
 }

@@ -89,24 +89,6 @@ pub fn parseTomlFile(allocator: std.mem.Allocator, path: []const u8) !?ParsedTom
 /// A parsed file plus the number of bytes it came from.
 pub const ParsedToml = struct { doc: parser.Document, bytes: usize };
 
-/// warn-and-skip wrapper around parseTomlFile, the "never crash on bad
-/// config" path `include` resolution takes. An entry file or a single-file
-/// location deliberately does NOT: there a read failure must propagate raw
-/// (see config.parseFileDoc). Failure marks the destination `had_errors`.
-fn tryParseTomlFile(
-    allocator: std.mem.Allocator,
-    path: []const u8,
-    dst: *parser.Document,
-) ?ParsedToml {
-    const parsed = parseTomlFile(allocator, path) catch |err| {
-        dst.had_errors = true;
-        log.warn("Skipping '{s}': {}", .{ path, err });
-        return null;
-    };
-    if (parsed == null) log.info("Skipping empty file: {s}", .{path});
-    return parsed;
-}
-
 /// The ReadSet choke point: byte ceiling, tally, merge into `dst`, log and
 /// path record. Every contributing file passes through here. A file that
 /// fails before reaching this is not recorded, so `read` holds exactly the
@@ -148,10 +130,21 @@ fn parseAndMerge(
             "A config dir or include list that large is almost certainly not a config.", .{ max_config_files, path });
         return error.TooManyConfigFiles;
     }
-    const parsed = tryParseTomlFile(allocator, path, dst) orelse return null;
-    const owned = parsed.doc;
-    try mergeAndRecord(allocator, dst, read, &owned, parsed.bytes, path, msg);
-    return owned;
+    // Warn-and-skip is the "never crash on bad config" path `include`
+    // resolution takes: a bad file marks the destination `had_errors` rather
+    // than propagating. An entry file or single-file location deliberately
+    // does NOT take this path (see config.parseFileDoc).
+    const parsed = parseTomlFile(allocator, path) catch |err| {
+        dst.had_errors = true;
+        log.warn("Skipping '{s}': {}", .{ path, err });
+        return null;
+    };
+    const owned = parsed orelse {
+        log.info("Skipping empty file: {s}", .{path});
+        return null;
+    };
+    try mergeAndRecord(allocator, dst, read, &owned.doc, owned.bytes, path, msg);
+    return owned.doc;
 }
 
 /// Merges files listed in `include = [...]` from `src_doc` into `dst`;
@@ -361,15 +354,6 @@ pub const search_order = [_]SearchLoc{
 };
 
 pub const SearchLoc = enum { xdg_dir, local_dir, xdg_file, local_file };
-
-/// One resolved search location: where to look, how to read it, and whether
-/// the source is a directory (which the re-exec snapshot records). Built per
-/// tag inside `loadConfigDefault`.
-pub const SearchAttempt = struct {
-    path: []const u8,
-    load: LoadFn,
-    is_dir: bool,
-};
 
 /// XDG config-home resolution, the one place that policy lives.
 ///

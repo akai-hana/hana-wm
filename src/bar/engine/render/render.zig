@@ -126,8 +126,8 @@ fn minimizedCollect(
     allocator: std.mem.Allocator,
 ) void {
     const mm: *const model.Model = @ptrCast(@alignCast(m));
-    if (collect_hidden_set) |wm|
-        wm.hide.collectHiddenSet.?(mm, set, allocator);
+    if (collect_hidden_set) |hooks|
+        hooks.collectHiddenSet.?(mm, set, allocator);
 }
 
 // State operations: damage bookkeeping, click-bound recording, clock scope and

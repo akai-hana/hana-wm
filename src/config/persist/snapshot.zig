@@ -64,33 +64,6 @@ const SourceFile = struct {
 /// One resolved config file's identity, captured when it is snapshotted.
 const FileStamp = struct { size: u64, mtime: i96 };
 
-/// The config files the most recent successful load consumed, in merge order,
-/// paired with the arena that owns their bytes. Module-level because the set
-/// must outlive the load-scoped parse arena (it is consumed at snapshot time,
-/// after the load has returned), and because discarding it wholesale is then
-/// one arena reset. `publishReadFiles` installs a FRESH pair per load and frees
-/// the previous one. Read (never owned) by `rememberGoodSource`.
-var read_files: ?struct {
-    arena: std.heap.ArenaAllocator,
-    paths: []const []const u8,
-} = null;
-
-/// Publishes this load's resolved file set, releasing the previous load's.
-pub fn publishReadFiles(items: []const []const u8) !void {
-    if (read_files) |*rf| rf.arena.deinit();
-    read_files = null;
-    var fresh: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
-    errdefer fresh.deinit();
-    const a = fresh.allocator();
-    var out: std.ArrayList([]const u8) = .empty;
-    try out.ensureTotalCapacity(a, items.len);
-    // Copy the bytes, not just the slice headers: `items` aliases the
-    // load-scoped parse arena, which the caller resets as soon as this load
-    // returns, long before refreshSnapshot reads the set.
-    for (items) |p| try out.append(a, try a.dupe(u8, p));
-    read_files = .{ .arena = fresh, .paths = out.items };
-}
-
 /// Dupe `items` into a freshly allocated `SourceFile` list owned by
 /// `allocator`; released with `freeSourceFiles`. Stamps start null: a fresh
 /// record is not known to mirror any prior snapshot.
@@ -130,10 +103,15 @@ fn sameSourceList(a: []const SourceFile, b: []const SourceFile) bool {
     return true;
 }
 
-pub fn rememberGoodSource(allocator: std.mem.Allocator, path: []const u8, is_dir: bool) void {
+pub fn rememberGoodSource(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    is_dir: bool,
+    read_paths: []const []const u8,
+) void {
     // OOM is silent: the snapshot just keeps the previous good source.
     const duped = allocator.dupe(u8, path) catch return;
-    const files = dupeSourceFiles(allocator, if (read_files) |*rf| rf.paths else &.{}) catch {
+    const files = dupeSourceFiles(allocator, read_paths) catch {
         allocator.free(duped);
         return;
     };

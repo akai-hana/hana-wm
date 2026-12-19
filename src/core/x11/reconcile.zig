@@ -671,19 +671,17 @@ fn sendConfigure(
     flags: ConfigureFlags,
     tracing: bool,
 ) void {
-    if (tracing) trace.outbound(win, "configure", switch (flags.geom) {
-        true => if (flags.bw) std.fmt.bufPrint(&trace_buf, "{d}x{d}+{d}+{d} bw={d} stack={s}", .{
-            rect.width,                        rect.height, rect.x, rect.y, bw,
-            if (flags.raise) "above" else "-",
-        }) catch "rect" else std.fmt.bufPrint(&trace_buf, "{d}x{d}+{d}+{d} stack={s}", .{
-            rect.width,                        rect.height, rect.x, rect.y,
-            if (flags.raise) "above" else "-",
-        }) catch "rect",
-        false => std.fmt.bufPrint(&trace_buf, "bw={d} stack={s}", .{
-            bw,
-            if (flags.raise) "above" else "-",
-        }) catch "bw",
-    });
+    if (tracing) {
+        const stack = if (flags.raise) "above" else "-";
+        const text = if (flags.geom)
+            if (flags.bw)
+                std.fmt.bufPrint(&trace_buf, "{d}x{d}+{d}+{d} bw={d} stack={s}", .{ rect.width, rect.height, rect.x, rect.y, bw, stack }) catch "rect"
+            else
+                std.fmt.bufPrint(&trace_buf, "{d}x{d}+{d}+{d} stack={s}", .{ rect.width, rect.height, rect.x, rect.y, stack }) catch "rect"
+        else
+            std.fmt.bufPrint(&trace_buf, "bw={d} stack={s}", .{ bw, stack }) catch "bw";
+        trace.outbound(win, "configure", text);
+    }
     snk.configure(win, .{
         .rect = if (flags.geom) rect else null,
         .bw = if (flags.bw) bw else null,

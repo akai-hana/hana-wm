@@ -167,11 +167,20 @@ pub fn build(b: *std.Build) !void {
     //   all_tiling   every layout file at once
     //   all_segments every bar-segment file at once
     //   orphan       a `*_config` fragment left behind by its owner (negative)
+    // Derive the generated-registry inputs once and share them between the
+    // manifest and buildGeneratedModules: source scans are memoized, but the
+    // spec/subs derivation passes themselves must not run twice.
+    const layout_rels = try layoutModuleRels(b, &discovery);
+    const sub_specs = try discoverSubRegistrySpecs(b, &discovery);
+    var bound_subs = std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)){};
+    for (sub_specs) |spec| {
+        _ = try boundSubStems(b, &discovery, spec, &bound_subs);
+    }
+    const seg_rels = try barSegmentRels(b, &discovery, sub_specs, &bound_subs);
     {
         var rows: std.ArrayList(u8) = .empty;
         defer rows.deinit(b.allocator);
 
-        const layout_rels = try layoutModuleRels(b, &discovery);
         for (layout_rels.items) |rel| {
             try rows.print(b.allocator, "layout\t{s}\t{s}\n", .{ std.fs.path.stem(rel), rel });
         }
@@ -181,7 +190,6 @@ pub fn build(b: *std.Build) !void {
         }
         try rows.append(b.allocator, '\n');
 
-        const seg_rels = try barSegmentRels(b, &discovery);
         for (seg_rels.items) |rel| {
             try rows.print(b.allocator, "bar_segment\t{s}\t{s}\n", .{ std.fs.path.stem(rel), rel });
         }
@@ -226,7 +234,7 @@ pub fn build(b: *std.Build) !void {
         manifest_step.dependOn(&b.addSystemCommand(&.{ "printf", "%s", rows.items }).step);
     }
 
-    const gen = try buildGeneratedModules(b, &discovery, config_fragments, build_opts, target, optimize);
+    const gen = try buildGeneratedModules(b, &discovery, config_fragments, build_opts, target, optimize, sub_specs, &bound_subs);
     const build_opts_mod = gen.build_opts_mod;
     const surfaces_mod = gen.surfaces_mod;
     const has_usr = gen.has_usr;
@@ -313,15 +321,14 @@ fn layoutModuleRels(
 fn barSegmentRels(
     b: *std.Build,
     discovery: *const Module.DiscoveryContext,
+    sub_specs: []const SubRegistrySpec,
+    bound_subs: *const std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)),
 ) !std.ArrayList([]const u8) {
     var rels: std.ArrayList([]const u8) = .empty;
     errdefer rels.deinit(b.allocator);
-    const sub_specs = try discoverSubRegistrySpecs(b, discovery);
     for (sub_specs) |spec| {
         if (!spec.bar_segments) continue;
-        var bound: std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)) = .{};
-        defer bound.deinit(b.allocator);
-        const stems = (try boundSubStems(b, discovery, spec, &bound)) orelse continue;
+        const stems = bound_subs.get(spec.package) orelse continue;
         for (stems.items) |stem| {
             const rel = discovery.source_paths.get(stem) orelse continue;
             try rels.append(b.allocator, rel);
@@ -402,28 +409,74 @@ const FeatureSet = struct {
     /// Feature name -> is-it-built bool, for `readTestGate`. A gate a test
     /// declares in its own source resolves through this; naming a feature
     /// that does not exist is a hard error in the reader, not a silent skip.
-    fn featureFlags(self: FeatureSet) [17]FeatureFlag {
-        return [_]FeatureFlag{
-            .{ .name = "tiling", .on = self.has_tiling },
-            .{ .name = "floating", .on = self.has_floating },
-            .{ .name = "minimize", .on = self.has_minimize },
-            .{ .name = "fullscreen", .on = self.has_fullscreen },
-            .{ .name = "workspaces", .on = self.has_workspaces },
-            .{ .name = "borders", .on = self.has_borders },
-            .{ .name = "bar", .on = self.has_bar },
-            .{ .name = "vim", .on = self.has_vim },
-            .{ .name = "seg_clock", .on = self.has_seg_clock },
-            .{ .name = "seg_carousel", .on = self.has_seg_carousel },
-            .{ .name = "seg_prompt", .on = self.has_seg_prompt },
-            .{ .name = "seg_systatus", .on = self.has_seg_systatus },
-            .{ .name = "seg_brightness", .on = self.has_seg_brightness },
-            .{ .name = "seg_slider", .on = self.has_seg_slider },
-            .{ .name = "seg_title", .on = self.has_seg_title },
-            .{ .name = "level", .on = self.has_level },
-            .{ .name = "volume", .on = self.has_volume },
-        };
+    /// Derived from the struct fields (`has_*` -> flag name) so adding a
+    /// feature cannot leave the flag table stale.
+    fn featureFlags(self: FeatureSet) [@typeInfo(FeatureSet).@"struct".field_names.len]FeatureFlag {
+        const fields = @typeInfo(FeatureSet).@"struct".field_names;
+        var out: [fields.len]FeatureFlag = undefined;
+        inline for (fields, 0..) |name, i| {
+            out[i] = .{ .name = name["has_".len..], .on = @field(self, name) };
+        }
+        return out;
     }
 };
+
+/// One field's presence source: a `has_*` FeatureSet field is on only when
+/// every listed module stem was discovered. `publish` marks the subset exposed
+/// to source as `build_options` bools; private flags (test/plugin gates, lib
+/// linkage) stay in this table only.
+const FeatureDef = struct {
+    field: []const u8,
+    stems: []const []const u8,
+    publish: bool = false,
+};
+
+const feature_defs = [_]FeatureDef{
+    .{ .field = "has_tiling", .stems = &.{"tiling"}, .publish = true },
+    .{ .field = "has_floating", .stems = &.{"window.floating"}, .publish = true },
+    .{ .field = "has_minimize", .stems = &.{"window.minimize"}, .publish = true },
+    .{ .field = "has_fullscreen", .stems = &.{"window.fullscreen"}, .publish = true },
+    .{ .field = "has_workspaces", .stems = &.{"window.workspaces"}, .publish = true },
+    // The borders contract family is unbound when absent, so no flag is
+    // published: only test gates and plugin specs ask.
+    .{ .field = "has_borders", .stems = &.{"window.borders"} },
+    // The bar exists only if all four internals are discovered; missing any
+    // one forfeits the whole bar.
+    .{ .field = "has_bar", .stems = &.{ "drawing", "win", "segment", "bar" }, .publish = true },
+    .{ .field = "has_vim", .stems = &.{"bar.vim"} },
+    .{ .field = "has_seg_clock", .stems = &.{"bar.clock"} },
+    .{ .field = "has_seg_carousel", .stems = &.{"bar.carousel"} },
+    .{ .field = "has_seg_prompt", .stems = &.{"bar.prompt"} },
+    .{ .field = "has_seg_systatus", .stems = &.{"bar.systatus"} },
+    .{ .field = "has_seg_brightness", .stems = &.{"bar.brightness"} },
+    .{ .field = "has_seg_slider", .stems = &.{"bar.slider"} },
+    .{ .field = "has_seg_title", .stems = &.{"bar.title"} },
+    .{ .field = "has_level", .stems = &.{"bar.level"} },
+    .{ .field = "has_volume", .stems = &.{"bar.volume"} },
+};
+
+comptime {
+    @setEvalBranchQuota(100_000);
+    const field_names = @typeInfo(FeatureSet).@"struct".field_names;
+    for (field_names) |name| {
+        if (!std.mem.startsWith(u8, name, "has_"))
+            @compileError("FeatureSet field '" ++ name ++ "' must start with 'has_'");
+        var matches: usize = 0;
+        for (feature_defs) |def| {
+            if (std.mem.eql(u8, def.field, name)) matches += 1;
+        }
+        if (matches != 1)
+            @compileError("feature_defs must define FeatureSet field '" ++ name ++ "' exactly once");
+    }
+    for (feature_defs) |def| {
+        var found = false;
+        for (field_names) |name| {
+            if (std.mem.eql(u8, name, def.field)) found = true;
+        }
+        if (!found)
+            @compileError("feature_defs names unknown FeatureSet field '" ++ def.field ++ "'");
+    }
+}
 
 /// True when the build will generate the `tiling_modules` registry: at least
 /// one layout module binds the `Layout` contract. This is NOT `has_tiling`
@@ -457,56 +510,21 @@ fn hasTilingRegistry(discovery: *const Module.DiscoveryContext) bool {
 fn probeFeatures(discovery: *const Module.DiscoveryContext, build_opts: *std.Build.Step.Options) FeatureSet {
     // Derived from the walk, not a fresh stat: a directory left behind after
     // its module files were removed no longer claims the flag.
-    const has_tiling = discovery.modules.contains("tiling");
-    build_opts.addOption(bool, "has_tiling", has_tiling);
+    var features: FeatureSet = undefined;
+    inline for (feature_defs) |def| {
+        var on = true;
+        inline for (def.stems) |stem| {
+            if (!discovery.modules.contains(stem)) on = false;
+        }
+        @field(features, def.field) = on;
+        if (def.publish) build_opts.addOption(bool, def.field, on);
+    }
+    if (!features.has_tiling and !features.has_floating) {
+        @panic("hana requires at least one windowing paradigm: src/tiling/ or src/window/modules/floating.zig");
+    }
     // Separate from `has_tiling`: the registry exists only while a layout
     // module does (see hasTilingRegistry).
     build_opts.addOption(bool, "has_tiling_registry", hasTilingRegistry(discovery));
-    const has_floating = discovery.modules.contains("window.floating");
-    build_opts.addOption(bool, "has_floating", has_floating);
-    if (!has_tiling and !has_floating) {
-        @panic("hana requires at least one windowing paradigm: src/tiling/ or src/window/modules/floating.zig");
-    }
-    const has_minimize = discovery.modules.contains("window.minimize");
-    build_opts.addOption(bool, "has_minimize", has_minimize);
-    const has_fullscreen = discovery.modules.contains("window.fullscreen");
-    build_opts.addOption(bool, "has_fullscreen", has_fullscreen);
-    const has_workspaces = discovery.modules.contains("window.workspaces");
-    build_opts.addOption(bool, "has_workspaces", has_workspaces);
-
-    // The borders module (border policy: color/width sweeps + reconcile
-    // color hook). NOT published as a build option: nothing outside the
-    // test gate table and the modularity matrix needs to ask; the window
-    // layer reaches it only through the `borders` contract family, whose
-    // hooks are simply unbound when the module is absent.
-    const has_borders = discovery.modules.contains("window.borders");
-
-    // The bar exists only if all four internals are discovered; missing any
-    // one forfeits the whole bar.
-    const has_drawing = discovery.modules.contains("drawing");
-    const has_bar_win = discovery.modules.contains("win");
-    const has_bar_segment = discovery.modules.contains("segment");
-    const has_bar_orchestrator = discovery.modules.contains("bar");
-    const has_bar = has_bar_orchestrator and has_drawing and has_bar_win and has_bar_segment;
-    build_opts.addOption(bool, "has_bar", has_bar);
-
-    // Consumed only by the test gate table and the plugin-template specs
-    // below, so these are never published as build options.
-    const has_seg_clock = discovery.modules.contains("bar.clock");
-    const has_seg_carousel = discovery.modules.contains("bar.carousel");
-    const has_seg_prompt = discovery.modules.contains("bar.prompt");
-    const has_seg_systatus = discovery.modules.contains("bar.systatus");
-    const has_seg_brightness = discovery.modules.contains("bar.brightness");
-    const has_seg_slider = discovery.modules.contains("bar.slider");
-    const has_seg_title = discovery.modules.contains("bar.title");
-    // Level and volume are module-published too: tests vary which segment is
-    // present, so their presence cannot be inferred from a seg_* flag.
-    const has_level = discovery.modules.contains("bar.level");
-    const has_volume = discovery.modules.contains("bar.volume");
-
-    // The vim-modal prompt engine: its presence gates the engine test; the
-    // engine is a prompt addon, so its tests also require the host package.
-    const has_vim = discovery.modules.contains("bar.vim");
 
     // Remaining has_* options: derived from the discovered module set.
     const optional_features = [_]struct { option: []const u8, stem: []const u8 }{
@@ -515,25 +533,7 @@ fn probeFeatures(discovery: *const Module.DiscoveryContext, build_opts: *std.Bui
     for (optional_features) |feature| {
         build_opts.addOption(bool, feature.option, discovery.modules.contains(feature.stem));
     }
-    return .{
-        .has_tiling = has_tiling,
-        .has_floating = has_floating,
-        .has_minimize = has_minimize,
-        .has_fullscreen = has_fullscreen,
-        .has_workspaces = has_workspaces,
-        .has_borders = has_borders,
-        .has_bar = has_bar,
-        .has_vim = has_vim,
-        .has_seg_clock = has_seg_clock,
-        .has_seg_carousel = has_seg_carousel,
-        .has_seg_prompt = has_seg_prompt,
-        .has_seg_systatus = has_seg_systatus,
-        .has_seg_brightness = has_seg_brightness,
-        .has_seg_slider = has_seg_slider,
-        .has_seg_title = has_seg_title,
-        .has_level = has_level,
-        .has_volume = has_volume,
-    };
+    return features;
 }
 
 /// Generated registration modules: the /usr probe memo, the chrome-surface
@@ -590,6 +590,8 @@ fn buildGeneratedModules(
     build_opts: *std.Build.Step.Options,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    sub_specs: []const SubRegistrySpec,
+    bound_subs: *std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)),
 ) !GeneratedModules {
     // Generated registration modules. Built after discovery (the contract-bound
     // modules must exist to be imported by name) but before injectShared
@@ -613,27 +615,15 @@ fn buildGeneratedModules(
     // deterministic dispatch order. This runs before `buildOwnerRegistries`,
     // which consumes those lists.
     var registry = try OwnerRegistry.run(discovery);
-    // Sub-addon registries, derived from what the tree imports (see
-    // `discoverSubRegistrySpecs`): discovered here so the reserved-name check
-    // below sees the `<package>_subs` names they will claim.
-    const sub_specs = try discoverSubRegistrySpecs(b, discovery);
+    // Sub-addon specs and bound-sub lists arrive precomputed from build():
+    // shared with the modularity manifest so neither pass runs twice.
     try validateRegistryNames(b, &registry, &discovery.modules, sub_specs);
     // Contract names are read from the modules' own `pub const module`
     // declarations (typed or via the segment builder), never from a hand-written table.
     // The classification is single-read memoized during discovery, so this
     // pass adds no source re-reads.
     try deriveOwnerContracts(b, discovery, &registry);
-    // Precompute each package's bound-sub list (siblings self-declaring the
-    // binding, sorted alphabetically) BEFORE either consumer needs it: every
-    // generated `<package>_subs` registry is one such list, and the
-    // `segmentFor(i)` entries a `bar_segments` package contributes to
-    // `bar_modules` index the SAME sorted list (`i` == `subs[i]`), so the two
-    // orderings can never drift from each other.
-    var bound_subs = std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)){};
-    for (sub_specs) |spec| {
-        _ = try boundSubStems(b, discovery, spec, &bound_subs);
-    }
-    var owner_modules = try buildOwnerRegistries(b, &discovery.modules, target, optimize, &registry, &bound_subs, sub_specs);
+    var owner_modules = try buildOwnerRegistries(b, &discovery.modules, target, optimize, &registry, bound_subs, sub_specs);
     // Package sub-addon registries (`<package>_subs`), generated from file
     // presence the same way the owner registries are, so a package core
     // (systatus, prompt, title, ...) never names one of its addon siblings
@@ -763,25 +753,6 @@ fn wireUnitTests(
         "struts_test",
     };
     {
-        // The discovered *_test set; every test_gates row must appear in it.
-        var discovered = std.StringHashMap(void).init(b.allocator);
-        defer discovered.deinit();
-        var discover_it = discovery.modules.iterator();
-        while (discover_it.next()) |entry| {
-            if (std.mem.endsWith(u8, entry.key_ptr.*, "_test"))
-                try discovered.put(entry.key_ptr.*, {});
-        }
-        // A row left behind by a renamed or deleted test file would sit silent
-        // forever: nothing wires it, so the mistake would surface nowhere.
-        for (test_gates) |g| {
-            if (!discovered.contains(g)) {
-                std.debug.print(
-                    "build: test_gates row '{s}' has no discovered *_test module; remove or rename it\n",
-                    .{g},
-                );
-                return error.StaleTestGate;
-            }
-        }
         // Iterate a SORTED stem list, not the discovery map's iterator:
         // map order is unspecified, so the order test binaries are created in
         // -- and therefore the order the X-gated chain below is assembled in
@@ -790,13 +761,31 @@ fn wireUnitTests(
         // reproducible to bisect a flaky integration test.
         var stems: std.ArrayList([]const u8) = .empty;
         defer stems.deinit(b.allocator);
-        var discover2 = discovery.modules.iterator();
-        while (discover2.next()) |entry| {
+        var discover_it = discovery.modules.iterator();
+        while (discover_it.next()) |entry| {
             if (std.mem.endsWith(u8, entry.key_ptr.*, "_test")) {
                 try stems.append(b.allocator, entry.key_ptr.*);
             }
         }
         std.mem.sort([]const u8, stems.items, {}, lessStrings);
+        // A row left behind by a renamed or deleted test file would sit silent
+        // forever: nothing wires it, so the mistake would surface nowhere.
+        for (test_gates) |g| {
+            var found = false;
+            for (stems.items) |stem| {
+                if (std.mem.eql(u8, stem, g)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                std.debug.print(
+                    "build: test_gates row '{s}' has no discovered *_test module; remove or rename it\n",
+                    .{g},
+                );
+                return error.StaleTestGate;
+            }
+        }
 
         // Test-count floor (P1-27, re-landed): a test file that silently
         // vanishes (rename without the tree noticing, an over-broad delete)

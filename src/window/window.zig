@@ -120,10 +120,7 @@ pub fn reloadBorders() void {
 /// themselves (the module's `resolveBorderColorWith`), not here: the
 /// reconciler zeroes covered/parked windows via its own desire policy.
 pub fn borderColorOf(win: model_mod.WindowId, m: *const model_mod.Model) u32 {
-    if (registry.borders.providerOf(.colorOf)) |wm| {
-        const hook = wm.borders.colorOf orelse return 0;
-        return hook(win, m);
-    }
+    if (registry.borders.providerOf(.colorOf)) |hooks| return hooks.colorOf.?(win, m);
     return 0;
 }
 
@@ -294,7 +291,6 @@ pub fn init(alloc: std.mem.Allocator) !void {
     // only user; contract's two dispatch primitives are providerOf +
     // callAll).
     for (window_mods) |wm| if (wm.init) |f| try f();
-    focus.reset();
     // Admission sub-state (spawn queue, rules maps): reset and rules-map
     // rebuild live with the admission policy in admission.zig.
     admission.init(alloc);
@@ -311,10 +307,6 @@ pub fn deinit() void {
     // Free the admission sub-state's heap-backed memory (spawn queue,
     // rules maps) before its reset wipes the struct.
     admission.deinit();
-    // Clear the focus-property cache before focus deinit,
-    // whose managed-window sweeps must not encounter a partially-valid
-    // cache.
-    focus.reset();
     focus.deinit();
     pipeline.clearFocusMru();
     // Empty the child cache so accidental post-deinit lookups MISS instead

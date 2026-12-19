@@ -157,15 +157,20 @@ pub const XkbState = struct {
             return error.XkbContextFailed;
         errdefer xkb.xkb_context_unref(ctx);
 
-        try retrySetup(xcb_conn);
+        try withRetries(void, xcb_conn, setupOnce, error.XkbSetupFailed);
 
         // After the extension is negotiated; see `xkb_detectable_auto_repeat_mask` for
         // why correct held-key repeat handling requires this.
         enableDetectableAutoRepeat(xcb_conn);
 
-        const device_id = try retryDeviceId(xcb_conn);
+        const device_id = try withRetries(i32, xcb_conn, deviceOnce, error.XkbNoKeyboard);
 
-        const built = try retryKeymap(ctx, xcb_conn, device_id);
+        const built = try withRetries(
+            BuiltKeymap,
+            keymapOnceArgs{ .ctx = ctx, .conn = xcb_conn, .device_id = device_id },
+            keymapOnce,
+            error.XkbKeymapFailed,
+        );
         errdefer xkb.xkb_keymap_unref(built.km);
         const keystate = xkb.xkb_state_new(built.km) orelse return error.XkbStateFailed;
         return XkbState{
@@ -285,18 +290,11 @@ pub const XkbState = struct {
     }
 };
 
-/// Sleeps between retry attempts (skipped on the final one). Uses nanosleep directly
-/// (std.time.sleep is absent in this Zig build) and resumes on EINTR (the WM's SIGCHLD
-/// handler can interrupt it) so a signal can't shorten it.
-fn retryDelay(attempt: u8) void {
-    if (attempt >= max_xkb_retries - 1) return;
-    core.sleepMs(xkb_retry_delay_ms);
-}
-
 /// Shared early-startup retry skeleton behind the three XKB probes: runs
-/// `attempt(args)` up to max_xkb_retries times with `retryDelay` between, accepting
-/// the first non-null result and falling back to `failure` when every try fails. Each
-/// probe reports "not ready yet" as null.
+/// `attempt(args)` up to max_xkb_retries times, accepting the first non-null
+/// result and falling back to `failure` when every try fails. Each probe
+/// reports "not ready yet" as null; the final attempt is not followed by a
+/// delay.
 fn withRetries(
     comptime T: type,
     args: anytype,
@@ -305,7 +303,7 @@ fn withRetries(
 ) !T {
     for (0..max_xkb_retries) |i| {
         if (attempt(args)) |result| return result;
-        retryDelay(@intCast(i));
+        if (i + 1 < max_xkb_retries) core.sleepMs(xkb_retry_delay_ms);
     }
     return failure;
 }
@@ -324,21 +322,9 @@ fn setupOnce(conn: core.Connection) ?void {
     return if (ok == 0) null else {};
 }
 
-/// Retries xkb_x11_setup_xkb_extension; the extension may not be ready immediately at
-/// WM startup.
-fn retrySetup(xcb_conn: core.Connection) !void {
-    _ = try withRetries(void, xcb_conn, setupOnce, error.XkbSetupFailed);
-}
-
 fn deviceOnce(conn: core.Connection) ?i32 {
     const device_id = xkb.xkb_x11_get_core_keyboard_device_id(@ptrCast(conn));
     return if (device_id == -1) null else device_id;
-}
-
-/// Retries xkb_x11_get_core_keyboard_device_id; the core keyboard device may not be
-/// enumerable yet in the same early-startup window retrySetup guards.
-fn retryDeviceId(xcb_conn: core.Connection) !i32 {
-    return withRetries(i32, xcb_conn, deviceOnce, error.XkbNoKeyboard);
 }
 
 /// Builds a fresh keysym table for the connection's current keymap.
@@ -373,15 +359,4 @@ fn keymapOnce(args: keymapOnceArgs) ?BuiltKeymap {
         .table = built.table,
         .reverse = keymap.buildReverseIndex(built.table),
     };
-}
-
-/// Retries keymap creation, accepting only a sufficiently populated keymap to guard
-/// against early-startup races.
-fn retryKeymap(ctx: *xkb_context, conn: core.Connection, device_id: i32) !BuiltKeymap {
-    return withRetries(
-        BuiltKeymap,
-        keymapOnceArgs{ .ctx = ctx, .conn = conn, .device_id = device_id },
-        keymapOnce,
-        error.XkbKeymapFailed,
-    );
 }

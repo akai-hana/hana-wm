@@ -139,6 +139,15 @@ pub const Layout = struct {
     /// pipeline choke point applies the delta; layout modules never receive a
     /// mutable pointer into the model.
     preReconcile: ?*const fn (model.LayoutParams, usize, u16) model.LayoutParams = null,
+    /// Optional edge-drag split plan; null means the layout has no split knob.
+    splitPlan: ?*const fn (
+        *const model.Model,
+        model.WindowId,
+        port.SplitEdge,
+        model.Rect,
+        model.Rect,
+        bool,
+    ) ?port.SplitPlan = null,
     // Bar rendering metadata (layout/variants segments render generically).
     icon: ?[]const u8 = null,
     indicators: ?[]const []const u8 = null,

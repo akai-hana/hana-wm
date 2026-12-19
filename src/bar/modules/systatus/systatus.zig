@@ -135,9 +135,6 @@ const Policy = struct {
     pub fn name(comptime idx: usize) []const u8 {
         return subs[idx].name;
     }
-    pub fn intervalMs(_: usize) i64 {
-        return readIntervalMs();
-    }
     pub fn intervalAfterRead(idx: usize) i64 {
         // The read just updated `absent`: a readout that collapsed on this
         // tick backs off, one that recovered returns to the fast cadence.
@@ -239,30 +236,12 @@ fn refresh(idx: usize) bool {
     return changed;
 }
 
-/// Poll deadline for readout `idx`: the segment doesn't arm itself until its
-/// first draw, so an unconfigured readout never wakes the loop. Returns -1
-/// while unarmed, ms until the next read otherwise (0 = due now).
-fn pollDeadlineMsFor(comptime idx: usize) i32 {
-    return Lifecycle.pollDeadlineMsFor(idx);
-}
-
 /// Config reload: disarm the poll lifecycle so a readout removed from the
 /// layout stops waking the loop; a surviving readout re-arms on its next draw.
 /// The cached painted width stays so the recreated bar's first layout does not
 /// collapse every readout to zero before repainting.
 fn invalidateFor(comptime idx: usize) void {
     Lifecycle.disarmFor(idx);
-}
-
-fn onPollWakeupFor(comptime idx: usize) void {
-    Lifecycle.onPollWakeupFor(idx);
-}
-
-/// A redraw is owed for either reason the segment can change shape: the
-/// TEXT changed (refresh), or the painted WIDTH changed (widthState). The
-/// shared lifecycle consumes both.
-fn consumeRedrawRequestFor(comptime idx: usize) bool {
-    return Lifecycle.consumeRedrawRequestFor(idx);
 }
 
 fn drawFor(comptime idx: usize, ctx: *contract.DrawCtx, x: u16) !contract.Painted {
@@ -298,40 +277,16 @@ fn drawFor(comptime idx: usize, ctx: *contract.DrawCtx, x: u16) !contract.Painte
 /// build.zig per discovered readout, in `subs` order.
 pub fn segmentFor(comptime i: usize) contract.Segment {
     const Hooks = struct {
-        fn poll() i32 {
-            return pollDeadlineMsFor(i);
-        }
-        fn wakeup() void {
-            return onPollWakeupFor(i);
-        }
-        fn redraw() bool {
-            return consumeRedrawRequestFor(i);
-        }
-        fn naturalWidth(frame: *const contract.Frame, fallback: u16) u16 {
-            return Lifecycle.naturalWidthFor(i, frame, fallback);
-        }
         fn draw(ctx: *contract.DrawCtx, x: u16) anyerror!contract.Painted {
             return drawFor(i, ctx, x);
-        }
-        /// Where the bar's painted-width report lands: this readout's own
-        /// width state, which its naturalWidth hook reads back.
-        fn onPainted(width: u16) void {
-            Lifecycle.onPaintedFor(i, width);
         }
         fn invalidate() void {
             invalidateFor(i);
         }
     };
-    return .{
+    return Lifecycle.segmentFor(i, .{
         .name = subs[i].name,
         .clickable = false,
-        .invalidate = Hooks.invalidate,
-        .invalidateReloadCaches = Hooks.invalidate,
-        .pollTimeoutMs = Hooks.poll,
-        .onPollWakeup = Hooks.wakeup,
-        .consumeRedrawRequest = Hooks.redraw,
-        .naturalWidth = Hooks.naturalWidth,
         .draw = Hooks.draw,
-        .onPainted = Hooks.onPainted,
-    };
+    }, Hooks.invalidate);
 }

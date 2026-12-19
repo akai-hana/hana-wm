@@ -37,7 +37,7 @@ fn compute(v: *const tiling.View, out: *tiling.List) void {
     // min_dim floor and the water-fill's height floor would flare windows off the
     // workarea. Park everything.
     if (!tiling.insetFits(screen_w, screen_h, tiling.totalInset(m.gap, m))) {
-        for (windows) |win| tiling.emitHidden(ctx.out, win);
+        tiling.emitAllHidden(ctx.out, windows);
         return;
     }
     // Row-fit count: windows that fit in one column at min pane height, i.e. min pane
@@ -93,7 +93,7 @@ fn compute(v: *const tiling.View, out: *tiling.List) void {
             .{},
         );
     } else {
-        for (windows[0..master_n]) |win| tiling.emitHidden(ctx.out, win);
+        tiling.emitAllHidden(ctx.out, windows[0..master_n]);
     }
 
     if (stack_n == 0) return;
@@ -137,7 +137,7 @@ fn tileColumn(
     // zero height in the mix (min_dim=0 splits rounding a share to 0) is the unmappable
     // twin: park rather than hand the server a zero-area rect.
     if (used > avail or std.mem.indexOfScalar(u16, heights, 0) != null) {
-        for (windows) |win| tiling.emitHidden(ctx.out, win);
+        tiling.emitAllHidden(ctx.out, windows);
         return;
     }
 
@@ -240,7 +240,7 @@ inline fn stackSeamMargin(m: model.Margins) u16 {
 }
 
 inline fn rowPitch(m: model.Margins) u16 {
-    return m.gap +| 2 *| m.border;
+    return m.gap +| model.doubledBorder(m);
 }
 
 /// Minimum stack-pane width: widest bounded slave's max_width (floored to min_dim)
@@ -275,16 +275,15 @@ fn tileStack(
     row_fit: u16,
     boost: StackBoost,
 ) void {
+    // A stack pane no wider than its seam+border margins cannot host a column:
+    // shrinkClamped's min_dim floor would flare it over the master (or the screen
+    // edge). Park the stack; the master survives.
+    if (w <= stackSeamMargin(ctx.m)) {
+        tiling.emitAllHidden(ctx.out, windows);
+        return;
+    }
     const stack_n: u16 = @intCast(windows.len);
-
     if (stack_n <= row_fit) {
-        // A stack pane no wider than its seam+border margins cannot host a column:
-        // shrinkClamped's min_dim floor would flare it over the master (or the screen
-        // edge). Park the stack; the master survives.
-        if (w <= stackSeamMargin(ctx.m)) {
-            for (windows) |win| tiling.emitHidden(ctx.out, win);
-            return;
-        }
         const stack_inner_w = tiling.shrinkClamped(w, stackSeamMargin(ctx.m), ctx.min_dim);
         tileColumn(ctx, windows, x +| tiling.seamGap(ctx.m), y_offset, h, stack_inner_w, boost);
         return;
@@ -304,20 +303,16 @@ fn tileStackExtra(
     max_fit: u16,
 ) void {
     const stack_n: u16 = @intCast(windows.len);
-    // Same seam-margin floor as the single-column path: a pane no wider than its
+    // The seam-margin floor was checked by tileStack: a pane no wider than its
     // seam+border margins cannot host even one column (min_col_w below would otherwise
-    // inflate a column past the pane). Park; master survives.
-    if (w <= stackSeamMargin(ctx.m)) {
-        for (windows) |win| tiling.emitHidden(ctx.out, win);
-        return;
-    }
+    // inflate a column past the pane).
     const row_avail = calcAvailableHeight(h, max_fit, ctx.m);
     // Row heights floor at min_dim too: rows whose share cannot hold max_fit * min_dim
     // would spill the bottom row off the workarea. Each row takes an integer share of
     // row_avail (windowHeight), so every row is >= 1 only while row_avail >= max_fit;
     // min_dim is the stronger bound at >= 1.
     if (row_avail < @max(max_fit, max_fit *| ctx.min_dim)) {
-        for (windows) |win| tiling.emitHidden(ctx.out, win);
+        tiling.emitAllHidden(ctx.out, windows);
         return;
     }
     // row_fit invariant: with row_avail >= max_fit each row's integer share is >= 1
@@ -326,22 +321,33 @@ fn tileStackExtra(
     std.debug.assert(row_avail >= max_fit);
 
     const min_col_w: u16 = ctx.min_dim +| model.doubledBorder(ctx.m);
+    // The width budget is the pane minus the LEADING seam: column k starts at
+    // seam + k * (col_w + gap), so the last column needs
+    // seam + cols * min_col_w + (cols-1)*gap <= w. Budgeting the seam out let a
+    // narrow pane claim one column too many and the stride pushed it off the
+    // workarea (fuzz-found: w=24, seam=5, cols_by_width=2 -> second column 2px past
+    // the pane edge).
+    const usable_w = w -| tiling.seamGap(ctx.m);
+    const cols_by_width: u16 = @max(1, (usable_w +| ctx.m.gap) / @max(1, min_col_w +| ctx.m.gap));
 
-    var row: u16 = 0;
-    while (row < max_fit) : (row += 1) {
+    // Walk windows in View.order: window i sits at row i % max_fit of column
+    // i / max_fit. Geometry still groups by row, but emission order matches the
+    // positional sink contract.
+    for (windows, 0..) |win, index| {
+        const i: u16 = @intCast(index);
+        const row: u16 = i % max_fit;
+        const col: u16 = i / max_fit;
         // Cap each column to a min_dim+border window so a column's origin never leaves
         // the stack pane; surplus (a row narrower than the column count) has no free
         // row to spill into and is parked.
         const cols_by_count: u16 = (stack_n - row + max_fit - 1) / max_fit;
-        // The width budget is the pane minus the LEADING seam: column k starts at
-        // seam + k * (col_w + gap), so the last column needs
-        // seam + cols * min_col_w + (cols-1)*gap <= w. Budgeting the seam out let a
-        // narrow pane claim one column too many and the stride pushed it off the
-        // workarea (fuzz-found: w=24, seam=5, cols_by_width=2 -> second column 2px past
-        // the pane edge).
-        const usable_w = w -| tiling.seamGap(ctx.m);
-        const cols_by_width: u16 = @max(1, (usable_w +| ctx.m.gap) / @max(1, min_col_w +| ctx.m.gap));
         const cols_in_row: u16 = @max(1, @min(cols_by_count, cols_by_width));
+        // Columns past the width cap would start outside the pane; park them (no
+        // in-pane row remains for a true spill).
+        if (col >= cols_in_row) {
+            tiling.emitHidden(ctx.out, win);
+            continue;
+        }
 
         const gaps_in_row = tiling.seamGap(ctx.m) +| ctx.m.gap *| cols_in_row;
         // The min_col_w floor is capped by the pane: a count-driven column count can ask
@@ -349,11 +355,10 @@ fn tileStackExtra(
         const row_total_w: u16 = if (w > gaps_in_row) w - gaps_in_row else @min(cols_in_row *| min_col_w, w);
         const col_w = row_total_w / cols_in_row;
         // A column narrower than the doubled border: the shrink's min_dim floor would
-        // flare the window over its neighbour. Park the row's windows (the col >=
-        // cols_in_row park below is the sibling guard).
+        // flare the window over its neighbour. Park the window (the col >=
+        // cols_in_row park above is the sibling guard).
         if (col_w <= model.doubledBorder(ctx.m)) {
-            var park_idx: u16 = row;
-            while (park_idx < stack_n) : (park_idx += max_fit) tiling.emitHidden(ctx.out, windows[park_idx]);
+            tiling.emitHidden(ctx.out, win);
             continue;
         }
         const col_inner_w = tiling.shrinkClamped(col_w, model.doubledBorder(ctx.m), ctx.min_dim);
@@ -362,18 +367,7 @@ fn tileStackExtra(
             @as(u16, @intCast(@as(u32, row) * @as(u32, row_avail) / @as(u32, max_fit))) +|
             row *| rowPitch(ctx.m);
         const row_h = windowHeight(row, max_fit, row_avail, ctx.min_dim);
-
-        var win_idx: u16 = row;
-        while (win_idx < stack_n) : (win_idx += max_fit) {
-            const col: u16 = (win_idx - row) / max_fit;
-            // Columns past the width cap would start outside the pane; park them (no
-            // in-pane row remains for a true spill).
-            if (col >= cols_in_row) {
-                tiling.emitHidden(ctx.out, windows[win_idx]);
-                continue;
-            }
-            emitRow(ctx, windows[win_idx], x +| tiling.seamGap(ctx.m) +| tiling.cellStride(col_w, ctx.m.gap, col), y_pos, col_inner_w, row_h);
-        }
+        emitRow(ctx, win, x +| tiling.seamGap(ctx.m) +| tiling.cellStride(col_w, ctx.m.gap, col), y_pos, col_inner_w, row_h);
     }
 }
 
@@ -410,6 +404,52 @@ inline fn windowHeight(i: u16, count: u16, available: u16, min_dim: u16) u16 {
     return @max(min_dim, @as(u16, @intCast(hi - lo)));
 }
 
+/// Edge-drag split plan: left/right adjust the primary width, an interior stack
+/// divider adjusts the secondary balance. Master rows and outer stack edges have
+/// no knob behind them, so those return null.
+fn splitPlan(
+    m: *const model.Model,
+    win: model.WindowId,
+    edge: tiling.SplitEdge,
+    rect: model.Rect,
+    wa: model.Rect,
+    primary_on_right: bool,
+) ?tiling.SplitPlan {
+    const p = m.viewParamsConst().*;
+    const base: tiling.SplitPlan = .{
+        .sign = if (primary_on_right) -1 else 1,
+        .start = 0,
+        .wa_w = @floatFromInt(wa.width),
+        .wa_h = @floatFromInt(wa.height),
+    };
+    switch (edge) {
+        .left, .right => {
+            var s = base;
+            s.knob = .primary;
+            s.start = p.primary_width;
+            return s;
+        },
+        .top, .bottom => {
+            // The slot index comes from the SAME order the layout places, so
+            // a foreign window shown by the all-view resolves too (its home
+            // list would not contain it).
+            var order_buf: [model.store_capacity]model.WindowId = undefined;
+            const order = order_buf[0..model.tiledOrderOnWs(m, m.current, &order_buf)];
+            const idx = std.mem.indexOfScalar(model.WindowId, order, win) orelse return null;
+            if (idx < p.primary_count) return null; // master rows: no knob
+            const outer = if (edge == .top)
+                rect.y <= wa.y
+            else
+                @as(i32, rect.y) +| @as(i32, rect.height) >= wa.y +| @as(i32, wa.height);
+            if (outer) return null;
+            var s = base;
+            s.knob = .balance;
+            s.start = p.secondary_balance;
+            return s;
+        },
+    }
+}
+
 /// The ONE variant table for this layout; layoutModule derives `fifo_variant`,
 /// `variant_count`, `variant_parse` and `indicators` from it.
 const variants = [_]tiling.Variant{
@@ -417,4 +457,4 @@ const variants = [_]tiling.Variant{
     .{ .name = "fifo", .indicator = "=N=", .fifo = true },
 };
 
-pub const module = tiling.layoutModule("master", "[]=", compute, &variants, .{});
+pub const module = tiling.layoutModule("master", "[]=", compute, &variants, .{ .splitPlan = splitPlan });

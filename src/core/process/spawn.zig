@@ -82,24 +82,22 @@ const max_pending_spawns: usize = 16;
 /// executeShellCommand stays allocation-free. Generous unmeasured bound.
 const stack_cmd_capacity: usize = 256;
 
-/// Nul-terminated command from `resolveCmdZ`; `heap` is the owning allocation
-/// when the command outgrew the stack buffer (`z` then aliases it).
-const ResolvedCmd = struct {
-    z: [:0]const u8,
-    heap: ?[:0]const u8 = null,
-};
-
-/// Copies `cmd` nul-terminated into the stack buffer, else a heap dupe the caller frees.
-fn resolveCmdZ(alloc: std.mem.Allocator, cmd: []const u8, buf: *[stack_cmd_capacity]u8) !ResolvedCmd {
+/// Nul-terminated command copied into `buf` when it fits; otherwise a heap
+/// allocation owned by `alloc` (and freeable once the returned pointer no
+/// longer aliases `buf`).
+fn resolveCmdZ(alloc: std.mem.Allocator, cmd: []const u8, buf: *[stack_cmd_capacity]u8) ![:0]const u8 {
     // A plain copy rather than `bufPrintZ`: `{s}` only copies the bytes, and
     // the length check already guarantees room for the terminator.
     if (cmd.len < buf.len) {
         @memcpy(buf[0..cmd.len], cmd);
         buf[cmd.len] = 0;
-        return .{ .z = buf[0..cmd.len :0] };
+        return buf[0..cmd.len :0];
     }
-    const heap = try alloc.dupeSentinel(u8, cmd, 0);
-    return .{ .z = heap, .heap = heap };
+    return try alloc.dupeSentinel(u8, cmd, 0);
+}
+
+fn isHeapResolved(z: [:0]const u8, buf: *const [stack_cmd_capacity]u8) bool {
+    return @intFromPtr(z.ptr) != @intFromPtr(buf);
 }
 
 /// Largest possible spawn-pipe conversation: a single tag_failed byte.
@@ -145,9 +143,8 @@ pub fn executeShellCommand(cmd: []const u8) !void {
     const spawn_ws = query.getCurrentWorkspace();
 
     var cmd_buf: [stack_cmd_capacity]u8 = undefined;
-    const resolved = try resolveCmdZ(core.getState().alloc, cmd, &cmd_buf);
-    defer if (resolved.heap) |h| core.getState().alloc.free(h);
-    const cmd_z = resolved.z.ptr;
+    const cmd_z = try resolveCmdZ(core.getState().alloc, cmd, &cmd_buf);
+    defer if (isHeapResolved(cmd_z, &cmd_buf)) core.getState().alloc.free(cmd_z);
 
     // Refuse up front rather than fork-then-discover the table is full:
     // that path would fall back to a blocking waitpid and drop routing.
@@ -174,7 +171,7 @@ pub fn executeShellCommand(cmd: []const u8) !void {
         // Keep pipe_write open: its copy is O_CLOEXEC, so a successful
         // execvp() closes it; only an exec failure writes to it.
         _ = c.close(pipe_fds[0]);
-        execDetached(pipe_fds[1], cmd_z);
+        execDetached(pipe_fds[1], cmd_z.ptr);
     }
 
     // Parent: close the write end so our read end eventually sees EOF.
@@ -373,9 +370,8 @@ pub fn execSynchronous(alloc: std.mem.Allocator, cmd: []const u8) void {
 /// need not cost a 5s stall in the suite). Policy: see execSynchronous.
 pub fn execSynchronousBounded(alloc: std.mem.Allocator, cmd: []const u8, timeout_ms: i64) void {
     var cmd_buf: [stack_cmd_capacity]u8 = undefined;
-    const resolved = resolveCmdZ(alloc, cmd, &cmd_buf) catch return;
-    defer if (resolved.heap) |h| alloc.free(h);
-    const cmd_z = resolved.z.ptr;
+    const cmd_z = resolveCmdZ(alloc, cmd, &cmd_buf) catch return;
+    defer if (isHeapResolved(cmd_z, &cmd_buf)) alloc.free(cmd_z);
 
     ensureSubreaper();
     const pid = c.fork();
@@ -386,7 +382,7 @@ pub fn execSynchronousBounded(alloc: std.mem.Allocator, cmd: []const u8, timeout
     if (pid == 0) {
         // Single-fork child: inherits stdio, stays re-parentable to the WM
         // so waitpid below actually observes its exit. No detach, no pipe.
-        execShell(cmd_z);
+        execShell(cmd_z.ptr);
         std.process.exit(127);
     }
 

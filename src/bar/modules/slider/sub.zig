@@ -72,6 +72,28 @@ pub const Sub = struct {
     probeNaturalWidth: u16 = 44,
 };
 
+/// A control's presence, from the contract alone. Pure, so a fake `Sub` can
+/// exercise both directions without a backend -- the registry's own
+/// controls are all absent in a headless test.
+pub fn subPresent(sub: Sub) bool {
+    if (sub.level) |l| return l() != null;
+    return true;
+}
+
+/// A control's level, or null for "has not answered". Null HOOK means
+/// always present, and reports 0.
+pub fn subLevel(sub: Sub) ?u8 {
+    const l = sub.level orelse return 0;
+    return l();
+}
+
+/// The control's displayed level for the drag mapping, or 0 when it has not
+/// answered (the level an empty slider would draw, so a control that loses
+/// its backend mid-gesture settles at "nothing").
+pub fn subLevelOrZero(sub: Sub) u8 {
+    return subLevel(sub) orelse 0;
+}
+
 /// The registry-facing spelling of this contract: build.zig types the
 /// generated `slider_subs` array through it, so the generated module
 /// never names the concrete struct (`Sub`) or a sibling's import alias.

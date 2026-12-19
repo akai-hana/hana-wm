@@ -30,7 +30,7 @@ pub const CoreState = struct {
 ///   - `State` and `states()`: the per-slot state array; each element embeds
 ///     `CoreState` as its `core` field.
 ///   - `name(comptime idx)`: the width-state tag (one per segment name).
-///   - `intervalMs` / `intervalAfterRead`: cadence at arm and after a read.
+///   - `intervalAfterRead`: cadence at arm and after a read.
 ///   - `read(idx) bool`: one read, true when the display changed.
 ///   - `beforeRead(idx)`: pre-read work (a slider's owed-commit flush).
 ///   - `extraDeadlineMs(idx)`: an optional second deadline (owed commit).
@@ -143,6 +143,44 @@ pub fn Lifecycle(comptime P: type) type {
             widthStateFor(idx).store(width);
             if (P.width_redraw_on_paint and widthStateFor(idx).consumeRedrawRequest())
                 state(idx).core.pending_redraw = true;
+        }
+
+        /// Builds one slot's bar-segment binding: the lifecycle hooks all
+        /// come from this shared implementation, while `base` carries the
+        /// package's own identity, draw, click, and flag fields.
+        /// `invalidate_hook` clears package caches on creation/reload beside
+        /// the lifecycle's own reset.
+        pub fn segmentFor(
+            comptime idx: usize,
+            base: contract.Segment,
+            invalidate_hook: *const fn () void,
+        ) contract.Segment {
+            const Hooks = struct {
+                fn poll() i32 {
+                    return pollDeadlineMsFor(idx);
+                }
+                fn wakeup() void {
+                    onPollWakeupFor(idx);
+                }
+                fn redraw() bool {
+                    return consumeRedrawRequestFor(idx);
+                }
+                fn naturalWidth(frame: *const contract.Frame, fallback: u16) u16 {
+                    return naturalWidthFor(idx, frame, fallback);
+                }
+                fn onPainted(width: u16) void {
+                    onPaintedFor(idx, width);
+                }
+            };
+            var seg = base;
+            seg.pollTimeoutMs = Hooks.poll;
+            seg.onPollWakeup = Hooks.wakeup;
+            seg.consumeRedrawRequest = Hooks.redraw;
+            seg.naturalWidth = Hooks.naturalWidth;
+            seg.onPainted = Hooks.onPainted;
+            seg.invalidate = invalidate_hook;
+            seg.invalidateReloadCaches = invalidate_hook;
+            return seg;
         }
     };
 }
