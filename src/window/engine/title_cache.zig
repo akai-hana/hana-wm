@@ -65,13 +65,16 @@ pub fn cachedWindowCount() usize {
 /// not carry stale titles or stale atom ids over). The ignored allocator
 /// keeps the standard module-lifecycle signature window.init calls.
 pub fn init(_: std.mem.Allocator) void {
-    cache.clear();
-    resetAtoms();
+    reset();
 }
 
 pub fn deinit() void {
+    reset();
+}
+
+fn reset() void {
     cache.clear();
-    resetAtoms();
+    title_atoms = null;
 }
 
 /// Evict a window's entire cache entry. No-op when never cached.
@@ -81,10 +84,11 @@ pub fn removeWindow(window_id: u32) void {
 
 const property_no_delete = icccm.property_no_delete;
 
-// EWMH atoms, resolved once (null when the server lacks them).
-var net_wm_name: ?u32 = null;
-var utf8_string: ?u32 = null;
-var atoms_resolved: bool = false;
+/// EWMH title atoms, resolved once (null when the atom cache is not ready
+// yet). Latching is all-or-nothing so a partial answer never disables
+// _NET_WM_NAME for the session.
+const TitleAtoms = struct { net_wm_name: u32, utf8_string: u32 };
+var title_atoms: ?TitleAtoms = null;
 
 /// The two title property queries fired for a window.
 pub const TitleCookies = struct {
@@ -93,7 +97,7 @@ pub const TitleCookies = struct {
 };
 
 fn ensureAtoms() void {
-    if (atoms_resolved) return;
+    if (title_atoms != null) return;
     // `getAtomCached` answers null only while the atom cache is NOT READY
     // yet (a transient boot/test ordering) — never "the server lacks the
     // atom": interning is all-or-nothing at `atoms.initAtomCache`, and a
@@ -102,20 +106,7 @@ fn ensureAtoms() void {
     // answer latches and the null is retried next time.
     const name = atoms.getAtomCached("_NET_WM_NAME") orelse return;
     const utf = atoms.getAtomCached("UTF8_STRING") orelse return;
-    net_wm_name = name;
-    utf8_string = utf;
-    atoms_resolved = true;
-}
-
-/// Drop the latched title-atom resolution with the rest of the module state:
-/// the restart discipline above promises a deinit()+init() cycle starts
-/// empty, and the atom ids belong to that cycle as much as the titles do —
-/// a latch surviving a restart would carry the previous session's
-/// resolution into a fresh one.
-fn resetAtoms() void {
-    atoms_resolved = false;
-    net_wm_name = null;
-    utf8_string = null;
+    title_atoms = .{ .net_wm_name = name, .utf8_string = utf };
 }
 
 /// Test seam: run the lazy atom resolution NOW and report what it latched.
@@ -124,11 +115,10 @@ fn resetAtoms() void {
 /// must NOT latch) is otherwise unobservable headless.
 pub fn resolveTitleAtomsForTest() struct { resolved: bool, net_wm_name: ?u32, utf8_string: ?u32 } {
     ensureAtoms();
-    return .{
-        .resolved = atoms_resolved,
-        .net_wm_name = net_wm_name,
-        .utf8_string = utf8_string,
-    };
+    return if (title_atoms) |a|
+        .{ .resolved = true, .net_wm_name = a.net_wm_name, .utf8_string = a.utf8_string }
+    else
+        .{ .resolved = false, .net_wm_name = null, .utf8_string = null };
 }
 
 /// Fires both title queries without waiting (no flush: the caller's batch
@@ -143,7 +133,7 @@ pub fn fireTitleCookies(conn: core.Connection, win: u32) TitleCookies {
             conn,
             property_no_delete,
             win,
-            net_wm_name orelse 0,
+            if (title_atoms) |a| a.net_wm_name else 0,
             utf_type,
             0,
             max_title_len,
@@ -189,7 +179,7 @@ pub fn refreshTitle(conn: core.Connection, win: u32) bool {
 /// The property-type atom used to query _NET_WM_NAME: prefer UTF8_STRING,
 /// falling back to XCB_ATOM_STRING when the server lacks it.
 inline fn utf8Type() u32 {
-    return utf8_string orelse xcb.XCB_ATOM_STRING;
+    return if (title_atoms) |a| a.utf8_string else xcb.XCB_ATOM_STRING;
 }
 
 /// Picks the winning title from a fired TitleCookies pair, preferring
@@ -199,7 +189,7 @@ inline fn utf8Type() u32 {
 fn pickTitle(conn: core.Connection, cookies: TitleCookies, buf: []u8) []const u8 {
     ensureAtoms();
     var title: []const u8 = "";
-    if (net_wm_name != null) {
+    if (title_atoms != null) {
         if (takePropertyReply(conn, cookies.net_wm, utf8Type(), buf)) |t| title = t;
     } else {
         // _NET_WM_NAME is unavailable, so the fired reply is unused: discard

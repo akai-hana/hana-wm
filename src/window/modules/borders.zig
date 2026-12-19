@@ -103,10 +103,13 @@ fn applyWidth(conn: core.Connection, win: u32) void {
 /// sweep and reconcile share one "has this pixel gone out" record — deriving
 /// it from title_cache would let a reconcile-sent pixel go unrecorded for
 /// the sweep (and vice versa).
+fn applyColor(conn: core.Connection, win: u32, color: u32) void {
+    if (reconcile.markSentBorderPixelIfChanged(win, color)) requests.setBorderPixel(conn, win, color);
+}
+
 fn applyWith(conn: core.Connection, win: u32, occupants: []const ?model.WindowId) void {
     applyWidth(conn, win);
-    const c = resolveBorderColorWith(win, occupants);
-    if (reconcile.markSentBorderPixelIfChanged(win, c)) requests.setBorderPixel(conn, win, c);
+    applyColor(conn, win, resolveBorderColorWith(win, occupants));
 }
 
 /// Fill `buf` with the per-workspace covering-occupant table in ONE store
@@ -143,9 +146,7 @@ fn sweepWorkspaceBorders(comptime skip_tiled: bool) void {
         if (comptime skip_tiled) {
             if (build_options.has_tiling and query.isTiledMode(win)) continue;
         }
-        const color = resolveBorderColorWith(win, &occupants);
-        if (reconcile.markSentBorderPixelIfChanged(win, color))
-            requests.setBorderPixel(core.getState().conn, win, color);
+        applyColor(core.getState().conn, win, resolveBorderColorWith(win, &occupants));
     }
 }
 

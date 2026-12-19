@@ -29,49 +29,25 @@ pub fn BoundedList(comptime T: type, comptime capacity: usize) type {
             return self.items[0..self.len];
         }
 
-        /// Returns the index of the first item for which `match(context, item)`
-        /// is true, or null if none matches. `context` is typically the search
-        /// key (e.g. a window ID) and `match` a plain (non-closure) function,
-        /// the same context+comptime-predicate shape `std.sort.pdq` uses.
-        fn indexOf(
-            self: *const Self,
-            context: anytype,
-            comptime match: fn (@TypeOf(context), T) bool,
-        ) ?usize {
-            for (self.items[0..self.len], 0..) |item, i| {
-                if (match(context, item)) return i;
-            }
-            return null;
-        }
-
-        /// A plain (non-capturing) `item.field_name == key` predicate for
-        /// `indexOf`/`removeWhere`, shared by the two id-keyed methods.
-        fn fieldEq(comptime field_name: std.meta.FieldEnum(T)) type {
-            return struct {
-                fn match(key: u32, item: T) bool {
-                    return @field(item, @tagName(field_name)) == key;
-                }
-            };
-        }
-
         /// Returns the index of the first item whose field named `field_name`
-        /// equals `id`, or null. Generic over the key field name.
+        /// equals `id`, or null.
         pub fn indexOfByIdField(
             self: *const Self,
             comptime field_name: std.meta.FieldEnum(T),
             id: u32,
         ) ?usize {
-            return self.indexOf(id, fieldEq(field_name).match);
+            for (self.items[0..self.len], 0..) |item, i| {
+                if (@field(item, @tagName(field_name)) == id) return i;
+            }
+            return null;
         }
 
         /// Returns the index of the first item equal to `scalar`, or null.
-        /// For scalar element types (e.g. u32 window-ID lists).
         pub fn indexOfScalar(self: *const Self, scalar: T) ?usize {
-            return self.indexOf(scalar, struct {
-                fn match(s: T, item: T) bool {
-                    return item == s;
-                }
-            }.match);
+            for (self.items[0..self.len], 0..) |item, i| {
+                if (item == scalar) return i;
+            }
+            return null;
         }
 
         /// Appends `item` if there's room. Returns false and leaves the
@@ -131,16 +107,22 @@ pub fn BoundedList(comptime T: type, comptime capacity: usize) type {
             context: anytype,
             comptime match: fn (@TypeOf(context), T) bool,
         ) bool {
-            if (self.indexOf(context, match)) |i| {
-                self.orderedRemove(i);
-                return true;
+            for (self.items[0..self.len], 0..) |item, i| {
+                if (match(context, item)) {
+                    self.orderedRemove(i);
+                    return true;
+                }
             }
             return false;
         }
 
         /// Removes the first item whose `field_name` equals `id` (order-preserving).
         pub fn removeById(self: *Self, comptime field_name: std.meta.FieldEnum(T), id: u32) bool {
-            return self.removeWhere(id, fieldEq(field_name).match);
+            return self.removeWhere(id, struct {
+                fn match(key: u32, item: T) bool {
+                    return @field(item, @tagName(field_name)) == key;
+                }
+            }.match);
         }
 
         /// Removes the first item equal to `scalar` (order-preserving), i.e.

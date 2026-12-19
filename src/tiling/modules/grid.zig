@@ -38,7 +38,7 @@ fn compute(v: *const tiling.View, out: *tiling.List) void {
     // border) would let shrinkCapped's >=1 floor flare the window out of its
     // own cell and, on a degenerate workarea, off the screen: park everything.
     if (!tiling.insetFits(cell_w, cell_h, bm)) {
-        for (v.order) |win| tiling.emitHidden(out, win);
+        tiling.emitAllHidden(out, v.order);
         return;
     }
     const win_h = tiling.shrinkCapped(cell_h, bm);

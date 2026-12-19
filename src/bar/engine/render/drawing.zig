@@ -134,6 +134,20 @@ pub const DrawContext = struct {
     fonts: fonts.FontBook,
     /// Off-screen X drawable and the XCB/cairo machinery that writes to it.
     surface: surface.Surface,
+    /// Surface-independent assembly: takes ownership of `sfc`, builds the
+    /// font book over it, and allocates the context. Both constructors share
+    /// this one ownership path.
+    fn fromSurface(allocator: std.mem.Allocator, sfc: surface.Surface, dpi: f32) !*DrawContext {
+        var surface_owned = sfc;
+        errdefer surface_owned.deinit();
+        var books = try fonts.FontBook.initBook(allocator, surface_owned.ctx, dpi);
+        errdefer books.deinit();
+        const dc = try allocator.create(DrawContext);
+        errdefer allocator.destroy(dc);
+        dc.* = .{ .surface = surface_owned, .fonts = books };
+        return dc;
+    }
+
     pub fn initWithVisual(
         allocator: std.mem.Allocator,
         conn: core.Connection,
@@ -145,16 +159,8 @@ pub const DrawContext = struct {
         is_argb: bool,
         transparency: f32,
     ) !*DrawContext {
-        var sfc = try surface.Surface.init(conn, window, width, height, visual_id, is_argb, transparency);
-        errdefer sfc.deinit();
-
-        const books = try fonts.FontBook.initBook(allocator, sfc.ctx, dpi);
-        errdefer bindings.g_object_unref(books.pango_layout);
-
-        const dc = try allocator.create(DrawContext);
-        errdefer allocator.destroy(dc);
-        dc.* = .{ .surface = sfc, .fonts = books };
-        return dc;
+        const sfc = try surface.Surface.init(conn, window, width, height, visual_id, is_argb, transparency);
+        return fromSurface(allocator, sfc, dpi);
     }
 
     /// Headless construction: the same font book over an image surface, no
@@ -165,21 +171,12 @@ pub const DrawContext = struct {
         height: u16,
         dpi: f32,
     ) !*DrawContext {
-        var sfc = try surface.Surface.initImage(width, height);
-        errdefer sfc.deinit();
-
-        const books = try fonts.FontBook.initBook(allocator, sfc.ctx, dpi);
-        errdefer bindings.g_object_unref(books.pango_layout);
-
-        const dc = try allocator.create(DrawContext);
-        errdefer allocator.destroy(dc);
-        dc.* = .{ .surface = sfc, .fonts = books };
-        return dc;
+        const sfc = try surface.Surface.initImage(width, height);
+        return fromSurface(allocator, sfc, dpi);
     }
 
     pub fn deinit(self: *DrawContext) void {
         self.fonts.deinit();
-        bindings.g_object_unref(self.fonts.pango_layout);
         self.surface.deinit();
         self.fonts.allocator.destroy(self);
     }

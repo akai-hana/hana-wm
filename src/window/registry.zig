@@ -1,7 +1,5 @@
 //! The window layer's binding-layer dispatch surface: five thin wrappers
-//! over the generated window-module registry (`window_modules`), plus two
-//! named reads (covering occupant, parked predicate) that wrap one-line
-//! provider lookups every consumer would otherwise restate.
+//! over the generated window-module registry (`window_modules`).
 //!
 //! The five dispatch wrappers are thin ON PURPOSE: collapsing them would
 //! spread providerOf + @call pairs across every dispatch call site, and
@@ -17,7 +15,6 @@ const std = @import("std");
 
 const contract = @import("window.contract");
 const dispatch = @import("contract_dispatch");
-const model = @import("model");
 const window_mods = @import("window_modules").modules;
 
 /// Registry lookup for the hook `field` (see `dispatch.providerOf`), null
@@ -88,41 +85,43 @@ pub fn dispatchFirstTrue(
 
 /// Per-family dispatch: the same five shapes as the top-level wrappers,
 /// scoped to one `WindowModule` family struct
-/// (`registry.hide.callHook(.hideWindow, ...)`). `get` projects the family
-/// out of an element; `providerOf` returns the WHOLE element (pointer into
-/// the static registry, same lifetime contract as the top-level lookup), so
-/// a caller can still read other fields off it.
+/// (`registry.hide.callHook(.hideWindow, ...)`). Lookups return a pointer to
+/// the family struct inside the static registry, so callers reach the bound
+/// hooks without projecting the enclosing module again.
 fn Family(comptime family_field: []const u8, comptime F: type) type {
     return struct {
         const Self = @This();
 
-        fn get(m: *const contract.WindowModule) *const F {
-            return &@field(m, family_field);
+        inline fn hooksOf(m: *const contract.WindowModule) *const F {
+            return &@field(m.*, family_field);
         }
 
-        pub fn providerOf(comptime field: std.meta.FieldEnum(F)) ?*const contract.WindowModule {
+        pub fn providerOf(comptime field: std.meta.FieldEnum(F)) ?*const F {
             for (&window_mods) |*m| {
-                if (@field(get(m), @tagName(field)) != null) return m;
+                const hooks = hooksOf(m);
+                if (@field(hooks.*, @tagName(field)) != null) return hooks;
             }
             return null;
         }
 
         pub fn callHook(comptime field: std.meta.FieldEnum(F), args: anytype) void {
-            if (Self.providerOf(field)) |m| @call(.auto, @field(get(m), @tagName(field)).?, args);
+            if (Self.providerOf(field)) |hooks| @call(.auto, @field(hooks.*, @tagName(field)).?, args);
         }
 
         pub fn callHookBool(comptime field: std.meta.FieldEnum(F), args: anytype) bool {
-            if (Self.providerOf(field)) |m| return @call(.auto, @field(get(m), @tagName(field)).?, args);
+            if (Self.providerOf(field)) |hooks| return @call(.auto, @field(hooks.*, @tagName(field)).?, args);
             return false;
         }
 
         pub fn dispatchAll(comptime field: std.meta.FieldEnum(F), args: anytype) void {
-            for (window_mods) |m| if (@field(get(&m), @tagName(field))) |f| @call(.auto, f, args);
+            for (&window_mods) |*m| {
+                if (@field(hooksOf(m).*, @tagName(field))) |f| @call(.auto, f, args);
+            }
         }
 
         pub fn dispatchFirstTrue(comptime field: std.meta.FieldEnum(F), args: anytype) bool {
-            for (window_mods) |m| {
-                if (@field(get(&m), @tagName(field))) |f| if (@call(.auto, f, args)) return true;
+            for (&window_mods) |*m| {
+                if (@field(hooksOf(m).*, @tagName(field))) |f| if (@call(.auto, f, args)) return true;
             }
             return false;
         }
@@ -139,11 +138,3 @@ pub const floating = Family("floating", contract.FloatingHooks);
 pub const drag = Family("drag", contract.DragHooks);
 pub const command = Family("command", contract.CommandHooks);
 pub const borders = Family("borders", contract.BordersHooks);
-
-/// Convenience over the hide family's `callHookBool`: is this window parked
-/// anywhere in the model? Asked by the restore path and by the tag-change
-/// guard, both of which need the module-backed answer without naming
-/// `minimize`.
-pub fn isMinimizedOnAnyWs(m: *const model.Model, win: model.WindowId) bool {
-    return hide.callHookBool(.isWindowHidden, .{ m, win });
-}

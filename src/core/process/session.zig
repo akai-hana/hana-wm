@@ -211,44 +211,7 @@ fn saveSnapshot(allocator: std.mem.Allocator, m: *const model.Model) !Snapshot {
         for (window_mods, 0..) |mod, idx| {
             if (mod.serializeWindow) |f| {
                 if (f(m, item.key, allocator)) |body| {
-                    // own_body tracks who frees `body`: the over-long-name
-                    // branch transfers ownership into `blob`; the normal branch
-                    // copies into `wrapped` and still frees on scope exit.
-                    // Without the flag the over-long branch's deferred free
-                    // fired on break, leaving snap.windows[].ext dangling.
-                    var own_body = true;
-                    defer if (own_body) allocator.free(body);
-                    const mod_name = mod.name;
-                    if (mod_name.len == 0) {
-                        // Cannot happen (the generated registry rejects an
-                        // empty name at compile time); reported rather than
-                        // asserted because an unstamped blob still degrades
-                        // correctly to the magic-byte scan -- just slower.
-                        log.warn(
-                            "handoff: module #{} serializes windows but has no " ++
-                                "name; stamping an unnamed header (adoption will " ++
-                                "fall back to the magic-byte scan)",
-                            .{idx},
-                        );
-                    }
-                    if (mod_name.len > max_stamped_name_len) {
-                        log.warn(
-                            "handoff: module name '{s}' is {} bytes, over the " ++
-                                "{} byte stamp limit; not stamping this window",
-                            .{ mod_name, mod_name.len, max_stamped_name_len },
-                        );
-                        blob = body;
-                        own_body = false;
-                        break;
-                    }
-                    const header_len = extHeaderLen(mod_name.len);
-                    const wrapped = try allocator.alloc(u8, header_len + body.len);
-                    errdefer allocator.free(wrapped);
-                    wrapped[0] = ext_format_version;
-                    wrapped[1] = @intCast(mod_name.len);
-                    @memcpy(wrapped[2..header_len], mod_name);
-                    @memcpy(wrapped[header_len..], body);
-                    blob = wrapped;
+                    blob = try stampBlob(allocator, mod.name, idx, body);
                     break;
                 }
             }
@@ -280,6 +243,48 @@ fn saveSnapshot(allocator: std.mem.Allocator, m: *const model.Model) !Snapshot {
     // short fill is a bug -- say so.
     std.debug.assert(snap.ws_filled == MAX_WS);
     return snap;
+}
+
+/// Stamps a module's serialized extension with its stable name/header and
+/// returns an allocator-owned blob. Consumes `body`: freed after the copy, or
+/// returned as-is when the module name is too long to stamp. A failed
+/// allocation frees `body` too, so the caller never holds a partial transfer.
+fn stampBlob(
+    allocator: std.mem.Allocator,
+    mod_name: []const u8,
+    idx: usize,
+    body: []const u8,
+) ![]const u8 {
+    if (mod_name.len > max_stamped_name_len) {
+        log.warn(
+            "handoff: module name '{s}' is {} bytes, over the " ++
+                "{} byte stamp limit; not stamping this window",
+            .{ mod_name, mod_name.len, max_stamped_name_len },
+        );
+        return body;
+    }
+    if (mod_name.len == 0) {
+        // Cannot happen (the generated registry rejects an empty name at
+        // compile time); reported rather than asserted because an unstamped
+        // blob still degrades correctly to the magic-byte scan -- just slower.
+        log.warn(
+            "handoff: module #{} serializes windows but has no " ++
+                "name; stamping an unnamed header (adoption will " ++
+                "fall back to the magic-byte scan)",
+            .{idx},
+        );
+    }
+    const header_len = extHeaderLen(mod_name.len);
+    const wrapped = allocator.alloc(u8, header_len + body.len) catch |err| {
+        allocator.free(body);
+        return err;
+    };
+    defer allocator.free(body);
+    wrapped[0] = ext_format_version;
+    wrapped[1] = @intCast(mod_name.len);
+    @memcpy(wrapped[2..header_len], mod_name);
+    @memcpy(wrapped[header_len..], body);
+    return wrapped;
 }
 
 /// Writes `bytes` to `path` atomically. Writes through a temp sibling + rename
@@ -447,8 +452,9 @@ fn restoreLayoutParams(p: *model.LayoutParams) void {
             );
             p.variant_idx = vc -| 1;
         }
+        return;
     }
-    if (!restored.active and layout.count > 0) {
+    if (layout.count > 0) {
         const fallback = resumableDefaultKind();
         log.warn(
             "handoff: restoring persisted layout kind {} which no " ++

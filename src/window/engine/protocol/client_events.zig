@@ -120,7 +120,7 @@ fn handleManagedConfigureRequest(
         else
             null,
     };
-    const wm = registry.floating.providerOf(.honorConfigureRequest) orelse {
+    const floating = registry.floating.providerOf(.honorConfigureRequest) orelse {
         // Floating-less build (floating.zig deleted): every managed window
         // is tiled, so every ConfigureRequest is DENIED -- but ICCCM 4.1.5
         // still requires the synthetic ConfigureNotify echo of the geometry
@@ -131,7 +131,7 @@ fn handleManagedConfigureRequest(
         sendSyntheticConfigureNotify(win);
         return;
     };
-    switch (wm.floating.honorConfigureRequest.?(pipeline.mut(), win, req)) {
+    switch (floating.honorConfigureRequest.?(pipeline.mut(), win, req)) {
         .geometry_applied => {
             // ICCCM 4.1.5: a border-width-only request applied by the module
             // needs the synthetic ConfigureNotify (the width isn't otherwise

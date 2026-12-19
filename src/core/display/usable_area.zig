@@ -114,44 +114,41 @@ pub fn setDockClaim(
     bottom: u16,
 ) bool {
     if (left == 0 and right == 0 and top == 0 and bottom == 0) return releaseDockClaim(win);
-    // One pass for both outcomes: replace an existing entry, or remember the
-    // first free slot for a new one.
-    var free: ?*?DockClaim = null;
-    for (&dock_claims) |*slot| {
-        if (slot.*) |*c| {
-            if (c.win != win) continue;
-            const changed = c.left != left or c.right != right or c.top != top or c.bottom != bottom;
-            c.* = .{ .win = win, .left = left, .right = right, .top = top, .bottom = bottom };
-            return changed;
-        }
-        if (free == null) free = slot;
+    const next = DockClaim{ .win = win, .left = left, .right = right, .top = top, .bottom = bottom };
+    if (dockSlot(win)) |i| {
+        const old = dock_claims[i].?;
+        dock_claims[i] = next;
+        return old.left != left or old.right != right or old.top != top or old.bottom != bottom;
     }
-    if (free) |slot| {
-        slot.* = .{ .win = win, .left = left, .right = right, .top = top, .bottom = bottom };
-        return true;
+    for (&dock_claims) |*slot| {
+        if (slot.* == null) {
+            slot.* = next;
+            return true;
+        }
     }
     // Table full: the window contributes no claim (documented above).
     return false;
 }
 
+fn dockSlot(win: core.WindowId) ?usize {
+    for (&dock_claims, 0..) |*slot, i| {
+        if (slot.*) |c| if (c.win == win) return i;
+    }
+    return null;
+}
+
 /// Drops `win`'s dock claim (unmanage / strut withdrawn). True when a claim
 /// was released.
 pub fn releaseDockClaim(win: core.WindowId) bool {
-    for (&dock_claims) |*slot| {
-        if (slot.*) |c| if (c.win == win) {
-            slot.* = null;
-            return true;
-        };
-    }
-    return false;
+    const i = dockSlot(win) orelse return false;
+    dock_claims[i] = null;
+    return true;
 }
 
 /// `win`'s current dock claim, if any. Pure read, for tests and diagnostics.
 pub fn dockClaimOf(win: core.WindowId) ?DockClaim {
-    for (dock_claims) |slot| {
-        if (slot) |c| if (c.win == win) return c;
-    }
-    return null;
+    const i = dockSlot(win) orelse return null;
+    return dock_claims[i];
 }
 
 /// Pixels the active claims take from `edge`: the bar's slot plus every foreign

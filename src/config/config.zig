@@ -33,6 +33,10 @@ pub const max_config_files = discover.max_config_files;
 /// line's cost).
 const max_section_name_bytes = 64;
 
+/// Where a successful load's read-file set belongs: the winning user config
+/// location, recorded for the re-exec snapshot before the load arena dies.
+const SourceIdentity = struct { path: []const u8, is_dir: bool };
+
 /// Loads `<dir_path>/config.toml` plus that file's `include`s -- and nothing
 /// else. Every other top-level `*.toml` in the directory is inert (reported by
 /// discover.warnInertSiblings, never merged), so a file dropped into the
@@ -40,7 +44,12 @@ const max_section_name_bytes = 64;
 fn loadConfigFromDir(allocator: std.mem.Allocator, dir_path: []const u8) !composed.Config {
     const entry_path = try std.fs.path.join(allocator, &.{ dir_path, discover.entry_file });
     defer allocator.free(entry_path);
-    const cfg = parseAndBuild(allocator, parseDirEntryDoc, FileInput{ .path = entry_path, .base_dir = dir_path }) catch |err| switch (err) {
+    const cfg = parseAndBuild(
+        allocator,
+        parseDirEntryDoc,
+        FileInput{ .path = entry_path, .base_dir = dir_path },
+        .{ .path = dir_path, .is_dir = true },
+    ) catch |err| switch (err) {
         // Only the entry file itself can surface FileNotFound here (a MISSING
         // include fails as a had_errors parse instead, which is fatal), so
         // this is "the directory is not a config source" -- after reporting
@@ -82,7 +91,6 @@ pub fn loadConfigDefault(allocator: std.mem.Allocator, source: *DefaultSource, a
         if (std.c.getenv("HANA_CONFIG_DIR")) |env_z| {
             const env = std.mem.span(env_z);
             if (loadConfigFromDir(allocator, env)) |cfg| {
-                snapshot_mod.rememberGoodSource(allocator, env, true);
                 source.* = .user;
                 return cfg;
             } else |err| {
@@ -95,26 +103,27 @@ pub fn loadConfigDefault(allocator: std.mem.Allocator, source: *DefaultSource, a
     }
 
     // Try directories first (each holds one entry file plus its includes),
-    // then single files. Each tag resolves its path, loader, provenance and
-    // wording in one switch, so a new location cannot be added with a missing
-    // or mismatched field.
+    // then single files.
     inline for (discover.search_order) |loc| {
-        const at: discover.SearchAttempt = switch (loc) {
-            .xdg_dir => .{ .path = paths.xdg_dir, .load = loadConfigFromDir, .is_dir = true },
-            .local_dir => .{ .path = paths.local_dir, .load = loadConfigFromDir, .is_dir = true },
-            .xdg_file => .{ .path = paths.xdg_file, .load = loadConfig, .is_dir = false },
-            .local_file => .{ .path = paths.local_file, .load = loadConfig, .is_dir = false },
+        const path = switch (loc) {
+            .xdg_dir => paths.xdg_dir,
+            .local_dir => paths.local_dir,
+            .xdg_file => paths.xdg_file,
+            .local_file => paths.local_file,
+        };
+        const loader: discover.LoadFn = switch (loc) {
+            .xdg_dir, .local_dir => loadConfigFromDir,
+            .xdg_file, .local_file => loadConfigSource,
         };
         // `loc` is comptime (inline for), so the log format stays
-        // comptime-known -- chosen from the tag rather than carried in `at`.
+        // comptime-known -- chosen from the tag rather than a runtime value.
         const err_msg = switch (loc) {
             .xdg_dir, .local_dir => "Config load error from {s}: {}",
             .xdg_file, .local_file => "hana: config file '{s}' found but failed to load: {}; falling back",
         };
         // `orelse continue` would read better, but a labeled-`inline for`
         // body rejects it (comptime control flow in a runtime block).
-        if (try discover.tryLoadOrWarn(at.load, allocator, at.path, err_msg)) |cfg| {
-            snapshot_mod.rememberGoodSource(allocator, at.path, at.is_dir);
+        if (try discover.tryLoadOrWarn(loader, allocator, path, err_msg)) |cfg| {
             source.* = .user;
             return cfg;
         }
@@ -127,10 +136,27 @@ pub fn loadConfigDefault(allocator: std.mem.Allocator, source: *DefaultSource, a
 
 /// Reads, parses, and returns the config at `path` (single-file entry point).
 pub fn loadConfig(allocator: std.mem.Allocator, path: []const u8) !composed.Config {
-    const cfg = parseAndBuild(allocator, parseFileDoc, FileInput{ .path = path, .base_dir = std.fs.path.dirname(path) orelse "." }) catch |err| switch (err) {
+    return loadConfigImpl(allocator, path, false);
+}
+
+/// Search-order single-file loader: like `loadConfig`, but records the
+/// winning file set as the last-good source for the re-exec snapshot.
+fn loadConfigSource(allocator: std.mem.Allocator, path: []const u8) !composed.Config {
+    return loadConfigImpl(allocator, path, true);
+}
+
+fn loadConfigImpl(allocator: std.mem.Allocator, path: []const u8, record: bool) !composed.Config {
+    const cfg = parseAndBuild(
+        allocator,
+        parseFileDoc,
+        FileInput{ .path = path, .base_dir = std.fs.path.dirname(path) orelse "." },
+        if (record) SourceIdentity{ .path = path, .is_dir = false } else null,
+    ) catch |err| switch (err) {
         error.ConfigEmpty => {
             log.info("Empty config file: {s}, using fallback", .{path});
-            return try loadFallbackConfig(allocator);
+            const fallback_cfg = try loadFallbackConfig(allocator);
+            if (record) snapshot_mod.rememberGoodSource(allocator, path, false, &.{});
+            return fallback_cfg;
         },
         else => return err,
     };
@@ -193,24 +219,21 @@ fn parseFallbackDoc(a: std.mem.Allocator, read: *discover.ReadSet, in: FallbackI
 /// parsed Document(s) (and their aliased file buffers) while `parse` fills a
 /// document from the arena allocator; `buildConfigFromDoc` then dupes every
 /// owned Config string from the backing `allocator` before the arena reset
-/// reclaims the documents. `parse` also fills `read` with the config files it
-/// consumed, which is republished into module state (see snapshot_mod.publishReadFiles)
-/// because the re-exec snapshot needs it after this arena dies.
+/// reclaims the documents. When a user source is recorded, its consumed file
+/// list is handed to the snapshot state before this arena dies.
 fn parseAndBuild(
     allocator: std.mem.Allocator,
     comptime parse: anytype,
     in: anytype,
+    record: ?SourceIdentity,
 ) !composed.Config {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var read: discover.ReadSet = .{};
     var doc = try parse(a, &read, in);
-    var cfg = try buildConfigFromDoc(allocator, &doc);
-    snapshot_mod.publishReadFiles(read.paths.items) catch |err| {
-        cfg.deinit(allocator);
-        return err;
-    };
+    const cfg = try buildConfigFromDoc(allocator, &doc);
+    if (record) |src| snapshot_mod.rememberGoodSource(allocator, src.path, src.is_dir, read.paths.items);
     return cfg;
 }
 
@@ -223,23 +246,17 @@ fn loadFallbackConfig(allocator: std.mem.Allocator) !composed.Config {
     // and its scalars come from field initializers -- so the floor holds even
     // with nothing embedded. The only thing lost is the fallback's own tuned
     // values, and that is reported rather than hidden.
-    const fallback_toml = fallback.getFallbackToml() orelse {
-        log.warn("Embedded fallback config missing; using the code defaults instead", .{});
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        var empty = parser.Document.init(arena.allocator());
-        var cfg = try composed.parse(allocator, &empty);
-        snapshot_mod.publishReadFiles(&.{}) catch |err| {
-            cfg.deinit(allocator);
-            return err;
-        };
-        return cfg;
-    };
+    const embedded = fallback.getFallbackToml();
+    if (embedded == null) log.warn("Embedded fallback config missing; using the code defaults instead", .{});
     // The auto_terminal substitution happens in parseAction, so the embedded
     // fallback and a user config go through the identical path.
-    const cfg = try parseAndBuild(allocator, parseFallbackDoc, FallbackInput{ .toml = fallback_toml });
-
-    log.info("Loaded fallback configuration with auto-detection", .{});
+    const cfg = try parseAndBuild(
+        allocator,
+        parseFallbackDoc,
+        FallbackInput{ .toml = embedded orelse "" },
+        null,
+    );
+    if (embedded != null) log.info("Loaded fallback configuration with auto-detection", .{});
     return cfg;
 }
 

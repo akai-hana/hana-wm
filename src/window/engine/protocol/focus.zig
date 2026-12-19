@@ -90,6 +90,7 @@ const State = struct {
 var state: State = .{};
 
 pub fn init() void {
+    reset();
     state = .{ .net_active_window = atoms.getAtomCached("_NET_ACTIVE_WINDOW") orelse 0 };
 }
 
@@ -99,6 +100,7 @@ pub fn deinit() void {
     // before the first init, never reaches the connection.
     if (state.tiling_op_cookie != null) icccm.discardProtocolCookie(core.getState().conn, state.tiling_op_cookie);
     state = .{};
+    reset();
 }
 
 // Focus-property cache + ICCCM 4.1.7 input-model resolution: the per-window

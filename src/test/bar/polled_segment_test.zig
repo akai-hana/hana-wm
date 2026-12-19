@@ -35,9 +35,6 @@ const ConsumePolicy = struct {
     pub fn name(comptime idx: usize) []const u8 {
         return names[idx];
     }
-    pub fn intervalMs(_: usize) i64 {
-        return 0;
-    }
     pub fn intervalAfterRead(_: usize) i64 {
         return 0;
     }
@@ -78,9 +75,6 @@ const PaintPolicy = struct {
     }
     pub fn name(comptime idx: usize) []const u8 {
         return paint_names[idx];
-    }
-    pub fn intervalMs(_: usize) i64 {
-        return 0;
     }
     pub fn intervalAfterRead(_: usize) i64 {
         return 0;

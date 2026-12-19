@@ -33,7 +33,7 @@ fn tileRegion(
     // v.order has windows.
     const border2: u16 = model.doubledBorder(ctx.m);
     if (!tiling.insetFits(r.w, r.h, border2)) {
-        for (windows) |w| tiling.emitHidden(ctx.out, w);
+        tiling.emitAllHidden(ctx.out, windows);
         return;
     }
 

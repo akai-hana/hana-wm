@@ -24,7 +24,6 @@ const log = std.log.scoped(.workspaces);
 const registry = @import("registry");
 const reconcile_tails = @import("reconcile_tails");
 const covering = registry.covering;
-const wsf = registry.workspaces;
 
 /// Model-only workspace assignment; the production switch path is
 /// `switchWorkspace` below (one model transition + one reconcile).
@@ -66,14 +65,10 @@ fn retargetOrDropFullscreen(m: *model.Model, win: model.WindowId, dest: model.WS
     // Screen-owner question: the AND rule, straight from the model.
     const occupant = model.coveringOccupantOn(m, dest, .anchored_and_visible);
     if (occupant != null and occupant != win) {
-        if (covering.providerOf(.releaseCovering)) |wm| {
-            wm.covering.releaseCovering.?(m, win);
-        }
+        covering.callHook(.releaseCovering, .{ m, win });
         return; // a resident owner swallows the transfer
     }
-    if (covering.providerOf(.moveCoveringTo)) |wm| {
-        wm.covering.moveCoveringTo.?(m, win, dest);
-    }
+    covering.callHook(.moveCoveringTo, .{ m, win, dest });
 }
 
 /// Fullscreen record follows the move; a destination owner drops the mover
@@ -172,16 +167,12 @@ pub fn allViewToggle(m: *model.Model) bool {
 /// in the model and not hidden.
 fn canTagChange(m: *const model.Model, win: model.WindowId) bool {
     if (m.store.get(win) == null) return false;
-    return !registry.isMinimizedOnAnyWs(m, win);
+    return !registry.hide.callHookBool(.isWindowHidden, .{ m, win });
 }
 
 /// move_to_workspace. Model moves mask + home list + covering record in one
 /// call; the reconcile's diff parks/repairs geometry globally.
 pub fn moveToWorkspace(win: model.WindowId, ws_idx: u8) void {
-    const wm = wsf.providerOf(.sendToWs) orelse {
-        log.warn("move_to_workspace: no sendToWs provider bound", .{});
-        return;
-    };
     if (!core.isValidWorkspaceIndex(ws_idx)) return;
 
     const m = pipeline.mut();
@@ -192,7 +183,7 @@ pub fn moveToWorkspace(win: model.WindowId, ws_idx: u8) void {
     // shared tail apply the bar's new answer before the reconcile reads it.
     const had_cover = reconcile_tails.currentOccupied(m);
 
-    wm.workspaces.sendToWs.?(m, win, model.WSId.fromIndex(ws_idx));
+    moveWindowToWs(m, win, model.WSId.fromIndex(ws_idx));
     if (m.store.get(win) == null) return; // unknown window: no-op
 
     var ft: focus.FocusTransition = .none;
@@ -246,14 +237,6 @@ fn pinningEnabled() bool {
 /// toggle_tag (Mod+Alt+N). Focus is left unchanged on add (multi-tag
 /// gesture); removing the CURRENT tag evicts the window and re-focuses.
 pub fn toggleTag(win: model.WindowId, ws_idx: u8, protect_current: bool) void {
-    // Guard on the two hooks this command dispatches: with neither bound
-    // there is nothing to toggle (and no reconcile to trigger).
-    const add_prov = wsf.providerOf(.addToWs);
-    const rem_prov = wsf.providerOf(.removeFromWs);
-    if (add_prov == null and rem_prov == null) {
-        log.warn("toggle_tag: no addToWs/removeFromWs provider bound", .{});
-        return;
-    }
     if (!core.isValidWorkspaceIndex(ws_idx)) return;
 
     const m = pipeline.mut();
@@ -270,14 +253,12 @@ pub fn toggleTag(win: model.WindowId, ws_idx: u8, protect_current: bool) void {
 
     var ft: focus.FocusTransition = .none;
     if (had_bit) {
-        if (rem_prov) |rp| {
-            if (!rp.workspaces.removeFromWs.?(m, win, model.WSId.fromIndex(ws_idx))) return; // last tag protected
-        }
+        if (!tagRemove(m, win, model.WSId.fromIndex(ws_idx))) return; // last tag protected
         if (removing_current and m.focused == win) {
             ft = focus.focusFallback(m, .tiling_operation);
         }
     } else {
-        if (add_prov) |ap| ap.workspaces.addToWs.?(m, win, model.WSId.fromIndex(ws_idx), protect_current);
+        tagAdd(m, win, model.WSId.fromIndex(ws_idx), protect_current);
     }
 
     reconcile_tails.syncBarCovering(m, had_cover);
@@ -295,17 +276,13 @@ pub fn toggleTag(win: model.WindowId, ws_idx: u8, protect_current: bool) void {
 /// move_to_all_workspaces / toggle_tag_all: pinned <-> current-only.
 pub fn pinWindow(win: model.WindowId) void {
     if (!pinningEnabled()) return;
-    const wm = wsf.providerOf(.togglePin) orelse {
-        log.warn("pin_window: no togglePin provider bound", .{});
-        return;
-    };
     const m = pipeline.mut();
     if (!canTagChange(m, win)) return;
     // Pinning makes a cover visible on every workspace, including this one;
     // a toggle back to current-only can also change the answer. Sample before
     // the edit so the bar claim lands before the reconcile reads work area.
     const had_cover = reconcile_tails.currentOccupied(m);
-    wm.workspaces.togglePin.?(m, win);
+    pinToggle(m, win);
     reconcile_tails.syncBarCovering(m, had_cover);
     reconcile_tails.retile(.{}, null);
 }
@@ -313,17 +290,13 @@ pub fn pinWindow(win: model.WindowId) void {
 /// all_workspaces (Mod+5): flag flip; the reconciler maps foreign windows
 /// on enter and parks them again on exit through the ordinary diff.
 pub fn allWorkspaces() void {
-    const wm = wsf.providerOf(.toggleAllView) orelse {
-        log.warn("all_workspaces: no toggleAllView provider bound", .{});
-        return;
-    };
     const m = pipeline.mut();
     // All-view changes which covering windows are visible on the current
     // workspace: a fullscreen window elsewhere now shares this screen. The
     // bar's screen claim must follow the same fact as a workspace switch.
     const had_cover = reconcile_tails.currentOccupied(m);
     const before = m.viewParamsConst().*;
-    const entering = wm.workspaces.toggleAllView.?(m);
+    const entering = allViewToggle(m);
     // The bar's layout/variant indicators render whichever view is shown; the
     // window fact alone does not carry that, so bump the layout fact when the
     // toggle changed the effective kind/variant (typically exiting a view

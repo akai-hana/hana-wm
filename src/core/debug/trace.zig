@@ -80,43 +80,19 @@ pub fn watches(win: u32) bool {
 /// an EWMH _NET_WM_STATE request arrives as 33 | 0x80, and naming the raw byte
 /// printed "Other" for every one of them -- a trace aimed at browser fullscreen
 /// requests appeared to see no ClientMessage at all.
+const event_names = [_][]const u8{
+    "Other",            "Other",           "KeyPress",         "KeyRelease",       "ButtonPress",
+    "ButtonRelease",    "MotionNotify",    "EnterNotify",      "LeaveNotify",      "FocusIn",
+    "FocusOut",         "KeymapNotify",    "Expose",           "GraphicsExposure", "NoExposure",
+    "VisibilityNotify", "CreateNotify",    "DestroyNotify",    "UnmapNotify",      "MapNotify",
+    "MapRequest",       "ReparentNotify",  "ConfigureNotify",  "ConfigureRequest", "GravityNotify",
+    "ResizeRequest",    "CirculateNotify", "CirculateRequest", "PropertyNotify",   "SelectionClear",
+    "SelectionRequest", "SelectionNotify", "ColormapNotify",   "ClientMessage",    "MappingNotify",
+};
+
 fn name(t: u8) []const u8 {
-    return switch (masks.coreEventType(t)) {
-        2 => "KeyPress",
-        3 => "KeyRelease",
-        4 => "ButtonPress",
-        5 => "ButtonRelease",
-        6 => "MotionNotify",
-        7 => "EnterNotify",
-        8 => "LeaveNotify",
-        9 => "FocusIn",
-        10 => "FocusOut",
-        11 => "KeymapNotify",
-        12 => "Expose",
-        13 => "GraphicsExposure",
-        14 => "NoExposure",
-        15 => "VisibilityNotify",
-        16 => "CreateNotify",
-        17 => "DestroyNotify",
-        18 => "UnmapNotify",
-        19 => "MapNotify",
-        20 => "MapRequest",
-        21 => "ReparentNotify",
-        22 => "ConfigureNotify",
-        23 => "ConfigureRequest",
-        24 => "GravityNotify",
-        25 => "ResizeRequest",
-        26 => "CirculateNotify",
-        27 => "CirculateRequest",
-        28 => "PropertyNotify",
-        29 => "SelectionClear",
-        30 => "SelectionRequest",
-        31 => "SelectionNotify",
-        32 => "ColormapNotify",
-        33 => "ClientMessage",
-        34 => "MappingNotify",
-        else => "Other",
-    };
+    const code = masks.coreEventType(t);
+    return if (code < event_names.len) event_names[code] else "Other";
 }
 
 /// Logs one inbound event for `win`. The caller has already decided the event

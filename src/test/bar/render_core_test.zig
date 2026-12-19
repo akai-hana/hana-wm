@@ -482,12 +482,20 @@ test "performDraw end-to-end: dirty consumed, bounds recorded, frame cached" {
 test "P2-59 width-stable fast path: one dirty segment blits only its slot; fact bump scopes to declared segments" {
     var fx = try Fixture.setup();
     defer fx.teardown();
+    // Keep the row deterministic: the live CPU readout's text width can jump
+    // from "CPU 0%" to "CPU 100%" depending on /proc/stat timing, which would
+    // starve the center title slot of pixels and turn this into a width test.
+    try setLayout(&.{
+        .{ .position = .left, .names = &.{"layout"} },
+        .{ .position = .center, .names = &.{"title"} },
+        .{ .position = .right, .names = &.{"clock"} },
+    });
     const s = fx.s;
 
     // Establish a laid-out baseline so every segment has a recorded bound and
     // a valid last_ctx (the scoped path reuses it). A second full frame settles
-    // live readout widths (systatus re-reads on first draw) so the next solve
-    // records the same width it measures instead of escalating to a reflow.
+    // first-paint measured widths so the next solve records the same width it
+    // measures instead of escalating to a reflow.
     renderFull(fx);
     renderFull(fx);
     try testing.expect(!s.dirty.flag);
@@ -527,6 +535,7 @@ test "P2-59 width-stable fast path: one dirty segment blits only its slot; fact 
     render.performDraw();
     // Title's slot is inside the blit span; the span covers the declared set.
     const tb = render.recordedBound(s, title_id).?;
+    try testing.expect(tb.w > 0);
     try testing.expect(s.dirty.span_x <= tb.x);
     try testing.expect(s.dirty.span_x + s.dirty.span_w >= tb.x + tb.w);
     try testing.expect(!s.dirty.flag);

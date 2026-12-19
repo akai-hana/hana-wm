@@ -38,7 +38,7 @@ fn compute(v: *const tiling.View, out: *tiling.List) void {
     // A workarea under two pixels wide has no slot at all (slotWidth truncates
     // to 0): every window would clip to the same 1px column. Park instead.
     if (slot_w < 1) {
-        for (windows) |win| tiling.emitHidden(out, win);
+        tiling.emitAllHidden(out, windows);
         return;
     }
 
@@ -51,7 +51,7 @@ fn compute(v: *const tiling.View, out: *tiling.List) void {
     // cannot host a slot: shrinkClamped's min_dim floor would flare the content
     // rect off the workarea (the width path already clips to hidden).
     if (!tiling.insetFits(screen_w, screen_h, tiling.totalInset(m.gap, m))) {
-        for (windows) |win| tiling.emitHidden(out, win);
+        tiling.emitAllHidden(out, windows);
         return;
     }
     // Border subtracted here (once); emitView's applyHints never touches it.
