@@ -58,7 +58,7 @@ pub const fmt_limit: usize = 128;
 /// Owner state: the live display mode plus the on-screen render record (the
 /// epoch second last rendered, the mode rendered under, and an OWNED copy
 /// of the effective format -- a fixed buffer, never a slice into config
-/// memory). Single main-thread instance (P2-58). Comparing the second
+/// memory). Single main-thread instance. Comparing the second
 /// catches the passage of time; the format's BYTES catch config reloads;
 /// the mode catches display-mode cycles whose effective format happens to
 /// be byte-identical, where the bytes alone would read "unchanged" even

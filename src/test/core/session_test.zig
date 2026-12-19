@@ -137,6 +137,41 @@ test "F10: loadToGlobal rejects a corrupt file and a bad version" {
     try testing.expect(!session.loadToGlobal(page_alloc, wrong_version.path()));
     try testing.expect(session.loaded() == retained);
 
+    // A complete record that omits the version field is not implicitly
+    // current: the version gate must reject it rather than guess.
+    const BareWs = struct {
+        params: model.LayoutParams = .{},
+        tiled: []const u32,
+        mru: []const u32,
+    };
+    const NoVersion = struct {
+        current: u8,
+        focused: ?u32,
+        all_view_active: bool,
+        workspaces: [model.max_workspaces]BareWs,
+        windows: []const session.WindowRecord,
+    };
+    var bare_ws: [model.max_workspaces]BareWs = undefined;
+    for (&bare_ws) |*w| w.* = .{ .tiled = &.{}, .mru = &.{} };
+    const no_version = NoVersion{
+        .current = 0,
+        .focused = null,
+        .all_view_active = false,
+        .workspaces = bare_ws,
+        .windows = &.{},
+    };
+    var no_version_file = try scratch.TmpFile.init("missing_version");
+    defer no_version_file.deinit();
+    {
+        var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer aw.deinit();
+        try std.json.Stringify.value(no_version, .{}, &aw.writer);
+        try aw.writer.flush();
+        try no_version_file.write(aw.written());
+    }
+    try testing.expect(!session.loadToGlobal(page_alloc, no_version_file.path()));
+    try testing.expect(session.loaded() == retained);
+
     // A missing path is not an error, just a clean "nothing to restore". The
     // path sits inside a real (merely unwritten) temp dir, so "missing" is
     // exercised as an absent FILE rather than an absent directory.

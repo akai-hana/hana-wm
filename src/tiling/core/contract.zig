@@ -7,7 +7,6 @@
 //! bar, and config reach the generic port instead; deleting this subsystem
 //! removes the contract with it.
 
-const std = @import("std");
 const build_options = @import("build_options");
 const model = @import("model");
 const port = @import("layout_port");
@@ -50,59 +49,6 @@ pub fn moduleOfRegistry(mods: []const Layout, kind: u8) ?*const Layout {
 /// registry; tests wanting a fake registry call `moduleOfRegistry` directly.
 pub fn moduleOf(kind: u8) ?*const Layout {
     return moduleOfRegistry(tiling_mods, kind);
-}
-
-/// The active tiling layout registry index when the model-derived `kind` is live
-/// for the built registry under the tiling-enabled config fact; null otherwise
-/// (disabled, or subsystem absent: all windows float by definition). Takes `kind`
-/// as a PARAMETER so callers pass the live value from
-/// `pipeline.getCurrentLayout()` and this applies the registry/tiling gates once
-/// instead of each caller repeating them. `tiling_enabled` is a parameter rather
-/// than read from `core` because this file is X-free and `core` is not — which also
-/// keeps the gate visible in the signature.
-pub fn activeLayoutKind(kind: u8, tiling_enabled: bool) ?u8 {
-    if (!tiling_enabled) return null;
-    if (moduleOf(kind) == null) return null;
-    return kind;
-}
-
-/// The active layout's bar metadata, as one call the layout and variants segments
-/// share instead of each repeating the gate-plus-lookup pair and supplying its own
-/// fallback. `pick` receives the resolved module, so the caller owns only its OWN
-/// per-segment fallback text ("no variant icon" vs "><>") — the one shape that
-/// genuinely differs between the two callers; a third consumer would otherwise
-/// drift them.
-///
-/// The parameter is `Layout` by name, not `@TypeOf(tiling_mods[0])`: with the tiling
-/// module removed the registry is EMPTY and indexing [0] to name a type is a compile
-/// error in exactly the build that needs the signature. `pick` returns null when the
-/// layout has no entry for this segment's dimension — a DIFFERENT condition from the
-/// gates above — so null propagates to the caller's own fallback rather than becoming
-/// an empty string the caller might want to draw.
-pub fn activeLayoutMeta(
-    kind: u8,
-    tiling_enabled: bool,
-    comptime pick: fn (Layout) ?[]const u8,
-    fallback: []const u8,
-) []const u8 {
-    return activeLayoutMetaFrom(tiling_mods, kind, tiling_enabled, pick, fallback);
-}
-
-/// Registry-parameter form of `activeLayoutMeta`: same gates and lookup over
-/// an injected `mods` slice. The production wrapper passes the `tiling_mods`
-/// singleton; a test passes a fake layout set to exercise pick/fallback without
-/// the build-generated registry.
-pub fn activeLayoutMetaFrom(
-    mods: []const Layout,
-    kind: u8,
-    tiling_enabled: bool,
-    comptime pick: fn (Layout) ?[]const u8,
-    fallback: []const u8,
-) []const u8 {
-    if (mods.len == 0) return fallback;
-    if (!tiling_enabled) return fallback;
-    const resolved = moduleOfRegistry(mods, kind) orelse return fallback;
-    return pick(resolved.*) orelse fallback;
 }
 
 /// The tiling-layout hook set. Every module under the tiling owner's `modules/`

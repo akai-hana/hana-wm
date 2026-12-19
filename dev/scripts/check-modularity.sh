@@ -224,15 +224,15 @@ declare -a REC_CHECK=()  # "1" = also run `zig build check` after the build
                          #   (P1-35, Tier 1/5: proves layer rules + the
                          #   plugin-template gate hold on the reduced tree)
 
-# The scenario table (Tier 3/4 + the negative case) comes from build.zig's own
-# discovery walk, so the matrix cannot drift from what the registries see: a
-# new layout or segment file adds a row without touching this script. Fetched
-# once, into an array of TSV lines.
+# The scenario table (Tier 3/4 + the negative case) is generated from the
+# tree by dev/scripts/modularity-manifest.py, so a new layout or segment file
+# adds a row without touching this script. Fetched once into an array of TSV
+# lines.
 MANIFEST=()
 fetch_manifest() {
-    mapfile -t MANIFEST < <(zig build modularity-manifest 2>/dev/null)
+    mapfile -t MANIFEST < <("$SCRIPT_DIR/modularity-manifest.py" 2>/dev/null)
     if [[ ${#MANIFEST[@]} -eq 0 ]]; then
-        echo "error: 'zig build modularity-manifest' produced no rows" >&2
+        echo "error: 'modularity-manifest.py' produced no rows" >&2
         exit 1
     fi
 }

@@ -224,7 +224,7 @@ pub fn init(
 /// is meant to remove. It reports the change and the caller lets the existing
 /// debounced re-detect path do the rest.
 ///
-/// The comparison/apply half is the pure `applyScreenGeometry` below (P1-36).
+/// The comparison/apply half is the pure `applyScreenGeometry` below.
 pub fn refreshScreenGeometry(conn: Connection) bool {
     const st = getState();
     const cookie = xcb.xcb_get_geometry(conn, st.root);
@@ -241,7 +241,7 @@ pub fn refreshScreenGeometry(conn: Connection) bool {
 /// Comparison+apply half of `refreshScreenGeometry`: true iff `new_w/new_h`
 /// differ from the cached pixel dimensions, in which case they are written
 /// back (and the change logged). Trailing events of a RandR burst return false
-/// and touch nothing: no state write, no log (P1-36). Only pixel dimensions
+/// and touch nothing: no state write, no log. Only pixel dimensions
 /// change; see refreshScreenGeometry for the rest.
 pub fn applyScreenGeometry(screen: Screen, new_w: u16, new_h: u16) bool {
     if (new_w == screen.width_in_pixels and new_h == screen.height_in_pixels) return false;

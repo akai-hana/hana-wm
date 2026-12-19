@@ -162,7 +162,12 @@ fn writeU32File(path: []const u8, val: u32) WriteResult {
     var off: usize = 0;
     while (off < txt.len) {
         const n = c.write(fd, txt.ptr + off, txt.len - off);
-        if (n <= 0) return classify(std.posix.errno(n));
+        if (n < 0) {
+            const err = std.posix.errno(n);
+            if (err == .INTR) continue;
+            return classify(err);
+        }
+        if (n == 0) return .transient;
         off += @intCast(n);
     }
     return .ok;

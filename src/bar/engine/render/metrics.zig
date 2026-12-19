@@ -103,17 +103,6 @@ fn percentageOf(in: Inputs, bar_height: u16, probe: Probe) ?u16 {
 // Live adapters: supply the current config/screen and a throwaway-surface
 // probe; a bar's metrics belong to that bar (no global, no save/restore).
 
-fn probeMetrics(trial_pt: u16) ?fonts.FontMetrics {
-    const cs = core.getState();
-    var sized = fonts.SizedFontList.build(cs.alloc, cs.config.bar.fonts.items, trial_pt) catch return null;
-    defer sized.deinit();
-    return fonts.probeFontMetrics(
-        cs.alloc,
-        core.dpi(),
-        sized.items,
-    );
-}
-
 pub fn resolveBarMetrics() Metrics {
     const cs = core.getState();
     return resolve(.{
@@ -131,7 +120,10 @@ pub fn resolveBarMetrics() Metrics {
 /// pathological negative total must clamp to "no measurement" rather than
 /// wrap through `@intCast` in ReleaseFast.
 fn probeTextHeight(trial_pt: u16) ?u32 {
-    const m = probeMetrics(trial_pt) orelse return null;
+    const cs = core.getState();
+    var sized = fonts.SizedFontList.build(cs.alloc, cs.config.bar.fonts.items, trial_pt) catch return null;
+    defer sized.deinit();
+    const m = fonts.FontBook.probe(cs.alloc, core.dpi(), sized.items) orelse return null;
     const total: i32 = @as(i32, m.ascent) + @as(i32, m.descent);
     if (total <= 0) return null;
     return @intCast(total);

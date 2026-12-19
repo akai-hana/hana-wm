@@ -41,7 +41,7 @@ fn reap(pid: c_int, deadline: i64) ?bool {
     while (true) {
         const r = c.waitpid(pid, &status, c.WNOHANG);
         if (r == pid) return c.WIFEXITED(status) and c.WEXITSTATUS(status) == 0;
-        if (r < 0) return false;
+        if (r < 0 and std.posix.errno(r) != .INTR) return false;
         if (nowMs() >= deadline) return null;
         // One short pause. EINTR returns early: the WM's SIGCHLD handler fires
         // precisely when the child became waitable, and the loop re-checks.

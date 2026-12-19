@@ -33,7 +33,7 @@ const Prefix = struct {
     arg: Arg = .none,
 };
 
-/// Owner state for the vim engine (P2-58): the pending command prefix, the
+/// Owner state for the vim engine: the pending command prefix, the
 /// last f/t find (for `;` / `,` repeat), and the yank register. Single
 /// main-thread instance; no loose module-level scalars.
 const VimState = struct {

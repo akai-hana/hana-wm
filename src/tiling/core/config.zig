@@ -153,7 +153,7 @@ pub const knobs = [_]knob.Knob{
     knob.knob(&.{knob.place(types.section_tiling, "border_width")}, "border_width", .{ .scalable = 0.0 }),
     // The two color knobs are read ONLY by the optional borders module; when that
     // module is deleted the settings are legitimately unread, so they carry the
-    // ownership declaration (P2-47). border_width stays core-owned: core.borderWidth()
+    // ownership declaration. border_width stays core-owned: core.borderWidth()
     // and the reconcile geometry read it regardless.
     knob.readerOf(&.{knob.place(types.section_tiling, "border_focused")}, "border_focused", .color, "borders"),
     knob.readerOf(&.{knob.place(types.section_tiling, "border_unfocused")}, "border_unfocused", .color, "borders"),
@@ -167,8 +167,8 @@ pub const knobs = [_]knob.Knob{
 };
 
 /// Module-owned knob readers (see `knob.readerOf` / `Knob.reader`): the two border
-/// color knobs are read only by the optional borders module, so the build's
-/// knob-reader scan excuses them on a tree that module has been deleted from (P2-47).
+/// color knobs are read only by the optional borders module, so the knob-reader
+/// check excuses them on a tree that module has been deleted from.
 pub const knob_reader_modules = [_][2][]const u8{
     .{ "border_focused", "borders" },
     .{ "border_unfocused", "borders" },
@@ -179,7 +179,7 @@ comptime {
     knob.validateOwnership(&knobs, &knob_reader_modules, "tiling");
 }
 
-/// The section names the tiling subsystem owns (D13/P2-50): the composed facade unions
+/// Section names the tiling subsystem owns; the facade unions
 /// every fragment's list into the mis-case lint's inventory. The two master-stack
 /// spellings are the shipped dedicated tables; other layout names arrive through the
 /// `section_prefixes` family below, not as exact entries.
@@ -193,7 +193,7 @@ pub const sections = &[_][]const u8{
 /// a case-variant of the family gets the family warn rather than needing exact entries.
 pub const section_prefixes = &[_][]const u8{types.section_prefix_tiling_layouts};
 
-/// Inert family (D13/P2-50): `[tiling.*]` sub-tables are read only when bare
+/// Inert family: `[tiling.*]` sub-tables are read only when bare
 /// `[tiling]` is present; a present family with the parent missing leaves those knobs
 /// inert, which the load warns about.
 pub const inert_families = &[_]types.InertFamily{.{
@@ -210,7 +210,7 @@ pub const accumulate_exempt = &[_]types.SectionKey{.{
 }};
 
 /// The section HEADS whose presence in the embedded fallback TOML is gated on this
-/// fragment's owner module (P2-50).
+/// fragment's owner module.
 pub const fallback_sections = &[_][]const u8{"tiling"};
 
 /// The fragment parse entry: self-seed the owned defaults (so an empty document still

@@ -975,7 +975,7 @@ test "ledger: the border-pixel dedup does not swallow a real black border" {
 
 // Layout activation is ONE question, and "no active layout" still has to
 // produce a screen. The resolved kind (enabled AND registered, as the bar's
-// `contract.activeLayoutKind`) is not enough on its own: a `.tiled` entry with
+// `contract.moduleOf`) is not enough on its own: a `.tiled` entry with
 // no placement is parked on first sight (invisible) and frozen at its last
 // rect afterwards (piled up), so the inactive path must supply geometry
 // rather than none.

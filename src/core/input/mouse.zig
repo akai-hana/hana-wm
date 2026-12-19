@@ -12,6 +12,7 @@ const log = std.log.scoped(.mouse);
 const window = @import("window");
 const query = @import("query");
 const focus = @import("focus");
+const icccm = @import("icccm");
 const surfaces = @import("surfaces").Surfaces;
 // Bind compilation, the conflict reporter, and the root-grab spec live together
 // in keybinds.zig; mouse reads all three.
@@ -25,7 +26,7 @@ const dispatch = @import("dispatch");
 /// paths: a plain click on the bar window routes to the bar; every other
 /// press goes through the managed-window mouse machinery.
 pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t) void {
-    focus.setLastEventTime(event.time);
+    icccm.setLastEventTime(event.time);
     const super_held = (event.state & masks.mod_super) != 0;
     const clicked_window = if (event.child != 0) event.child else event.event;
     // The bar path: a plain (non-Super) click whose target is the bar window.
@@ -145,7 +146,7 @@ fn handleWindowButtonPress(event: *const xcb.xcb_button_press_event_t, super_hel
 
 /// Stops any active drag and updates the last event timestamp.
 pub fn handleButtonRelease(event: *const xcb.xcb_button_release_event_t) void {
-    focus.setLastEventTime(event.time);
+    icccm.setLastEventTime(event.time);
     // An active floating drag owns release even when the cursor is over the bar:
     // a release landing on the bar must still stop the drag, or the state latches
     // and later un-pressed motions keep moving the window via updateDrag. Route to
@@ -166,7 +167,7 @@ pub fn handleButtonRelease(event: *const xcb.xcb_button_release_event_t) void {
 /// PointerMotion is coalesced upstream (events.handleXcbEvents collapses runs to the
 /// last event), so this runs at most once per poll wakeup.
 pub fn handleMotionNotify(event: *const xcb.xcb_motion_notify_event_t) void {
-    focus.setLastEventTime(event.time);
+    icccm.setLastEventTime(event.time);
 
     // An active floating drag owns motion even when the cursor crosses the bar:
     // routing to the bar first would freeze updateDrag and feed spurious scrub

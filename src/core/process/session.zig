@@ -115,7 +115,7 @@ const WsRecord = struct {
 
 /// Top-level serialized state file.
 const StateFile = struct {
-    version: u32 = handoff_version,
+    version: u32,
     current: u8,
     focused: ?u32,
     all_view_active: bool,
@@ -534,7 +534,7 @@ pub fn applyModelLevel(m: *model.Model) void {
         if (model.findHome(m, row.key) != null) continue;
         // Seat it where the user is looking when it is tagged there, else on
         // its lowest tagged workspace (same policy as minimize's restore).
-        const seat = (if (model.taggedOn(e.*, m.current)) m.current else model.lowestBit(e.mask)) orelse continue;
+        const seat = model.preferredSeat(e.*, m.current) orelse continue;
         if (m.ws[seat.index].tiled_order.len >= model.max_tiled_per_ws) continue;
         _ = m.ws[seat.index].tiled_order.append(row.key);
     }

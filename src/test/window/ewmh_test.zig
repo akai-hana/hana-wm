@@ -38,6 +38,7 @@ const pipeline = @import("pipeline");
 const window = @import("window");
 const atoms = @import("atoms");
 const focus = @import("focus");
+const icccm = @import("icccm");
 const requests = @import("requests");
 const fixture = @import("fixture");
 const xcb = core.xcb;
@@ -282,7 +283,7 @@ test "EWMH: activating a no_input window never takes model focus" {
     // provisional fallback, not a live query, so the cache is what the
     // handler will actually see.
     fx.setNoInput(w1);
-    focus.put(w1, .{ .accepts_input = false, .wm_delete = false, .take_focus = false });
+    icccm.put(w1, .{ .accepts_input = false, .wm_delete = false, .take_focus = false });
 
     var ev: xcb.xcb_client_message_event_t = std.mem.zeroes(xcb.xcb_client_message_event_t);
     ev.format = 32;

@@ -34,6 +34,14 @@ inline fn showLayoutAtBaseline(
     bindings.pango_cairo_show_layout(ctx, layout);
 }
 
+/// Saves the cairo state and clips subsequent drawing to the full-height
+/// horizontal strip `[x, x + w)`. The caller restores the state when done.
+inline fn clipStrip(ctx: *bindings.cairo_t, x: u16, w: u16, height: u16) void {
+    bindings.cairo_save(ctx);
+    bindings.cairo_rectangle(ctx, @floatFromInt(x), 0, @floatFromInt(w), @floatFromInt(height));
+    bindings.cairo_clip(ctx);
+}
+
 /// The validated span `[start, start + len)` inside `text`, or null when not a
 /// legal non-empty range. Explicit offsets: pure, testable without Pango/cairo.
 const ValueRange = struct { start: usize, len: usize };
@@ -242,16 +250,8 @@ pub const DrawContext = struct {
         defer run.deinit();
         const l = run.layout orelse return;
         self.surface.setColor(color);
-        bindings.cairo_save(self.surface.ctx);
+        clipStrip(self.surface.ctx, clip_x, clip_w, self.surface.height);
         defer bindings.cairo_restore(self.surface.ctx);
-        bindings.cairo_rectangle(
-            self.surface.ctx,
-            @floatFromInt(clip_x),
-            0,
-            @floatFromInt(clip_w),
-            @floatFromInt(self.surface.height),
-        );
-        bindings.cairo_clip(self.surface.ctx);
         for (x_positions) |x| showLayoutAtBaseline(self.surface.ctx, l, x, y);
     }
 
@@ -267,16 +267,8 @@ pub const DrawContext = struct {
         color: types.Color,
     ) void {
         if (max_width == 0) return;
-        bindings.cairo_save(self.surface.ctx);
+        clipStrip(self.surface.ctx, x, max_width, self.surface.height);
         defer bindings.cairo_restore(self.surface.ctx);
-        bindings.cairo_rectangle(
-            self.surface.ctx,
-            @floatFromInt(x),
-            0,
-            @floatFromInt(max_width),
-            @floatFromInt(self.surface.height),
-        );
-        bindings.cairo_clip(self.surface.ctx);
         self.drawTextImpl(x, y, text, max_width, color, .{});
     }
 
@@ -321,10 +313,16 @@ pub const DrawContext = struct {
         return @intCast(top_pad + asc);
     }
 
-    /// Fill background, measure `text` (with `props` so bold/italic reserve
-    /// the right slot), draw at baseline, return x + width. `min_w` forces
-    /// the background to span at least that many text pixels (plus padding)
-    /// so a region-scoped repaint of a shrunken segment wipes its old slot.
+    const ValuePaint = struct {
+        range: ValueRange,
+        color: types.Color,
+    };
+
+    /// Builds one run to measure the whole string and paint it at the
+    /// baseline, optionally with a second foreground color over `value`.
+    /// `min_w` forces the background to span at least that many text pixels
+    /// (plus padding) so a region-scoped repaint of a shrunken segment wipes
+    /// its old slot.
     fn paintedSegment(
         self: *DrawContext,
         x: u16,
@@ -334,12 +332,24 @@ pub const DrawContext = struct {
         fg: types.Color,
         min_w: ?u16,
         props: bar_config.SegmentProps,
+        value: ?ValuePaint,
     ) !u16 {
         // One run measured AND painted so reserved width and painted styling
         // come from one derivation: two passes on a shared layout let a styled
         // segment reserve one width and paint another.
         var run = self.fonts.beginRun(text, props, props.size);
         defer run.deinit();
+        if (value) |v| {
+            if (run.layout) |l| {
+                const attrs = run.attrs orelse blk: {
+                    const fresh = bindings.pango_attr_list_new() orelse return x;
+                    bindings.pango_layout_set_attributes(l, fresh);
+                    run.attrs = fresh;
+                    break :blk fresh;
+                };
+                foregroundAttr(attrs, v.range.start, v.range.len, v.color.raw());
+            }
+        }
         const text_w = run.measure();
         const width: u16 = (if (min_w) |m| @max(text_w, m) else text_w) + padding * 2;
         self.paintRun(&run, x + padding, self.baselineY(height), fg);
@@ -443,6 +453,7 @@ pub fn drawPaddedSegment(
         config.segmentFg(segment_name),
         if (cover_text) |ct| dc.measureTextWidthStyled(ct, props) else null,
         props,
+        null,
     );
 }
 
@@ -465,45 +476,16 @@ pub fn drawPaddedSegmentValue(
     props: bar_config.SegmentProps,
 ) !u16 {
     const padding = config.scaledSegmentPadding(height);
-    const range = valueRange(text, value_start, value_len);
     const fg = config.segmentFg(segment_name);
-    const value_fg = config.segmentValueFg(segment_name);
-    if (range == null)
-        return dc.paintedSegment(x, height, text, padding, fg, null, props);
-
-    // ONE Pango pass: measure the whole string, then paint once with a
-    // foreground attribute over the value's byte range.
-    //
-    // One pass is load-bearing: splitting into prefix/value/suffix and
-    // summing per-part measurements is not the same as measuring the whole
-    // string -- shaping across a part boundary (kerning, ligatures) changes
-    // the true advance, so the cursor drifts while the reserved width is
-    // still measured from the whole string.
-    //
-    // Pango owning the range also composes for free: the value colour
-    // applies alongside ellipsize and style props, and the props go on the
-    // SAME layout as the range so the two cannot disagree about shaping.
-    // Both live in the run's own attribute list, so deinit unrefs both.
-    var run = dc.fonts.beginRun(text, props, props.size);
-    defer run.deinit();
-    if (run.layout) |l| {
-        if (run.attrs) |a| {
-            const r = range.?;
-            foregroundAttr(a, r.start, r.len, value_fg.raw());
-        } else {
-            // Default props built no list; make one so the range has a home.
-            const fresh = bindings.pango_attr_list_new() orelse return x;
-            foregroundAttr(fresh, range.?.start, range.?.len, value_fg.raw());
-            bindings.pango_layout_set_attributes(l, fresh);
-            run.attrs = fresh;
-        }
-    }
-
-    const width: u16 = run.measure() + padding * 2;
-    // No ellipsize: an ellipsized layout would CUT the value range, and the
-    // reserved width was measured from the untruncated string.
-    dc.paintRun(&run, x + padding, dc.baselineY(height), fg);
-    return x + width;
+    const value: ?DrawContext.ValuePaint = if (valueRange(text, value_start, value_len)) |range| .{
+        .range = range,
+        .color = config.segmentValueFg(segment_name),
+    } else null;
+    // One run measures and paints the whole string; Pango applies the value
+    // foreground attribute in the same layout, so the reserved width and the
+    // painted styling cannot disagree. No ellipsize: it would cut the value
+    // range whose width was measured from the untruncated string.
+    return dc.paintedSegment(x, height, text, padding, fg, null, props, value);
 }
 
 /// Loads the configured fonts into `dc`. Called once per DrawContext creation.

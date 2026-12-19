@@ -1,10 +1,6 @@
-//! Draw submission, the paint pass, and the scoped-repaint skeleton: the
-//! full-bar draw (`performDraw`), the blocking full draw, the whole-bar
-//! dirty request, the grab-safe redraw, the region-scoped single-slot
-//! repaints, the clock-only tick, the module redraw-request fold -- plus
-//! the frame's solve/paint halves and the per-frame live-state collection.
-//! Decides WHEN to paint, collects the frame facts, then paints them.
-//! Reads state through `state.zig`, never through `bar.zig` (a cycle).
+//! Draw submission, paint pass, and scoped repaints: full/blocking draws,
+//! dirty tracking, clock tick, redraw-request fold, row solve/paint, and live
+//! frame collection. Reads state through state.zig, never bar.zig.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -30,26 +26,21 @@ const SegBound = state.SegBound;
 const max_click_bounds = state.max_click_bounds;
 const self_ticking_ids = segmod.self_ticking_ids;
 
-// Live-state collection: reads the workspace/window model, title cache and
-// minimized set into the frame scratch, plus the hidden-set synthesis thunk.
+// Live-state collection into frame scratch.
 
-/// The hide-family provider bound to the generated window registry, resolved
-/// once at file scope: synthesis and collect dispatch share one lookup.
+/// Hide-family provider resolved once at file scope.
 const collect_hidden_set = window.hide.providerOf(.collectHiddenSet);
 
-/// Fills the shared per-frame DrawCtx the bar hands to every segment's
-/// draw hook, including the title snapshot slots and per-entry annotations.
+/// Fills the per-frame DrawCtx shared by segment draw hooks.
 pub fn fillDrawCtx(s: *State, ctx: *segmod.DrawCtx) void {
     ctx.frame = s.frame.frame;
     ctx.frame.workspace_has_windows = s.frame.ws_has_windows[0..s.frame.frame.workspace_count];
-    // Minimized-state service drawn from the window module registry here
-    // (upfront, per frame) so the title segment need not name the addon.
+    // Resolve minimized-state service up front so title need not name the addon.
     var minimized_api: segmod.MinimizedApi = .{};
     if (collect_hidden_set != null)
         minimized_api.collect = minimizedCollect;
     ctx.minimized_api = minimized_api;
-    // Titles/geoms come from the WM-owned title cache and the sync
-    // truth-rect -- no X11 work, so the draw path is non-blocking.
+    // Titles/geoms from caches (no X11 work).
     const entries = s.frame.entries[0..s.frame.entries_len];
     for (entries) |*e| {
         e.title = title_cache.peekTitle(e.window);
@@ -60,12 +51,10 @@ pub fn fillDrawCtx(s: *State, ctx: *segmod.DrawCtx) void {
     ctx.minimized_set = &s.title_data.minimized;
 }
 
-/// Reads workspace/window state into the frame fields. Pure model reads:
-/// no X11.
+/// Reads workspace/window state into frame fields (pure model reads).
 pub fn scanLiveFrame(s: *State) void {
     const m = pipeline.state();
-    // The minimized set feeds the title snapshot; the title addon owns the
-    // synthesis, making set membership equal to a live per-window query.
+    // Minimized set feeds the title snapshot.
     if (build_options.has_minimize) {
         if (s.title_data.minimized_api.collect) |f| f(m, &s.title_data.minimized, s.render.allocator);
     }
@@ -80,12 +69,8 @@ pub fn scanLiveFrame(s: *State) void {
             model.bit(cur_ws)
         else
             0;
-        // OR-accumulate all window masks in a single pass, collecting the
-        // titled windows on the way. The snapshot feeds the title split view,
-        // which lists every window on the current workspace -- including
-        // minimized ones, still tagged there while parked offscreen -- plus,
-        // under the all-view, every foreign window actually on screen. A
-        // parked foreign window stays out: it has no on-screen cell to name.
+        // Single pass accumulates masks and collects titled entries: current
+        // workspace (including minimized) plus all-view visible foreign windows.
         var combined_mask: u64 = 0;
         for (query.allWindowsInto(&s.snapshot)) |entry| {
             combined_mask |= entry.mask;
@@ -110,16 +95,14 @@ pub fn scanLiveFrame(s: *State) void {
     }
 }
 
-/// Canonical title-slot geometry for `win`: the off-screen sentinel while
-/// minimized, else the sync truth-rect with the sentinel for windows never
-/// placed (parked/unsent) -- no xcb_get_geometry round-trip.
+/// Title-slot geometry: offscreen while minimized or never placed, else truth
+/// rect (no X round-trip).
 fn titleGeom(win: u32, minimized: bool) model.Rect {
     if (minimized) return segmod.offscreen_rect;
     return reconcile.truthRect(pipeline.state(), win) orelse segmod.offscreen_rect;
 }
 
-/// Full hidden-set synthesis forwarded to the hide-family provider
-/// (DrawCtx api signature).
+/// Forwards hidden-set synthesis to the hide-family provider.
 fn minimizedCollect(
     m: *const anyopaque,
     set: *std.AutoHashMapUnmanaged(u32, void),
@@ -130,45 +113,37 @@ fn minimizedCollect(
         hooks.collectHiddenSet.?(mm, set, allocator);
 }
 
-// State operations: damage bookkeeping, click-bound recording, clock scope and
-// measurement; `state.zig` keeps only the data (methods live in the struct).
+// State operations: damage bookkeeping, click bounds, clock scope/measurement.
 
-/// Dirty-bit read for a registry id (null: a name that does not resolve is never
-/// dirty). The null check precedes the comptime guard for empty-registry builds.
+/// Dirty-bit read for a registry id (null id is never dirty).
 inline fn segDirty(self: *const State, id: ?usize) bool {
     const i = id orelse return false;
     if (comptime !segmod.hasRegisteredSegments()) unreachable;
     return self.dirty.segments[i];
 }
 
-/// Position of `id` within `self_ticking_ids` (the key into
-/// `Clock.segs`), or null when it is not a self-ticking segment.
+/// Index of `id` in self_ticking_ids, or null.
 fn selfTickerIndex(id: ?usize) ?usize {
     return segmod.roleIndexOf(id, self_ticking_ids);
 }
 
-/// Flags a full redraw: dirty flag + every segment slot (the
-/// background-clear trigger).
+/// Flags a full redraw (dirty flag + every segment).
 pub fn markDirty(self: *State) void {
     self.dirty.flag = true;
     @memset(&self.dirty.segments, true);
 }
 
-/// Clears the dirty bit of the segment at registry id `id`; a null id
-/// (a name that no longer resolves) has no bit to clear.
+/// Clears the dirty bit for registry id `id` (null is a no-op).
 pub fn clearSegmentDirty(self: *State, id: ?usize) void {
     const i = id orelse return;
     if (comptime !segmod.hasRegisteredSegments()) unreachable;
     self.dirty.segments[i] = false;
 }
 
-/// Extends the current draw's dirty span to cover [x, x + w). Called for
-/// every repainted segment + gap so the blit copies only the region that
-/// actually changed.
+/// Extends the dirty span to cover [x, x + w).
 pub inline fn extendDirtySpan(self: *State, x: u16, w: u16) void {
     if (w == 0) return;
-    // Accumulate in u32 so a large segment stack can't wrap span_x/span_w
-    // past 65535; clamp on the way back into the u16 fields.
+    // Accumulate in u32, clamp back into u16 fields.
     const x32: u32 = x;
     const w32: u32 = w;
     if (self.dirty.span_w == 0) {
@@ -184,16 +159,24 @@ pub inline fn extendDirtySpan(self: *State, x: u16, w: u16) void {
     }
 }
 
-/// Clears a horizontal region to the bar background and extends the dirty
-/// span to cover it: the shared repaint idiom for every segment region
-/// (including the full-redraw path, where `x = 0, w = width`).
+/// Clears a horizontal region to background and extends the dirty span.
 pub fn clearRegion(self: *State, x: u16, w: u16) void {
     self.render.dc.fillRect(x, 0, w, self.render.height, state.renderBar().bg);
     extendDirtySpan(self, x, w);
 }
 
-/// Marks dirty every segment whose declared `dirty_sources` has bit `source` set,
-/// and flags the bar dirty. Name-free: bit masks are a contract capability.
+fn resetDirtySpan(s: *State) void {
+    s.dirty.span_x = 0;
+    s.dirty.span_w = 0;
+}
+
+/// Enqueues the accumulated dirty span for blit, if anything changed.
+fn queueDirtyBlit(s: *State) void {
+    if (s.dirty.span_w > 0)
+        s.render.dc.queueBlit(s.dirty.span_x, s.dirty.span_w);
+}
+
+/// Marks segments whose dirty_sources carry `source`, and flags bar dirty.
 pub fn markDirtySource(self: *State, source: segmod.DirtySourcesSource) void {
     self.dirty.flag = true;
     for (segmod.all(), 0..) |m, i| {
@@ -201,10 +184,7 @@ pub fn markDirtySource(self: *State, source: segmod.DirtySourcesSource) void {
     }
 }
 
-/// True when the segment must be repainted on this draw: its dirty bit is
-/// set, or it declares the self-animated repaint capability and its runtime
-/// query reports active (a scrolling marquee advances only while drawn, so
-/// change detection must not skip it). Uniform: resolved by registry.
+/// True when the segment is dirty or its needsRepaint hook is active.
 pub fn isSegmentRepaintable(self: *const State, id: ?usize) bool {
     const i = id orelse return false;
     if (segDirty(self, id)) return true;
@@ -212,9 +192,7 @@ pub fn isSegmentRepaintable(self: *const State, id: ?usize) bool {
     return false;
 }
 
-/// True when every registry slot is dirty (the complete-background-clear
-/// trigger). Non-configured segments (e.g. the prompt overlay) are never
-/// drawn or cleared, so an all-dirty set only occurs on a folded full-redraw.
+/// True when every registry slot is dirty (full background clear trigger).
 pub fn isFullDirty(self: *const State) bool {
     for (self.dirty.segments) |d| {
         if (!d) return false;
@@ -222,14 +200,12 @@ pub fn isFullDirty(self: *const State) bool {
     return true;
 }
 
-/// True when a full redraw (every segment) is pending. A partial wake sets
-/// the flag without the full set, so a region-scoped repaint can still run.
+/// True when a full redraw (every segment) is pending.
 pub fn pendingFullRedraw(self: *const State) bool {
     return self.dirty.flag and isFullDirty(self);
 }
 
-/// True when any layout segment matches `pred` (overlay excluded: its dirty
-/// flag is never cleared). Names resolve once here, not per predicate.
+/// True when any layout segment matches `pred`.
 inline fn anyLayoutSegment(self: *const State, comptime pred: anytype) bool {
     for (state.renderBar().layout.items) |lay| {
         for (lay.segments.items) |seg| {
@@ -239,20 +215,17 @@ inline fn anyLayoutSegment(self: *const State, comptime pred: anytype) bool {
     return false;
 }
 
-/// True when the next draw would repaint at least one layout-rendered
-/// segment: a dirty flag or a live needsRepaint hook (the title marquee).
+/// True when any layout segment needs repaint work.
 pub fn hasPendingRepaintWork(self: *const State) bool {
     return anyLayoutSegment(self, isSegmentRepaintable);
 }
 
-/// True when any layout segment has a dirty bit (vs only a needsRepaint hook):
-/// frame facts changed, so the next draw must rescan; without one last_ctx stays.
+/// True when any layout segment has a dirty bit (frame facts changed).
 pub fn hasLayoutSegmentDirty(self: *const State) bool {
     return anyLayoutSegment(self, segDirty);
 }
 
-/// Records on-screen bounds for click hit-testing (skip: not clickable or
-/// unresolvable name).
+/// Records on-screen bounds for click hit-testing.
 pub fn recordClickBound(self: *State, id: ?usize, x: u16, w: u16) void {
     const i = id orelse return;
     if (!segmod.segmentAt(i).clickable) return;
@@ -268,31 +241,24 @@ pub fn recordedBound(self: *const State, id: usize) ?SegBound {
     return null;
 }
 
-/// True when `id`'s newly solved width differs from the bound it held on the
-/// previous frame. Bounds are recorded during paint, so solve still reads the
-/// previous layout's widths. A null/unrecorded slot (never laid out, or
-/// non-clickable) cannot prove a reflow, so it does not raise one.
+/// True when newly solved width differs from the previous recorded bound.
 fn widthChanged(self: *const State, id: ?usize, w: u16) bool {
     const i = id orelse return false;
     const b = recordedBound(self, i) orelse return false;
     return b.w != w;
 }
 
-/// Measures a segment's natural (reserved) width via its uniform
-/// naturalWidth hook, or 0 for an unknown/removed segment name (null id).
+/// Segment's natural width via its hook, or 0 for unknown/null id.
 pub fn measureSegmentWidth(self: *State, frame: *const segmod.Frame, id: ?usize) u16 {
     return segmod.naturalWidthOf(id, frame, self.clock.width);
 }
 
-/// Records the last layout bound of a self-ticking segment so drawClockOnly
-/// can region-scope its repaint. Unconfigured self-tickers stay invalid.
+/// Records a self-ticker's layout bound for scoped clock repaints.
 pub fn recordSelfTickerScope(self: *State, id: ?usize, x: u16, w: u16) void {
-    // comptime guard: with no self-ticker, `Clock.segs` is zero-length and
-    // the indexed store is a compile error.
+    // Guard zero-length Clock.segs in no-ticker builds.
     if (comptime self_ticking_ids.len == 0) return;
     if (selfTickerIndex(id)) |i| {
-        // Solved slot width threaded through, not re-measured: that would
-        // run naturalWidth twice per frame.
+        // Use solved width rather than re-measuring.
         self.clock.segs[i] = .{
             .x = x,
             .width = w,
@@ -302,8 +268,7 @@ pub fn recordSelfTickerScope(self: *State, id: ?usize, x: u16, w: u16) void {
     }
 }
 
-/// Re-derives the merged clock width from live probes, reporting whether it moved
-/// (a display-mode cycle: the next layout reserves the span; the tick blit cannot).
+/// Re-derives merged clock width; returns whether it changed.
 pub fn adoptFreshClockWidth(self: *State) bool {
     const fresh = center_row.mergedClockWidth(self.render.dc, state.renderBar(), self.render.height, drawing.DrawContext.measureTextWidthStyled);
     if (fresh == self.clock.width) return false;
@@ -311,15 +276,13 @@ pub fn adoptFreshClockWidth(self: *State) bool {
     return true;
 }
 
-/// Repaints every self-ticking segment whose content is stale. Cheap
-/// region-scoped blits, one per ticker.
+/// Region-scope repaints every valid self-ticking segment.
 pub fn drawClockOnly(s: *State) void {
     if (comptime self_ticking_ids.len == 0) return;
     for (self_ticking_ids, 0..) |cid, i| {
         const sc = s.clock.segs[i];
         if (!sc.valid) continue;
-        // P2-63 tripwire: tick paints at the scope's coords; an older
-        // generation is a stale re-layout without re-record.
+        // Scope must belong to the current layout generation.
         std.debug.assert(sc.gen == s.layout_gen);
         redrawSlotScoped(s, cid, sc.x, sc.width, null, true);
     }
@@ -327,8 +290,7 @@ pub fn drawClockOnly(s: *State) void {
 
 // Draw submission
 
-/// Shared per-frame DrawCtx skeleton: live render context + defaulted frame.
-/// Callers fill title-snapshot slots afterward via `fillDrawCtx`.
+/// Per-frame DrawCtx skeleton; callers fill title slots via fillDrawCtx.
 fn frameCtx(s: *State) segmod.DrawCtx {
     return .{
         .dc = s.render.dc,
@@ -340,64 +302,44 @@ fn frameCtx(s: *State) segmod.DrawCtx {
     };
 }
 
-/// Re-probes for a compositor that started after the bar window was mapped.
-/// A compositor taking over does not generate an Expose for existing windows,
-/// so the surface's short retry timer is the only wake that can make alpha
-/// live; when one appears the whole row must repaint with the new packing.
+/// Re-probes for a compositor started after map; marks dirty when it appears.
 pub fn refreshCompositorIfDue(s: *State) void {
     if (s.render.dc.maybeRefreshCompositor()) markDirty(s);
 }
 
-/// Collects live state, repaints every segment into the off-screen pixmap,
-/// queues the single xcb_copy_area blit. No flush here (cairo_surface_flush
-/// only): the caller's context flushes (end-of-batch, or ungrabAndFlush).
+/// Collects live state, paints into the off-screen pixmap, and queues one blit.
+/// No flush here; caller flushes at batch end or ungrabAndFlush.
 pub fn performDraw() void {
     const s = state.gBar.state orelse return;
     if (!s.vis.shown) return;
-    // The scheduled probe often lands on a timeout wake; this is where that
-    // wake turns into the full repaint a newly-present compositor needs.
+    // Turn a compositor-probe wake into a full repaint when needed.
     refreshCompositorIfDue(s);
-    // Fold any queued module redraw request into a full dirty so a direct
-    // submitDraw can never drop it (false no-op when already consumed).
+    // Fold queued module redraw requests before checking repaint work.
     if (!s.dirty.flag) _ = foldModuleRedraw(s);
-    // A timer-only wake with zero repaint work must not run the full scan
-    // + measure pass; the clock's repaint comes from the updateClock blit.
+    // Skip full scan/measure when no repaint work is pending.
     if (!s.dirty.flag and !hasPendingRepaintWork(s)) return;
-    // Marquee/overlay-only wake fast path: nothing whole-bar dirty, no
-    // layout segment with a dirty bit -- only a self-animated needsRepaint
-    // hook (scrolling title / blinking caret) is pending. Frame facts are
-    // unchanged since the last full scan (any change clears this gate via
-    // markDirty/markDirtySource), so last_ctx is accurate: reuse it. The
-    // alternative re-walks query.allWindowsInto() on every marquee tick.
+    // Animated-only wake (no dirty bits): frame facts unchanged, reuse last_ctx.
     if (!s.dirty.flag and s.frame.ctx_valid and
         !hasLayoutSegmentDirty(s))
     {
-        // Reuse the cached snapshot in place: drawSegment only rewrites the
-        // per-slot name/width scratch, so copying the whole DrawCtx (and its
-        // config/frame) in and back out bought nothing.
+        // Reuse cached snapshot in place.
         drawAllInner(s, &s.frame.last_ctx);
-        if (s.dirty.span_w > 0)
-            s.render.dc.queueBlit(s.dirty.span_x, s.dirty.span_w);
+        queueDirtyBlit(s);
         return;
     }
     scanLiveFrame(s);
 
-    // Titles/geoms from in-process caches (no X11 round-trip): every frame
-    // renders inline, no async prefetch to commit.
+    // Render inline from caches (no X11 round-trip).
     var ctx = frameCtx(s);
     fillDrawCtx(s, &ctx);
     drawAllInner(s, &ctx);
-    // Cache the minimized-state service so scanLiveFrame can synthesize the
-    // set each frame; empty api leaves the prior snapshot intact.
+    // Cache minimized-state service; empty api leaves prior snapshot intact.
     if (ctx.minimized_api.collect != null) s.title_data.minimized_api = ctx.minimized_api;
     s.frame.last_ctx = ctx;
     s.frame.ctx_valid = true;
-    // Only enqueue the dirty span; skip XCopyArea entirely when nothing
-    // changed. No flush here (queueBlit), matching the grab-path contract.
-    if (s.dirty.span_w > 0)
-        s.render.dc.queueBlit(s.dirty.span_x, s.dirty.span_w);
-    // A draw consumes the folded full request so a bare poll wake doesn't
-    // re-run a full redraw; segment dirty flags cleared while painting.
+    // Enqueue dirty span only; no flush here.
+    queueDirtyBlit(s);
+    // Consume folded full-redraw flag; segment bits cleared while painting.
     s.dirty.flag = false;
 }
 
@@ -407,70 +349,54 @@ pub fn submitDrawBlockingFull() void {
     performDraw();
 }
 
-/// Restores the whole bar window from the off-screen pixmap. An Expose means
-/// the server dropped the on-screen pixels (a compositor starting or an
-/// occlusion change) while the pixmap is still current; a dirty-span blit
-/// alone would leave untouched segments blank until each one's own next tick.
-/// Cheap: no re-layout and no segment draws.
+/// Restores the whole window from the off-screen pixmap (Expose handling).
 pub fn blitWindow() void {
     const s = state.gBar.state orelse return;
     if (!s.vis.shown) return;
     s.render.dc.queueBlit(0, s.render.width);
 }
 
-/// Requests the next draw to repaint every segment (full background-clear:
-/// layout facts, module redraw requests, bar re-anchoring).
+/// Requests a full repaint on the next draw.
 pub fn requestFullRedraw() void {
     if (state.gBar.state) |s| markDirty(s);
 }
 
-/// Folds queued module redraw requests into the dirty state; true when at
-/// least one was pending. Single shared fold for the poll wakeup,
-/// direct-submit, and X-batch paths so no path can drops a request. One pass
-/// consumes EVERY pending request: the batched redraw loop iterates per
-/// settle ROUND, so a per-module drain would push multi-module settles into
-/// the cap.
-///
-/// D20 width-stable per-segment fast path: a request whose segment's
-/// reservation is unchanged since last layout is a content-only repaint --
-/// set just that segment's dirty bit so paintRowPlan runs with
-/// is_full_redraw = false. A width change (or never laid out) escalates to
-/// a full redraw: every downstream slot shifts and must repaint. Fact bumps
-/// (markDirtySource) are a separate path, untouched here.
-pub fn foldModuleRedraw(s: *State) bool {
-    if (comptime !segmod.hasRegisteredSegments()) return false;
-    const Fold = struct {
-        s: *State,
-        width_changed: bool = false,
+/// Folds all queued module redraw requests into dirty state; true if any fired.
+/// Unchanged-width requests mark just that segment; width changes or unrecorded
+/// bounds escalate to a full repaint.
+const RedrawFold = struct {
+    s: *State,
+    width_changed: bool = false,
 
-        fn onPending(self: *@This(), i: usize) void {
-            // Width-stability read without consuming anything extra (the
-            // module's hook drained it); a missing bound escalates so first
-            // paint is full.
-            const cur = measureSegmentWidth(self.s, &self.s.frame.frame, @as(?usize, i));
-            const rec = recordedBound(self.s, i);
-            if (rec == null or rec.?.w != cur) {
-                self.width_changed = true;
-            } else {
+    fn onPending(self: *@This(), i: usize) void {
+        // Missing bound escalates so first paint is full.
+        const cur = measureSegmentWidth(self.s, &self.s.frame.frame, @as(?usize, i));
+        if (recordedBound(self.s, i)) |rec| {
+            if (rec.w == cur) {
                 self.s.dirty.segments[i] = true;
+                return;
             }
         }
+        self.width_changed = true;
+    }
+};
+
+pub fn foldModuleRedraw(s: *State) bool {
+    if (comptime !segmod.hasRegisteredSegments()) return false;
+    const probes = comptime blk: {
+        var list: [segmod.all().len]?*const fn () bool = undefined;
+        for (segmod.all(), 0..) |seg, i| list[i] = seg.consumeRedrawRequest;
+        break :blk list;
     };
-    var probes: [segmod.all().len]?*const fn () bool = undefined;
-    for (segmod.all(), 0..) |seg, i| probes[i] = seg.consumeRedrawRequest;
-    var fold: Fold = .{ .s = s };
-    if (!segmod.foldProbes(&fold, &probes, Fold.onPending)) return false;
+    var fold: RedrawFold = .{ .s = s };
+    if (!segmod.foldProbes(&fold, &probes, RedrawFold.onPending)) return false;
     s.dirty.flag = true;
     if (fold.width_changed) @memset(&s.dirty.segments, true);
     return true;
 }
 
-/// Synchronous bar update safe inside xcb_grab_server.
-/// Phase 1 (inside grab): render to the off-screen pixmap; queueBlit does
-/// cairo_surface_flush and ENQUEUES xcb_copy_area without flushing, so the
-/// compositor sees no intermediate frame.
-/// Phase 2: the caller's ungrabAndFlush() sends configure_window + copy_area +
-/// ungrab in one flush = one frame. Title data comes from in-process caches.
+/// Synchronous bar update safe inside xcb_grab_server (renders and queues blit;
+/// caller's ungrabAndFlush ships one frame).
 pub fn redrawInsideGrab() void {
     const s = state.gBar.state orelse return;
     if (!s.vis.shown) return;
@@ -478,38 +404,26 @@ pub fn redrawInsideGrab() void {
     performDraw();
 }
 
-/// Phase-1 repaint of ONLY the segment `id` at its last recorded bound. A
-/// drag/scroll mutates a single segment's pixels; a full performDraw would relayout
-/// every segment (and, for a subprocess-bound slider, stall the bar). Mirrors
-/// redrawInsideGrab: queueBlit, no flush; end-of-batch ships one composite frame.
+/// Repaints only segment `id` at its recorded bound (queues blit, no flush).
 fn redrawSegmentScoped(s: *State, id: usize) void {
     if (!s.vis.shown) return;
     if (pendingFullRedraw(s)) return;
     const tb = recordedBound(s, id) orelse return;
-    // P2-63 tripwire: paints at the bound's coords; an older generation
-    // is a stale re-layout without re-record -- a logic bug, never config.
+    // Bound must match current layout generation.
     std.debug.assert(tb.gen == s.layout_gen);
     redrawSlotScoped(s, id, tb.x, tb.w, tb.w, false);
 }
 
-/// Shared region-scoped single-slot repaint skeleton: clear the reserved
-/// slot, re-draw, then blit at least what was painted (`drawn_w` can exceed
-/// the reservation after font fallback; the cached width alone would clip)
-/// while covering the full reserved slot so stale pixels from a wider earlier
-/// frame are overwritten. `pinned_w` pins the reserved width into the ctx
-/// (null = draw unmeasured); `flush_blit` picks immediate blitRegion+flush
-/// (timer-driven clock path) vs queueBlit (event-loop batch).
+/// Clears and repaints one slot, blitting max(reserved width, painted width).
+/// `pinned_w` pins reserved width into ctx; `flush_blit` picks immediate flush.
 fn redrawSlotScoped(s: *State, id: usize, x: u16, bound_w: u16, pinned_w: ?u16, flush_blit: bool) void {
     if (segmod.segmentAt(id).draw == null) return;
-    // Clear the whole reserved slot: a display-mode shrink paints less than
-    // the reservation, and the leftover must show clean background.
+    // Clear the full reserved slot before repainting.
     clearRegion(s, x, bound_w);
     var ctx = frameCtx(s);
-    // Shared harness: catches/logs draw errors; a segment that painted nothing
-    // reports width 0 and skips the blit, rather than the bar inferring it.
+    // drawSegment catches/logs errors and reports painted width.
     const drawn = drawSegment(s, &ctx, id, x, pinned_w);
-    // A failed draw stays dirty so the next frame retries it; a successful
-    // zero-width paint still consumed its request and clears the bit.
+    // Failed draw stays dirty; successful zero-width paint clears the bit.
     if (!drawn.ok) return;
     clearSegmentDirty(s, id);
     if (!drawn.drew) return;
@@ -521,11 +435,7 @@ fn redrawSlotScoped(s: *State, id: usize, x: u16, bound_w: u16, pinned_w: ?u16, 
     }
 }
 
-/// Scoped repaint of the in-flight scrub/scroll target (`scroll_segment` or
-/// `drag_segment`), so a drag or wheel sweep never forces full-bar redraws.
-/// Scroll wins while its dispatch is active: a wheel over another segment
-/// during a drag must repaint the segment whose value just changed, not the
-/// dragged one.
+/// Repaints the active scroll target, else drag target.
 pub fn redrawScopedSegment() void {
     const s = state.gBar.state orelse return;
     const id = s.scroll_segment orelse s.drag_segment orelse return;
@@ -534,12 +444,10 @@ pub fn redrawScopedSegment() void {
 
 // Row geometry and the paint pass
 
-/// Scratch for right-cluster widths; more segments than this fall back to
-/// measure-at-draw (layout math identical).
+/// Right-cluster scratch; overflow falls back to measure-at-draw.
 const max_right_segments: usize = 16;
 
-/// Cap on solved row slots. Runtime config has no comptime ceiling, so this is a
-/// generous fixed bound; overflow drops + logs once per frame (RowPlan.push).
+/// Fixed cap on solved row slots; overflow drops and logs once per frame.
 const max_row_slots: usize = 64;
 
 const RightCluster = struct {
@@ -551,27 +459,23 @@ const RightCluster = struct {
     right_x: u16 = 0,
 };
 
-/// One solved row slot: geometry + paint flags, no draw call near it. Solve
-/// produces these, paint walks them: no interleaved measure/draw loop to edit.
+/// One solved row slot: geometry + paint flags.
 pub const RowSlot = struct {
     /// Registry id resolved ONCE at push; null = unknown name, zero-width.
     id: ?usize = null,
     w: u16,
-    /// SOLVED left edge (right cluster only; left/center leave it 0 and paint
-    /// threads its own cursor -- advance depends on the width actually PAINTED.
+    /// Solved left edge (right cluster only; left/center paint threads cursor).
     x: u16 = 0,
     omit_gap: bool = false,
     center_idx: u16 = 0,
     repaintable: bool = false,
     self_ticking: bool = false,
     is_right: bool = false,
-    /// First slot of its right LAYOUT: starts a fresh gap run (the
-    /// inter-layout space is already in `right_total`).
+    /// First slot of its right layout (starts a fresh gap run).
     right_layout_start: bool = false,
 };
 
-/// The whole row's solved geometry for one frame, in PAINT order. Right cluster
-/// measured forwards but painted right-to-left, reversed here for one forward loop.
+/// Whole row's solved geometry in paint order (right cluster reversed).
 pub const RowPlan = struct {
     slots: [max_row_slots]RowSlot = undefined,
     len: usize = 0,
@@ -579,16 +483,10 @@ pub const RowPlan = struct {
     right_x: u16 = 0,
     cluster: RightCluster = .{},
     overflowed: bool = false,
-    /// A slot's solved width differs from the bound it held on the previous
-    /// frame. Every later slot shifted, and the pixels the old width occupied
-    /// must be cleared, so the draw escalates to a full redraw (see
-    /// drawAllInner). Width-changing fact bumps (the all-view tag collapse)
-    /// reach solve without marking those downstream slots dirty.
+    /// A slot width changed from the previous bound; draw escalates to full.
     reflow: bool = false,
 
-    /// Appends a solved slot. On overflow the slot is DROPPED and `len` is left
-    /// alone, so `slots[0..len]` can never index past the array; the drop loses
-    /// that segment's paint and click bound, so it is logged once per frame.
+    /// Appends a solved slot; overflow drops and logs once per frame.
     inline fn push(self: *RowPlan, slot: RowSlot) void {
         if (self.len >= max_row_slots) {
             if (!self.overflowed) {
@@ -604,46 +502,33 @@ pub const RowPlan = struct {
 
 // Drawing
 
-/// One segment's draw result: what it painted, whether that counts as a paint,
-/// and whether the draw call succeeded. `drew` and `ok` differ in the zero-width
-/// case: a successful empty paint has ok = true, drew = false; a caught error or
-/// missing draw hook has ok = false so callers keep the segment dirty for retry.
+/// Draw result: `drew` vs `ok` differ for empty paints vs caught errors.
 const Drawn = struct {
     painted: contract.Painted,
     drew: bool,
     ok: bool,
 };
 
-/// Unknown/draw-less name: nothing painted, row falls back to the reservation.
-/// Warn rate-limited per segment id (P2-62): one per frame would drown a fault.
+/// Warn (rate-limited) and report nothing painted for invalid segment.
 inline fn reportDrewNothing(x: u16, s: *State, id: ?usize) contract.Painted {
     if (s.drawFailLogDue(id, core.realtimeMs()))
         log.warn("Best-effort op failed (bar drawSegment): {}", .{error.DrewInvalidSegment});
     return contract.Painted.nothing(x);
 }
 
-/// Draws a segment by registry dispatch, catching and logging errors, and
-/// reports the width it actually painted back to the segment.
-///
-/// The width handback and painted/nothing decision live in
-/// `segmod.finishDraw`: testing them through this loop would need a live
-/// DrawContext and X connection (untested in practice), and a segment that
-/// forgets its drawn width stays locked onto its startup width.
+/// Draws a segment by registry dispatch and reports painted width via finishDraw.
 fn drawSegment(s: *State, ctx: *segmod.DrawCtx, id: ?usize, x: u16, width: ?u16) Drawn {
     const i = id orelse return .{ .painted = reportDrewNothing(x, s, null), .drew = false, .ok = false };
     const seg = segmod.segmentAt(i);
     if (seg.draw == null) return .{ .painted = reportDrewNothing(x, s, id), .drew = false, .ok = false };
-    // Pin reserved width + name into the shared DrawCtx immediately before the
-    // draw so width-reading renderers advance and modules resolve their colors.
+    // Pin name and width before drawing.
     ctx.name = seg.name;
     ctx.width = width orelse measureSegmentWidth(s, &ctx.frame, id);
     const painted = seg.draw.?(@ptrCast(ctx), x) catch |e| {
-        // Rate-limited (P2-62): a permanently broken segment fails every
-        // dirty frame; first failure logs at once.
+        // Rate-limited warning so a broken segment does not flood.
         if (s.drawFailLogDue(id, core.realtimeMs()))
             log.warn("Best-effort op failed (bar drawSegment): {}", .{e});
-        // A caught error is a broken segment, not one with nothing to show: both
-        // paint nothing, but a zero-width PAINT would collapse a one-off failure.
+        // Caught error is a failure, not an empty zero-width paint.
         return .{ .painted = contract.Painted.nothing(x), .drew = false, .ok = false };
     };
     return .{
@@ -655,8 +540,7 @@ fn drawSegment(s: *State, ctx: *segmod.DrawCtx, id: ?usize, x: u16, width: ?u16)
 
 const RowAdvance = struct { end_x: u16, drawn: Drawn };
 
-/// Draws one segment of a left-to-right row, painting the inter-segment gap and
-/// advancing `x`; `omit_gap` seats the next segment flush after a title.
+/// Draws one left-to-right segment, gap included unless `omit_gap`.
 fn drawRowSegment(
     s: *State,
     ctx: *segmod.DrawCtx,
@@ -667,32 +551,18 @@ fn drawRowSegment(
     scaled_spacing: u16,
 ) RowAdvance {
     const drawn = drawSegment(s, ctx, id, x, w);
-    if (!drawn.drew) {
-        // A zero-width paint or caught error still reserves its slot and the
-        // inter-segment gap; dropping the gap shifted every following left
-        // segment by one spacing compared with solveRowPlan.
-        if (!omit_gap) clearRegion(s, x + w, scaled_spacing);
-        return .{
-            .end_x = x + w + (if (omit_gap) 0 else scaled_spacing),
-            .drawn = drawn,
-        };
-    }
-    // Segment says whether it painted (not bar guessing from "did x move?"); a
-    // zero-width draw and a caught error both consume the reserved `w`.
-    if (!omit_gap) clearRegion(s, drawn.painted.end_x, scaled_spacing);
-    return .{
-        .end_x = drawn.painted.end_x + (if (omit_gap) 0 else scaled_spacing),
-        .drawn = drawn,
-    };
+    // Unpainted/errored segments still consume reserved width and gap.
+    const end_x = if (drawn.drew) drawn.painted.end_x else x + w;
+    if (omit_gap) return .{ .end_x = end_x, .drawn = drawn };
+    clearRegion(s, end_x, scaled_spacing);
+    return .{ .end_x = end_x + scaled_spacing, .drawn = drawn };
 }
 
-/// Solves the frame's row geometry and paints it through one `RowPlan`: solve
-/// measures/pins every slot, paint walks it. Nothing in solve draws; no measuring in paint.
+/// Solves row geometry then paints it; solve never draws, paint never measures.
 fn drawAllInner(s: *State, ctx: *segmod.DrawCtx) void {
     const r = &s.render;
     var is_full_redraw = isFullDirty(s);
-    s.dirty.span_x = 0;
-    s.dirty.span_w = 0;
+    resetDirtySpan(s);
 
     if (is_full_redraw) {
         clearRegion(s, 0, r.width);
@@ -700,12 +570,7 @@ fn drawAllInner(s: *State, ctx: *segmod.DrawCtx) void {
 
     var plan: RowPlan = .{ .right_x = r.width };
     solveRowPlan(s, ctx, &plan);
-    // A fact change can alter a segment's reserved width without marking the
-    // downstream slots dirty (the all-view tag collapse shrinks the workspaces
-    // slot while only `.frame` segments repaint). Every later slot shifted and
-    // the pixels the old width occupied must be cleared, so escalate to a full
-    // redraw and re-solve with every segment repaintable -- otherwise the stale
-    // tags and shifted neighbors survive until an unrelated full redraw.
+    // Width reflow shifts downstream pixels: escalate to a full redraw/re-solve.
     if (!is_full_redraw and plan.reflow) {
         markDirty(s);
         is_full_redraw = true;
@@ -716,12 +581,9 @@ fn drawAllInner(s: *State, ctx: *segmod.DrawCtx) void {
     paintRowPlan(s, ctx, &plan, is_full_redraw);
 }
 
-/// Measures the frame into `plan`: right-cluster widths/positions first (so
-/// left/center know how much room is gone), then left/center forwards. Records
-/// nothing on `s` -- click/ticker bookkeeping belongs to paint.
+/// Measures the frame into `plan` (right cluster, then left/center); no paint bookkeeping.
 pub fn solveRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *RowPlan) void {
-    // Every solve is a new layout generation (P2-63): paint stamps it, and
-    // region-scoped repaints assert the stamp still matches.
+    // New layout generation; paint stamps it for scoped-repaint asserts.
     s.layout_gen +%= 1;
     const r = &s.render;
     const fr = &ctx.frame;
@@ -730,8 +592,7 @@ pub fn solveRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *RowPlan) void {
     plan.cluster.scaled_spacing = scaled_spacing;
     plan.cluster.right_x = r.width;
 
-    // Measure right cluster once so left/center placement can shrink around
-    // it and the draw need not re-measure.
+    // Measure right cluster once for left/center budgeting and draw reuse.
     for (bar.layout.items) |lay| {
         if (lay.position != .right) continue;
         for (lay.segments.items) |seg| {
@@ -747,10 +608,7 @@ pub fn solveRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *RowPlan) void {
     }
     plan.right_total = @intCast(@min(plan.cluster.total_raw, std.math.maxInt(u16)));
 
-    // Center share is geometry (not painting): budget is avail minus the
-    // right cluster AND preceding left/center claims. This cursor tracks the
-    // CLAIM; the painted cursor paint threads separately can differ -- a
-    // click bound must match the pixels, not the plan.
+    // Track claimed width for budgeting; paint threads its own cursor.
     var claimed: u16 = 0;
     for (bar.layout.items) |lay| {
         switch (lay.position) {
@@ -764,8 +622,7 @@ pub fn solveRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *RowPlan) void {
                 for (lay.segments.items) |seg| {
                     const id = segmod.segId(seg);
                     const is_center = (lay.position == .center) and segmod.isRole(id, center_slot_ids);
-                    // Center slots split remaining budget evenly, contiguous
-                    // (no gap) so duplicates cannot reach the right cluster.
+                    // Center slots split remaining budget evenly, no gap.
                     const w: u16 = if (is_center)
                         center_row.centerShare(remaining, center_count, center_idx)
                     else
@@ -784,8 +641,7 @@ pub fn solveRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *RowPlan) void {
                 }
             },
             .right => {
-                // Backward layout across ALL right layouts (matching right_total),
-                // reversed into paint order so paint is one forward loop.
+                // Layout right cluster backwards, pushed in paint order.
                 const start = plan.cluster.ridx;
                 plan.cluster.ridx += lay.segments.items.len;
                 const widths: ?[]const u16 = if (plan.cluster.count > max_right_segments)
@@ -822,28 +678,23 @@ pub fn solveRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *RowPlan) void {
     }
 }
 
-/// Walks the solved plan in paint order. Flat: the backward right-cluster
-/// cursor is already baked into the plan's slot positions.
+/// Paints the solved plan in order (right-cluster positions already baked in).
 pub fn paintRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *const RowPlan, is_full_redraw: bool) void {
-    // Solve already computed the scaled spacing; re-deriving it here re-read
-    // the config and redid the float math for no new information.
+    // Use spacing solved earlier rather than re-deriving.
     const scaled_spacing = plan.cluster.scaled_spacing;
-    // Left/center advance threaded separately from the plan's right-cluster
-    // positions: a right slot's `x` is final, a left/center one can move.
+    // Left/center advance threaded separately; right slots carry final x.
     var x: u16 = 0;
     var pending_gap = false;
 
     s.clicks.len = 0;
     for (plan.slots[0..plan.len]) |slot| {
-        // Both feed the same two recordings (self-ticker scope + click bound),
-        // which must agree with where paint landed; drawClockOnly needs the scope.
+        // Record ticker scope and click bound at actual paint coordinates.
         const slot_x = if (slot.is_right) slot.x else x;
         if (slot.self_ticking) recordSelfTickerScope(s, slot.id, slot_x, slot.w);
         recordClickBound(s, slot.id, slot_x, slot.w);
 
         if (!slot.repaintable) {
-            // Reserved space only; cursor still moves past it. Plain `+=` on
-            // purpose: saturating a u16 overflow would hide a config bug.
+            // Reserved space only; plain += so overflow is not hidden.
             if (!slot.is_right) {
                 x += slot.w;
                 if (!slot.omit_gap) x += scaled_spacing;
@@ -854,27 +705,25 @@ pub fn paintRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *const RowPlan, is_fu
         }
 
         if (!is_full_redraw) {
-            // Left/center clear also covers the trailing gap it advances past.
+            // Left/center clear includes trailing gap.
             const clear_w = if (slot.is_right or slot.omit_gap) slot.w else slot.w +| scaled_spacing;
             clearRegion(s, slot_x, clear_w);
         }
 
         if (slot.is_right) {
-            // New right layout starts a fresh gap run: layouts are spaced by
-            // right_total, not a painted gap; a pending gap would clear twice.
+            // New right layout starts a fresh gap run.
             if (slot.right_layout_start) pending_gap = false;
             const drawn = drawSegment(s, ctx, slot.id, slot.x, slot.w);
             if (drawn.drew and pending_gap) clearRegion(s, slot.x +| slot.w, scaled_spacing);
-            // A failed draw still occupies its slot as empty space so the
-            // next leftward segment gets the same gap solve computed.
+            // Failed draw still occupies slot width.
             pending_gap = true;
-            // Failed draws keep the dirty bit so the next frame retries.
+            // Failed draws stay dirty for retry.
             if (drawn.ok) clearSegmentDirty(s, slot.id);
         } else {
             const x_before = x;
             const advance = drawRowSegment(s, ctx, slot.id, x, slot.w, slot.omit_gap, scaled_spacing);
             x = advance.end_x;
-            if (x != x_before) extendDirtySpan(s, x_before, x - x_before);
+            extendDirtySpan(s, x_before, x - x_before);
             if (advance.drawn.ok) clearSegmentDirty(s, slot.id);
         }
     }

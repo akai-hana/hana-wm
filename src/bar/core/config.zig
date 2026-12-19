@@ -83,6 +83,45 @@ pub const SegmentProps = struct {
     pub fn isDefault(self: SegmentProps) bool {
         return std.meta.eql(self, .{});
     }
+
+    /// OR-layers another entry's boolean style flags onto this one. The field
+    /// walk is the single place that knows which props are flags.
+    pub fn mergedFlags(self: SegmentProps, overlay: SegmentProps) SegmentProps {
+        var out = self;
+        const info = @typeInfo(SegmentProps).@"struct";
+        inline for (info.field_names, info.field_types) |name, T| {
+            if (T != bool) continue;
+            @field(out, name) = @field(out, name) or @field(overlay, name);
+        }
+        return out;
+    }
+
+    /// Sets a boolean style flag by TOML name; false when the name is not one.
+    pub fn setFlag(self: *SegmentProps, name: []const u8, value: bool) bool {
+        const info = @typeInfo(SegmentProps).@"struct";
+        inline for (info.field_names, info.field_types) |field_name, T| {
+            if (T != bool) continue;
+            if (std.mem.eql(u8, name, field_name)) {
+                @field(self, field_name) = value;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Packs boolean style flags into the font measurement cache key. Derived
+    /// from the same field walk as the parser, so a new flag cannot be forgotten.
+    pub fn styleBits(self: SegmentProps) u8 {
+        var bits: u8 = 0;
+        var shift: u8 = 0;
+        const info = @typeInfo(SegmentProps).@"struct";
+        inline for (info.field_names, info.field_types) |name, T| {
+            if (T != bool) continue;
+            if (@field(self, name)) bits |= @as(u8, 1) << @intCast(shift);
+            shift += 1;
+        }
+        return bits;
+    }
 };
 
 /// Composite `[bar.properties]` keys for the workspaces segment: a base entry
@@ -274,15 +313,9 @@ pub const Config = struct {
     /// Pango style flags for workspace label `is_current`: base `workspaces`
     /// flags for every tag, overlaid with non-default flags of `workspaces_selected`.
     pub inline fn workspaceIconProps(self: *const Config, is_current: bool) SegmentProps {
-        var props = self.segmentProps(seg_workspaces);
+        const props = self.segmentProps(seg_workspaces);
         if (!is_current) return props;
-        const sel = self.segmentProps(seg_workspaces_selected);
-        const info = @typeInfo(SegmentProps).@"struct";
-        inline for (info.field_names, info.field_types) |field_name, T| {
-            if (T != bool) continue;
-            @field(props, field_name) = @field(props, field_name) or @field(sel, field_name);
-        }
-        return props;
+        return props.mergedFlags(self.segmentProps(seg_workspaces_selected));
     }
 
     /// Margin = (bar_height - font_px) / 2; the percentage path resolves
@@ -474,8 +507,8 @@ pub const knobs = [_]knob.Knob{
 
 /// Module ownership for knobs whose only reader lives in an OPTIONAL module.
 /// Each entry is `.{ "target", "module_stem" }`: when the tree lacks that module
-/// the knob is legitimately unread, and the build's knob-reader scan excuses it
-/// (see Knob.reader). Plain data because the build needs a stable shape to text-
+/// the knob is legitimately unread, and check-knob-readers.py excuses it
+/// (see Knob.reader). Plain data because the checker needs a stable shape to
 /// scan; `validateOwnership` pins every pair to the knobs table's `reader` fields
 /// so a typo is a build error. Closed under alias: `drun_*` share `run_*` targets.
 pub const knob_reader_modules = [_][2][]const u8{
@@ -515,7 +548,7 @@ comptime {
     knob.validateOwnership(&knobs, &knob_reader_modules, "bar");
 }
 
-/// Sections the bar subsystem owns (D13/P2-50); the composed facade unions
+/// Section names the bar subsystem owns; the facade unions
 /// every fragment's list into the mis-case lint's inventory.
 pub const sections = &[_][]const u8{
     types.section_bar,
@@ -527,10 +560,10 @@ pub const sections = &[_][]const u8{
 };
 
 /// Section HEADS whose presence in the embedded fallback TOML is gated on
-/// this fragment's owner module (P2-50).
+/// this fragment's owner module.
 pub const fallback_sections = &[_][]const u8{"bar"};
 
-/// Inert family (D13/P2-50): `[bar.properties]` is read only when bare `[bar]`
+/// Inert family: `[bar.properties]` is read only when bare `[bar]`
 /// is present; without the parent the property maps would parse and do nothing.
 pub const inert_families = &[_]types.InertFamily{
     .{
@@ -550,10 +583,14 @@ pub const inert_families = &[_]types.InertFamily{
 pub fn parse(allocator: std.mem.Allocator, doc: *parser.Document) !Config {
     var cfg: Config = .{};
     errdefer cfg.deinit(allocator);
-    try padWorkspaceIcons(allocator, doc, &cfg);
-    try initDefaultBarLayout(allocator, &cfg);
     try knob.applyAll(Config, doc, allocator, &cfg, &knobs);
-    try parseBar(allocator, doc, &cfg);
+    if (doc.getSection(types.section_bar) == null) {
+        // No [bar]: seed the defaults parseBar would otherwise build.
+        try padWorkspaceIcons(allocator, doc, &cfg);
+        try initDefaultBarLayout(allocator, &cfg);
+    } else {
+        try parseBar(allocator, doc, &cfg);
+    }
     try applyBarProperties(allocator, doc, &cfg);
     return cfg;
 }
@@ -609,19 +646,6 @@ fn isBarPropertiesKnobKey(key: []const u8) bool {
     return false;
 }
 
-/// Sets one style flag (`underline`/`bold`/`italic`); true when recognized.
-fn setStyleFlag(props: *SegmentProps, name: []const u8, val: bool) bool {
-    const info = @typeInfo(SegmentProps).@"struct";
-    inline for (info.field_names, info.field_types) |field_name, T| {
-        if (T != bool) continue;
-        if (std.mem.eql(u8, name, field_name)) {
-            @field(props, field_name) = val;
-            return true;
-        }
-    }
-    return false;
-}
-
 /// Parses one `=value` bool spelling (`underline=true`, `underline=1`,
 /// `underline=false`), or null when `token` is not a `name=bool` form.
 fn boolFromEqualsToken(token: []const u8) ?struct { name: []const u8, value: bool } {
@@ -647,6 +671,37 @@ fn sizeFromEqualsToken(token: []const u8) ?u16 {
     const n = std.fmt.parseInt(u16, token[eq + 1 ..], 10) catch return null;
     if (n < size_px_min or n > size_px_max) return null;
     return n;
+}
+
+const StyleApply = struct { applied: bool, consumed_next: bool = false };
+
+/// Applies one style token: `size=N`, `name=bool`, a bare flag optionally
+/// followed by a separate bool/0-1 array item. Both scalar and array entries
+/// route through this one decoder; `applied` is false when the token is not a
+/// recognized style spelling (or names no flag).
+fn applyStyleToken(props: *SegmentProps, token: []const u8, next: ?parser.Value) StyleApply {
+    if (sizeFromEqualsToken(token)) |px| {
+        props.size = px;
+        return .{ .applied = true };
+    }
+    if (boolFromEqualsToken(token)) |eq| {
+        return .{ .applied = props.setFlag(eq.name, eq.value) };
+    }
+    var value = true;
+    var consumed_next = false;
+    if (next) |n| {
+        if (n.asScalar(bool)) |b| {
+            value = b;
+            consumed_next = true;
+        } else if (n.asScalar(i64)) |iv| {
+            if (iv == 0 or iv == 1) {
+                value = iv == 1;
+                consumed_next = true;
+            }
+        }
+    }
+    const applied = props.setFlag(token, value);
+    return .{ .applied = applied, .consumed_next = applied and consumed_next };
 }
 
 /// The first color-carrying item of a composite array value.
@@ -704,18 +759,7 @@ fn applySegmentEntry(
         if (raw == .string) {
             const s = raw.asScalar([]const u8).?;
             var props = SegmentProps{};
-            var recognized = false;
-            if (!is_value) {
-                if (sizeFromEqualsToken(s)) |px| {
-                    props.size = px;
-                    recognized = true;
-                } else if (boolFromEqualsToken(s)) |eq| {
-                    if (setStyleFlag(&props, eq.name, eq.value)) recognized = true;
-                } else if (setStyleFlag(&props, s, true)) {
-                    recognized = true;
-                }
-            }
-            if (recognized) {
+            if (!is_value and applyStyleToken(&props, s, null).applied) {
                 if (!props.isDefault()) {
                     try putSegmentEntry(SegmentProps, allocator, &cfg.segment_props, seg_key, props);
                 }
@@ -755,32 +799,10 @@ fn applySegmentEntry(
                 i += 1;
                 continue;
             };
-            // `size=N` is numeric, not a bool spelling: parsed before the
-            // bool path so a valid size never falls through to the style warn.
-            if (sizeFromEqualsToken(token)) |px| {
-                props.size = px;
-                i += 1;
-                continue;
-            }
-            // `name=true|false`, `name true`, `name 1|0`, or bare `name`
-            // (true by default). Unified so the invalid-style warning lives once.
-            const eq = boolFromEqualsToken(token);
-            var set: bool = if (eq) |e| e.value else true;
-            var consumed_next = false;
-            if (eq == null and i + 1 < items.len) {
-                if (items[i + 1].asScalar(bool)) |b| {
-                    set = b;
-                    consumed_next = true;
-                } else if (items[i + 1].asScalar(i64)) |iv| {
-                    if (iv == 0 or iv == 1) {
-                        set = iv == 1;
-                        consumed_next = true;
-                    }
-                }
-            }
-            const flag = if (eq) |e| e.name else token;
-            if (setStyleFlag(&props, flag, set)) {
-                if (consumed_next) i += 1;
+            const next = if (i + 1 < items.len) items[i + 1] else null;
+            const applied = applyStyleToken(&props, token, next);
+            if (applied.applied) {
+                if (applied.consumed_next) i += 1;
             } else {
                 log.warn("Invalid style for '{s}': '{s}' is not underline/bold/italic, skipping", .{ key, token });
             }

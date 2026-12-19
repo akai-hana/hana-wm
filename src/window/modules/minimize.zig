@@ -108,10 +108,7 @@ pub fn restore(m: *model.Model, win: model.WindowId) void {
         // Restore toward the CURRENT workspace when the window is tagged to
         // it (a restore is aimed at where the user is looking); fall back to
         // the lowest tagged workspace.
-        const h: model.WSId = blk: {
-            if (model.taggedOn(e.*, m.current)) break :blk m.current;
-            break :blk model.lowestBit(e.mask) orelse return;
-        };
+        const h: model.WSId = model.preferredSeat(e.*, m.current) orelse return;
         const list = &m.ws[h.index].tiled_order;
         // Refuse-before-mutate: a full home list leaves the window parked
         // rather than half-restoring it.

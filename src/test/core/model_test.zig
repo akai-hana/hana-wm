@@ -1017,6 +1017,20 @@ test "findHome: unmanaged window has no home" {
     try testing.expectEqual(@as(?WSId, null), model.findHome(&m, 99));
 }
 
+test "preferredSeat prefers the current workspace when tagged, else the lowest bit" {
+    const ws0 = WSId.fromIndex(0);
+    const ws2 = WSId.fromIndex(2);
+    const ws5 = WSId.fromIndex(5);
+    var tagged_both: model.Entry = .{
+        .mask = model.bit(ws2) | model.bit(ws5),
+        .anchor = .tiled,
+    };
+    try testing.expectEqual(@as(?WSId, ws2), model.preferredSeat(tagged_both, ws0));
+    try testing.expectEqual(@as(?WSId, ws5), model.preferredSeat(tagged_both, ws5));
+    tagged_both.mask = 0;
+    try testing.expectEqual(@as(?WSId, null), model.preferredSeat(tagged_both, ws0));
+}
+
 test "findHome: minimize drops the home, restore re-seats it" {
     var m = makeModel();
     try minimize.init();

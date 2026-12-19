@@ -86,7 +86,7 @@ pub fn bootAverage(cur: Sample) ?u8 {
     return @intCast(@min(busy * 100 / cur.total, 100));
 }
 
-/// Owner state (P2-58): the previous /proc/stat sample (for the util delta)
+/// Owner state: the previous /proc/stat sample (for the util delta)
 /// plus the format scratch buffer. Single main-thread instance; no loose
 /// module-level scalars.
 const CpuState = struct {
