@@ -37,6 +37,7 @@ const reconcile = @import("reconcile");
 const model_mod = @import("model");
 const atoms = @import("atoms");
 const focus = @import("focus");
+const icccm = @import("icccm");
 const query = @import("query");
 const window = @import("window");
 const registry = @import("registry");
@@ -434,7 +435,7 @@ pub fn handleClientMessage(event: *const xcb.xcb_client_message_event_t) void {
 /// Shape filtering only; the crossing policy (drag/spawn suppression, hover
 /// focus) lives in protocol/focus.zig as crossingShouldDrop/maybeFocusWindow.
 pub fn handleEnterNotify(event: *const xcb.xcb_enter_notify_event_t) void {
-    focus.setLastEventTime(event.time);
+    icccm.setLastEventTime(event.time);
     if (event.mode != xcb.XCB_NOTIFY_MODE_NORMAL or
         event.detail == xcb.XCB_NOTIFY_DETAIL_INFERIOR)
         return;
@@ -444,7 +445,7 @@ pub fn handleEnterNotify(event: *const xcb.xcb_enter_notify_event_t) void {
 }
 
 pub fn handleLeaveNotify(event: *const xcb.xcb_leave_notify_event_t) void {
-    focus.setLastEventTime(event.time);
+    icccm.setLastEventTime(event.time);
     if (event.event != core.getState().root) return;
     if (event.mode != xcb.XCB_NOTIFY_MODE_NORMAL) return;
     if (focus.crossingShouldDrop(event.root_x, event.root_y)) return;

@@ -178,10 +178,12 @@ fn drawSingleWindow(
         retireScroller();
 }
 
-/// Paints one cell's background, then its text unless the cell is minimized,
-/// empty, or too narrow for text (`avail_w == 0`). Returns whether this cell
-/// is the focused cell, so the caller can retire the scroller when no focused
-/// cell was handled; a focused cell that cannot draw also retires here.
+/// Paints one cell's background, then its title text unless it is empty or too
+/// narrow for text (`avail_w == 0`). Minimized cells still show their title,
+/// statically in the minimized accent; they never enter the carousel. Returns
+/// whether this cell is the focused cell, so the caller can retire the scroller
+/// when no focused cell was handled; a focused cell that cannot draw also
+/// retires here.
 fn drawTitleCell(
     ctx: vocab.TitleRenderContext,
     baseline_y: u16,
@@ -195,13 +197,15 @@ fn drawTitleCell(
         ctx.dc.paintSegmentBg(ctx.config, seg_x, 0, seg_w, ctx.height, accent);
 
     const text_geom = titleTextGeom(padding, seg_x, seg_w);
-    if (seg_w == 0 or cell.title.len == 0 or cell.minimized or text_geom.avail_w == 0) {
+    if (seg_w == 0 or cell.title.len == 0 or text_geom.avail_w == 0) {
         if (cell.focused) retireScroller();
         return cell.focused;
     }
 
+    const scroll_enabled = cell.focused and !cell.minimized;
+    if (cell.focused and !scroll_enabled) retireScroller();
     const text_fg = if (cell.focused) ctx.config.selected_fg else ctx.config.fg;
-    drawFittedTitle(ctx, baseline_y, text_geom, cell.window, cell.title, text_fg, cell.focused);
+    drawFittedTitle(ctx, baseline_y, text_geom, cell.window, cell.title, text_fg, scroll_enabled);
     return cell.focused;
 }
 
@@ -326,7 +330,7 @@ fn drawSegmentedTitles(
 
 // Segment hooks
 
-/// Owner state for the title segment (P2-58): `overlay_was_active` latches
+/// Owner state for the title segment: `overlay_was_active` latches
 /// the last draw handing the slot to the prompt overlay so its close can be
 /// noticed (resuming without a pivot would teleport the marquee).
 /// `scroll_active` is the last drawn frame's scroll-active bit, gated on a

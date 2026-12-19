@@ -27,7 +27,7 @@ const sink = @import("sink");
 // Cycle-accepted: pipeline -> window -> registry -> window_modules -> any module ->
 // pipeline. Top-level const decls are lazy, so the import cycle compiles; if it ever
 // stops, the fallback is runtime slot registration (a module's init registering its
-// color provider into a core-side slot). Needed only for the borders color hook (P2-47).
+// color provider into a core-side slot). Needed only for the borders color hook.
 const window = @import("window");
 
 var instance: model_mod.Model = undefined;
@@ -135,7 +135,7 @@ fn layoutEnv() port.Env {
 
 /// Builds the per-retile Ctx from live state: workarea via bar's helper,
 /// margins/min_dim/master side from config (see tilingEnv), border color via the
-/// window layer's borders module (constant 0 when absent, P2-47). Only valid after
+/// window layer's borders module (constant 0 when absent). Only valid after
 /// init().
 fn ctx() *reconcile.Ctx {
     // Inside a server grab the ctx belongs to the operation that TOOK the grab:

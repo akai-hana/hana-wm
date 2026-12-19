@@ -136,6 +136,14 @@ test "oversize list wins over everything: bytes_after set means never write" {
     try testing.expectEqual(sink.StateWrite.skip_oversize, sink.planStateWrite(1, false, false, 0, 64));
 }
 
+test "state reply validity: absent property is empty, malformed replies are refused" {
+    try testing.expect(sink.stateReplyUsable(xcb.XCB_ATOM_NONE, 0));
+    try testing.expect(sink.stateReplyUsable(xcb.XCB_ATOM_ATOM, 32));
+    try testing.expect(!sink.stateReplyUsable(xcb.XCB_ATOM_NONE, 32));
+    try testing.expect(!sink.stateReplyUsable(xcb.XCB_ATOM_ATOM, 0));
+    try testing.expect(!sink.stateReplyUsable(xcb.XCB_ATOM_CARDINAL, 32));
+}
+
 test "full buffer: add is refused, remove still writes" {
     const cap = 4;
     try testing.expectEqual(sink.StateWrite.skip_capacity, sink.planStateWrite(0, false, true, cap, cap));

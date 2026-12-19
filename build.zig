@@ -10,7 +10,7 @@
 
 const std = @import("std");
 
-/// The shared comment/string-aware source scanners (P2-49), also consumed by
+/// Shared comment/string-aware source scanners, also consumed by
 /// the Rule-3 xcb sweep tool (dev/build-support/rule3.zig): one comment
 /// stripper + one `@import("<name>")` iterator, so configure-time checks and
 /// the layer guard cannot drift apart on comment semantics.
@@ -76,7 +76,7 @@ fn resolveOptimize(b: *std.Build) std.builtin.OptimizeMode {
 }
 
 pub fn build(b: *std.Build) !void {
-    // P2-71: configure-time source memo starts fresh (no state leaks across
+    // Configure-time source memo starts fresh (no state leaks across
     // build() invocations) and the wall clock the modules step reports starts
     // now, so its figure covers the WHOLE configure (the modules step is
     // registered at the end, after every scan has run).
@@ -110,7 +110,7 @@ pub fn build(b: *std.Build) !void {
     build_opts.addOption(bool, "strict_grabs", b.option(bool, "strict-grabs", "Keep grab-depth invariant checks in every build profile (default on; cheap integer compares)") orelse true);
     // D1: retain warn-level diagnostics for the 12 config-family scopes in
     // release builds. Default off: always-on costs +145 KB (+15.7%) of
-    // ReleaseFast binary (measured; see REFACTOR-PLAN.md §3), and the shipped
+    // ReleaseFast binary (measured), and the shipped
     // default must stay unchanged. Debug already logs everything.
     build_opts.addOption(bool, "config_warn", b.option(bool, "config-warn", "Release builds retain warn-level diagnostics for the config-family scopes (default off; Debug already has everything)") orelse false);
     // Latency/benchmark tests record their timings to `.zig-cache/bench/
@@ -138,12 +138,7 @@ pub fn build(b: *std.Build) !void {
     // any generated source references it.
     const config_fragments = try discoverConfigFragments(b, &discovery);
 
-    // Knob-has-a-reader: a knob target that is parsed but never read silently
-    // drops the user's setting; fail the build instead. Configure-time, like
-    // the orphan-fragment check above.
-    try checkKnobReaders(b, &discovery);
-
-    // D13/P2-50: each fragment's `pub const fallback_sections` list (its
+    // Each fragment's `pub const fallback_sections` list (its
     // gated section heads), harvested textually from the fragment sources.
     const fallback_heads = try harvestFallbackHeads(b, &discovery, config_fragments);
 
@@ -154,84 +149,15 @@ pub fn build(b: *std.Build) !void {
     // name matching nothing is a hard error rather than a silent empty run.
     const test_filter = b.option([]const u8, "test-filter", "Run only this *_test file (e.g. model_test)");
 
-    // `zig build modularity-manifest`: the TSV scenario table
-    // check-modularity.sh drives Tier 3/4 (and the all-removed) from, printed
-    // from the SAME discovery walk build.zig runs. One walk, so the manifest
-    // cannot drift from what the registries actually see — adding a layout or
-    // segment file adds a row automatically, and the script's only job left is
-    // to execute them. Columns: kind<TAB>name<TAB>removal paths (space-joined).
-    //   layout       one tiling-layout module file (Tier 3, individual)
-    //   bar_segment  one bar `modules/` file (Tier 4, individual)
-    //   group        a whole directory (package core, render/ or wire/)
-    //   composite    a multi-file segment bundle (Tier 4 pair removals)
-    //   all_tiling   every layout file at once
-    //   all_segments every bar-segment file at once
-    //   orphan       a `*_config` fragment left behind by its owner (negative)
-    // Derive the generated-registry inputs once and share them between the
-    // manifest and buildGeneratedModules: source scans are memoized, but the
-    // spec/subs derivation passes themselves must not run twice.
-    const layout_rels = try layoutModuleRels(b, &discovery);
+    // `zig build modularity-manifest` stays as a convenience wrapper; the
+    // scenario table itself is produced by dev/scripts/modularity-manifest.py.
+    const manifest_step = b.step("modularity-manifest", "Print the modularity scenario manifest (TSV) for check-modularity.sh");
+    manifest_step.dependOn(&b.addSystemCommand(&.{"./dev/scripts/modularity-manifest.py"}).step);
+
     const sub_specs = try discoverSubRegistrySpecs(b, &discovery);
     var bound_subs = std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)){};
     for (sub_specs) |spec| {
         _ = try boundSubStems(b, &discovery, spec, &bound_subs);
-    }
-    const seg_rels = try barSegmentRels(b, &discovery, sub_specs, &bound_subs);
-    {
-        var rows: std.ArrayList(u8) = .empty;
-        defer rows.deinit(b.allocator);
-
-        for (layout_rels.items) |rel| {
-            try rows.print(b.allocator, "layout\t{s}\t{s}\n", .{ std.fs.path.stem(rel), rel });
-        }
-        try rows.print(b.allocator, "all_tiling\t-\t", .{});
-        for (layout_rels.items) |rel| {
-            try rows.print(b.allocator, "{s} ", .{rel});
-        }
-        try rows.append(b.allocator, '\n');
-
-        for (seg_rels.items) |rel| {
-            try rows.print(b.allocator, "bar_segment\t{s}\t{s}\n", .{ std.fs.path.stem(rel), rel });
-        }
-        try rows.print(b.allocator, "all_segments\t-\t", .{});
-        for (seg_rels.items) |rel| {
-            try rows.print(b.allocator, "{s} ", .{rel});
-        }
-        try rows.append(b.allocator, '\n');
-
-        var dir_seen: std.StringHashMapUnmanaged(void) = .{};
-        defer dir_seen.deinit(b.allocator);
-        {
-            var it = discovery.source_paths.iterator();
-            while (it.next()) |entry| {
-                const rel = entry.value_ptr.*;
-                var dir: ?[]const u8 = null;
-                if (std.mem.startsWith(u8, rel, "src/bar/modules/")) {
-                    const rest = rel["src/bar/modules/".len..];
-                    const slash = std.mem.indexOfScalar(u8, rest, '/');
-                    if (slash != null) dir = std.fs.path.dirname(rel).?;
-                } else if (std.mem.startsWith(u8, rel, "src/bar/engine/render/")) {
-                    dir = "src/bar/engine/render";
-                } else if (std.mem.startsWith(u8, rel, "src/bar/engine/wire/")) {
-                    dir = "src/bar/engine/wire";
-                }
-                if (dir) |d| {
-                    const gop = try dir_seen.getOrPut(b.allocator, d);
-                    if (gop.found_existing) continue;
-                    gop.key_ptr.* = try b.allocator.dupe(u8, d);
-                    try rows.print(b.allocator, "group\t{s}\t{s}\n", .{ d, d });
-                }
-            }
-        }
-
-        // No `!` prefix: floating_config.zig must exist in the tree for this
-        // scenario to mean anything, and remove_paths fails loudly if it does
-        // not -- a silently-skipped negative case would report green without
-        // ever exercising OrphanConfigFragment.
-        try rows.appendSlice(b.allocator, "orphan\tfloating_config\tsrc/window/modules/floating_config.zig\n");
-
-        const manifest_step = b.step("modularity-manifest", "Print the modularity scenario manifest (TSV) for check-modularity.sh");
-        manifest_step.dependOn(&b.addSystemCommand(&.{ "printf", "%s", rows.items }).step);
     }
 
     const gen = try buildGeneratedModules(b, &discovery, config_fragments, build_opts, target, optimize, sub_specs, &bound_subs);
@@ -261,7 +187,7 @@ pub fn build(b: *std.Build) !void {
     // `zig build modules`: the discovered stem table, answerable without
     // reading discovery code. The walk already ran, so the output is baked
     // into a printf command at configure time — no custom step machinery.
-    // Registered at the END of build() (P2-71) so the configure-stats header
+    // Registered at the END of build() so the configure-stats header
     // carries the FINAL source-read count and the full configure wall clock:
     // every scan (walk classification, import edges, sub-registry specs, test
     // gates, knob fragments) has run by now, and the memoized SourceScanner
@@ -282,70 +208,6 @@ pub fn build(b: *std.Build) !void {
         const modules_step = b.step("modules", "Print the discovered module stem table (sorted)");
         modules_step.dependOn(&b.addSystemCommand(&.{ "printf", "%s", buf.items }).step);
     }
-}
-
-/// Tiling-layout files the modularity matrix may delete individually: every
-/// `pub const module`-declaring file under src/tiling/modules/ whose contract
-/// is a Layout. Sorted by stem so the manifest (and therefore the matrix's
-/// report order) is stable across runs.
-fn layoutModuleRels(
-    b: *std.Build,
-    discovery: *const Module.DiscoveryContext,
-) !std.ArrayList([]const u8) {
-    var rels: std.ArrayList([]const u8) = .empty;
-    errdefer rels.deinit(b.allocator);
-    var it = discovery.source_paths.iterator();
-    while (it.next()) |entry| {
-        const rel = entry.value_ptr.*;
-        if (!std.mem.startsWith(u8, rel, "src/tiling/modules/")) continue;
-        const fc = discovery.classified.get(rel) orelse continue;
-        if (!fc.pub_module) continue;
-        if (fc.contract == null) continue;
-        if (!std.mem.eql(u8, fc.contract.?, "Layout")) continue;
-        try rels.append(b.allocator, rel);
-    }
-    std.mem.sort([]const u8, rels.items, {}, lessStrings);
-    return rels;
-}
-
-/// Bar-segment files the modularity matrix may delete individually. A bar
-/// `modules/` file is a segment when it self-declares the bar contract
-/// (`pub const module: @import("bar.contract").Segment`) -- that covers both
-/// whole-surface modules sitting alone in their own directory (clock.zig) and
-/// a package core (systatus.zig). Sub-addon siblings are promoted to segments
-/// only through their package core's `segmentFor(i)` hook, which indexes the
-/// BOUND subs (the ones declaring the package's `Binding`); unbound helpers
-/// in the same directory (slider's shell/spawn_capture backends) are not
-/// segments and stay. `boundSubStems` is the exact filter
-/// buildOwnerRegistries uses, so this matches the registry rows one-for-one.
-fn barSegmentRels(
-    b: *std.Build,
-    discovery: *const Module.DiscoveryContext,
-    sub_specs: []const SubRegistrySpec,
-    bound_subs: *const std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)),
-) !std.ArrayList([]const u8) {
-    var rels: std.ArrayList([]const u8) = .empty;
-    errdefer rels.deinit(b.allocator);
-    for (sub_specs) |spec| {
-        if (!spec.bar_segments) continue;
-        const stems = bound_subs.get(spec.package) orelse continue;
-        for (stems.items) |stem| {
-            const rel = discovery.source_paths.get(stem) orelse continue;
-            try rels.append(b.allocator, rel);
-        }
-    }
-    var it = discovery.source_paths.iterator();
-    while (it.next()) |entry| {
-        const rel = entry.value_ptr.*;
-        if (!std.mem.startsWith(u8, rel, "src/bar/modules/")) continue;
-        const fc = discovery.classified.get(rel) orelse continue;
-        if (!fc.pub_module) continue;
-        if (fc.contract == null) continue;
-        if (!std.mem.eql(u8, fc.contract.?, "Segment")) continue;
-        try rels.append(b.allocator, rel);
-    }
-    std.mem.sort([]const u8, rels.items, {}, lessStrings);
-    return rels;
 }
 
 // Shared context
@@ -787,7 +649,7 @@ fn wireUnitTests(
             }
         }
 
-        // Test-count floor (P1-27, re-landed): a test file that silently
+        // Test-count floor: a test file that silently
         // vanishes (rename without the tree noticing, an over-broad delete)
         // would otherwise just make the suite smaller and greener. Every
         // `zig build` command constructs this graph, so the guard fires for
@@ -799,7 +661,7 @@ fn wireUnitTests(
         const test_file_floor: usize = 79;
         if (stems.items.len < test_file_floor) {
             std.debug.print(
-                "build: discovered {d} *_test.zig files, below the committed floor of {d}; restore the missing test file(s) or deliberately lower `test_file_floor` in build.zig (P1-27)\n",
+                "build: discovered {d} *_test.zig files, below the committed floor of {d}; restore the missing test file(s) or deliberately lower `test_file_floor` in build.zig\n",
                 .{ stems.items.len, test_file_floor },
             );
             return error.TestFileFloor;
@@ -818,7 +680,7 @@ fn wireUnitTests(
             const rel = discovery.source_paths.get(stem) orelse
                 return error.NoTestSourcePath;
             const gate = try readTestGate(b, rel, &feature_flags);
-            // Bidirectional X-gate derivation (P1-29, re-landed): the table
+            // Bidirectional X-gate derivation: the table
             // above and the file's own harness vocabulary must agree, for
             // EVERY discovered test file with the feature gate ON or OFF --
             // a gated-off file cannot hide a missing or a stale row. Both
@@ -828,14 +690,14 @@ fn wireUnitTests(
             const uses_x = try testUsesXHarness(b, rel);
             if (uses_x and !x_gated) {
                 std.debug.print(
-                    "build: {s} uses the X test harness (`setUp(` / `@import(\"fixture\")`) but has no test_gates row; add the row so its run serializes on the shared $DISPLAY (P1-29)\n",
+                    "build: {s} uses the X test harness (`setUp(` / `@import(\"fixture\")`) but has no test_gates row; add the row so its run serializes on the shared $DISPLAY\n",
                     .{rel},
                 );
                 return error.UnrowedXHarnessTest;
             }
             if (!uses_x and x_gated) {
                 std.debug.print(
-                    "build: test_gates row '{s}' ({s}) does not use the X test harness; remove the row (P1-29)\n",
+                    "build: test_gates row '{s}' ({s}) does not use the X test harness; remove the row\n",
                     .{ stem, rel },
                 );
                 return error.StaleTestGateRow;
@@ -957,7 +819,7 @@ fn wireCheckSteps(
     };
     const plugin_template_check = try buildPluginTemplateCheck(b, &discovery.modules, shared_ctx, has_usr, target, optimize, &plugin_template_specs);
 
-    // `zig build hook-index` (P2-57): print the hook-index table (contract,
+    // `zig build hook-index`: print the hook-index table (contract,
     // hook name, single/multi/data cardinality, dispatch site) from the REAL
     // contract types — a compiled step, not a textual scan, so the table
     // cannot drift from the partition lists the generated registries enforce.
@@ -1001,6 +863,8 @@ fn wireCheckSteps(
     // the type-check finishes.
     const layers = b.addSystemCommand(&.{"./dev/scripts/check-layers.sh"});
     check_step.dependOn(&layers.step);
+    const knob_readers = b.addSystemCommand(&.{"./dev/scripts/check-knob-readers.py"});
+    check_step.dependOn(&knob_readers.step);
     check_step.dependOn(plugin_template_check);
 
     // Deletion-modularity: each scenario copies the tree, removes an optional
@@ -1317,323 +1181,6 @@ fn discoverConfigFragments(
     return list.toOwnedSlice(b.allocator);
 }
 
-/// Knob-has-a-reader check: every knob target that names a field of a
-/// discovered config fragment must be READ somewhere, not merely written.
-///
-/// `knob.validateTable` (comptime) proves the reverse direction -- every
-/// scalar field is claimed by a knob or bespoke entry, so no field goes
-/// unwritten. This closes the loop: a target that appears only as its own
-/// field declaration and inside the knob table is parsed and then dropped on
-/// the floor, the same class of dead code an unwritten field is.
-///
-/// The check is a source scan, and deliberately so: comptime cannot inspect
-/// method bodies, so "is `self.<target>` ever evaluated" is not answerable
-/// from the type system. The scan errs toward FALSE NEGATIVES (a mention in
-/// a doc comment counts as a reader) because a false alarm would block every
-/// build over prose; the property it pins is "the name appears outside its
-/// own declaration and knob entry", which a genuinely dead target cannot
-/// satisfy.
-fn checkKnobReaders(
-    b: *std.Build,
-    discovery: *const Module.DiscoveryContext,
-) !void {
-    // A subsystem whose config fragment survives the deletion of one of its
-    // internals takes the whole subsystem with it, so its knobs lose every
-    // reader at once. The bar is gated exactly this way: dropping any one of
-    // its four internals (`has_bar` in build, consumed via `build_options`)
-    // forfeits the whole bar and compiles out every `config.bar.<field>`
-    // read, including the cross-subsystem `bar_position` read in
-    // dispatch.zig (behind `comptime !build_options.has_bar`). Scanning the
-    // bar fragment's knobs against a tree with no bar would report every
-    // knob dead, so bar-owned fragments are checked only while the bar is
-    // present. tiling/window have no module-owned knobs today, so this is a
-    // bar-specific exemption, not a general subsystem table.
-    const has_bar = blk: {
-        var n: usize = 0;
-        for ([_][]const u8{ "bar", "drawing", "win", "segment" }) |stem| {
-            if (discovery.modules.contains(stem)) n += 1;
-        }
-        break :blk n == 4;
-    };
-    var it = discovery.source_paths.iterator();
-    while (it.next()) |entry| {
-        const stem = entry.key_ptr.*;
-        if (!isConfigFragmentStem(stem)) continue;
-        if (std.mem.eql(u8, stem, "composed")) continue;
-        if (!has_bar and std.mem.eql(u8, stem, "bar.config")) continue;
-        try checkFragmentKnobReaders(b, discovery, entry.value_ptr.*);
-    }
-}
-
-fn checkFragmentKnobReaders(
-    b: *std.Build,
-    discovery: *const Module.DiscoveryContext,
-    frag_rel: []const u8,
-) !void {
-    var scan = try SourceScanner.open(b, frag_rel);
-    defer scan.close();
-    const src = scan.src;
-
-    // `outside` is everything that is neither the knobs table nor the
-    // ownership table (`knob_reader_modules`, which lives after the knobs
-    // table and merely RESTATES targets for the build's excusal pass -- a
-    // mention there is not a reader). Both regions are spliced out, then
-    // line comments are stripped so a prose mention of a knob name in a
-    // comment cannot masquerade as a reader. Field declarations are scanned
-    // from the unstripped `outside` (a comment never declares a field, and
-    // `isCommentOnlyLine` already skips comment lines); the reader count
-    // uses the stripped copy.
-    const table_marker = "pub const knobs";
-    const table_start = std.mem.indexOf(u8, src, table_marker) orelse return;
-    const table_end = knobTableEnd(src, table_start) orelse return;
-    const table = src[table_start..table_end];
-    const own_marker = "pub const knob_reader_modules";
-    const own_start = std.mem.indexOf(u8, src, own_marker);
-    var outside_buf: std.ArrayList(u8) = .empty;
-    defer outside_buf.deinit(b.allocator);
-    const mid_start = table_end;
-    const mid_end = if (own_start) |os| @min(os, src.len) else src.len;
-    try outside_buf.appendSlice(b.allocator, src[0..table_start]);
-    if (mid_end > mid_start) try outside_buf.appendSlice(b.allocator, src[mid_start..mid_end]);
-    if (own_start) |os| {
-        const own_end = knobTableEnd(src, os) orelse src.len;
-        if (own_end < src.len) try outside_buf.appendSlice(b.allocator, src[own_end..]);
-    }
-    const outside = outside_buf.items;
-    var code_buf: std.ArrayList(u8) = .empty;
-    defer code_buf.deinit(b.allocator);
-    try stripLineComments(&code_buf, b.allocator, outside);
-    const outside_code = code_buf.items;
-
-    // Field declarations: an indented `name:` line outside the knob table.
-    // (`pub fn`/`fn`/local `var` lines put a space after the first token,
-    // so they cannot match the `name:` shape; enum members and calls have
-    // no `:` either.)
-    var fields: std.StringHashMap(void) = .init(b.allocator);
-    {
-        var rest = outside;
-        while (rest.len > 0) {
-            const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
-            const line = rest[0..nl];
-            rest = if (nl == rest.len) rest[nl..] else rest[nl + 1 ..];
-            if (line.len == 0) continue;
-            if (line[0] != ' ' and line[0] != '\t') continue;
-            const trimmed = std.mem.trim(u8, line, " \t\r");
-            if (source_scan.isCommentOnlyLine(trimmed)) continue;
-            const name_end = identEnd(trimmed);
-            if (name_end == 0 or name_end >= trimmed.len or trimmed[name_end] != ':') continue;
-            try fields.put(try b.allocator.dupe(u8, trimmed[0..name_end]), {});
-        }
-    }
-
-    // Candidates: a double-quoted table string that names a field. Alias
-    // keys (drun_bg), key-only names (position -> bar_position), and
-    // comptime-const targets (palette colors) all fall out here: the check
-    // is about a target the fragment itself declares.
-    var pending: std.ArrayList([]const u8) = .empty;
-    defer pending.deinit(b.allocator);
-    var seen: std.StringHashMap(void) = .init(b.allocator);
-    var rest = table;
-    while (rest.len > 0) {
-        const q = std.mem.indexOfScalar(u8, rest, '"') orelse break;
-        rest = rest[q + 1 ..];
-        const end = std.mem.indexOfScalar(u8, rest, '"') orelse break;
-        const s = rest[0..end];
-        rest = rest[end + 1 ..];
-        if (fields.get(s) == null) continue;
-        if (seen.contains(s)) continue;
-        try seen.put(try b.allocator.dupe(u8, s), {});
-        // A reader is any mention of the name outside the table beyond the
-        // declaration itself -- comments stripped, ownership table excluded.
-        if (wordCount(outside_code, s) >= 2) continue;
-        try pending.append(b.allocator, s);
-    }
-    if (pending.items.len == 0) return;
-
-    // One pass over the other production sources settles the remainder;
-    // test files don't count (a knob only a test reads is still dead prod),
-    // and comments in those sources are stripped so prose cannot pass for a
-    // reader either.
-    var it2 = discovery.source_paths.valueIterator();
-    outer: while (it2.next()) |rel| {
-        if (std.mem.eql(u8, rel.*, frag_rel)) continue;
-        if (std.mem.startsWith(u8, rel.*, "test/")) continue;
-        if (std.mem.startsWith(u8, rel.*, "src/test/")) continue;
-        var other = SourceScanner.open(b, rel.*) catch continue;
-        defer other.close();
-        var other_buf: std.ArrayList(u8) = .empty;
-        defer other_buf.deinit(b.allocator);
-        try stripLineComments(&other_buf, b.allocator, other.src);
-        var keep: std.ArrayList([]const u8) = .empty;
-        defer keep.deinit(b.allocator);
-        for (pending.items) |word| {
-            if (wordCount(other_buf.items, word) == 0) try keep.append(b.allocator, word);
-        }
-        pending.clearRetainingCapacity();
-        try pending.appendSlice(b.allocator, keep.items);
-        if (pending.items.len == 0) break :outer;
-    }
-    if (pending.items.len == 0) return;
-
-    // Declarative module ownership: a knob whose reader lives in an OPTIONAL
-    // module is legitimately unread when that module is deleted -- the
-    // modularity matrix removes a module and its config consumer together
-    // (see Knob.reader). The fragment declares ownership as a
-    // `pub const knob_reader_modules` table of `.{ "target", "stem" }` pairs
-    // (comptime-pinned to the knobs table's own `reader` fields by
-    // `validateOwnership`, so a typo in either table is already a build
-    // error). The check excuses a pending target it owns whose stem is a
-    // module the tree simply does not have. Everything else is reported
-    // below: a target owning NO module must have a reader in the tree, and
-    // a target whose owner module IS in the tree was already cleared by the
-    // cross-module pass -- a remainder means the declared owner does not
-    // read it after all.
-    {
-        var owned = try knobReaderModulesOf(b, src, frag_rel);
-        defer owned.deinit();
-        var keep: std.ArrayList([]const u8) = .empty;
-        defer keep.deinit(b.allocator);
-        for (pending.items) |word| {
-            const owner = owned.get(word) orelse {
-                try keep.append(b.allocator, word);
-                continue;
-            };
-            if (discovery.modules.contains(owner)) try keep.append(b.allocator, word);
-        }
-        pending.clearRetainingCapacity();
-        try pending.appendSlice(b.allocator, keep.items);
-        if (pending.items.len == 0) return;
-    }
-
-    var names: std.ArrayList(u8) = .empty;
-    defer names.deinit(b.allocator);
-    for (pending.items) |word| try names.print(b.allocator, "{s} ", .{word});
-    std.debug.print(
-        "Error: config knob target(s) parsed but never read: {s}\n" ++
-            "  Each name appears only as its field declaration and knob-table entry,\n" ++
-            "  so the user's setting is silently dropped. Add a reader or delete the\n" ++
-            "  knob (fragment: {s}).\n",
-        .{ names.items, frag_rel },
-    );
-    return error.DeadKnobTarget;
-}
-
-/// Parses a fragment's `pub const knob_reader_modules` pair table into
-/// target -> owning module stem. A fragment with no such table (core-owned
-/// knobs, or a fragment that has not adopted ownership) yields an empty map.
-///
-/// The table is validated as it is parsed: every target must also be a knob
-/// target of the same fragment, so a renamed or deleted knob cannot leave a
-/// stale ownership entry that silently excuses an unrelated target. (The
-/// stem side is pinned to the knobs table's own `reader` fields at comptime
-/// by `validateOwnership`, which catches a typo in either table.)
-fn knobReaderModulesOf(
-    b: *std.Build,
-    src: []const u8,
-    frag_rel: []const u8,
-) !std.StringHashMap([]const u8) {
-    var owned: std.StringHashMap([]const u8) = .init(b.allocator);
-    errdefer owned.deinit();
-
-    const marker = "pub const knob_reader_modules";
-    const start = std.mem.indexOf(u8, src, marker) orelse return owned;
-    const end = knobTableEnd(src, start) orelse return owned;
-    const table = src[start..end];
-
-    // The targets of this fragment's knobs table, so ownership entries can
-    // be checked against them.
-    const knobs_marker = "pub const knobs";
-    const knobs_start = std.mem.indexOf(u8, src, knobs_marker) orelse return owned;
-    const knobs_end = knobTableEnd(src, knobs_start) orelse return owned;
-    var targets: std.StringHashMap(void) = .init(b.allocator);
-    defer targets.deinit();
-    {
-        var rest = src[knobs_start..knobs_end];
-        while (rest.len > 0) {
-            const q = std.mem.indexOfScalar(u8, rest, '"') orelse break;
-            rest = rest[q + 1 ..];
-            const e = std.mem.indexOfScalar(u8, rest, '"') orelse break;
-            const s = rest[0..e];
-            rest = rest[e + 1 ..];
-            try targets.put(s, {});
-        }
-    }
-
-    // Each entry is a one-liner `.{ "target", "stem" }` pair, so the
-    // parser takes the first two double-quoted strings on the line.
-    var rest = table;
-    while (rest.len > 0) {
-        const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
-        const line = rest[0..nl];
-        rest = if (nl == rest.len) rest[nl..] else rest[nl + 1 ..];
-        const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (trimmed.len == 0 or trimmed[0] == '/') continue;
-
-        var pair: [2]?[]const u8 = .{ null, null };
-        var p = line;
-        var idx: usize = 0;
-        while (idx < 2) {
-            const q = std.mem.indexOfScalar(u8, p, '"') orelse break;
-            p = p[q + 1 ..];
-            const e = std.mem.indexOfScalar(u8, p, '"') orelse break;
-            pair[idx] = p[0..e];
-            p = p[e + 1 ..];
-            idx += 1;
-        }
-        if (pair[0] == null or pair[1] == null) continue;
-        const target = pair[0].?;
-        const stem = pair[1].?;
-        if (targets.get(target) == null) {
-            std.debug.print(
-                "Error: {s}: knob_reader_modules names '{s}', which is not a\n" ++
-                    "  target of this fragment's knobs table. Fix the entry or the\n" ++
-                    "  target; a stale entry would excuse a knob that is now dead.\n",
-                .{ frag_rel, target },
-            );
-            return error.DeadKnobTarget;
-        }
-        try owned.put(try b.allocator.dupe(u8, target), try b.allocator.dupe(u8, stem));
-    }
-    return owned;
-}
-
-/// End offset (exclusive) of the `};` line closing the knobs table that
-/// starts at `start`.
-fn knobTableEnd(src: []const u8, start: usize) ?usize {
-    var rest = src[start..];
-    while (rest.len > 0) {
-        const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
-        const line = std.mem.trim(u8, rest[0..nl], " \t\r");
-        if (std.mem.eql(u8, line, "};")) return src.len - rest.len + nl;
-        rest = if (nl == rest.len) rest[nl..] else rest[nl + 1 ..];
-    }
-    return null;
-}
-
-fn identEnd(s: []const u8) usize {
-    var i: usize = 0;
-    while (i < s.len and (std.ascii.isAlphanumeric(s[i]) or s[i] == '_')) : (i += 1) {}
-    return i;
-}
-
-fn wordCount(haystack: []const u8, word: []const u8) usize {
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i + word.len <= haystack.len) : (i += 1) {
-        if (!std.mem.startsWith(u8, haystack[i..], word)) continue;
-        const before_ok = i == 0 or !isIdentByte(haystack[i - 1]);
-        const after_ok = i + word.len == haystack.len or !isIdentByte(haystack[i + word.len]);
-        if (before_ok and after_ok) n += 1;
-    }
-    return n;
-}
-
-/// Copy `src` into `out` with comments cut (the shared scanner's
-/// comment/string-aware stripper; see dev/build-support/source_scan.zig).
-fn stripLineComments(out: *std.ArrayList(u8), alloc: std.mem.Allocator, src: []const u8) !void {
-    try source_scan.stripCommentsInto(out, alloc, src);
-}
-
 /// Generates the build-owned `composed` config facade alongside its source
 /// file, and returns the module to register under that name.
 ///
@@ -1739,7 +1286,7 @@ fn buildComposedModule(
         \\    return cfg;
         \\}
         \\
-        \\/// The full knob inventory behind `hana --dump-config-schema` (P1-44):
+        \\/// The full knob inventory behind `hana --dump-config-schema`:
         \\/// every discovered fragment's table beside its root type (a fragment
         \\/// without a `knobs` decl contributes none), rendered to JSON at
         \\/// comptime -- a constant string the flag prints without loading a
@@ -1762,7 +1309,7 @@ fn buildComposedModule(
         \\});
         \\pub const knob_schema_json = knob.schemaJson(knob_schema);
         \\
-        \\/// The section-knowledge aggregates (D13/P2-50): every present
+        \\/// The section-knowledge aggregates: every present
         \\/// fragment declares its own sections/prefixes/inert-families/
         \\/// accumulate-exemptions/fallback-heads; the composed facade unions
         \\/// them here so the mis-case lint (config.zig), the duplicate-warn
@@ -1895,7 +1442,7 @@ fn filterFallbackToml(
     return out.items;
 }
 
-/// D13/P2-50: harvest each fragment's `pub const fallback_sections` string
+/// Harvest each fragment's `pub const fallback_sections` string
 /// array from its source -- the configure side cannot evaluate a fragment's
 /// Zig (they import the module-graph names), so the shared comment stripper
 /// plus a quote-literal walk over the decl's span (`... ;`) do it
@@ -2046,7 +1593,7 @@ const SourceScanner = struct {
     path: []const u8,
     src: []const u8,
 
-    /// Monotonic milliseconds for the configure-stats header (P2-71). std.time
+    /// Monotonic milliseconds for the configure-stats header. std.time
     /// has no wall-clock reads left, and build() is Linux-only anyway, so this
     /// goes straight to the kernel like the
     /// runtime's core.monotonicMs does (same fallback-free best effort: a
@@ -2058,7 +1605,7 @@ const SourceScanner = struct {
             @divTrunc(@as(i64, @intCast(ts.nsec)), std.time.ns_per_ms);
     }
 
-    /// P2-71: ONE read per path for the whole configure. The walk's
+    /// ONE read per path for the whole configure. The walk's
     /// classification, the import-edge wiring, the sub-registry scan, the
     /// knob-fragment reader, and the test-gate reader all route through
     /// `open`, which serves every consumer the same arena-backed slice and
@@ -2912,7 +2459,7 @@ const TestGate = struct {
 /// commented mention counts: a false alarm costs one deliberate table edit,
 /// while a false negative would silently desync the DISPLAY-serialization
 /// table this feeds). Consumed by the bidirectional `test_gates` check in
-/// `wireUnitTests` (P1-29).
+/// `wireUnitTests`.
 fn testUsesXHarness(b: *std.Build, path: []const u8) !bool {
     var scan = try SourceScanner.open(b, path);
     defer scan.close();

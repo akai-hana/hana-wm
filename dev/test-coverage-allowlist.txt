@@ -27,7 +27,6 @@ bar.editor          prompt line editor; needs the chrome overlay fixture
 tiling.fibonacci       layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
 tiling.grid            layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
 hz              display refresh-rate probe (X RandR); needs a display, covered by e2e boot
-icccm           ICCCM protocol helpers; X-wire, covered by e2e close/fullscreen scenarios
 bar.layout          bar layout segment; reached via the bar module registry and e2e bar pixels
 main            process entry (X connect, config load, event loop); covered by e2e boot scenarios and the --check-config CI step
 tiling.leaf            layout module; reached through the registry sweep (tiling_test computeOf), not by direct import

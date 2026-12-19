@@ -146,7 +146,7 @@ pub const knobs = [_]knob.Knob{
     // or set `.reader = "mything"` like `barBool` does — when the field's
     // only reader is an OPTIONAL module, and list every (target, stem) pair
     // in knob_reader_modules below. validateOwnership (comptime) fails the
-    // build if the tables drift, and the build's knob-reader scan excuses a
+    // build if the tables drift, and check-knob-readers.py excuses a
     // target whose reader module has been deleted instead of calling it
     // dead. Empty `.reader` (every entry above) means "a reader must exist
     // in the tree" — right for a fragment read by its own always-present

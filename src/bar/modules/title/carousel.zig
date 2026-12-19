@@ -34,7 +34,7 @@ pub const addon: title_mod.Scroller = .{
 /// still stopping on a real resize.
 const scroll_exit_slack_px: u16 = 8;
 
-/// Owner state for the marquee (P2-58): motion clock plus identity. The
+/// Owner state for the marquee: motion clock plus identity. The
 /// motion clock has an ANCHOR and the position is a pure function of frame
 /// time, so frame-rate independence holds by construction.
 ///

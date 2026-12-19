@@ -96,14 +96,6 @@ const MeasureContext = struct {
 
 const MeasureCache = std.HashMapUnmanaged(MeasureKey, MeasureEntry, MeasureContext, 80);
 
-/// Packs style flags into the cache key: underline | bold<<1 | italic<<2.
-/// Two props that share bits measure to the same width.
-fn propsBits(props: bar_config.SegmentProps) u8 {
-    return @as(u8, @intFromBool(props.underline)) |
-        (@as(u8, @intFromBool(props.bold)) << 1) |
-        (@as(u8, @intFromBool(props.italic)) << 2);
-}
-
 /// Owns all Pango font state for one draw target: the layout, the resolved
 /// base font description, its cached metrics, and the size-suffixed
 /// description the indicator-glyph path needs.
@@ -232,7 +224,7 @@ pub const FontBook = struct {
     /// Cache lookup by content; on a miss, measure in a throwaway run and
     /// store. `measure_misses` counts the real Pango measures.
     fn measureCached(self: *FontBook, text: []const u8, props: bar_config.SegmentProps, sized_px: ?u16) u16 {
-        const key = MeasureKey{ .text = text, .props = propsBits(props), .sized_px = sized_px orelse no_sized_px };
+        const key = MeasureKey{ .text = text, .props = props.styleBits(), .sized_px = sized_px orelse no_sized_px };
         if (self.measure_cache.get(key)) |entry| return entry.width;
         var run = self.beginRun(text, props, sized_px);
         defer run.deinit();
@@ -369,16 +361,6 @@ fn buildStyleAttrs(props: bar_config.SegmentProps) ?*bindings.PangoAttrList {
 
 /// Font metrics pair (ascent, descent) in pixels.
 pub const FontMetrics = struct { ascent: i16, descent: i16 };
-
-/// Loads `font_names` into a throwaway layout and returns its (ascent, descent)
-/// in pixels. Delegates to the one font-bootstrap path in `FontBook`.
-pub fn probeFontMetrics(
-    allocator: std.mem.Allocator,
-    dpi: f32,
-    font_names: []const []const u8,
-) ?FontMetrics {
-    return FontBook.probe(allocator, dpi, font_names);
-}
 
 /// Owned, size-suffixed copies of the configured font list. A VALUE that
 /// owns what it built: every entry is an owned copy, so deinit has nothing

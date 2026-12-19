@@ -9,7 +9,7 @@ const xcb = core.xcb;
 const masks = @import("masks");
 const log = std.log.scoped(.keys);
 const profile = @import("profile");
-const focus = @import("focus");
+const icccm = @import("icccm");
 const build_options = @import("build_options");
 const surfaces = @import("surfaces").Surfaces;
 const xkb = @import("xkb");
@@ -61,7 +61,7 @@ pub var pressed: PressedKeys = .{};
 pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) void {
     const key_t0: i128 = if (key_profile.enabled) core.monotonicNs() else 0;
 
-    focus.setLastEventTime(event.time);
+    icccm.setLastEventTime(event.time);
 
     const state = xkb.getXkbState() orelse {
         log.warn("[KEY] keypress before XKB init; ignoring", .{});
@@ -112,5 +112,5 @@ pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) void {
 pub fn handleKeyRelease(event: *const xcb.xcb_key_release_event_t) void {
     pressed.release(event.detail);
     if (xkb.getXkbState()) |state| state.noteKeyUp(event.detail);
-    focus.setLastEventTime(event.time);
+    icccm.setLastEventTime(event.time);
 }

@@ -267,7 +267,7 @@ pub fn validateTable(
 }
 
 /// The comptime contract between a fragment's knob table and its
-/// `knob_reader_modules` ownership pairs (the build's text scan reads the
+/// `knob_reader_modules` ownership pairs (check-knob-readers.py reads the
 /// pairs to excuse a module-owned knob when the tree lacks the module):
 ///   1. every pair names a target of the same fragment's knob table;
 ///   2. the pair's stem equals the `reader` the knob entry declares, so a
@@ -308,7 +308,7 @@ pub fn validateOwnership(
             }
             if (!claimed) @compileError(
                 frag ++ ": knob '" ++ k.target ++ "' is owned by module '" ++ k.reader ++
-                    "' but has no knob_reader_modules entry, so the build cannot " ++
+                    "' but has no knob_reader_modules entry, so the checker cannot " ++
                     "excuse it when that module is deleted",
             );
         }

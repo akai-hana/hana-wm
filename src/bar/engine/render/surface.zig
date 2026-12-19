@@ -59,6 +59,61 @@ pub fn nextCompositorProbeMs(current: i32) i32 {
     return @min(current *| 2, compositor_probe_max_ms);
 }
 
+/// Tracks whether an ARGB surface's compositor has appeared and schedules the
+/// retry probes that discover one starting after the bar was mapped.
+const CompositorProbe = struct {
+    conn: core.Connection,
+    composited: bool = false,
+    probe_at_ms: i64 = 0,
+    interval_ms: i32 = compositor_probe_initial_ms,
+
+    fn init(conn: core.Connection) CompositorProbe {
+        var probe: CompositorProbe = .{ .conn = conn };
+        probe.composited = compositorActive(conn);
+        if (!probe.composited) probe.schedule(core.monotonicMs());
+        return probe;
+    }
+
+    fn schedule(self: *CompositorProbe, now_ms: i64) void {
+        self.probe_at_ms = now_ms + self.interval_ms;
+    }
+
+    /// Returns true when compositor presence changed.
+    fn refresh(self: *CompositorProbe) bool {
+        const now = compositorActive(self.conn);
+        if (now == self.composited) return false;
+        self.composited = now;
+        if (!now) {
+            // A stopped compositor means the next start can again be missed:
+            // restart the short probe cadence.
+            self.interval_ms = compositor_probe_initial_ms;
+            self.schedule(core.monotonicMs());
+        }
+        return true;
+    }
+
+    /// Milliseconds until the next re-probe, or null once composited.
+    fn timeoutMs(self: *const CompositorProbe) ?i32 {
+        if (self.composited) return null;
+        const remaining = self.probe_at_ms - core.monotonicMs();
+        return @intCast(std.math.clamp(remaining, 0, std.math.maxInt(i32)));
+    }
+
+    /// Probes when the retry deadline has arrived; true when a compositor appeared.
+    fn maybeRefresh(self: *CompositorProbe) bool {
+        if (self.composited) return false;
+        const now = core.monotonicMs();
+        if (now < self.probe_at_ms) return false;
+        if (compositorActive(self.conn)) {
+            self.composited = true;
+            return true;
+        }
+        self.interval_ms = nextCompositorProbeMs(self.interval_ms);
+        self.schedule(now);
+        return false;
+    }
+};
+
 pub const Surface = struct {
     cairo_surface: *bindings.cairo_surface_t,
     ctx: *bindings.cairo_t,
@@ -86,18 +141,9 @@ pub const Surface = struct {
         /// Separate GC used exclusively for the xcb_copy_area blit.
         copy_gc: u32,
         is_argb: bool = false,
-        /// Whether a compositor owned the selection when this surface was made.
-        /// Without one, alpha is not blended and fills stay straight RGB.
-        composited: bool = false,
-        /// Monotonic time of the next compositor re-probe. Meaningful only
-        /// while `is_argb` is set and no compositor has been seen yet: a bar
-        /// mapped before the compositor has no Expose to wake it, so the loop
-        /// owes it a short poll.
-        compositor_probe_at_ms: i64 = 0,
-        /// Current retry interval, doubling from `compositor_probe_initial_ms`
-        /// to `compositor_probe_max_ms` so a compositor-less session settles
-        /// down.
-        compositor_probe_interval_ms: i32 = compositor_probe_initial_ms,
+        /// ARGB surfaces track the compositor; non-ARGB surfaces never blend
+        /// alpha and need no probing.
+        probe: ?CompositorProbe = null,
         /// Global alpha multiplier for XCB fills (0xFF = no global fade). The
         /// per-color alpha byte is folded in by `packFill`.
         alpha_u8: u8 = 0xFF,
@@ -106,6 +152,11 @@ pub const Surface = struct {
         last_gc_color: ?u32 = null,
         /// True once this frame has issued its first XCB fill.
         xcb_filled_this_frame: bool = false,
+
+        /// Whether a compositor owns the selection for fill packing.
+        fn composited(self: *const XSurface) bool {
+            return self.probe != null and self.probe.?.composited;
+        }
     };
 
     pub fn init(
@@ -156,7 +207,6 @@ pub const Surface = struct {
             }
         }
 
-        const composited = is_argb and compositorActive(conn);
         return .{
             .cairo_surface = cairo_surface,
             .ctx = ctx,
@@ -168,11 +218,7 @@ pub const Surface = struct {
                 .gc = gc,
                 .copy_gc = copy_gc,
                 .is_argb = is_argb,
-                .composited = composited,
-                .compositor_probe_at_ms = if (is_argb and !composited)
-                    core.monotonicMs() + compositor_probe_initial_ms
-                else
-                    0,
+                .probe = if (is_argb) CompositorProbe.init(conn) else null,
                 .alpha_u8 = if (is_argb)
                     @intFromFloat(@round(std.math.clamp(transparency, 0.0, 1.0) * 255.0))
                 else
@@ -232,24 +278,10 @@ pub const Surface = struct {
     /// the caller can repaint every fill with the new packing (a compositor
     /// starting makes alpha live; one stopping makes it meaningless again).
     pub fn refreshCompositor(self: *Surface) bool {
-        switch (self.kind) {
-            .image => return false,
-            .x => {
-                const x = &self.kind.x;
-                if (!x.is_argb) return false;
-                const now = compositorActive(x.conn);
-                if (now == x.composited) return false;
-                x.composited = now;
-                if (!now) {
-                    // A stopped compositor means the next start can again be
-                    // missed: restart the short probe cadence instead of
-                    // trusting an old, far-future deadline.
-                    x.compositor_probe_interval_ms = compositor_probe_initial_ms;
-                    x.compositor_probe_at_ms = core.monotonicMs() + compositor_probe_initial_ms;
-                }
-                return true;
-            },
-        }
+        return switch (self.kind) {
+            .image => false,
+            .x => |*x| if (x.probe) |*probe| probe.refresh() else false,
+        };
     }
 
     /// Milliseconds until the loop should re-probe for a compositor, or null
@@ -258,36 +290,19 @@ pub const Surface = struct {
     /// started after the bar was mapped (no Expose is generated by the
     /// compositor taking over an already-mapped window).
     pub fn compositorProbeTimeoutMs(self: *const Surface) ?i32 {
-        switch (self.kind) {
-            .image => return null,
-            .x => {
-                const x = &self.kind.x;
-                if (!x.is_argb or x.composited) return null;
-                const remaining = x.compositor_probe_at_ms - core.monotonicMs();
-                return @intCast(std.math.clamp(remaining, 0, std.math.maxInt(i32)));
-            },
-        }
+        return switch (self.kind) {
+            .image => null,
+            .x => |*x| if (x.probe) |*probe| probe.timeoutMs() else null,
+        };
     }
 
     /// Probes the selection when the retry deadline has arrived. Returns true
     /// when a compositor appeared, so the caller can repaint with live alpha.
     pub fn maybeRefreshCompositor(self: *Surface) bool {
-        switch (self.kind) {
-            .image => return false,
-            .x => {
-                const x = &self.kind.x;
-                if (!x.is_argb or x.composited) return false;
-                const now = core.monotonicMs();
-                if (now < x.compositor_probe_at_ms) return false;
-                if (compositorActive(x.conn)) {
-                    x.composited = true;
-                    return true;
-                }
-                x.compositor_probe_interval_ms = nextCompositorProbeMs(x.compositor_probe_interval_ms);
-                x.compositor_probe_at_ms = now + x.compositor_probe_interval_ms;
-                return false;
-            },
-        }
+        return switch (self.kind) {
+            .image => false,
+            .x => |*x| if (x.probe) |*probe| probe.maybeRefresh() else false,
+        };
     }
 
     /// Uses XCB rather than Cairo to write background pixels; `packFill`
@@ -328,7 +343,7 @@ pub const Surface = struct {
                     bindings.cairo_surface_flush(self.cairo_surface);
                     s.xcb_filled_this_frame = true;
                 }
-                const packed_color = packFill(color, s.alpha_u8, s.is_argb, s.composited);
+                const packed_color = packFill(color, s.alpha_u8, s.is_argb, s.composited());
                 if (s.last_gc_color != packed_color) {
                     _ = core.xcb.xcb_change_gc(
                         s.conn,

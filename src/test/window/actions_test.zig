@@ -22,6 +22,7 @@ const model = @import("model");
 const pipeline = @import("pipeline");
 const window = @import("window");
 const focus = @import("focus");
+const icccm = @import("icccm");
 const workspaces = @import("window.workspaces");
 const minimize = @import("window.minimize");
 const floating = @import("window.floating");
@@ -394,6 +395,28 @@ test "actions: toggleFloating round-trips through LastSent geometry" {
     try fx.expectTiledGeometry(win); // back on the tiling grid
 }
 
+test "actions: toggleFloating refuses to strand a window with no tagged seat" {
+    var fx = try fixture.setUp("actions_stranded_float");
+    defer fx.deinit();
+    const m = pipeline.mut();
+
+    const win = fx.createWindow();
+    const rect = model.Rect{ .x = 40, .y = 30, .width = 320, .height = 240 };
+    window.mapRequest(win, 0, true, rect, null);
+    fx.flush();
+    try std.testing.expect(m.store.get(win).?.anchor == .floating);
+
+    // A window with no tagged workspace has no legal tiled seat: toggling must
+    // keep it floating at its original rect rather than leave it stranded.
+    m.store.getPtr(win).?.mask = 0;
+    floating.toggleFloating(win);
+    fx.flush();
+    const e = m.store.get(win).?;
+    try std.testing.expect(e.anchor == .floating);
+    try std.testing.expect(model.findHome(m, win) == null);
+    try std.testing.expect(rect.eql(e.anchor.floating));
+}
+
 test "actions: dragging a tiled window out detaches AND reflows the pile (no gap)" {
     var fx = try fixture.setUp("actions_drag");
     defer fx.deinit();
@@ -489,7 +512,9 @@ test "actions: swapPrimaryAction and moveFocused rotate the tiled order" {
 
     // swap_master: the focused window (w3) and the previously focused one (w2)
     // exchange tiled slots, wherever they sit; focus stays on w3.
+    const rev_before_swap = core.window.rev();
     window.swapPrimaryAction(false);
+    try std.testing.expect(core.window.rev() != rev_before_swap);
     try std.testing.expectEqual(w1, order.items[0]);
     try std.testing.expectEqual(w3, order.items[1]);
     try std.testing.expectEqual(w2, order.items[2]);
@@ -1166,8 +1191,8 @@ test "actions: a capacity-refused mapRequest evicts focus cache and dock claim" 
 
     // Simulate the admission drain side effects that precede register: the
     // focus cache was seeded and a DOCK strut claim was published.
-    focus.put(win, .{ .accepts_input = true, .wm_delete = false, .take_focus = false });
-    try std.testing.expect(focus.peek(win) != null);
+    icccm.put(win, .{ .accepts_input = true, .wm_delete = false, .take_focus = false });
+    try std.testing.expect(icccm.peek(win) != null);
     try std.testing.expect(usable_area.setDockClaim(win, 10, 0, 0, 0));
     try std.testing.expect(usable_area.dockClaimOf(win) != null);
 
@@ -1177,7 +1202,7 @@ test "actions: a capacity-refused mapRequest evicts focus cache and dock claim" 
     // Refused and cleaned up: no model entry, no stale cache/claim for a
     // recycled XID, and no work-area shrink from an unmanaged window.
     try std.testing.expect(!m.store.has(win));
-    try std.testing.expect(focus.peek(win) == null);
+    try std.testing.expect(icccm.peek(win) == null);
     try std.testing.expect(usable_area.dockClaimOf(win) == null);
     try std.testing.expectEqual(@as(i16, 0), usable_area.workArea(core.getState().screen).y);
 }

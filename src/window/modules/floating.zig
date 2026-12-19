@@ -721,10 +721,7 @@ pub fn toggleFloating(win: model.WindowId) void {
 /// there; otherwise fall back to the lowest surviving tag.
 fn repairStrandedHome(m: *model.Model, e: *model.Entry, win: model.WindowId) bool {
     if (model.findHome(m, win) != null) return true;
-    const dest = if (model.taggedOn(e.*, m.current))
-        m.current
-    else
-        model.lowestBit(e.mask) orelse return true;
+    const dest = model.preferredSeat(e.*, m.current) orelse return false;
     // Report a full list so the caller can revert the anchor -- carrying on
     // would strand the window anchored-tiled with no seat.
     return m.ws[dest.index].tiled_order.append(win);

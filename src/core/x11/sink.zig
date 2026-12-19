@@ -75,6 +75,15 @@ pub fn configureWire(c: Configure) ConfigureWire {
     return .{ .mask = mask, .values = values };
 }
 
+/// Whether a `get_property` reply can be interpreted as a state-atom list:
+/// either the server's "property absent" reply (type NONE, format 0) or a
+/// 32-bit ATOM list. A failed or unexpected reply must never be treated as an
+/// empty list, or a subsequent REPLACE would clobber the caller's real state.
+pub fn stateReplyUsable(prop_type: u32, format: u8) bool {
+    if (prop_type == xcb.XCB_ATOM_NONE) return format == 0;
+    return prop_type == xcb.XCB_ATOM_ATOM and format == 32;
+}
+
 /// Outcome of the `_NET_WM_STATE` read-modify-write decision (see
 /// `planStateWrite`): write, or one of the three reasons not to.
 pub const StateWrite = enum { write, noop, skip_oversize, skip_capacity };
@@ -255,23 +264,31 @@ pub const XcbSink = struct {
         var has_atom = false;
         var bytes_after: u32 = 0;
         const get_cookie = xcb.xcb_get_property(conn, 0, win, state_atom, xcb.XCB_ATOM_ATOM, 0, state_atoms.len);
-        if (xcb.xcb_get_property_reply(conn, get_cookie, null)) |reply| {
-            defer std.c.free(reply);
-            if (reply.*.format == 32 and reply.*.type == xcb.XCB_ATOM_ATOM) {
-                bytes_after = reply.*.bytes_after;
-                if (bytes_after == 0) {
-                    const raw = xcb.xcb_get_property_value(reply) orelse return;
-                    const n: usize = @intCast(reply.*.value_len);
-                    const existing = @as([*]const u32, @ptrCast(@alignCast(raw)))[0..@min(n, state_atoms.len)];
-                    for (existing) |a| {
-                        if (a == atom) {
-                            has_atom = true;
-                            continue;
-                        }
-                        if (a == 0) continue;
-                        state_atoms[count] = a;
-                        count += 1;
+        const reply = xcb.xcb_get_property_reply(conn, get_cookie, null) orelse {
+            log.warn("_NET_WM_STATE read on 0x{x} failed; skipping state-atom update", .{win});
+            return;
+        };
+        defer std.c.free(reply);
+        if (!stateReplyUsable(reply.*.type, reply.*.format)) {
+            log.warn("_NET_WM_STATE on 0x{x} has unexpected type {d}/format {d}; skipping state-atom update", .{
+                win, reply.*.type, reply.*.format,
+            });
+            return;
+        }
+        if (reply.*.format == 32) {
+            bytes_after = reply.*.bytes_after;
+            if (bytes_after == 0) {
+                const raw = xcb.xcb_get_property_value(reply) orelse return;
+                const n: usize = @intCast(reply.*.value_len);
+                const existing = @as([*]const u32, @ptrCast(@alignCast(raw)))[0..@min(n, state_atoms.len)];
+                for (existing) |a| {
+                    if (a == atom) {
+                        has_atom = true;
+                        continue;
                     }
+                    if (a == 0) continue;
+                    state_atoms[count] = a;
+                    count += 1;
                 }
             }
         }

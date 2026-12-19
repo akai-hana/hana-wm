@@ -123,6 +123,7 @@ const read_only_backends = [_]Backend{ .{
 }, .{
     .read = bRead,
     .write = bWrite,
+    .secondary = bSecondary,
     .immediate = true,
 } };
 
@@ -347,6 +348,28 @@ test "ladder read-only latch retries a writable upgrade on the failure schedule"
     try std.testing.expect(l.active == &read_only_backends[1]);
     try std.testing.expect(l.writable());
     try std.testing.expect(l.isImmediate());
+    // The upgrade walk skipped the already-read read-only latch.
+    try std.testing.expectEqual(@as(u32, 3), a_reads);
+    try std.testing.expectEqual(@as(u32, 2), b_reads);
+}
+
+test "ladder secondary from a read-only latch without its own action walks to a writable backend" {
+    resetState();
+    defer resetState();
+    var l: Ladder = .{ .backends = &read_only_backends, .retry_ms = 1000 };
+
+    a_writable = false;
+    a_read_value = 7;
+    b_read_value = null;
+    try std.testing.expectEqual(@as(?u8, 7), l.read(0));
+    try std.testing.expect(l.active == &read_only_backends[0]);
+    try std.testing.expect(!l.writable());
+
+    b_read_value = 80;
+    try std.testing.expect(l.secondary(0));
+    try std.testing.expect(l.active == &read_only_backends[1]);
+    try std.testing.expectEqual(@as(u32, 1), b_secondaries);
+    try std.testing.expectEqual(@as(?u8, 80), b_secondary_arg);
 }
 
 test "ladder write and secondary skip a read-only latch and land on a writable backend" {

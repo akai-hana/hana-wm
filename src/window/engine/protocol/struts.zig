@@ -98,15 +98,15 @@ pub fn drain(conn: core.Connection, cookies: Cookies) Drain {
     if (is_dock) {
         strut = drainStrut(conn, cookies.strut_cookie);
     } else {
-        icccm.discardProtocolCookie(conn, cookies.strut_cookie);
+        icccm.discardCookie(conn, cookies.strut_cookie);
     }
     return .{ .is_dock = is_dock, .strut = strut };
 }
 
 /// Discards both cookies without parsing (adoption's attribute-gate path).
 pub fn discard(conn: core.Connection, cookies: Cookies) void {
-    icccm.discardProtocolCookie(conn, cookies.type_cookie);
-    icccm.discardProtocolCookie(conn, cookies.strut_cookie);
+    icccm.discardCookie(conn, cookies.type_cookie);
+    icccm.discardCookie(conn, cookies.strut_cookie);
 }
 
 /// True when the ATOM-list reply contains `_NET_WM_WINDOW_TYPE_DOCK`.

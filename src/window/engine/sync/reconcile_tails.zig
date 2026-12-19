@@ -202,7 +202,7 @@ pub fn swapPrimaryAction(focus_swap: bool) void {
         // A no_input displaced window must not take model focus.
         ft = focus.prepareAndSetFocus(m, displaced, .tiling_operation);
     }
-    pipeline.reconcileGrabFocus(.{}, ft, .before, null);
+    retile(.{ .mode = .focus }, ft);
 }
 
 /// move_window_next/prev: rotate the focused window through the home list's
@@ -257,7 +257,8 @@ pub fn viewportStep(dir: i32) void {
     const vp = activeViewport() orelse return;
     const p = vp.p;
     const sc = vp.sc;
-    commitViewport(p, sc, p.viewport_offset + dir * sc.slot_w, sc.tiled_count);
+    const offset = @as(i64, p.viewport_offset) + @as(i64, dir) * @as(i64, sc.slot_w);
+    commitViewport(p, sc, offset, sc.tiled_count);
     pipeline.reconcileGrab(.{});
 }
 

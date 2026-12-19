@@ -100,7 +100,7 @@ pub fn Ladder(comptime Reading: type) type {
                     // the same failure schedule that eventually gives up on a
                     // dead module.
                     if (!self.canWalk(now)) return reading;
-                    return self.walkRead(now, null) orelse reading;
+                    return self.walkRead(now, backend) orelse reading;
                 }
                 self.active = null;
                 return self.walkRead(now, backend);
@@ -129,10 +129,14 @@ pub fn Ladder(comptime Reading: type) type {
         /// reading of the backend that just failed.
         pub fn secondary(self: *Self, value: Reading) bool {
             const failed = self.active orelse return false;
-            const action = failed.secondary orelse return false;
-            if (isWritable(failed) and action(value)) {
-                self.noteSuccess();
-                return true;
+            if (isWritable(failed)) {
+                // A writable backend without a secondary action is simply
+                // inapplicable; keep its latch instead of walking.
+                const action = failed.secondary orelse return false;
+                if (action(value)) {
+                    self.noteSuccess();
+                    return true;
+                }
             }
             self.active = null;
             return self.walkSecondary(failed);

@@ -36,7 +36,7 @@ const workspace_labels: [model.max_workspaces][]const u8 = blk: {
 /// honest answer is zero -- see naturalWidthHook.
 const fallback_width: u16 = 270;
 
-/// Owner state for the tags segment (P2-58): label/geometry caches plus
+/// Owner state for the tags segment: label/geometry caches plus
 /// the all-view collapse widths and indicator position. The
 /// ws_current/ws_all_active pair is the cache key: the selected tag is
 /// measured bold (wider), so a stale-key cache would center the newly
