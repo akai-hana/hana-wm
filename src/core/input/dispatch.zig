@@ -94,7 +94,7 @@ pub fn executeAction(action: *const types.Action) void {
         // Fullscreen: keybind path resolves the focused window, then shares the
         // chrome-click transition.
         .toggle_fullscreen => {
-            if (pipeline.state().focused) |win| window.command.callHook(.toggleFullscreenWindow, .{win});
+            if (pipeline.state().focused) |win| window.callHook(.toggleFullscreenWindow, .{win});
         },
 
         .toggle_floating_window => if (focus.getFocused()) |win|
@@ -120,11 +120,11 @@ pub fn executeAction(action: *const types.Action) void {
         // valid. Dispatch goes through the registry because the module is optional:
         // without it there is no binder and the command no-ops instead of failing to
         // compile.
-        .switch_workspace => |ws| window.command.callHook(.switchWorkspace, .{ws}),
-        .move_to_workspace => |ws| if (focus.getFocused()) |wid| window.command.callHook(.moveToWorkspace, .{ wid, ws }),
-        .toggle_tag => |ws| if (focus.getFocused()) |wid| window.command.callHook(.toggleTag, .{ wid, ws, true }),
-        .all_workspaces => window.command.callHook(.allWorkspaces, .{}),
-        .pin_window => if (focus.getFocused()) |wid| window.command.callHook(.pinWindow, .{wid}),
+        .switch_workspace => |ws| window.callHook(.switchWorkspace, .{ws}),
+        .move_to_workspace => |ws| if (focus.getFocused()) |wid| window.callHook(.moveToWorkspace, .{ wid, ws }),
+        .toggle_tag => |ws| if (focus.getFocused()) |wid| window.callHook(.toggleTag, .{ wid, ws, true }),
+        .all_workspaces => window.callHook(.allWorkspaces, .{}),
+        .pin_window => if (focus.getFocused()) |wid| window.callHook(.pinWindow, .{wid}),
 
         // Bar: visibility, position and chrome-overlay toggles. All three call
         // their hooks directly -- each is a no-op without a surface module, so
@@ -134,9 +134,9 @@ pub fn executeAction(action: *const types.Action) void {
         .toggle_prompt => surfaces.chromeToggleOverlay(),
 
         // Minimize: minimize, unminimize (LIFO/FIFO), and restore all.
-        .minimize_window => window.command.callHook(.minimizeWindow, .{focus.getFocused()}),
-        .unminimize => |order| window.command.callHook(.unminimizeOrdered, .{order}),
-        .unminimize_all => window.command.callHook(.unminimizeAll, .{}),
+        .minimize_window => window.callHook(.minimizeWindow, .{focus.getFocused()}),
+        .unminimize => |order| window.callHook(.unminimizeOrdered, .{order}),
+        .unminimize_all => window.callHook(.unminimizeAll, .{}),
     }
 }
 
@@ -144,7 +144,7 @@ pub fn executeAction(action: *const types.Action) void {
 /// dispatch needs a named entry point rather than an inline `callHook`. `pub` for
 /// mouse.zig, whose mouse bind grafts through this too.
 pub fn toggleFloatingWindow(win: u32) void {
-    window.command.callHook(.toggleFloatingWindow, .{win});
+    window.callHook(.toggleFloatingWindow, .{win});
 }
 
 /// The one way to run a scaffolded tiling op. `tag` is the action it runs, and the

@@ -161,7 +161,9 @@ const FallbackInput = struct { toml: []const u8 };
 /// Parses embedded fallback TOML (contributes no snapshot files).
 fn parseFallbackDoc(a: std.mem.Allocator, read: *discover.ReadSet, in: FallbackInput) !parser.Document {
     _ = read;
-    return try parser.parse(a, in.toml, types.embedded_fallback_label);
+    var doc = try parser.parse(a, in.toml, types.embedded_fallback_label);
+    doc.suppress_lint = true;
+    return doc;
 }
 
 /// Shared load tail: parse documents in a load-scoped arena, build owned
@@ -211,6 +213,7 @@ fn buildConfigFromDoc(allocator: std.mem.Allocator, doc: *parser.Document) !comp
 /// Read-only document diagnostics: mis-cased sections, inert section families,
 /// and keys no parser claimed (usually typos).
 fn lintDocument(doc: *parser.Document) void {
+    if (doc.suppress_lint) return;
     warnMisCasedSections(doc);
     warnInertSectionFamilies(doc);
     doc.root.warnUnconsumed("<root>");

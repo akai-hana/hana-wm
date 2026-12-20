@@ -32,9 +32,10 @@ const struts = @import("struts");
 
 // Facade re-exports; inside `src/window/**`, import `registry` directly.
 pub const dispatchAll = registry.dispatchAll;
-pub const hide = registry.hide;
-pub const drag = registry.drag;
-pub const command = registry.command;
+pub const callHook = registry.callHook;
+pub const callHookBool = registry.callHookBool;
+pub const dispatchFirstTrue = registry.dispatchFirstTrue;
+pub const providerOf = registry.providerOf;
 
 // Command surface; optional-module commands go through hooks.
 pub const mapRequest = admission.mapRequest;
@@ -61,19 +62,19 @@ pub const handleClientMessage = client_events.handleClientMessage;
 
 /// Border sweeps through the optional `borders` family (no-op when absent).
 pub fn updateWorkspaceBorders() void {
-    registry.borders.callHook(.updateWorkspaceBorders, .{});
+    registry.callHook(.updateWorkspaceBorders, .{});
 }
 pub fn updateFloatingWindowBorders() void {
-    registry.borders.callHook(.updateFloatingWindowBorders, .{});
+    registry.callHook(.updateFloatingWindowBorders, .{});
 }
 pub fn reloadBorders() void {
-    registry.borders.callHook(.reloadBorders, .{});
+    registry.callHook(.reloadBorders, .{});
 }
 
 /// Reconcile-delta border color; 0 when the optional borders module is absent.
 /// Covered/parked windows are zeroed by the reconciler's desire policy.
 pub fn borderColorOf(win: model_mod.WindowId, m: *const model_mod.Model) u32 {
-    if (registry.borders.providerOf(.colorOf)) |hooks| return hooks.colorOf.?(win, m);
+    if (registry.providerOf(.colorOf)) |hooks| return hooks.colorOf.?(win, m);
     return 0;
 }
 
@@ -287,7 +288,7 @@ pub fn handleUnmapNotify(event: *const xcb.xcb_unmap_notify_event_t) void {
 }
 
 pub fn handleDestroyNotify(event: *const xcb.xcb_destroy_notify_event_t) void {
-    drag.dispatchAll(.cancelDragForWindow, .{event.window});
+    dispatchAll(.cancelDragForWindow, .{event.window});
     if (isValidManagedWindow(event.window)) unmanageWindow(event.window);
 }
 

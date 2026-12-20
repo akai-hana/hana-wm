@@ -233,7 +233,7 @@ inline fn suppressSpawnCrossing(root_x: i16, root_y: i16) bool {
 
 /// Drops crossings while dragging or for a spawn's synthetic crossing.
 pub inline fn crossingShouldDrop(root_x: i16, root_y: i16) bool {
-    if (registry.drag.dispatchFirstTrue(.isDragging, .{})) return true;
+    if (registry.dispatchFirstTrue(.isDragging, .{})) return true;
     return suppressSpawnCrossing(root_x, root_y);
 }
 
@@ -241,7 +241,7 @@ pub inline fn crossingShouldDrop(root_x: i16, root_y: i16) bool {
 pub inline fn canFocusReach(win: u32) bool {
     const m = pipeline.state();
     if (!query.isOnCurrentWorkspace(win) and !m.all_view_active) return false;
-    return !registry.hide.callHookBool(.isWindowHidden, .{ m, win });
+    return !registry.callHookBool(.isWindowHidden, .{ m, win });
 }
 
 pub inline fn maybeFocusWindow(win: u32) void {

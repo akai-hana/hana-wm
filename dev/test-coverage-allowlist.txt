@@ -22,7 +22,6 @@ client_events   ConfigureRequest/ClientMessage/Crossing handlers; X-event paths 
 cursor          one startup X call (root cursor theme); the pure mouse-bind report is mouse's (mouse_test)
 diagnostic      dumpState over live core state; covered by the e2e STATE DUMP log assertions
 dispatch        action execution against live model/X; covered by e2e and the X-gated action tests through seams
-document        parse document tree; its vocabulary is parser's public surface (parser_test imports parser)
 bar.editor          prompt line editor; needs the chrome overlay fixture
 tiling.fibonacci       layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
 tiling.grid            layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
@@ -40,3 +39,4 @@ bar.workspaces    bar workspaces segment; reached via the bar module registry an
 trace           debug tracing instrumentation; compiled out by default
 bar.variants        bar layout-variants segment; reached via the bar module registry
 window.contract window-module contract vocabulary; reached via the window module tests and registries
+no_surfaces     no-bar hook default; compiled into the generated surfaces shim only when the bar is absent

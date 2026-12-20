@@ -2,8 +2,8 @@
 # Pre-commit sanity gate for the `automated sync` flow.
 #
 # Validates the working tree before a commit lands: format drift, full
-# type-check + plugin-template compile gate + layer guards (`zig build
-# check`), and optionally the isolated X-backed test suite.
+# type-check + wire-layer guard (`zig build check`), and optionally the isolated
+# X-backed test suite.
 #
 # Usage:
 #   dev/scripts/check-before-commit.sh            # fmt + build + layer checks
@@ -15,14 +15,12 @@
 #   - Tests (--test) run through dev/scripts/xtest.sh, which starts and tears
 #     down its OWN Xvfb and points DISPLAY at it, so the live session on
 #     DISPLAY=:0 is never touched.
-#   - `check` is a no-emit type-check + plugin-template gate (build.zig
-#     wireCheckSteps), and check/test run with -Doptimize=Debug: Debug tests
-#     are several times cheaper than ReleaseFast and cover more asserts. The
-#     ReleaseFast codegen/link proof stays with plain `zig build` (CI's Build
-#     step).
-#   - --modularity runs the feature-deletion matrix; scenario copies keep
-#     their .zig-cache between runs, so only a repeat run is cheap. NOT part
-#     of the default gate.
+#   - `check` is a no-emit type-check + wire-layer guard, and check/test run
+#     with -Doptimize=Debug: Debug tests are several times cheaper than
+#     ReleaseFast and cover more asserts. The ReleaseFast codegen/link proof
+#     stays with plain `zig build`.
+#   - --modularity runs the feature-deletion matrix in temporary copies. NOT
+#     part of the default gate.
 #   - Does NOT commit anything; wire it into the automated-sync flow as a
 #     pre-commit gate by invoking it before `git add`/`git commit`.
 set -eu
@@ -59,7 +57,7 @@ echo "[check-before-commit] fmt check..."
 echo "[check-before-commit] doc path tokens..."
 dev/scripts/check-doc-paths.sh
 
-echo "[check-before-commit] zig build check (type-check + plugin-template + layers)..."
+echo "[check-before-commit] zig build check (type-check + wire layers)..."
 "${zb[@]}" check -Doptimize=Debug
 
 if [ "$RUN_MODULARITY" -eq 1 ]; then

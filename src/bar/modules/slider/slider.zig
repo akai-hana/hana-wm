@@ -121,3 +121,9 @@ pub const subLevelOrZero = submod.subLevelOrZero;
 pub fn segmentFor(comptime i: usize) contract.Segment {
     return shell.segmentFor(i);
 }
+
+pub const segments: [subs.len]contract.Segment = blk: {
+    var out: [subs.len]contract.Segment = undefined;
+    for (0..subs.len) |i| out[i] = segmentFor(i);
+    break :blk out;
+};

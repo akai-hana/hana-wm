@@ -299,10 +299,10 @@ fn resolveWorkspaceClick(offset: u16) ?usize {
 fn onClickHook(ctx: *const contract.ClickCtx) bool {
     const idx = resolveWorkspaceClick(ctx.offset) orelse return true;
     if (ctx.is_left) {
-        window.command.callHook(.switchWorkspace, .{@as(u8, @intCast(idx))});
+        window.callHook(.switchWorkspace, .{@as(u8, @intCast(idx))});
     } else if (ctx.is_right) {
         const win = focus.getFocused() orelse return true;
-        window.command.callHook(.moveToWorkspace, .{ win, @as(u8, @intCast(idx)) });
+        window.callHook(.moveToWorkspace, .{ win, @as(u8, @intCast(idx)) });
     }
     return true;
 }

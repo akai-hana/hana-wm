@@ -1,25 +1,52 @@
-//! Window binding layer over the generated `window_modules` registry:
-//! fan-out and per-family first-match dispatch. Inside `src/window/**`,
-//! callers import `registry` directly; outside, `window.zig` re-exports it.
+//! Dispatch over the generated window module registry.
 
 const std = @import("std");
 
 const model = @import("model");
 const contract = @import("window.contract");
-const dispatch = @import("contract_dispatch");
 const window_mods = @import("window_modules").modules;
 
-/// Test seam counting `onWindowGone` fan-outs; idempotent hooks otherwise
-/// cannot distinguish one fire from two. Comptime-gated so other hooks pay nothing.
+/// Test seam counting `onWindowGone` fan-outs.
 pub var onWindowGone_fires: usize = 0;
 
+fn first(comptime field: std.meta.FieldEnum(contract.WindowModule)) ?*const contract.WindowModule {
+    for (&window_mods) |*m| {
+        if (@field(m.*, @tagName(field)) != null) return m;
+    }
+    return null;
+}
+
 /// Runs a hook on every module that binds it.
-pub fn dispatchAll(
-    comptime field: std.meta.FieldEnum(contract.WindowModule),
-    args: anytype,
-) void {
+pub fn dispatchAll(comptime field: std.meta.FieldEnum(contract.WindowModule), args: anytype) void {
     if (comptime field == .onWindowGone) onWindowGone_fires += 1;
-    dispatch.callAll(contract.WindowModule, window_mods[0..], field, args);
+    for (&window_mods) |*m| {
+        if (@field(m.*, @tagName(field))) |f| @call(.auto, f, args);
+    }
+}
+
+/// Provider module for a first-match hook, or null when absent.
+pub fn providerOf(comptime field: std.meta.FieldEnum(contract.WindowModule)) ?*const contract.WindowModule {
+    return first(field);
+}
+
+/// Calls the first binder of a hook, if any.
+pub fn callHook(comptime field: std.meta.FieldEnum(contract.WindowModule), args: anytype) void {
+    const m = first(field) orelse return;
+    @call(.auto, @field(m.*, @tagName(field)).?, args);
+}
+
+/// Calls the first binder and returns its bool, or false when absent.
+pub fn callHookBool(comptime field: std.meta.FieldEnum(contract.WindowModule), args: anytype) bool {
+    const m = first(field) orelse return false;
+    return @call(.auto, @field(m.*, @tagName(field)).?, args);
+}
+
+/// Calls binders in order and returns the first true result.
+pub fn dispatchFirstTrue(comptime field: std.meta.FieldEnum(contract.WindowModule), args: anytype) bool {
+    for (&window_mods) |*m| {
+        if (@field(m.*, @tagName(field))) |f| if (@call(.auto, f, args)) return true;
+    }
+    return false;
 }
 
 /// Replays a per-window ext blob: claimed module name first, then legacy
@@ -53,54 +80,3 @@ pub fn deserializeWindowExt(
     }
     return false;
 }
-
-/// Per-family dispatch over one `WindowModule` family struct. Lookups return
-/// a pointer into the static registry.
-fn Family(comptime family_field: []const u8, comptime F: type) type {
-    return struct {
-        const Self = @This();
-
-        inline fn hooksOf(m: *const contract.WindowModule) *const F {
-            return &@field(m.*, family_field);
-        }
-
-        pub fn providerOf(comptime field: std.meta.FieldEnum(F)) ?*const F {
-            for (&window_mods) |*m| {
-                const hooks = hooksOf(m);
-                if (@field(hooks.*, @tagName(field)) != null) return hooks;
-            }
-            return null;
-        }
-
-        pub fn callHook(comptime field: std.meta.FieldEnum(F), args: anytype) void {
-            if (Self.providerOf(field)) |hooks| @call(.auto, @field(hooks.*, @tagName(field)).?, args);
-        }
-
-        pub fn callHookBool(comptime field: std.meta.FieldEnum(F), args: anytype) bool {
-            if (Self.providerOf(field)) |hooks| return @call(.auto, @field(hooks.*, @tagName(field)).?, args);
-            return false;
-        }
-
-        pub fn dispatchAll(comptime field: std.meta.FieldEnum(F), args: anytype) void {
-            for (&window_mods) |*m| {
-                if (@field(hooksOf(m).*, @tagName(field))) |f| @call(.auto, f, args);
-            }
-        }
-
-        pub fn dispatchFirstTrue(comptime field: std.meta.FieldEnum(F), args: anytype) bool {
-            for (&window_mods) |*m| {
-                if (@field(hooksOf(m).*, @tagName(field))) |f| if (@call(.auto, f, args)) return true;
-            }
-            return false;
-        }
-    };
-}
-
-/// Single-binder families; at-most-one binder is asserted at comptime.
-pub const hide = Family("hide", contract.HideHooks);
-pub const covering = Family("covering", contract.CoveringHooks);
-pub const workspaces = Family("workspaces", contract.WorkspacesHooks);
-pub const floating = Family("floating", contract.FloatingHooks);
-pub const drag = Family("drag", contract.DragHooks);
-pub const command = Family("command", contract.CommandHooks);
-pub const borders = Family("borders", contract.BordersHooks);

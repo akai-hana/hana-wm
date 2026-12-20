@@ -17,7 +17,7 @@ const completion = @import("completion");
 const render = @import("overlay");
 // The vim modal-editing engine is a prompt addon: its lifecycle rides the
 // generated `prompt_subs` registry, so this module never names it; dropping
-// vim.zig just shortens `addons`, leaving the basic editor handlers.
+// vim.zig just shortens `subs`, leaving the basic editor handlers.
 pub const Addon = struct {
     register: *const fn () void,
     init: *const fn (std.mem.Allocator, usize) anyerror!void,
@@ -27,7 +27,7 @@ pub const Addon = struct {
 /// The registry-facing spelling of this contract: build.zig types the
 /// generated `prompt_subs` array through it, so no module names the struct.
 pub const Binding = Addon;
-pub const addons = @import("bar.prompt_subs").addons;
+pub const subs = @import("bar.prompt_subs").subs;
 
 // Editor contract re-exports: the vim extensor and the tests import these
 // through the package core (`prompt`), never the private `editor` sibling.
@@ -147,9 +147,9 @@ fn init(
     errdefer deinit(allocator);
     // The addon lifecycle lives here: each registered engine binds its
     // handlers into this module's state on init and tears down on deinit.
-    inline for (addons) |a| {
-        a.register();
-        try a.init(allocator, default_max_input);
+    inline for (subs) |s| {
+        s.register();
+        try s.init(allocator, default_max_input);
     }
 }
 
@@ -159,7 +159,7 @@ fn deinit(allocator: std.mem.Allocator) void {
     // active: exit through the normal deactivate path first so the keyboard
     // grab is dropped and the forced-visible bar state is restored.
     if (g.is_active) deactivate();
-    inline for (addons) |a| a.deinit(allocator);
+    inline for (subs) |s| s.deinit(allocator);
     if (g.vim_state.buf.len != 0) g.vim_state.deinit();
     g = .{};
     render.invalidateReloadCaches();

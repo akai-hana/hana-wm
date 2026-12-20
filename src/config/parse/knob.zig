@@ -38,15 +38,9 @@ pub fn knobGated(places: []const Placement, target: []const u8, kind: Kind, requ
     return .{ .places = places, .target = target, .kind = kind, .requires = requires };
 }
 
-/// Knob whose only reader is the optional module `reader`: the build may
-/// delete the module, and the knob goes with it rather than looking dead.
+/// Knob whose only reader is the optional module `reader`.
 pub fn readerOf(places: []const Placement, target: []const u8, kind: Kind, reader: []const u8) Knob {
     return .{ .places = places, .target = target, .kind = kind, .reader = reader };
-}
-
-/// Knob both gated on `requires` and owned by the optional module `reader`.
-pub fn readerOfGated(places: []const Placement, target: []const u8, kind: Kind, requires: []const u8, reader: []const u8) Knob {
-    return .{ .places = places, .target = target, .kind = kind, .requires = requires, .reader = reader };
 }
 
 /// How an enum-valued knob is parsed.
@@ -110,11 +104,7 @@ pub const Knob = struct {
     requires: []const u8 = "",
     /// Assign the fallback default even when no placement matched.
     copy_when_absent: bool = false,
-    /// Module stem whose source reads this target (e.g. "tags"). Non-empty
-    /// means the knob's only reader lives in that OPTIONAL module: the build
-    /// excuses it when the tree lacks the module. Pinned to the fragment's
-    /// `knob_reader_modules` entry by `validateOwnership`, so a typo in
-    /// either table is a build error. Empty means "a reader must exist".
+    /// Optional module stem that owns the knob's only reader.
     reader: []const u8 = "",
     /// Targets this knob READS to resolve its value (the sibling a
     /// `color_from` falls back to), by dotted path. The ORDERING constraint
@@ -262,55 +252,6 @@ pub fn validateTable(
                         "(or fix the sibling name)",
                 );
             }
-        }
-    }
-}
-
-/// The comptime contract between a fragment's knob table and its
-/// `knob_reader_modules` ownership pairs (check-knob-readers.py reads the
-/// pairs to excuse a module-owned knob when the tree lacks the module):
-///   1. every pair names a target of the same fragment's knob table;
-///   2. the pair's stem equals the `reader` the knob entry declares, so a
-///      typo in EITHER table fails the build;
-///   3. every knob with a non-empty `reader` has a pair, so the excusal
-///      table can never lag the knob table.
-pub fn validateOwnership(
-    comptime knobs: []const Knob,
-    comptime pairs: []const [2][]const u8,
-    comptime frag: []const u8,
-) void {
-    comptime {
-        @setEvalBranchQuota(100_000);
-        for (pairs) |pair| {
-            const target = pair[0];
-            const stem = pair[1];
-            var matched = false;
-            for (knobs) |k| {
-                if (!std.mem.eql(u8, k.target, target)) continue;
-                matched = true;
-                if (!std.mem.eql(u8, k.reader, stem)) @compileError(
-                    frag ++ ": knob_reader_modules owns '" ++ target ++ "' to '" ++ stem ++
-                        "', but the knob table declares reader '" ++ k.reader ++
-                        "'; one of the two is a typo",
-                );
-            }
-            if (!matched) @compileError(
-                frag ++ ": knob_reader_modules names '" ++ target ++
-                    "', which is not a target of the knob table; a stale entry " ++
-                    "would excuse a knob that is now dead",
-            );
-        }
-        for (knobs) |k| {
-            if (k.reader.len == 0) continue;
-            var claimed = false;
-            for (pairs) |pair| {
-                if (std.mem.eql(u8, pair[0], k.target)) claimed = true;
-            }
-            if (!claimed) @compileError(
-                frag ++ ": knob '" ++ k.target ++ "' is owned by module '" ++ k.reader ++
-                    "' but has no knob_reader_modules entry, so the checker cannot " ++
-                    "excuse it when that module is deleted",
-            );
         }
     }
 }

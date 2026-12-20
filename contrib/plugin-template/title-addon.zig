@@ -7,10 +7,10 @@
 //!
 //! then edit the TODO markers. Nothing else needs to change:
 //! build.zig's sub-registry generation (`title_subs`) picks the file
-//! up from FILE PRESENCE plus the `pub const addon` self-declaration.
+//! up from FILE PRESENCE plus the `pub const sub` self-declaration.
 //!
 //! AT MOST ONE scroller addon may exist: the title core guards
-//! `title_subs.addons.len <= 1` at comptime (a second `Scroller`
+//! `title_subs.subs.len <= 1` at comptime (a second `Scroller`
 //! was silently dropped while the registry kept looking like a
 //! registry, so the seam is a SINGLETON slot now). Shipping this
 //! template beside the carousel addon is a compile error by design
@@ -98,12 +98,12 @@ fn pollDeadlineMs(now_ms: i64, hz: f64) i32 {
 }
 
 /// This module's title-scroller addon binding. Membership in
-/// `title_subs.addons` comes from file presence alone (build.zig's
+/// `title_subs.subs` comes from file presence alone (build.zig's
 /// sub-registry generation), so dropping this file degrades the
 /// title to its built-in static (ellipsis) rendering with zero
 /// core edits — and, per the singleton guard above, at most one
 /// addon of this family may be present at a time.
-pub const addon: title.Scroller = .{
+pub const sub: title.Scroller = .{
     .offsetFor = offsetFor,
     .pivot = pivot,
     .pollDeadlineMs = pollDeadlineMs,

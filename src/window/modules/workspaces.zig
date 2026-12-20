@@ -23,7 +23,6 @@ const build_options = @import("build_options");
 const log = std.log.scoped(.workspaces);
 const registry = @import("registry");
 const reconcile_tails = @import("reconcile_tails");
-const covering = registry.covering;
 
 /// Model-only workspace assignment; the production switch path is
 /// `switchWorkspace` below (one model transition + one reconcile).
@@ -65,10 +64,10 @@ fn retargetOrDropFullscreen(m: *model.Model, win: model.WindowId, dest: model.WS
     // Screen-owner question: the AND rule, straight from the model.
     const occupant = model.coveringOccupantOn(m, dest, .anchored_and_visible);
     if (occupant != null and occupant != win) {
-        covering.callHook(.releaseCovering, .{ m, win });
+        registry.callHook(.releaseCovering, .{ m, win });
         return; // a resident owner swallows the transfer
     }
-    covering.callHook(.moveCoveringTo, .{ m, win, dest });
+    registry.callHook(.moveCoveringTo, .{ m, win, dest });
 }
 
 /// Fullscreen record follows the move; a destination owner drops the mover
@@ -167,7 +166,7 @@ pub fn allViewToggle(m: *model.Model) bool {
 /// in the model and not hidden.
 fn canTagChange(m: *const model.Model, win: model.WindowId) bool {
     if (m.store.get(win) == null) return false;
-    return !registry.hide.callHookBool(.isWindowHidden, .{ m, win });
+    return !registry.callHookBool(.isWindowHidden, .{ m, win });
 }
 
 /// move_to_workspace. Model moves mask + home list + covering record in one
@@ -414,19 +413,15 @@ pub fn switchWorkspace(ws_idx: u8) void {
 /// the model.
 pub const module: @import("window.contract").WindowModule = .{
     .name = "workspaces",
-    .workspaces = .{
-        .sendToWs = moveWindowToWs,
-        .addToWs = tagAdd,
-        .removeFromWs = tagRemove,
-        .togglePin = pinToggle,
-        .toggleAllView = allViewToggle,
-    },
-    .command = .{
-        .switchWorkspace = switchWorkspace,
-        .moveToWorkspace = moveToWorkspace,
-        .setDesktop = setDesktop,
-        .toggleTag = toggleTag,
-        .pinWindow = pinWindow,
-        .allWorkspaces = allWorkspaces,
-    },
+    .sendToWs = moveWindowToWs,
+    .addToWs = tagAdd,
+    .removeFromWs = tagRemove,
+    .togglePin = pinToggle,
+    .toggleAllView = allViewToggle,
+    .switchWorkspace = switchWorkspace,
+    .moveToWorkspace = moveToWorkspace,
+    .setDesktop = setDesktop,
+    .toggleTag = toggleTag,
+    .pinWindow = pinWindow,
+    .allWorkspaces = allWorkspaces,
 };

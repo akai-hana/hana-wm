@@ -138,7 +138,7 @@ fn handleWindowButtonPress(event: *const xcb.xcb_button_press_event_t, super_hel
         // The bind dispatch already released the grab.
         .bound_action => {},
         .start_drag => {
-            window.drag.dispatchAll(.startDrag, .{ managed_window, event.detail, event.root_x, event.root_y });
+            window.dispatchAll(.startDrag, .{ managed_window, event.detail, event.root_x, event.root_y });
             keepDragGrab(event.time);
         },
     }
@@ -151,8 +151,8 @@ pub fn handleButtonRelease(event: *const xcb.xcb_button_release_event_t) void {
     // a release landing on the bar must still stop the drag, or the state latches
     // and later un-pressed motions keep moving the window via updateDrag. Route to
     // the bar only when no drag is in flight.
-    if (window.drag.dispatchFirstTrue(.isDragging, .{})) {
-        window.drag.dispatchAll(.stopDrag, .{});
+    if (window.dispatchFirstTrue(.isDragging, .{})) {
+        window.dispatchAll(.stopDrag, .{});
         return;
     }
     // Releases on the bar window terminate a segment scrub (the bar clears
@@ -173,9 +173,9 @@ pub fn handleMotionNotify(event: *const xcb.xcb_motion_notify_event_t) void {
     // routing to the bar first would freeze updateDrag and feed spurious scrub
     // motion. Shift-held at the motion event frees a resize from the aspect-ratio
     // band (ratio-lock escape hatch); the drag engine ignores it for move drags.
-    if (window.drag.dispatchFirstTrue(.isDragging, .{})) {
+    if (window.dispatchFirstTrue(.isDragging, .{})) {
         const break_aspect = (event.state & masks.mod_shift) != 0;
-        window.drag.dispatchAll(.updateDrag, .{ event.root_x, event.root_y, break_aspect });
+        window.dispatchAll(.updateDrag, .{ event.root_x, event.root_y, break_aspect });
         return;
     }
 

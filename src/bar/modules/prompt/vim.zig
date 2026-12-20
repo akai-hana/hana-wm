@@ -492,11 +492,11 @@ pub fn register() void {
     });
 }
 
-/// This module's prompt-addon binding. Membership in `prompt_subs.addons`
+/// This module's prompt-addon binding. Membership in `prompt_subs.subs`
 /// comes from file presence alone (build.zig's sub-registry generation), so
 /// dropping this file silently reverts the prompt to its basic editor with no
 /// core edits.
-pub const addon: prompt.Addon = .{
+pub const sub: prompt.Addon = .{
     .register = register,
     .init = init,
     .deinit = deinit,

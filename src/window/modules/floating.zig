@@ -648,7 +648,7 @@ pub fn honorConfigureRequest(
     win: model.WindowId,
     req: model.ConfigureReq,
 ) model.HonorDecision {
-    if (registry.hide.callHookBool(.isWindowHidden, .{ m, win })) return .ignored;
+    if (registry.callHookBool(.isWindowHidden, .{ m, win })) return .ignored;
     const e = m.store.getPtr(win) orelse return .ignored;
     if (e.presence == .covering) return .ignored; // fullscreen owns geometry
     switch (e.anchor) {
@@ -731,19 +731,13 @@ pub const module: @import("window.contract").WindowModule = .{
     .name = "floating",
     .init = init,
     .deinit = deinit,
-    .drag = .{
-        .startDrag = startDrag,
-        .stopDrag = stopDrag,
-        .updateDrag = updateDrag,
-        .isDragging = isDragging,
-        .isResizingWindow = isResizingWindow,
-        .cancelDragForWindow = cancelDragForWindow,
-    },
-    .floating = .{
-        .setFloatingRect = setFloatingRect,
-        .honorConfigureRequest = honorConfigureRequest,
-    },
-    .command = .{
-        .toggleFloatingWindow = toggleFloating,
-    },
+    .startDrag = startDrag,
+    .stopDrag = stopDrag,
+    .updateDrag = updateDrag,
+    .isDragging = isDragging,
+    .isResizingWindow = isResizingWindow,
+    .cancelDragForWindow = cancelDragForWindow,
+    .setFloatingRect = setFloatingRect,
+    .honorConfigureRequest = honorConfigureRequest,
+    .toggleFloatingWindow = toggleFloating,
 };

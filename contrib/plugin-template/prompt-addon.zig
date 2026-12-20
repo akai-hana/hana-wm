@@ -6,7 +6,7 @@
 //!
 //! then edit the TODO markers. Nothing else needs to change:
 //! build.zig's sub-registry generation (`prompt_subs`) picks the
-//! file up from FILE PRESENCE plus the `pub const addon`
+//! file up from FILE PRESENCE plus the `pub const sub`
 //! self-declaration.
 //!
 //! The prompt is the bar's chrome-surface overlay: an interactive
@@ -23,7 +23,7 @@
 //! The addon family is the one place the prompt's behavior is
 //! open: the CLOSED CORE (`prompt.zig`) owns activation, key
 //! routing, rendering and the editor contract it re-exports; the
-//! OPEN MODULES are the siblings binding `pub const addon:
+//! OPEN MODULES are the siblings binding `pub const sub:
 //! prompt.Addon`. Siblings WITHOUT the binding (completion,
 //! editor, render) are private implementation files — importable
 //! by stem, never bound.
@@ -69,10 +69,10 @@ pub fn register() void {
 }
 
 /// This module's prompt-addon binding. Membership in
-/// `prompt_subs.addons` comes from file presence alone (build.zig's
+/// `prompt_subs.subs` comes from file presence alone (build.zig's
 /// sub-registry generation), so dropping this file reverts the
 /// prompt to its basic editor with zero core edits.
-pub const addon: prompt.Addon = .{
+pub const sub: prompt.Addon = .{
     .register = register,
     .init = init,
     .deinit = deinit,

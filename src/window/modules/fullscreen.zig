@@ -115,7 +115,7 @@ pub fn deinit() void {
 /// untouched (covering windows cannot be mutated by floating geometry edits).
 /// Returns false when missing or minimized.
 pub fn toggleFullscreen(m: *model.Model, win: model.WindowId) bool {
-    if (registry.hide.callHookBool(.isWindowHidden, .{ m, win })) return false;
+    if (registry.callHookBool(.isWindowHidden, .{ m, win })) return false;
     const e = m.store.getPtr(win) orelse return false;
     if (e.covering_ws != null) {
         // Capture pending restore before releaseCovering forgets it.
@@ -350,13 +350,9 @@ pub const module: @import("window.contract").WindowModule = .{
     .armPendingBarHide = armPendingBarHide,
     .armPendingBarShow = armPendingBarShow,
     .resolvePendingBarNow = resolvePendingBarNow,
-    .covering = .{
-        .toggleCovering = toggleFullscreen,
-        .releaseCovering = releaseCovering,
-        .moveCoveringTo = moveFullscreenTo,
-    },
-    .command = .{
-        .toggleFullscreenWindow = fullscreenToggleWindow,
-        .setFullscreenWindow = fullscreenSetWindow,
-    },
+    .toggleCovering = toggleFullscreen,
+    .releaseCovering = releaseCovering,
+    .moveCoveringTo = moveFullscreenTo,
+    .toggleFullscreenWindow = fullscreenToggleWindow,
+    .setFullscreenWindow = fullscreenSetWindow,
 };

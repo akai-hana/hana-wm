@@ -15,7 +15,6 @@ const segmod = @import("segment");
 const geom = @import("geom");
 const vocab = @import("vocab");
 const contract = @import("bar.contract");
-const dispatch = @import("contract_dispatch");
 // The scrolling title addon binds its hooks to this contract; membership in
 // the generated `title_subs` registry is file-presence driven, so this module
 // never names it; dropping carousel.zig leaves static (ellipsis) rendering.
@@ -55,10 +54,10 @@ pub const Scroller = struct {
 /// The registry-facing spelling of this contract: build.zig types the
 /// generated `title_subs` array through it, so no module names the struct.
 pub const Binding = Scroller;
-// The scroller is a SINGLETON slot, and taking `addons[0]` says nothing
+// The scroller is a SINGLETON slot, and taking `subs[0]` says nothing
 // about that: a second `Scroller` addon would be silently dropped while the
 // registry still looks like a registry. One decorator composes.
-const subs = @import("bar.title_subs").addons;
+const subs = @import("bar.title_subs").subs;
 comptime {
     if (subs.len > 1) @compileError("title: at most one Scroller addon");
 }
@@ -95,10 +94,12 @@ fn resetLifecycle() void {
 
 // The prompt overlays this slot when active: it binds a runtime-overlay value
 // (contract.BarOverlay) on its Segment, found through the bar segment registry.
-const overlay: ?contract.BarOverlay = if (dispatch.providerOf(contract.Segment, segmod.all(), .overlay)) |m|
-    m.overlay.?
-else
-    null;
+const overlay: ?contract.BarOverlay = blk: {
+    for (segmod.all()) |seg| {
+        if (seg.overlay) |o| break :blk o;
+    }
+    break :blk null;
+};
 
 fn overlayActive() bool {
     return if (overlay) |o| o.is_active() else false;

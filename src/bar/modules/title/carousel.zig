@@ -15,10 +15,10 @@ const std = @import("std");
 const title_mod = @import("title");
 
 /// This module's title-scroller addon binding. Membership in
-/// `title_subs.addons` comes from file presence alone, so dropping this
+/// `title_subs.subs` comes from file presence alone, so dropping this
 /// file degrades the title to static (ellipsis) rendering with zero core
 /// edits.
-pub const addon: title_mod.Scroller = .{
+pub const sub: title_mod.Scroller = .{
     .offsetFor = offsetFor,
     .pivot = pivot,
     .pollDeadlineMs = pollDeadlineMs,

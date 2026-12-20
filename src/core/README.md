@@ -37,8 +37,8 @@ name.
 
 ## Layer policy
 
-`dev/scripts/check-layers.sh` enforces the wire/pure split: `model`, `tiling`,
-and `config` must not import xcb, and wire traffic outside the reconcile
-boundary is allowlisted. `dev/scripts/check-modularity.sh`
-builds the feature-deletion matrix. Keep new pure logic pure, and put X11
-traffic behind the sink/reconcile boundary.
+Build wiring keeps `model`, `tiling`, and `config` from importing xcb;
+`dev/scripts/check-layers.sh` enforces the wire policy for traffic outside
+the reconcile boundary. `dev/scripts/check-modularity.sh` builds the
+feature-deletion matrix. Keep new pure logic pure, and put X11 traffic
+behind the sink/reconcile boundary.

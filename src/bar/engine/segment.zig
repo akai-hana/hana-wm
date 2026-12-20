@@ -10,7 +10,6 @@ const vocab = @import("vocab");
 const types = @import("types");
 const bar_config = @import("bar.config");
 const contract = @import("bar.contract");
-const dispatch = @import("contract_dispatch");
 const model = @import("model");
 
 /// Service handles passed to mechanism segments at init.
@@ -197,7 +196,7 @@ pub inline fn segmentAt(id: usize) *const contract.Segment {
 
 /// Runs a void hook over every registered segment.
 pub fn runVoidHook(comptime hook: std.meta.FieldEnum(contract.Segment)) void {
-    dispatch.callAll(contract.Segment, bar_mods[0..], hook, .{});
+    for (&bar_mods) |*seg| if (@field(seg.*, @tagName(hook))) |f| @call(.auto, f, .{});
 }
 
 /// True when any segment's hook returns true (short-circuit).

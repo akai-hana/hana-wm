@@ -5,7 +5,6 @@
 const std = @import("std");
 const types = @import("types");
 const bar_config = @import("bar.config");
-const dispatch = @import("contract_dispatch");
 
 pub const DrawCtx = opaque {};
 pub const Connection = opaque {};
@@ -84,21 +83,41 @@ pub const ClickCtx = struct {
     redraw: *const fn () void,
 };
 
+fn collectCount(comptime entries: anytype) usize {
+    const info = @typeInfo(@TypeOf(entries)).@"struct";
+    comptime var count: usize = 0;
+    for (info.field_names) |name| {
+        const v = @field(entries, name);
+        count += if (@TypeOf(v) == Segment) 1 else v.len;
+    }
+    return count;
+}
+
+/// Flattens a tuple of single segments and segment slices in order.
+pub fn collect(comptime entries: anytype) [collectCount(entries)]Segment {
+    const info = @typeInfo(@TypeOf(entries)).@"struct";
+    return comptime blk: {
+        var out: [collectCount(entries)]Segment = undefined;
+        var n: usize = 0;
+        for (info.field_names) |name| {
+            const v = @field(entries, name);
+            if (@TypeOf(v) == Segment) {
+                out[n] = v;
+                n += 1;
+            } else {
+                for (v) |s| {
+                    out[n] = s;
+                    n += 1;
+                }
+            }
+        }
+        break :blk out;
+    };
+}
+
 /// Hook set for every bar segment module. Generated `bar_modules` iterates it
 /// uniformly; unbound hooks stay null.
 pub const Segment = struct {
-    /// At-most-one hooks; the generated registry enforces the count.
-    pub const single_binder_hooks = [_][]const u8{
-        "measureString", "overlay",
-    };
-
-    pub fn hookBinds(m: Segment, comptime hook: []const u8) bool {
-        if (!@hasField(Segment, hook)) @compileError(
-            "Segment has no hook '" ++ hook ++ "'; single_binder_hooks must name real fields",
-        );
-        return @field(m, hook) != null;
-    }
-
     /// Config identity, unique across the registry.
     name: []const u8 = "",
     /// Self-refreshing segment ticked on each second boundary and repainted in
@@ -134,7 +153,3 @@ pub const Segment = struct {
     /// At most one segment binds an overlay over another segment's slot.
     overlay: ?BarOverlay = null,
 };
-
-comptime {
-    dispatch.assertListedFields(Segment, "single_binder_hooks", &Segment.single_binder_hooks);
-}

@@ -505,37 +505,6 @@ pub const knobs = [_]knob.Knob{
     barColor("drun_prompt_color", "run_prompt_color", types.palette_primary_color, false, "prompt"),
 };
 
-/// Module ownership for knobs whose only reader lives in an OPTIONAL module.
-/// Each entry is `.{ "target", "module_stem" }`: when the tree lacks that module
-/// the knob is legitimately unread, and check-knob-readers.py excuses it
-/// (see Knob.reader). Plain data because the checker needs a stable shape to
-/// scan; `validateOwnership` pins every pair to the knobs table's `reader` fields
-/// so a typo is a build error. Closed under alias: `drun_*` share `run_*` targets.
-pub const knob_reader_modules = [_][2][]const u8{
-    .{ "carousel_enabled", "title" },
-    .{ "carousel_speed_px_s", "title" },
-    .{ "carousel_gap_px", "title" },
-    .{ "systatus_interval_ms", "systatus" },
-    .{ "volume_read_interval_ms", "volume" },
-    .{ "selected_bg", "tags" },
-    .{ "selected_fg", "title" },
-    .{ "run_prompt", "prompt" },
-    .{ "volume_format", "volume" },
-    .{ "volume_muted_format", "volume" },
-    .{ "brightness_format", "brightness" },
-    .{ "brightness_device", "brightness" },
-    .{ "indicator_location", "tags" },
-    .{ "indicator_padding", "tags" },
-    .{ "indicator_color", "tags" },
-    .{ "selected_indicator_color", "tags" },
-    .{ "title_accent_color", "title" },
-    .{ "title_unfocused_accent", "title" },
-    .{ "title_minimized_accent", "title" },
-    .{ "run_bg", "prompt" },
-    .{ "run_fg", "prompt" },
-    .{ "run_prompt_color", "prompt" },
-};
-
 /// Config fields that are legitimately NOT knobs: the pair-interaction bespoke
 /// in parseBar (if only one of indicator_focused/unfocused is set, the other mirrors it).
 const bespoke_fields = [_][]const u8{
@@ -545,7 +514,6 @@ const bespoke_fields = [_][]const u8{
 
 comptime {
     knob.validateTable(Config, &knobs, &bespoke_fields);
-    knob.validateOwnership(&knobs, &knob_reader_modules, "bar");
 }
 
 /// Section names the bar subsystem owns; the facade unions

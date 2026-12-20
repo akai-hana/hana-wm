@@ -166,17 +166,8 @@ pub const knobs = [_]knob.Knob{
     masterStack("width", "master_width", .scalable_free),
 };
 
-/// Module-owned knob readers (see `knob.readerOf` / `Knob.reader`): the two border
-/// color knobs are read only by the optional borders module, so the knob-reader
-/// check excuses them on a tree that module has been deleted from.
-pub const knob_reader_modules = [_][2][]const u8{
-    .{ "border_focused", "borders" },
-    .{ "border_unfocused", "borders" },
-};
-
 comptime {
     knob.validateTable(Config, &knobs, &.{});
-    knob.validateOwnership(&knobs, &knob_reader_modules, "tiling");
 }
 
 /// Section names the tiling subsystem owns; the facade unions

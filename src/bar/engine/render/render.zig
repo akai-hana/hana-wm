@@ -29,7 +29,7 @@ const self_ticking_ids = segmod.self_ticking_ids;
 // Live-state collection into frame scratch.
 
 /// Hide-family provider resolved once at file scope.
-const collect_hidden_set = window.hide.providerOf(.collectHiddenSet);
+const collect_hidden_set = window.providerOf(.collectHiddenSet);
 
 /// Fills the per-frame DrawCtx shared by segment draw hooks.
 pub fn fillDrawCtx(s: *State, ctx: *segmod.DrawCtx) void {
@@ -109,8 +109,8 @@ fn minimizedCollect(
     allocator: std.mem.Allocator,
 ) void {
     const mm: *const model.Model = @ptrCast(@alignCast(m));
-    if (collect_hidden_set) |hooks|
-        hooks.collectHiddenSet.?(mm, set, allocator);
+    if (collect_hidden_set) |mod|
+        mod.collectHiddenSet.?(mm, set, allocator);
 }
 
 // State operations: damage bookkeeping, click bounds, clock scope/measurement.

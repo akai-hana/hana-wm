@@ -29,7 +29,6 @@ const input_events = @import("input_events");
 const render = @import("render");
 
 const contract = @import("bar.contract");
-const dispatch = @import("contract_dispatch");
 
 const state = @import("state");
 // State lives in the leaf state.zig so render/input_events can read it.
@@ -158,7 +157,7 @@ pub fn init() !void {
 
 pub fn deinit() void {
     const alloc = core.getState().alloc;
-    dispatch.callAll(contract.Segment, segmod.all(), .deinit, .{alloc});
+    for (segmod.all()) |seg| if (seg.deinit) |f| f(alloc);
     if (gBar.state) |s| {
         s.render.dc.deinit();
         s.deinit();

@@ -114,10 +114,8 @@ fn reloadBorders() void {
 
 pub const module: @import("window.contract").WindowModule = .{
     .name = "borders",
-    .borders = .{
-        .colorOf = colorOf,
-        .updateWorkspaceBorders = updateWorkspaceBorders,
-        .updateFloatingWindowBorders = updateFloatingWindowBorders,
-        .reloadBorders = reloadBorders,
-    },
+    .colorOf = colorOf,
+    .updateWorkspaceBorders = updateWorkspaceBorders,
+    .updateFloatingWindowBorders = updateFloatingWindowBorders,
+    .reloadBorders = reloadBorders,
 };

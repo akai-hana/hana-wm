@@ -121,7 +121,7 @@ fn handleManagedConfigureRequest(
         else
             null,
     };
-    const floating = registry.floating.providerOf(.honorConfigureRequest) orelse {
+    const floating = registry.providerOf(.honorConfigureRequest) orelse {
         // Floating-less build (floating.zig deleted): every managed window
         // is tiled, so every ConfigureRequest is DENIED -- but ICCCM 4.1.5
         // still requires the synthetic ConfigureNotify echo of the geometry
@@ -192,7 +192,7 @@ pub fn handleConfigureRequest(event: *const xcb.xcb_configure_request_event_t) v
     // uncommitted size makes it size its buffers to geometry the X window
     // does not have yet -- the thrash that freezes video players like mpv
     // mid-resize. sendSyntheticConfigureNotify resolves exactly that truth.
-    if (registry.drag.dispatchFirstTrue(.isResizingWindow, .{win})) {
+    if (registry.dispatchFirstTrue(.isResizingWindow, .{win})) {
         sendSyntheticConfigureNotify(win);
         return;
     }
@@ -299,7 +299,7 @@ pub fn handleClientMessage(event: *const xcb.xcb_client_message_event_t) void {
         };
         // PIPELINE: model-path transition; the transition stays on the single
         // source of truth.
-        registry.command.callHook(.setFullscreenWindow, .{ win, target });
+        registry.callHook(.setFullscreenWindow, .{ win, target });
         return;
     }
 
@@ -368,7 +368,7 @@ pub fn handleClientMessage(event: *const xcb.xcb_client_message_event_t) void {
     if (net_current_desktop != 0 and event.type == net_current_desktop) {
         const ws = event.data.data32[0];
         if (ws < query.getWorkspaceCount()) {
-            registry.command.callHook(.switchWorkspace, .{@as(u8, @intCast(ws))});
+            registry.callHook(.switchWorkspace, .{@as(u8, @intCast(ws))});
         }
         return;
     }
@@ -382,9 +382,9 @@ pub fn handleClientMessage(event: *const xcb.xcb_client_message_event_t) void {
         if (query.isValidManagedWindow(win)) {
             const ws = event.data.data32[0];
             if (ws == 0xFFFFFFFF) {
-                registry.command.callHook(.setDesktop, .{ win, @as(?u8, null) });
+                registry.callHook(.setDesktop, .{ win, @as(?u8, null) });
             } else if (ws < query.getWorkspaceCount()) {
-                registry.command.callHook(.setDesktop, .{ win, @as(?u8, @intCast(ws)) });
+                registry.callHook(.setDesktop, .{ win, @as(?u8, @intCast(ws)) });
             }
         }
         return;
@@ -427,7 +427,7 @@ pub fn handleClientMessage(event: *const xcb.xcb_client_message_event_t) void {
     // itself and computes the covering state inside the same grab, so no
     // covering pre-scan or explicit guard is needed here -- one covering
     // scan per request instead of two.
-    registry.command.callHook(.setFullscreenWindow, .{ win, want });
+    registry.callHook(.setFullscreenWindow, .{ win, want });
 }
 
 /// 3. Enter/Leave crossing.

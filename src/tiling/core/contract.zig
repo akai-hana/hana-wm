@@ -7,27 +7,11 @@
 //! bar, and config reach the generic port instead; deleting this subsystem
 //! removes the contract with it.
 
-const build_options = @import("build_options");
 const model = @import("model");
 const port = @import("layout_port");
 
-/// The tiling registry (build-generated), re-exported here so consumers share ONE
-/// conditional-import definition instead of copy-pasting the guard. Empty when the
-/// tiling subsystem is absent.
-///
-/// Gated on `has_tiling_registry`, NOT `has_tiling`: the registry module is
-/// generated only while at least one layout module binds `Layout`. Deleting every
-/// layout file leaves the engine source in place but emits no `tiling_modules`, so
-/// a `has_tiling` import would fail to resolve. An empty registry degrades the same
-/// way the absent subsystem does: `moduleOf` returns null. This is the file's ONE
-/// deliberate edge into a generated implementation module.
-///
-/// Typed as a SLICE (not inferred): the empty branch is a `*const [0]Layout`, and
-/// `&tiling_mods` call sites would then pass a `*const *const [0]Layout` that no
-/// longer coerces to `[]const Layout`. A slice type makes both branches coerce
-/// uniformly and lets call sites pass the value without `&`.
-pub const tiling_mods: []const Layout =
-    if (build_options.has_tiling_registry) &@import("tiling_modules").modules else &.{};
+/// The build-generated layout registry. Empty when no layout modules exist.
+pub const tiling_mods: []const Layout = &@import("tiling_modules").modules;
 
 /// The neutral layout: registry index 0, the fallback for an unresolvable config
 /// layout name and for a restored `kind` that no longer resolves.

@@ -280,7 +280,7 @@ The tree isn't a strict import stack (core and window import each other), so the
 
 - X11 changes go through `reconcile`.
 - `model`, `tiling` and `config` never import xcb.
-- Any wire traffic left outside `reconcile` is allowlisted in `dev/scripts/check-layers.sh`, with a review date on every entry.
+- Any wire traffic left outside `reconcile` is allowlisted in `dev/scripts/check-layers.sh`.
 
 ## State
 
@@ -361,7 +361,7 @@ Drop-in templates live in [`contrib/plugin-template/`](contrib/plugin-template/)
 - `config-fragment.zig`: a module's config
 - `title-addon.zig`, `prompt-addon.zig`: bar extensions
 
-Copy one into the matching `src/**/modules/` directory and edit the TODOs. `zig build check-plugin-template` type-checks every template against the current contracts.
+Copy one into the matching `src/**/modules/` directory and edit the TODOs. Templates are reference examples; the build does not compile them.
 
 For notes on the bar's internals, see [`src/system-wide-analysis/`](src/system-wide-analysis/).
 
