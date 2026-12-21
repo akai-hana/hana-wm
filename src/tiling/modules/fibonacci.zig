@@ -1,5 +1,4 @@
-//! Fibonacci (spiral) tiling layout.
-//! Arranges windows in a clockwise spiral, each taking half the remaining screen area.
+//! Fibonacci spiral layout: each window takes half the remaining area.
 
 const model = @import("model");
 const tiling = @import("tiling");
@@ -7,16 +6,12 @@ const shrinkCapped = tiling.shrinkCapped;
 const Region = tiling.Region;
 
 const SpiralDirection = enum(u2) {
-    right, // Split vertically: window on left, remainder on right.
-    down, // Split horizontally: window on top, remainder below.
-    left, // Split vertically: window on right, remainder on left.
-    up, // Split horizontally: window on bottom, remainder above.
+    right,
+    down,
+    left,
+    up,
 
-    const Step = struct {
-        split_x: bool,
-        forward: bool,
-    };
-
+    const Step = struct { split_x: bool, forward: bool };
     const steps = [_]Step{
         .{ .split_x = true, .forward = true },
         .{ .split_x = false, .forward = true },
@@ -29,63 +24,37 @@ const SpiralDirection = enum(u2) {
     }
 
     inline fn next(self: SpiralDirection) SpiralDirection {
-        // Increments by one, wrapping past `up` via the 2-bit representation.
         return @fromBackingInt(@intCast(@backingInt(self) +% 1));
     }
 };
 
-/// Compute Fibonacci spiral layout. Outer gap stripped first; each split halves
-/// the remaining dimension with one gap at the seam. Helpers take a pointer to
-/// avoid copies in the recursion.
 fn compute(v: *const tiling.View, out: *tiling.List) void {
     const ctx = tiling.LayoutCtx.init(v, out);
     const m = ctx.m;
-    // The overflow gate deliberately stays GEOMETRY-ONLY (what the strip can
-    // carry): min_dim is handled at EMISSION by capping w/h to the strip's
-    // content area, so folding it into the gate would be redundant and would
-    // only move the overflow threshold, changing layout batching. The
-    // `gap + 2` floor is the split's own positivity requirement: bisectRegion's
-    // first half is (dim - gap) / 2, which is 0 when dim <= gap + 1, and a
-    // zero-width strip would emit through shrinkCapped's >=1 floor while the
-    // remainder stays put, stacking later windows on the same cell.
-    // totalInset dominates for any border >= 1; the floor only bites
-    // borderless zero/one-gap configs.
+    // Geometry-only overflow gate; min_dim applies at emission via shrinkCapped.
     const min_region = @max(tiling.totalInset(m.gap, m), m.gap + 2);
-
-    const outer = tiling.outerArea(v.workarea, m.gap);
-    var cur = outer;
+    var cur = tiling.outerArea(v.workarea, m.gap);
     var dir: SpiralDirection = .right;
 
     const windows = v.order;
     for (windows, 0..) |win, i| {
         const last = i == windows.len - 1;
-        // Too small for another split: the seam would leave no room for a
-        // border either side. Geometry-only (gap+borders), unlike leaf.zig's
-        // 2*min_dim+gap floor for a flat two-child pane.
         if (last or cur.w < min_region or cur.h < min_region) {
             tiling.emitOverflowShare(ctx, windows[i..], cur);
             return;
         }
-
         splitAndAdvance(ctx, win, dir, &cur);
         dir = dir.next();
     }
 }
 
-inline fn splitAndAdvance(
-    ctx: tiling.LayoutCtx,
-    win: model.WindowId,
-    dir: SpiralDirection,
-    cur: *Region,
-) void {
+inline fn splitAndAdvance(ctx: tiling.LayoutCtx, win: model.WindowId, dir: SpiralDirection, cur: *Region) void {
     const m = ctx.m;
     const border2 = model.doubledBorder(m);
     const gap = m.gap;
     const step = dir.step();
     const split_x = step.split_x;
     const forward = step.forward;
-    // forward (right/down) places the window at the leading edge; backward
-    // (left/up) keeps the origin put and only shrinks the remaining dimension.
     const dim: u16 = if (split_x) cur.w else cur.h;
     const win_dim = tiling.bisectRegion(dim, gap).first;
     const off: u16 = if (forward) 0 else dim - win_dim;

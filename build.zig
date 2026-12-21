@@ -1,5 +1,5 @@
 //! hana build configuration: one source walk, generated registries/facade,
-//! and selectable import wiring (`-Dwiring=universal|static`).
+//! and universal production import wiring with pure-layer exclusions.
 const std = @import("std");
 const source_root = "src";
 const entry_point_path = source_root ++ "/main.zig";
@@ -20,8 +20,7 @@ fn resolveOptimize(b: *std.Build) std.builtin.OptimizeMode {
         .small => .small,
     };
 }
-const Wiring = enum { universal, static };
-const Area = enum { pure, core, confighub, window, bar, other, tests };
+const Area = enum { pure, other, tests };
 const Import = struct { name: []const u8, module: *std.Build.Module };
 const CModules = struct { libc: *std.Build.Module, xcb: *std.Build.Module, xkb: *std.Build.Module };
 const UsrDirs = struct { lib: bool, include: bool };
@@ -80,7 +79,6 @@ pub fn build(b: *std.Build) !void {
     const bench_enabled = b.option(bool, "bench", "Run benchmark tests with full iteration counts") orelse false;
     const cursor_enabled = b.option(bool, "cursor", "Theme the root cursor via xcb-util-cursor") orelse true;
     const test_filter = b.option([]const u8, "test-filter", "Run only this *_test file (e.g. model_test)");
-    const wiring = b.option(Wiring, "wiring", "Import wiring policy: universal (default) or static") orelse .universal;
     const discovery = try discover(b, target, optimize);
     if (!featureOn(&discovery, "tiling") and !featureOn(&discovery, "floating")) @panic("hana requires at least one windowing paradigm: src/tiling/ or src/window/modules/floating.zig");
     const build_opts = b.addOptions();
@@ -126,7 +124,7 @@ pub fn build(b: *std.Build) !void {
     root_mod.addImport("c_libc", c_modules.libc);
     root_mod.addImport("c_xcb", c_modules.xcb);
     root_mod.addImport("c_xkb", c_modules.xkb);
-    try wireSourceModules(b, &discovery, &generated, gen_names.items, c_modules, wiring);
+    try wireSourceModules(b, &discovery, &generated, gen_names.items, c_modules);
     const unit_test_step = try wireUnitTests(b, &discovery, cursor_enabled, test_filter);
     const exe = b.addExecutable(.{ .name = "hana", .root_module = root_mod });
     b.installArtifact(exe);
@@ -322,12 +320,9 @@ fn areaOf(rel: []const u8) Area {
     if (std.mem.startsWith(u8, rel, "src/test/")) return .tests;
     if (std.mem.eql(u8, rel, "src/core/model.zig") or std.mem.eql(u8, rel, "src/core/display/scaling.zig") or std.mem.eql(u8, rel, "src/core/architecture/layout_port.zig") or std.mem.eql(u8, rel, "src/core/input/masks.zig") or std.mem.startsWith(u8, rel, "src/core/pure/") or std.mem.startsWith(u8, rel, "src/tiling/")) return .pure;
     if (std.mem.startsWith(u8, rel, "src/config/")) {
-        if (std.mem.eql(u8, rel, "src/config/reload.zig") or std.mem.eql(u8, rel, "src/config/model_config.zig")) return .confighub;
+        if (std.mem.eql(u8, rel, "src/config/reload.zig") or std.mem.eql(u8, rel, "src/config/model_config.zig")) return .other;
         return .pure;
     }
-    if (std.mem.startsWith(u8, rel, "src/core/")) return .core;
-    if (std.mem.startsWith(u8, rel, "src/window/")) return .window;
-    if (std.mem.startsWith(u8, rel, "src/bar/")) return .bar;
     return .other;
 }
 fn systemOf(rel: []const u8) ?[]const u8 {
@@ -494,7 +489,7 @@ fn buildComposedModule(b: *std.Build, d: *const Discovery, target: std.Build.Res
     for (fragments) |f| try imports.append(b.allocator, .{ .name = f.stem, .module = try d.mod(f.stem) });
     return makeGeneratedModule(b, target, optimize, "composed.zig", src.items, imports.items);
 }
-fn wireSourceModules(b: *std.Build, d: *const Discovery, generated: *const std.StringHashMap(*std.Build.Module), gen_names: []const []const u8, c: CModules, wiring: Wiring) !void {
+fn wireSourceModules(b: *std.Build, d: *const Discovery, generated: *const std.StringHashMap(*std.Build.Module), gen_names: []const []const u8, c: CModules) !void {
     const pure_generated = [_][]const u8{ "build_options", "fallback_toml", "composed", "layout_provider", "tiling_modules" };
     for (d.files) |*f| {
         if (f.area == .tests) {
@@ -502,25 +497,13 @@ fn wireSourceModules(b: *std.Build, d: *const Discovery, generated: *const std.S
             addAllTests(f.mod, d);
             addGeneratedAll(f.mod, generated, gen_names);
             addC(f.mod, c);
-            continue;
-        }
-        if (f.area == .pure) {
+        } else if (f.area == .pure) {
             addPureSet(f.mod, d);
             for (pure_generated) |name| {
                 if (generated.get(name)) |m| f.mod.addImport(name, m);
             }
         } else {
-            if (wiring == .universal) {
-                addAllProduction(f.mod, d);
-            } else {
-                addPureSet(f.mod, d);
-                switch (f.area) {
-                    .core, .confighub => addArea(f.mod, d, &.{ .core, .confighub, .window }),
-                    .window => addArea(f.mod, d, &.{ .core, .window }),
-                    .bar => addArea(f.mod, d, &.{ .core, .confighub, .window, .bar }),
-                    else => addAllProduction(f.mod, d),
-                }
-            }
+            addAllProduction(f.mod, d);
             addGeneratedAll(f.mod, generated, gen_names);
             addC(f.mod, c);
         }
@@ -536,11 +519,6 @@ fn addPureSet(mod: *std.Build.Module, d: *const Discovery) void {
     for (d.files) |f| {
         if (f.mod == mod or (f.area != .pure and !std.mem.eql(u8, f.name, "keymap"))) continue;
         mod.addImport(f.name, f.mod);
-    }
-}
-fn addArea(mod: *std.Build.Module, d: *const Discovery, areas: []const Area) void {
-    for (d.files) |f| {
-        if (f.mod != mod and std.mem.indexOfScalar(Area, areas, f.area) != null) mod.addImport(f.name, f.mod);
     }
 }
 fn addAllProduction(mod: *std.Build.Module, d: *const Discovery) void {

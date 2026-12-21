@@ -1,8 +1,5 @@
-//! Cairo/Pango/GLib C bindings for bar rendering. Leaf bindings file, on
-//! the `core/x11/xcb.zig` precedent: raw `extern` declarations live apart
-//! from the drawing logic so `drawing.zig` is a layer of logic over them.
-//! Nothing outside the bar drawing layer names these bindings;
-//! `drawing.zig`, `fonts.zig` and `surface.zig` are the consumers.
+//! Cairo/Pango/GLib C bindings for bar rendering. The single raw `extern`
+//! wrapper; drawing/fonts logic goes through this file only.
 
 const core = @import("core");
 const xcb = core.xcb;
@@ -11,18 +8,15 @@ const xcb_connection_t = xcb.xcb_connection_t;
 const xcb_pixmap_t = xcb.xcb_pixmap_t;
 const xcb_visualtype_t = xcb.xcb_visualtype_t;
 
-// Declared as `pub extern fn` because library headers may not be present
-// in all build environments.
-
 pub const cairo_surface_t = opaque {};
 pub const cairo_t = opaque {};
 
-/// Numeric values match the C ABI; do not change them.
+/// Numeric values match the C ABI.
 pub const cairo_format_t = enum(c_int) {
     ARGB32 = 0,
 };
 
-/// Pixmap must outlive the surface; destroy the surface before freeing the pixmap.
+/// Pixmap must outlive the surface; destroy the surface before freeing it.
 pub extern fn cairo_xcb_surface_create(
     connection: *xcb_connection_t,
     pixmap: xcb_pixmap_t,
@@ -31,7 +25,6 @@ pub extern fn cairo_xcb_surface_create(
     height: c_int,
 ) ?*cairo_surface_t;
 
-/// Used for font measurement without an X connection.
 pub extern fn cairo_image_surface_create(
     format: cairo_format_t,
     width: c_int,
@@ -40,6 +33,8 @@ pub extern fn cairo_image_surface_create(
 
 pub extern fn cairo_surface_destroy(surface: *cairo_surface_t) void;
 pub extern fn cairo_surface_flush(surface: *cairo_surface_t) void;
+pub extern fn cairo_image_surface_get_data(surface: *cairo_surface_t) ?[*]u8;
+pub extern fn cairo_image_surface_get_stride(surface: *cairo_surface_t) c_int;
 
 pub extern fn cairo_create(surface: *cairo_surface_t) ?*cairo_t;
 pub extern fn cairo_destroy(cr: *cairo_t) void;
@@ -47,7 +42,6 @@ pub extern fn cairo_destroy(cr: *cairo_t) void;
 pub extern fn cairo_set_source_rgba(cr: *cairo_t, red: f64, green: f64, blue: f64, alpha: f64) void;
 pub extern fn cairo_move_to(cr: *cairo_t, x: f64, y: f64) void;
 
-// Clipping, for region-scoped text (title marquee).
 pub extern fn cairo_save(cr: *cairo_t) void;
 pub extern fn cairo_restore(cr: *cairo_t) void;
 pub extern fn cairo_rectangle(cr: *cairo_t, x: f64, y: f64, width: f64, height: f64) void;
@@ -59,22 +53,17 @@ pub const PangoContext = opaque {};
 pub const PangoFontDescription = opaque {};
 pub const PangoFontMetrics = opaque {};
 pub const PangoAttrList = opaque {};
-// The leading fields (type/flags + the two range indices) are declared
-// because a foreground attribute over a SUB-RANGE needs start/end set by
-// us; Pango's own header is the authority for this layout. A color
-// attribute's payload is a PangoColor set through the constructor, never
-// by hand.
+
+/// Leading fields declared so a sub-range foreground attribute can set its
+/// byte indices; Pango's header is authoritative for the layout.
 pub const PangoAttribute = extern struct {
-    /// PangoAttributeType; only used for debugging/logging, never compared.
     attribute_type: c_int = 0,
-    /// PangoAttributeFlags bitfield.
     flags: c_int = 0,
-    /// Byte range into the laid-out text this attribute applies to.
     start_index: c_uint = 0,
     end_index: c_uint = 0,
 };
 
-/// Divide Pango units by pango_scale to get pixels.
+/// Divide Pango units by `pango_scale` to get pixels.
 pub const pango_scale: c_int = 1024;
 
 pub const PangoEllipsizeMode = enum(c_int) {
@@ -99,8 +88,6 @@ pub extern fn pango_layout_set_font_description(
     desc: ?*PangoFontDescription,
 ) void;
 pub extern fn pango_layout_get_context(layout: *PangoLayout) *PangoContext;
-/// Creates a fresh layout sharing `ctx`, letting a text run own its own
-/// layout without a cairo surface+context per run.
 pub extern fn pango_layout_new(ctx: *PangoContext) ?*PangoLayout;
 pub extern fn pango_layout_get_pixel_size(
     layout: *PangoLayout,
@@ -111,7 +98,6 @@ pub extern fn pango_layout_set_width(layout: *PangoLayout, width: c_int) void;
 pub extern fn pango_layout_set_ellipsize(layout: *PangoLayout, ellipsize: PangoEllipsizeMode) void;
 pub extern fn pango_layout_get_baseline(layout: *PangoLayout) c_int;
 
-/// Accepts strings like `"Sans Bold 12"`.
 pub extern fn pango_font_description_from_string(str: [*:0]const u8) ?*PangoFontDescription;
 pub extern fn pango_font_description_copy(desc: *PangoFontDescription) ?*PangoFontDescription;
 pub extern fn pango_font_description_free(desc: *PangoFontDescription) void;
@@ -134,7 +120,7 @@ pub extern fn pango_font_metrics_get_ascent(metrics: *PangoFontMetrics) c_int;
 pub extern fn pango_font_metrics_get_descent(metrics: *PangoFontMetrics) c_int;
 pub extern fn pango_font_metrics_unref(metrics: *PangoFontMetrics) void;
 
-/// Numeric values match the C ABI; do not change them.
+/// Numeric values match the C ABI.
 pub const pango_underline_t = enum(c_int) {
     NONE = 0,
     SINGLE = 1,
@@ -143,7 +129,7 @@ pub const pango_underline_t = enum(c_int) {
     ERROR = 4,
 };
 
-/// Numeric values match the C ABI; do not change them.
+/// Numeric values match the C ABI.
 pub const pango_weight_t = enum(c_int) {
     THIN = 100,
     LIGHT = 300,
@@ -155,7 +141,7 @@ pub const pango_weight_t = enum(c_int) {
     HEAVY = 900,
 };
 
-/// Numeric values match the C ABI; do not change them.
+/// Numeric values match the C ABI.
 pub const pango_style_t = enum(c_int) {
     NORMAL = 0,
     OBLIQUE = 1,
@@ -166,22 +152,12 @@ pub extern fn pango_attr_underline_new(underline: pango_underline_t) ?*PangoAttr
 pub extern fn pango_attr_weight_new(weight: pango_weight_t) ?*PangoAttribute;
 pub extern fn pango_attr_style_new(style: pango_style_t) ?*PangoAttribute;
 
-/// An attribute list owns its attributes; every attribute `insert`-ed must
-/// NOT be freed by the caller. Creates a foreground-colour attribute. Takes
-/// r/g/b in 0..65535 (Pango's scale), not hana's 0xRRGGBB.
+/// Attribute lists own inserted attributes (do not free them separately).
+/// Foreground channels are 0..65535, not hana's 0xRRGGBB.
 pub extern fn pango_attr_foreground_new(red: u16, green: u16, blue: u16) ?*PangoAttribute;
 pub extern fn pango_attr_list_new() ?*PangoAttrList;
 pub extern fn pango_attr_list_insert(list: *PangoAttrList, attr: *PangoAttribute) void;
 pub extern fn pango_attr_list_unref(list: *PangoAttrList) void;
 pub extern fn pango_layout_set_attributes(layout: *PangoLayout, attrs: ?*PangoAttrList) void;
 
-/// The Pango layout does NOT take ownership of the list; the list must
-/// stay alive while set and be unref'd afterwards. A `TextRun` owns both
-/// the list and the layout and unrefs them together in `deinit`, making
-/// that lifetime structural rather than a pairing callers must remember.
-
-// GLib / GObject
-
-/// Decrements the reference count. All GObject-based types in this file must
-/// be freed through this function.
 pub extern fn g_object_unref(object: *anyopaque) void;

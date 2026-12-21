@@ -1,17 +1,15 @@
-//! The bar's `DrawContext` facade and painters: composes the font book
-//! (`fonts.zig`) and the X surface (`surface.zig`) behind one context the
-//! segments draw through -- baseline text, the padded/value segment
-//! painters, the clock-format accessor, and the font-list bootstrap.
-//! Cairo/Pango/GLib C bindings live in `bindings.zig`; every use is
-//! qualified through it.
+//! Bar painter/context: one Cairo/Pango context over an X pixmap or a headless
+//! test image, plus text/segment painters. XCB fills are ordered before every
+//! cairo glyph of a frame (see `fillRect`); C bindings live in `bindings.zig`.
 
 const std = @import("std");
 const core = @import("core");
+const atoms = @import("atoms");
+const requests = @import("requests");
 const log = std.log.scoped(.drawing);
 const types = @import("types");
 const bar_config = @import("bar.config");
 const fonts = @import("fonts");
-const surface = @import("surface");
 const bindings = @import("bindings");
 
 /// The clock's display format: the configured value or the built-in default.
@@ -34,48 +32,34 @@ inline fn showLayoutAtBaseline(
     bindings.pango_cairo_show_layout(ctx, layout);
 }
 
-/// Saves the cairo state and clips subsequent drawing to the full-height
-/// horizontal strip `[x, x + w)`. The caller restores the state when done.
+/// Saves cairo state and clips to the full-height strip `[x, x + w)`.
 inline fn clipStrip(ctx: *bindings.cairo_t, x: u16, w: u16, height: u16) void {
     bindings.cairo_save(ctx);
     bindings.cairo_rectangle(ctx, @floatFromInt(x), 0, @floatFromInt(w), @floatFromInt(height));
     bindings.cairo_clip(ctx);
 }
 
-/// The validated span `[start, start + len)` inside `text`, or null when not a
-/// legal non-empty range. Explicit offsets: pure, testable without Pango/cairo.
 const ValueRange = struct { start: usize, len: usize };
 
 pub fn valueRange(text: []const u8, start: usize, len: usize) ?ValueRange {
-    // Empty span collapses to the single-colour path. A whole-string span
-    // is legal: a value-only format ("{pct}") wants its number tinted.
+    // Empty span collapses to single-colour; a whole-string span is legal.
     if (len == 0) return null;
-    // Each bound independently necessary: a caller-supplied offset can be
-    // near usize max, and in ReleaseFast `start + len` WRAPS rather than
-    // trapping. Each guard rejects before the addition can wrap.
+    // Each bound guards the addition against wrapping in ReleaseFast.
     if (len > text.len) return null;
     if (start >= text.len) return null;
     if (start + len > text.len) return null;
     return .{ .start = start, .len = len };
 }
 
-/// A rendered slider label plus its numeric value region: the byte subslice
-/// holding the `{pct}` expansion (plus a directly-attached literal `%`, so
-/// "42%" colors as one number). Null when the format has no number to color
-/// (e.g. muted "MUTE"): the whole label paints in the segment color.
+/// A rendered slider label plus its numeric value region (`{pct}` plus a
+/// directly-attached literal `%`). `value_len == 0` means no value region.
 pub const Label = struct {
     text: []const u8,
-    /// Explicit offsets; `value_len == 0` means "no value".
     value_start: usize = 0,
     value_len: usize = 0,
 };
 
-/// Shared substitution walker for volume/brightness display formats:
-/// substitutes every `{pct}` with the decimal `pct` and (when `state` is
-/// non-null) every `{state}` with that marker. Overflow stops the walk
-/// (the truncated tail stays scan-safe); other `{...}` pass through
-/// literally. Records the numeric value region (first `{pct}` plus a
-/// directly-following literal `%`) for the `_value` color.
+/// Shared substitution walker for volume/brightness display formats.
 pub fn renderLineValue(format: []const u8, pct: u8, state: ?[]const u8, buf: []u8) Label {
     var n: usize = 0;
     var i: usize = 0;
@@ -96,11 +80,8 @@ pub fn renderLineValue(format: []const u8, pct: u8, state: ?[]const u8, buf: []u
                 const ps = std.fmt.bufPrint(&b, "{d}", .{pct}) catch break;
                 if (n + ps.len > buf.len) break;
                 @memcpy(buf[n..][0..ps.len], ps);
-                // Extend the number's span through a literal '%' right after
-                // the placeholder, coloring "42%" as one number.
                 const ok_percent = i + 5 < format.len and format[i + 5] == '%';
                 const span = ps.len + @intFromBool(ok_percent and n + ps.len < buf.len);
-                // First {pct} wins.
                 if (value_len == 0) {
                     value_start = n;
                     value_len = span;
@@ -117,11 +98,8 @@ pub fn renderLineValue(format: []const u8, pct: u8, state: ?[]const u8, buf: []u
     return .{ .text = buf[0..n], .value_start = value_start, .value_len = value_len };
 }
 
-/// A foreground colour for the byte range `[start, start + len)` of the laid-out
-/// text. Pango interprets offsets in BYTES and attributes by glyph run, so a
-/// range splitting a multi-byte char degrades (callers pass ASCII numerals).
+/// Pango interprets offsets in bytes; callers pass ASCII numerals.
 fn foregroundAttr(list: *bindings.PangoAttrList, start: usize, len: usize, rgb: u32) void {
-    // hana stores 0xAARRGGBB; Pango wants each RGB channel scaled to 0..65535.
     const scale8to16 = struct {
         fn f(c: u32) u16 {
             return @intCast((c * 0xFFFF) / 0xFF);
@@ -137,22 +115,149 @@ fn foregroundAttr(list: *bindings.PangoAttrList, start: usize, len: usize, rgb: 
     bindings.pango_attr_list_insert(list, attr);
 }
 
+fn firstVisualOfDepth(screen: core.Screen, depth: u8) ?*core.xcb.xcb_visualtype_t {
+    var di = core.xcb.xcb_screen_allowed_depths_iterator(screen);
+    while (di.rem > 0) : (core.xcb.xcb_depth_next(&di)) {
+        if (di.data.*.depth != depth) continue;
+        const vi = core.xcb.xcb_depth_visuals_iterator(di.data);
+        if (vi.rem > 0) return vi.data;
+    }
+    return null;
+}
+
+/// Visual id for `depth`, or null when the screen has none. Callers decide
+/// the fallback: the bar must drop ARGB rather than draw through 24-bit.
+pub fn findVisualByDepth(screen: core.Screen, depth: u8) ?u32 {
+    const vt = firstVisualOfDepth(screen, depth) orelse return null;
+    return vt.visual_id;
+}
+
+/// Whether a compositor owns `_NET_WM_CM_S0`. Without one, depth-32 windows
+/// do not blend alpha, so fills must fall back to opaque straight RGB.
+fn compositorActive(conn: core.Connection) bool {
+    const atom = atoms.getAtomCached("_NET_WM_CM_S0") orelse return false;
+    const owner_cookie = core.xcb.xcb_get_selection_owner(conn, atom);
+    const owner_reply = core.xcb.xcb_get_selection_owner_reply(conn, owner_cookie, null) orelse return false;
+    defer std.c.free(owner_reply);
+    return owner_reply.*.owner != 0;
+}
+
+pub const compositor_probe_initial_ms: i32 = 100;
+pub const compositor_probe_max_ms: i32 = 1000;
+
+pub fn nextCompositorProbeMs(current: i32) i32 {
+    return @min(current *| 2, compositor_probe_max_ms);
+}
+
+/// Tracks compositor presence and schedules retry probes after map.
+const CompositorProbe = struct {
+    conn: core.Connection,
+    composited: bool = false,
+    probe_at_ms: i64 = 0,
+    interval_ms: i32 = compositor_probe_initial_ms,
+
+    fn init(conn: core.Connection) CompositorProbe {
+        var probe: CompositorProbe = .{ .conn = conn };
+        probe.composited = compositorActive(conn);
+        if (!probe.composited) probe.schedule(core.monotonicMs());
+        return probe;
+    }
+
+    fn schedule(self: *CompositorProbe, now_ms: i64) void {
+        self.probe_at_ms = now_ms + self.interval_ms;
+    }
+
+    fn refresh(self: *CompositorProbe) bool {
+        const now = compositorActive(self.conn);
+        if (now == self.composited) return false;
+        self.composited = now;
+        if (!now) {
+            // A stopped compositor can start again: restart the short cadence.
+            self.interval_ms = compositor_probe_initial_ms;
+            self.schedule(core.monotonicMs());
+        }
+        return true;
+    }
+
+    fn timeoutMs(self: *const CompositorProbe) ?i32 {
+        if (self.composited) return null;
+        const remaining = self.probe_at_ms - core.monotonicMs();
+        return @intCast(std.math.clamp(remaining, 0, std.math.maxInt(i32)));
+    }
+
+    fn maybeRefresh(self: *CompositorProbe) bool {
+        if (self.composited) return false;
+        const now = core.monotonicMs();
+        if (now < self.probe_at_ms) return false;
+        if (compositorActive(self.conn)) {
+            self.composited = true;
+            return true;
+        }
+        self.interval_ms = nextCompositorProbeMs(self.interval_ms);
+        self.schedule(now);
+        return false;
+    }
+};
+
+/// The two drawing targets: a real X pixmap blitted to `window`, or a
+/// headless image used by tests. Only the X variant owns wire handles.
+const XTarget = struct {
+    conn: core.Connection,
+    /// Copy destination in `blit`.
+    window: u32,
+    /// Off-screen pixmap; all drawing targets this.
+    pixmap: u32,
+    /// GC used by `fillRect`.
+    gc: u32,
+    /// Separate GC used exclusively for the `xcb_copy_area` blit.
+    copy_gc: u32,
+    is_argb: bool = false,
+    /// ARGB surfaces track the compositor; non-ARGB surfaces never blend alpha.
+    probe: ?CompositorProbe = null,
+    /// Global alpha multiplier for XCB fills (0xFF = no global fade).
+    alpha_u8: u8 = 0xFF,
+    /// Cached GC foreground: skips xcb_change_gc when unchanged.
+    last_gc_color: ?u32 = null,
+    /// True once this frame has issued its first XCB fill.
+    xcb_filled_this_frame: bool = false,
+
+    fn composited(self: *const XTarget) bool {
+        return self.probe != null and self.probe.?.composited;
+    }
+};
+
+const Target = union(enum) {
+    x: XTarget,
+    image,
+};
+
 pub const DrawContext = struct {
+    cairo_surface: *bindings.cairo_surface_t,
+    ctx: *bindings.cairo_t,
+    height: u16,
+    last_color: ?types.Color = null,
+    target: Target,
     /// Pango font state: layout, descriptions, metrics, sized-font cache.
     fonts: fonts.FontBook,
-    /// Off-screen X drawable and the XCB/cairo machinery that writes to it.
-    surface: surface.Surface,
-    /// Surface-independent assembly: takes ownership of `sfc`, builds the
-    /// font book over it, and allocates the context. Both constructors share
-    /// this one ownership path.
-    fn fromSurface(allocator: std.mem.Allocator, sfc: surface.Surface, dpi: f32) !*DrawContext {
-        var surface_owned = sfc;
-        errdefer surface_owned.deinit();
-        var books = try fonts.FontBook.initBook(allocator, surface_owned.ctx, dpi);
-        errdefer books.deinit();
+
+    fn create(
+        allocator: std.mem.Allocator,
+        cairo_surface: *bindings.cairo_surface_t,
+        ctx: *bindings.cairo_t,
+        height: u16,
+        target: Target,
+        dpi: f32,
+    ) !*DrawContext {
+        var book = try fonts.FontBook.initBook(allocator, ctx, dpi);
+        errdefer book.deinit();
         const dc = try allocator.create(DrawContext);
-        errdefer allocator.destroy(dc);
-        dc.* = .{ .surface = surface_owned, .fonts = books };
+        dc.* = .{
+            .cairo_surface = cairo_surface,
+            .ctx = ctx,
+            .height = height,
+            .target = target,
+            .fonts = book,
+        };
         return dc;
     }
 
@@ -167,38 +272,209 @@ pub const DrawContext = struct {
         is_argb: bool,
         transparency: f32,
     ) !*DrawContext {
-        const sfc = try surface.Surface.init(conn, window, width, height, visual_id, is_argb, transparency);
-        return fromSurface(allocator, sfc, dpi);
+        const setup = core.xcb.xcb_get_setup(conn);
+        const screen = core.xcb.xcb_setup_roots_iterator(setup).data;
+
+        // CreatePixmap requires a concrete depth: COPY_FROM_PARENT fails here.
+        const depth: u8 = if (is_argb) 32 else screen.*.root_depth;
+        const visual_type = try resolveVisualType(conn, screen, visual_id, depth);
+
+        const pixmap = createXcbPixmap(conn, depth, window, width, height);
+        errdefer _ = core.xcb.xcb_free_pixmap(conn, pixmap);
+
+        const cairo_surface = bindings.cairo_xcb_surface_create(
+            conn,
+            pixmap,
+            visual_type,
+            @intCast(width),
+            @intCast(height),
+        ) orelse return error.CairoSurfaceCreateFailed;
+        errdefer bindings.cairo_surface_destroy(cairo_surface);
+
+        const ctx = bindings.cairo_create(cairo_surface) orelse return error.CairoCreateFailed;
+        errdefer bindings.cairo_destroy(ctx);
+
+        // Fire both GC-create requests before blocking on either reply so
+        // they land in the same TCP segment.
+        const gc = core.xcb.xcb_generate_id(conn);
+        errdefer _ = core.xcb.xcb_free_gc(conn, gc);
+        const copy_gc = core.xcb.xcb_generate_id(conn);
+        errdefer _ = core.xcb.xcb_free_gc(conn, copy_gc);
+        const gc_cookie = core.xcb.xcb_create_gc_checked(conn, gc, pixmap, 0, null);
+        const copy_gc_cookie = core.xcb.xcb_create_gc_checked(conn, copy_gc, window, 0, null);
+        for ([_]core.xcb.xcb_void_cookie_t{ gc_cookie, copy_gc_cookie }) |cookie| {
+            if (core.xcb.xcb_request_check(conn, cookie)) |err| {
+                std.c.free(err);
+                return error.GCCreationFailed;
+            }
+        }
+
+        return create(allocator, cairo_surface, ctx, height, .{ .x = .{
+            .conn = conn,
+            .window = window,
+            .pixmap = pixmap,
+            .gc = gc,
+            .copy_gc = copy_gc,
+            .is_argb = is_argb,
+            .probe = if (is_argb) CompositorProbe.init(conn) else null,
+            .alpha_u8 = if (is_argb)
+                @intFromFloat(@round(std.math.clamp(transparency, 0.0, 1.0) * 255.0))
+            else
+                0xFF,
+        } }, dpi);
     }
 
-    /// Headless construction: the same font book over an image surface, no
-    /// X resources. Mirror of `initWithVisual` for tests without a display.
+    /// Headless construction over an image surface for tests without a display.
     pub fn initImage(
         allocator: std.mem.Allocator,
         width: u16,
         height: u16,
         dpi: f32,
     ) !*DrawContext {
-        const sfc = try surface.Surface.initImage(width, height);
-        return fromSurface(allocator, sfc, dpi);
+        const cairo_surface = bindings.cairo_image_surface_create(
+            .ARGB32,
+            @intCast(width),
+            @intCast(height),
+        ) orelse return error.CairoSurfaceCreateFailed;
+        errdefer bindings.cairo_surface_destroy(cairo_surface);
+        const ctx = bindings.cairo_create(cairo_surface) orelse return error.CairoCreateFailed;
+        errdefer bindings.cairo_destroy(ctx);
+        return create(allocator, cairo_surface, ctx, height, .image, dpi);
     }
 
     pub fn deinit(self: *DrawContext) void {
         self.fonts.deinit();
-        self.surface.deinit();
+        switch (self.target) {
+            .x => |x| {
+                _ = core.xcb.xcb_free_gc(x.conn, x.gc);
+                _ = core.xcb.xcb_free_gc(x.conn, x.copy_gc);
+                bindings.cairo_destroy(self.ctx);
+                // Destroy surface before pixmap: Cairo holds a reference.
+                bindings.cairo_surface_destroy(self.cairo_surface);
+                _ = core.xcb.xcb_free_pixmap(x.conn, x.pixmap);
+            },
+            .image => {
+                bindings.cairo_destroy(self.ctx);
+                bindings.cairo_surface_destroy(self.cairo_surface);
+            },
+        }
         self.fonts.allocator.destroy(self);
     }
 
-    /// Colors the context and paints `run` at (x, baseline). Empty run paints nothing.
-    inline fn paintRun(self: *DrawContext, run: *fonts.TextRun, x: u16, y: u16, color: types.Color) void {
-        const l = run.layout orelse return;
-        self.surface.setColor(color);
-        showLayoutAtBaseline(self.surface.ctx, l, @floatFromInt(x), y);
+    pub inline fn setColor(self: *DrawContext, color: types.Color) void {
+        if (self.last_color) |last| if (last.eql(color)) return;
+        setCairoColor(self.ctx, color.raw());
+        self.last_color = color;
     }
 
-    /// Draws `text` with its TOP at `y_top`, in a size-suffixed font.
-    /// The sized description/caching live on `FontBook`; the run is this
-    /// text's own layout, so no set/restore pairing is needed.
+    pub fn refreshCompositor(self: *DrawContext) bool {
+        return switch (self.target) {
+            .image => false,
+            .x => |*x| if (x.probe) |*probe| probe.refresh() else false,
+        };
+    }
+
+    pub fn compositorProbeTimeoutMs(self: *const DrawContext) ?i32 {
+        return switch (self.target) {
+            .image => null,
+            .x => |*x| if (x.probe) |*probe| probe.timeoutMs() else null,
+        };
+    }
+
+    pub fn maybeRefreshCompositor(self: *DrawContext) bool {
+        return switch (self.target) {
+            .image => false,
+            .x => |*x| if (x.probe) |*probe| probe.maybeRefresh() else false,
+        };
+    }
+
+    /// Paint-order rule: XCB fills land on the wire before every cairo glyph
+    /// of the frame (glyphs buffer until blit), so fills work as backgrounds
+    /// regardless of call order. The first XCB write quiesces cairo first.
+    pub fn fillRect(self: *DrawContext, x: u16, y: u16, width: u16, height: u16, color: types.Color) void {
+        switch (self.target) {
+            .image => {
+                self.setColor(color);
+                bindings.cairo_rectangle(
+                    self.ctx,
+                    @floatFromInt(x),
+                    @floatFromInt(y),
+                    @floatFromInt(width),
+                    @floatFromInt(height),
+                );
+                bindings.cairo_fill(self.ctx);
+            },
+            .x => {
+                const s = &self.target.x;
+                if (!s.xcb_filled_this_frame) {
+                    bindings.cairo_surface_flush(self.cairo_surface);
+                    s.xcb_filled_this_frame = true;
+                }
+                const packed_color = packFill(color, s.alpha_u8, s.is_argb, s.composited());
+                if (s.last_gc_color != packed_color) {
+                    _ = core.xcb.xcb_change_gc(
+                        s.conn,
+                        s.gc,
+                        core.xcb.XCB_GC_FOREGROUND,
+                        &[_]u32{packed_color},
+                    );
+                    s.last_gc_color = packed_color;
+                }
+                const rect = core.xcb.xcb_rectangle_t{
+                    .x = @intCast(x),
+                    .y = @intCast(y),
+                    .width = width,
+                    .height = height,
+                };
+                _ = core.xcb.xcb_poly_fill_rectangle(s.conn, s.pixmap, s.gc, 1, &rect);
+            },
+        }
+    }
+
+    inline fn blitImpl(self: *DrawContext, x: u16, w: u16, comptime flush: bool) void {
+        // Flushing cairo sends this frame's glyphs after its fills and re-arms
+        // the one-shot quiesce for the next frame.
+        bindings.cairo_surface_flush(self.cairo_surface);
+        switch (self.target) {
+            .image => {},
+            .x => {
+                const s = &self.target.x;
+                s.xcb_filled_this_frame = false;
+                _ = core.xcb.xcb_copy_area(
+                    s.conn,
+                    s.pixmap,
+                    s.window,
+                    s.copy_gc,
+                    @intCast(x),
+                    0,
+                    @intCast(x),
+                    0,
+                    w,
+                    self.height,
+                );
+                if (flush) requests.flush(s.conn);
+            },
+        }
+    }
+
+    /// Region xcb_copy_area enqueued but not flushed (safe inside server grab).
+    pub fn queueBlit(self: *DrawContext, x: u16, w: u16) void {
+        if (w == 0) return;
+        self.blitImpl(x, w, false);
+    }
+
+    /// Region copy with immediate flush for timer-driven paths.
+    pub fn blitRegion(self: *DrawContext, x: u16, w: u16) void {
+        self.blitImpl(x, w, true);
+    }
+
+    inline fn paintRun(self: *DrawContext, run: *fonts.TextRun, x: u16, y: u16, color: types.Color) void {
+        const l = run.layout orelse return;
+        self.setColor(color);
+        showLayoutAtBaseline(self.ctx, l, @floatFromInt(x), y);
+    }
+
+    /// Draws `text` with its top at `y_top`, in a size-suffixed font.
     pub fn drawTextSized(
         self: *DrawContext,
         x: u16,
@@ -207,8 +483,6 @@ pub const DrawContext = struct {
         size_px: u16,
         color: types.Color,
     ) !void {
-        // The one genuinely fallible text path: resolving the size-suffixed
-        // description can fail with no base description to copy.
         var run = self.fonts.beginRun(text, .{}, size_px);
         defer run.deinit();
         const l = run.layout orelse return error.NoFont;
@@ -216,25 +490,21 @@ pub const DrawContext = struct {
         var ink_rect: bindings.PangoRectangle = undefined;
         bindings.pango_layout_get_extents(l, &ink_rect, null);
 
-        self.surface.setColor(color);
+        self.setColor(color);
         bindings.cairo_move_to(
-            self.surface.ctx,
+            self.ctx,
             @floatFromInt(x),
             @as(f64, @floatFromInt(y_top)) - pangoToF64(ink_rect.y),
         );
-        bindings.pango_cairo_show_layout(self.surface.ctx, l);
+        bindings.pango_cairo_show_layout(self.ctx, l);
     }
 
-    /// Draws `text` with its left edge at `x` and baseline at `y`. Infallible:
-    /// a run that cannot be built degrades to an empty run (0, paints nothing).
-    /// The one fallible text path is `drawTextSized` (`error.NoFont`).
+    /// Draws `text` with left edge `x` and baseline `y`; degrades to nothing.
     pub fn drawText(self: *DrawContext, x: u16, y: u16, text: []const u8, color: types.Color) void {
         self.drawTextImpl(x, y, text, null, color, .{});
     }
 
-    /// Draws `text` at each x position in `x_positions`, clipped to
-    /// [clip_x, clip_x + clip_w). The title marquee passes two positions one
-    /// cycle apart so the copies tile into a seamless wrap.
+    /// Draws `text` at each position, clipped to [clip_x, clip_x + clip_w).
     pub fn drawTextScrolled(
         self: *DrawContext,
         clip_x: u16,
@@ -244,20 +514,17 @@ pub const DrawContext = struct {
         text: []const u8,
         color: types.Color,
     ) void {
-        // One run, painted at both positions: the two copies must be the same
-        // text in the same state, which one shared run guarantees.
+        // One shared run guarantees both marquee copies use identical state.
         var run = self.fonts.beginRun(text, .{}, null);
         defer run.deinit();
         const l = run.layout orelse return;
-        self.surface.setColor(color);
-        clipStrip(self.surface.ctx, clip_x, clip_w, self.surface.height);
-        defer bindings.cairo_restore(self.surface.ctx);
-        for (x_positions) |x| showLayoutAtBaseline(self.surface.ctx, l, x, y);
+        self.setColor(color);
+        clipStrip(self.ctx, clip_x, clip_w, self.height);
+        defer bindings.cairo_restore(self.ctx);
+        for (x_positions) |x| showLayoutAtBaseline(self.ctx, l, x, y);
     }
 
-    /// Draws `text` ellipsized to `max_width` at (x, y); one-shot run, no
-    /// Pango state survives the call. Clipped to [x, x + max_width) so an
-    /// ellipsis or glyph cannot bleed past the cell; zero width paints nothing.
+    /// Draws `text` ellipsized to `max_width` at (x, y), clipped to the cell.
     pub fn drawTextEllipsis(
         self: *DrawContext,
         x: u16,
@@ -267,14 +534,18 @@ pub const DrawContext = struct {
         color: types.Color,
     ) void {
         if (max_width == 0) return;
-        clipStrip(self.surface.ctx, x, max_width, self.surface.height);
-        defer bindings.cairo_restore(self.surface.ctx);
+        clipStrip(self.ctx, x, max_width, self.height);
+        defer {
+            bindings.cairo_restore(self.ctx);
+            // cairo_restore reinstates the source from before the clip's save,
+            // while drawTextImpl below cached the clipped run's color. Drop
+            // the cache so the next run re-applies its color instead of
+            // trusting a stale equality.
+            self.last_color = null;
+        }
         self.drawTextImpl(x, y, text, max_width, color, .{});
     }
 
-    /// Shared text rendering: build a run under `props`, optionally ellipsize
-    /// to `max_width`, paint at baseline. Every draw goes through a private
-    /// run so no layout state is left behind for the next draw.
     inline fn drawTextImpl(
         self: *DrawContext,
         x: u16,
@@ -295,7 +566,6 @@ pub const DrawContext = struct {
         self.paintRun(&run, x, y, color);
     }
 
-    /// Like `drawText` but with `props`' Pango styling.
     pub fn drawTextStyled(
         self: *DrawContext,
         x: u16,
@@ -318,11 +588,9 @@ pub const DrawContext = struct {
         color: types.Color,
     };
 
-    /// Builds one run to measure the whole string and paint it at the
-    /// baseline, optionally with a second foreground color over `value`.
-    /// `min_w` forces the background to span at least that many text pixels
-    /// (plus padding) so a region-scoped repaint of a shrunken segment wipes
-    /// its old slot.
+    /// One run measures and paints so reserved width and painted styling come
+    /// from one derivation. `min_w` forces the background to span at least
+    /// that width so a scoped repaint of a shrunken segment wipes its slot.
     fn paintedSegment(
         self: *DrawContext,
         x: u16,
@@ -334,9 +602,6 @@ pub const DrawContext = struct {
         props: bar_config.SegmentProps,
         value: ?ValuePaint,
     ) !u16 {
-        // One run measured AND painted so reserved width and painted styling
-        // come from one derivation: two passes on a shared layout let a styled
-        // segment reserve one width and paint another.
         var run = self.fonts.beginRun(text, props, props.size);
         defer run.deinit();
         if (value) |v| {
@@ -356,32 +621,7 @@ pub const DrawContext = struct {
         return x + width;
     }
 
-    /// Facade forwarder; the paint-order rule lives on `Surface.fillRect`.
-    pub fn fillRect(self: *DrawContext, x: u16, y: u16, width: u16, height: u16, color: types.Color) void {
-        self.surface.fillRect(x, y, width, height, color);
-    }
-
-    /// Facade forwarder: true when the compositor presence changed and the
-    /// whole frame must be repainted with the new fill encoding.
-    pub fn refreshCompositor(self: *DrawContext) bool {
-        return self.surface.refreshCompositor();
-    }
-
-    /// Facade forwarder: loop deadline for the next compositor re-probe.
-    pub fn compositorProbeTimeoutMs(self: *const DrawContext) ?i32 {
-        return self.surface.compositorProbeTimeoutMs();
-    }
-
-    /// Facade forwarder: probes when due; true when a compositor appeared.
-    pub fn maybeRefreshCompositor(self: *DrawContext) bool {
-        return self.surface.maybeRefreshCompositor();
-    }
-
-    /// Paints a segment's background only when it differs from the bar-wide
-    /// default. The frame's region clear already painted `config.bg`;
-    /// repainting that same pixel would be redundant. A state color (selected
-    /// tag, focused or minimized title, run prompt) replaces the default in
-    /// place, so every region is painted exactly once either way.
+    /// Paints a segment background only when it differs from the bar default.
     pub fn paintSegmentBg(
         self: *DrawContext,
         config: *const bar_config.Config,
@@ -395,45 +635,82 @@ pub const DrawContext = struct {
         self.fillRect(x, y, width, height, bg);
     }
 
-    /// Facade forwarder to `FontBook.measureTextWidth`.
     pub fn measureTextWidth(self: *DrawContext, text: []const u8) u16 {
         return self.fonts.measureTextWidth(text);
     }
 
-    /// Facade forwarder to `FontBook.measureTextWidthStyled`; the styled
-    /// width comes from the same content-keyed cache, so a styled draw
-    /// reserves exactly the width it will paint.
     pub fn measureTextWidthStyled(self: *DrawContext, text: []const u8, props: bar_config.SegmentProps) u16 {
         return self.fonts.measureTextWidthStyled(text, props);
     }
 
-    /// Facade metrics accessor; the prompt overlay reads the bar's font
-    /// metrics through it.
     pub fn metrics(self: *DrawContext) struct { i16, i16 } {
         return self.fonts.getMetrics();
     }
-
-    /// Region xcb_copy_area enqueued but not flushed. Safe inside
-    /// xcb_grab_server; flushed by ungrabAndFlush() or event-loop xcb_flush.
-    pub fn queueBlit(self: *DrawContext, x: u16, w: u16) void {
-        if (w == 0) return;
-        self.surface.blitImpl(x, w, false);
-    }
-
-    /// Region copy with immediate xcb_flush. Timer-driven paths (clock tick,
-    /// prompt caret blink).
-    pub fn blitRegion(self: *DrawContext, x: u16, w: u16) void {
-        self.surface.blitImpl(x, w, true);
-    }
 };
 
-/// Draws `text` at `x` using the config's scaled segment padding and bar
-/// colors (a `[bar.properties]` override for `segment_name` when set, bar
-/// `fg` otherwise), optionally with `props`' styling. When `cover_text` is
-/// set, the background fill always spans at least its measured width plus
-/// padding: the clock uses this so a region-scoped repaint of a NARROWER
-/// display mode repaints the whole reserved slot instead of leaving stale
-/// pixels. Collapses the repeated argument list of the icon-ish modules.
+/// Packs a fill color for the XCB GC. Six-digit colors keep the legacy
+/// straight-alpha encoding (RGB contributes at every global alpha); explicit
+/// alpha colors are premultiplied. Without a compositor, fills degrade to
+/// opaque straight RGB.
+pub inline fn packFill(color: types.Color, global_alpha: u8, is_argb: bool, composited: bool) u32 {
+    const argb = color.raw();
+    if (!is_argb) return argb & 0x00FF_FFFF;
+    if (!composited) return 0xFF00_0000 | (argb & 0x00FF_FFFF);
+    if (color.explicit_alpha) {
+        const alpha = types.alphaOf(color);
+        return premultiply(argb, alpha);
+    }
+    return (@as(u32, global_alpha) << 24) | (argb & 0x00FF_FFFF);
+}
+
+/// Premultiplies a straight-alpha 0xAARRGGBB color, rounded per channel.
+pub inline fn premultiply(color: u32, alpha: u8) u32 {
+    const a: u32 = alpha;
+    const r = (((color >> 16) & 0xFF) * a + 127) / 255;
+    const g = (((color >> 8) & 0xFF) * a + 127) / 255;
+    const b = ((color & 0xFF) * a + 127) / 255;
+    return (a << 24) | (r << 16) | (g << 8) | b;
+}
+
+inline fn setCairoColor(ctx: *bindings.cairo_t, color: u32) void {
+    const a = @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0;
+    const r = @as(f64, @floatFromInt((color >> 16) & 0xFF)) / 255.0;
+    const g = @as(f64, @floatFromInt((color >> 8) & 0xFF)) / 255.0;
+    const b = @as(f64, @floatFromInt(color & 0xFF)) / 255.0;
+    bindings.cairo_set_source_rgba(ctx, r, g, b, a);
+}
+
+inline fn createXcbPixmap(conn: core.Connection, depth: u8, drawable: u32, w: u16, h: u16) u32 {
+    const pixmap = core.xcb.xcb_generate_id(conn);
+    _ = core.xcb.xcb_create_pixmap(conn, depth, pixmap, drawable, w, h);
+    return pixmap;
+}
+
+/// Visual matching `visual_id` across all screens, else one matching `depth`.
+fn resolveVisualType(
+    conn: core.Connection,
+    screen: core.Screen,
+    visual_id: ?u32,
+    depth: u8,
+) !*core.xcb.xcb_visualtype_t {
+    if (visual_id) |vid| {
+        var si = core.xcb.xcb_setup_roots_iterator(core.xcb.xcb_get_setup(conn));
+        while (si.rem > 0) : (core.xcb.xcb_screen_next(&si)) {
+            var di = core.xcb.xcb_screen_allowed_depths_iterator(si.data);
+            while (di.rem > 0) : (core.xcb.xcb_depth_next(&di)) {
+                var vi = core.xcb.xcb_depth_visuals_iterator(di.data);
+                while (vi.rem > 0) : (core.xcb.xcb_visualtype_next(&vi))
+                    if (vi.data.*.visual_id == vid) return vi.data;
+            }
+        }
+    }
+    // Fallback matches pixmap depth to avoid BadMatch on mismatched visuals.
+    return firstVisualOfDepth(screen, depth) orelse error.NoVisuals;
+}
+
+/// Draws `text` with scaled segment padding and bar colors. `cover_text` makes
+/// the background span at least its measured width so scoped repaints wipe a
+/// narrower prior slot (the clock's mode changes).
 pub fn drawPaddedSegment(
     dc: *DrawContext,
     config: *const bar_config.Config,
@@ -458,12 +735,8 @@ pub fn drawPaddedSegment(
 }
 
 /// Like `drawPaddedSegment`, but paints the byte span `[value_start,
-/// value_start + value_len)` of `text` (the numeric readout, e.g. "42%") in
-/// the segment's NUMBER color -- the `<segment>_value` override via
-/// `segmentValueFg`, falling back to the segment foreground -- and everything
-/// else in the segment foreground. Collapses to `drawPaddedSegment` when the
-/// span is not a legal range. The width comes from the whole string, so a
-/// segment's reserved slot never changes when a value color is added.
+/// value_start + value_len)` in the segment's value color. The width comes
+/// from the whole string so the reserved slot never changes with value color.
 pub fn drawPaddedSegmentValue(
     dc: *DrawContext,
     config: *const bar_config.Config,
@@ -481,20 +754,15 @@ pub fn drawPaddedSegmentValue(
         .range = range,
         .color = config.segmentValueFg(segment_name),
     } else null;
-    // One run measures and paints the whole string; Pango applies the value
-    // foreground attribute in the same layout, so the reserved width and the
-    // painted styling cannot disagree. No ellipsize: it would cut the value
-    // range whose width was measured from the untruncated string.
     return dc.paintedSegment(x, height, text, padding, fg, null, props, value);
 }
 
-/// Loads the configured fonts into `dc`. Called once per DrawContext creation.
-/// `allocator`/`font_names` passed in rather than read from `core.getState()`:
-/// the caller holding cs wants no hidden second source of truth for fonts.
+/// Loads the configured fonts into `dc`. `allocator`/`font_names` are passed
+/// in rather than read from global state so the caller owns the source of truth.
 pub fn loadBarFonts(dc: *DrawContext, allocator: std.mem.Allocator, font_names: []const []const u8, font_size: u16) !void {
     var sized = try fonts.SizedFontList.build(allocator, font_names, font_size);
     defer sized.deinit();
-    if (sized.items.len == 0) return; // keep Pango default, matching probeFontMetrics
+    if (sized.items.len == 0) return;
     try dc.fonts.loadFonts(sized.items);
     if (sized.items.len > 1) log.info("Loaded {} fonts with fallback support", .{sized.items.len});
 }

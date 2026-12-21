@@ -1,43 +1,36 @@
-//! Tests for the slider's shell runner (`spawn_capture`).
+//! Tests for the slider shell's `/bin/sh` capture runner.
 //!
-//! WHY A DEADLINE-TESTABLE SEAM
-//!   The pre-fork runner used `popen`, which has no timeout: a helper wedged
-//!   behind a lock stalled the bar segment for the child's entire lifetime.
-//!   The fork+exec+poll rewrite bounds every run by a deadline and SIGKILLs
-//!   the child when it expires; the last test pins exactly that, using the
-//!   injected-budget seam so the suite doesn't pay the production 3s budget.
-//!
-//! The import graph is the runner's: std + core only -- no X11, so these run
-//! anywhere /bin/sh exists.
+//! The deadline test uses the injected-budget seam so the suite does not pay
+//! the production 3s budget.
 
 // build-gate: seg_slider
 
 const std = @import("std");
 const core = @import("core");
-const spawn_capture = @import("bar.spawn_capture");
+const shell = @import("bar.shell");
 
 test "runOut captures stdout and trims trailing whitespace" {
     var buf: [256]u8 = undefined;
-    try std.testing.expectEqualStrings("hello", spawn_capture.runOut("printf 'hello\\n'", &buf));
+    try std.testing.expectEqualStrings("hello", shell.runOut("printf 'hello\\n'", &buf));
 }
 
 test "runOut returns empty when the command prints nothing" {
     var buf: [256]u8 = undefined;
-    try std.testing.expectEqualStrings("", spawn_capture.runOut("true", &buf));
+    try std.testing.expectEqualStrings("", shell.runOut("true", &buf));
 }
 
 test "runOut drains output larger than the pipe and keeps the leading bytes" {
     // 100 KiB exceeds a typical pipe buffer; without the scratch-drain loop
     // the child would block mid-write and this would hang until the deadline.
     var buf: [64]u8 = undefined;
-    const out = spawn_capture.runOut("head -c 100000 /dev/zero | tr '\\0' 'a'", &buf);
+    const out = shell.runOut("head -c 100000 /dev/zero | tr '\\0' 'a'", &buf);
     try std.testing.expectEqual(@as(usize, 64), out.len);
     try std.testing.expect(std.mem.allEqual(u8, out, 'a'));
 }
 
 test "runOk is true iff the command exits 0" {
-    try std.testing.expect(spawn_capture.runOk("true"));
-    try std.testing.expect(!spawn_capture.runOk("false"));
+    try std.testing.expect(shell.runOk("true"));
+    try std.testing.expect(!shell.runOk("false"));
 }
 
 test "runOk reports a missing binary as not-ok" {
@@ -55,7 +48,7 @@ test "runOk reports a missing binary as not-ok" {
     // `{ ...; }` and redirecting the GROUP's stderr to the pipe captures the
     // shell's diagnostic, so nothing reaches the terminal; the child's exit
     // status is unchanged, which is what this test pins.
-    try std.testing.expect(!spawn_capture.runOk("{ /nonexistent-binary-definitely; } 2>&1"));
+    try std.testing.expect(!shell.runOk("{ /nonexistent-binary-definitely; } 2>&1"));
 }
 
 test "an expired deadline SIGKILLs the child instead of waiting it out" {
@@ -63,7 +56,7 @@ test "an expired deadline SIGKILLs the child instead of waiting it out" {
     // budget must come back with empty output well before the child's 5s.
     var buf: [256]u8 = undefined;
     const t0 = core.realtimeMs();
-    const out = spawn_capture.runOutFor("sleep 5", &buf, 150);
+    const out = shell.runOutFor("sleep 5", &buf, 150);
     const elapsed = core.realtimeMs() - t0;
     try std.testing.expectEqualStrings("", out);
     try std.testing.expect(elapsed < 3000);

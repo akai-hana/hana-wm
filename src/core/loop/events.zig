@@ -1,12 +1,11 @@
-//! X event dispatch and main poll loop: dispatches X11 events, OS signals,
-//! config reload, and timer sources.
+//! X event dispatch and main poll loop: X11 events, OS signals, config reload,
+//! and timer sources.
 
 const std = @import("std");
 
 const core = @import("core");
 const xcb = core.xcb;
 const masks = @import("masks");
-
 const log = std.log.scoped(.events);
 const trace = @import("trace");
 const config = @import("config");
@@ -17,7 +16,6 @@ const keys = @import("keys");
 const mouse = @import("mouse");
 const window = @import("window");
 const focus = @import("focus");
-
 const pipeline = @import("pipeline");
 const reconcile = @import("reconcile");
 const session = @import("session");
@@ -32,37 +30,31 @@ const fd_signal = 1;
 
 // Event dispatch budget per XCB batch so signals/timers are not starved.
 const max_events_per_batch: usize = 128;
-
 // Cap for the post-batch drain of XCB's internal event queue.
 const max_queued_drain: usize = 256;
 
 const EventHandler = *const fn (event: *anyopaque) void;
 
-// Single event table: handler and window-field offset are generated at
-// comptime from this list, so the dispatch and trace tables cannot drift.
-// Handler and offset sets differ in both directions; a null field marks the
-// absent side (e.g. MappingNotify has no window; FocusOut is trace-only).
+// Single event table: handler and window-field offset are generated at comptime,
+// so dispatch and trace tables cannot drift. A null handler is trace-only; a null
+// offset means the event has no window (MappingNotify).
 const EventSpec = struct {
     code: u8,
     handler: ?EventHandler,
-    /// Window-id byte offset; null when the event has no window or no entry.
     window_offset: ?u8,
 };
 
 const event_specs = [_]EventSpec{
     .{ .code = xcb.XCB_ENTER_NOTIFY, .handler = asHandler(window.handleEnterNotify), .window_offset = 12 },
     .{ .code = xcb.XCB_LEAVE_NOTIFY, .handler = asHandler(window.handleLeaveNotify), .window_offset = 12 },
-    // FocusIn reasserts model focus; FocusOut stays trace-only.
     .{ .code = xcb.XCB_FOCUS_IN, .handler = asHandler(window.handleFocusIn), .window_offset = 4 },
     .{ .code = xcb.XCB_FOCUS_OUT, .handler = null, .window_offset = 4 },
-
     .{ .code = xcb.XCB_MAP_REQUEST, .handler = asHandler(window.handleMapRequest), .window_offset = 8 },
     .{ .code = xcb.XCB_CONFIGURE_REQUEST, .handler = asHandler(window.handleConfigureRequest), .window_offset = 8 },
     .{ .code = xcb.XCB_UNMAP_NOTIFY, .handler = asHandler(window.handleUnmapNotify), .window_offset = 8 },
     .{ .code = xcb.XCB_DESTROY_NOTIFY, .handler = asHandler(handleDestroyNotify), .window_offset = 8 },
     .{ .code = xcb.XCB_CLIENT_MESSAGE, .handler = asHandler(window.handleClientMessage), .window_offset = 4 },
     .{ .code = xcb.XCB_CONFIGURE_NOTIFY, .handler = asHandler(handleConfigureNotify), .window_offset = 8 },
-
     .{ .code = xcb.XCB_KEY_PRESS, .handler = asHandler(keys.handleKeyPress), .window_offset = 12 },
     .{ .code = xcb.XCB_KEY_RELEASE, .handler = asHandler(keys.handleKeyRelease), .window_offset = 12 },
     .{ .code = xcb.XCB_BUTTON_PRESS, .handler = asHandler(mouse.handleButtonPress), .window_offset = 12 },
@@ -70,10 +62,7 @@ const event_specs = [_]EventSpec{
     .{ .code = xcb.XCB_MOTION_NOTIFY, .handler = asHandler(mouse.handleMotionNotify), .window_offset = 12 },
     .{ .code = xcb.XCB_PROPERTY_NOTIFY, .handler = asHandler(handlePropertyNotify), .window_offset = 4 },
     .{ .code = xcb.XCB_EXPOSE, .handler = asHandler(handleExpose), .window_offset = 4 },
-
-    // MappingNotify has a handler and no window field.
     .{ .code = xcb.XCB_MAPPING_NOTIFY, .handler = asHandler(handleMappingNotify), .window_offset = null },
-
     // Trace-only codes: ignored for dispatch but still carry a window.
     .{ .code = xcb.XCB_VISIBILITY_NOTIFY, .handler = null, .window_offset = 4 },
     .{ .code = xcb.XCB_REPARENT_NOTIFY, .handler = null, .window_offset = 8 },
@@ -90,8 +79,7 @@ comptime {
         if (a.code >= dispatch_table_len)
             @compileError("event spec code exceeds dispatch_table_len");
         for (event_specs[i + 1 ..]) |b| {
-            if (a.code == b.code)
-                @compileError("duplicate code in the event table");
+            if (a.code == b.code) @compileError("duplicate code in the event table");
         }
     }
 }
@@ -112,46 +100,34 @@ const window_offset_table = blk: {
 inline fn asHandler(comptime f: anytype) EventHandler {
     const info = @typeInfo(@TypeOf(f)).@"fn";
     if (info.param_types.len != 1)
-        @compileError(
-            "event handler must take exactly one parameter, got " ++
-                @typeName(@TypeOf(f)),
-        );
+        @compileError("event handler must take exactly one parameter, got " ++ @typeName(@TypeOf(f)));
     if (info.param_types[0] == null or @typeInfo(info.param_types[0].?) != .pointer)
-        @compileError(
-            "event handler's parameter must be a single-item pointer, got " ++
-                @typeName(@TypeOf(f)),
-        );
+        @compileError("event handler's parameter must be a single-item pointer, got " ++ @typeName(@TypeOf(f)));
     if (info.return_type != void)
         @compileError("event handler must return void, got " ++ @typeName(@TypeOf(f)));
     return @ptrCast(&f);
 }
 
 fn handleExpose(event: *anyopaque) void {
-    const e = core.eventCast(*xcb.xcb_expose_event_t, event);
-    surfaces.handleExpose(e);
+    surfaces.handleExpose(core.eventCast(*xcb.xcb_expose_event_t, event));
 }
 
 fn handlePropertyNotify(event: *anyopaque) void {
-    const e = core.eventCast(*xcb.xcb_property_notify_event_t, event);
-    window.handlePropertyNotify(e);
+    window.handlePropertyNotify(core.eventCast(*xcb.xcb_property_notify_event_t, event));
 }
 
 fn handleConfigureNotify(event: *anyopaque) void {
     const e = core.eventCast(*xcb.xcb_configure_notify_event_t, event);
     // A self-resize while parked undoes the park; mark it for the next reconcile.
-    // Filtering to managed windows avoids a lookup for every configure event.
     if (window.isValidManagedWindow(e.window)) reconcile.markParkedDirty(e.window);
     window.dispatchAll(.notifyConfigureIfPending, .{ e.window, e.width, e.height });
 }
 
-/// Delegates to window.zig's destroy path; `unmanageWindow` owns the single
-/// `onWindowGone` fan-out before unregistering. `pub` for the destroy test.
+/// `pub` for the destroy test.
 pub fn handleDestroyNotify(event: *anyopaque) void {
-    const e = core.eventCast(*xcb.xcb_destroy_notify_event_t, event);
-    window.handleDestroyNotify(e);
+    window.handleDestroyNotify(core.eventCast(*xcb.xcb_destroy_notify_event_t, event));
 }
 
-/// On a keyboard mapping change, rebuild the keycode table and refresh grabs.
 fn handleMappingNotify(event: *anyopaque) void {
     const e = core.eventCast(*xcb.xcb_mapping_notify_event_t, event);
     if (keybinds.handleMappingNotify(e.request == xcb.XCB_MAPPING_KEYBOARD))
@@ -161,9 +137,8 @@ fn handleMappingNotify(event: *anyopaque) void {
 /// True for the RandR extension event window (base and base+1). `code` must
 /// already have the SendEvent bit stripped.
 fn isRandrEvent(code: u8) bool {
-    // randrFirstEvent is 0 until detection arms at boot.
     const r = hz.randrFirstEvent();
-    return (r != 0 and code >= r and code <= r + 1);
+    return r != 0 and code >= r and code <= r + 1;
 }
 
 /// Pure routing decision, testable without an X connection. `.unknown` is past
@@ -171,9 +146,7 @@ fn isRandrEvent(code: u8) bool {
 pub const Route = enum { core, randr, ignore, unknown };
 
 /// Routes a raw event byte. Bit 7 is the SendEvent flag and is stripped first:
-/// EWMH clients send events like _NET_WM_STATE via XSendEvent (33 | 0x80), so
-/// rejecting bytes >= 0x80 would drop native-fullscreen requests. Masking is
-/// safe because clients only receive events they selected.
+/// EWMH clients send events like _NET_WM_STATE via XSendEvent (33 | 0x80).
 pub fn routeFor(event_type: u8) Route {
     const code = masks.coreEventType(event_type);
     if (isRandrEvent(code)) return .randr;
@@ -182,32 +155,27 @@ pub fn routeFor(event_type: u8) Route {
 }
 
 fn dispatch(event_type: u8, event: *anyopaque) void {
-    // Type 0 is an error pseudo-event for a failed unchecked request.
     if (event_type == 0) {
         log.warn("Unchecked XCB request failed", .{});
         return;
     }
-
     switch (routeFor(event_type)) {
         .ignore, .unknown => {},
         .randr => {
-            // Re-read the changed screen geometry and DPI before the surface
-            // path; a mode-change burst pays the round-trip only once.
+            // Re-read geometry and DPI before the surface path; a mode-change
+            // burst pays the round-trip only once.
             if (core.refreshScreenGeometry(core.getState().conn)) {
                 const cs = core.getState();
                 core.setDpi(scale.detectDpi(cs.conn, cs.screen));
             }
-            // Raw event carries the CRTC mode id for cached rate lookup.
             hz.handleRandrNotifyEvent(event);
         },
         .core => dispatch_table[masks.coreEventType(event_type)].?(event),
     }
 }
 
-/// Dispatches an owned event, freeing it after the handler runs.
 fn dispatchOwned(event: *anyopaque) void {
     defer std.c.free(event);
-    // Opt-in per-window dispatch-order trace; cheap when disabled.
     const t = eventType(event);
     if (trace.enabled()) {
         const win = eventWindowFor(t, event);
@@ -228,31 +196,31 @@ pub fn eventWindowFor(t: u8, event: *anyopaque) u32 {
         (@as(u32, raw[base + 2]) << 16) | (@as(u32, raw[base + 3]) << 24);
 }
 
-/// Window id reported when an event has no window (never a real XID).
 pub const no_window: u32 = 0;
 
-/// X11 event type byte (first byte of every XCB event).
 inline fn eventType(e: anytype) u8 {
     return @as(*u8, @ptrCast(e)).*;
 }
 
 // Re-exec hand-off: persist the session first (failure aborts the hand-off),
 // disconnect X so the successor cannot inherit the root grab, then exec.
-fn handleReexec() !void {
+// Persistence and exec are split so a chained reload_config cannot restamp
+// workspace layouts before the session is frozen.
+fn saveReexecSession() ![]u8 {
     const cs = core.getState();
     log.info("Re-executing new binary", .{});
-
     const path = try session.defaultStatePath(cs.alloc);
-    // Free path on error/abort exits; execNext never returns.
-    defer cs.alloc.free(path);
+    errdefer cs.alloc.free(path);
     try session.save(cs.alloc, pipeline.state(), path);
+    return path;
+}
 
-    // Handoff pins the frozen last-good config snapshot alongside the binary.
+fn execReexecSession(path: []const u8) !void {
+    const cs = core.getState();
     const exec_handoff = process.currentHandoff(path, config.reexecSnapshotPathZ()) orelse {
         log.err("Re-exec aborted: executable path unknown", .{});
         return error.ExecutablePathUnknown;
     };
-
     xcb.xcb_disconnect(cs.conn);
     process.execNext(exec_handoff);
 }
@@ -287,14 +255,12 @@ fn drainEvents(
 
 fn isMotion(e: *xcb.xcb_generic_event_t) bool {
     const code = masks.coreEventType(eventType(e));
-    // RandR on the masked code; see isRandrEvent.
     if (isRandrEvent(code)) return false;
     return code == xcb.XCB_MOTION_NOTIFY;
 }
 
 /// Collapses a motion run: adopts newer motions into `newest` and charges
-/// budget; returns the first non-motion undelivered/unclaimed in `pause` so
-/// the caller can dispatch it after `newest`. `pub` for the coalescing test.
+/// budget; returns the first non-motion undelivered/unclaimed in `pause`.
 pub fn collapseMotionRun(
     newest: anytype,
     pause: *?*xcb.xcb_generic_event_t,
@@ -318,28 +284,14 @@ pub fn collapseMotionRun(
 // Drains pending XCB events for this batch, then runs post-batch housekeeping.
 fn handleXcbEvents() void {
     const conn = core.getState().conn;
-
-    // Snapshot facts before dispatch/drains; batch-end border sweep compares after.
     const facts_before = core.getState().facts;
 
-    // Cap dispatches per batch; unread events stay in the socket for next poll.
     var dispatched: usize = 0;
-    drainEvents(
-        conn,
-        &dispatched,
-        max_events_per_batch,
-        xcb.xcb_poll_for_event,
-    );
-
-    // Drain XCB's internal queue too so events buffered past the batch cap
-    // are not stranded until the next poll; motion runs collapse here as well.
+    drainEvents(conn, &dispatched, max_events_per_batch, xcb.xcb_poll_for_event);
+    // Drain XCB's internal queue too so events buffered past the batch cap are
+    // not stranded until the next poll; motion runs collapse here as well.
     var extra: usize = 0;
-    drainEvents(
-        conn,
-        &extra,
-        max_queued_drain,
-        xcb.xcb_poll_for_queued_event,
-    );
+    drainEvents(conn, &extra, max_queued_drain, xcb.xcb_poll_for_queued_event);
 
     // Drain spawn pipes so a spawn registering in the same wakeup precedes map.
     spawn.drainPendingSpawns();
@@ -347,16 +299,12 @@ fn handleXcbEvents() void {
     // Post-batch stages are order-sensitive:
     // 0. Coalesced property refresh (before repaint, which reads the title fact).
     window.flushPropertyRefresh();
-
     // 1. Repaint the bar (before focus settle can generate EnterNotify).
     surfaces.updateIfDirty();
-
     // 2. Focus settle after drains so suppressed EnterNotify events are filtered.
     focus.drainTilingOpSettle();
-
     // 3. Border sweep only when facts changed (last, after model-mutating stages).
     if (!std.meta.eql(facts_before, core.getState().facts)) window.updateWorkspaceBorders();
-
     _ = xcb.xcb_flush(conn);
 }
 
@@ -376,12 +324,10 @@ pub const PollBackoff = struct {
     }
 };
 
-/// One backoff pause after a failed poll (EINTR-safe sleep).
 fn pollBackoffSleep() void {
     core.sleepMs(poll_error_backoff_ms);
 }
 
-/// Backoff delay between failed poll iterations.
 const poll_error_backoff_ms = 75;
 
 /// Whether a poll wake must drain X events this iteration: X readable, or a
@@ -427,7 +373,6 @@ pub fn run() void {
         const rds = spawn.readFds(&spawn_fds);
         for (rds, 2..) |fd, i| poll_buf[i] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
         const fds: []std.posix.pollfd = poll_buf[0 .. 2 + rds.len];
-
         // No active deadline blocks until an fd is ready; timeout drains spawns.
         const poll_timeout_ms: i32 = loop_timers.deadlineMs() orelse -1;
 
@@ -460,13 +405,24 @@ pub fn run() void {
         }
         if (spawn_ready or poll_rc == 0) spawn.drainPendingSpawns();
 
-        // Consume reload every iteration; reload before re-exec so a chained
-        // bind validates and snapshots before the successor boots.
-        if (process.consumeReload())
+        // Consume both requests every iteration. A chained bind validates and
+        // snapshots the new config before the successor boots, but the session
+        // is saved first: config reload restamps workspace layouts from config,
+        // which would otherwise erase the user's per-workspace selections.
+        const want_reload = process.consumeReload();
+        const want_reexec = process.consumeReexec();
+        var reexec_path: ?[]u8 = null;
+        defer if (reexec_path) |p| cs.alloc.free(p);
+        if (want_reexec) {
+            reexec_path = saveReexecSession() catch |err| blk: {
+                log.err("Re-exec failed: {}", .{err});
+                break :blk null;
+            };
+        }
+        if (want_reload)
             reload.handleConfigReload() catch |err| log.err("Reload failed: {}", .{err});
-
-        if (process.consumeReexec())
-            handleReexec() catch |err| log.err("Re-exec failed: {}", .{err});
+        if (reexec_path) |path|
+            execReexecSession(path) catch |err| log.err("Re-exec failed: {}", .{err});
 
         if (ready == 0 and poll_timeout_ms >= 0) {
             surfaces.onPollWakeup();
@@ -482,7 +438,6 @@ pub fn run() void {
 
         // Deferred RandR redetect does blocking round-trips, so run outside dispatch.
         hz.runPendingRedetect(cs.conn);
-
         surfaces.updateClock();
     }
 }
@@ -495,7 +450,6 @@ pub const Source = *const fn () ?i32;
 pub const Timers = struct {
     sources: []const Source,
 
-    /// Nearest wakeup across every source, or null when none wants one.
     pub fn deadlineMs(self: Timers) ?i32 {
         var nearest: ?i32 = null;
         for (self.sources) |source| {

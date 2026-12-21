@@ -1,26 +1,11 @@
-//! Action-name grammar: the comptime action map (the `Action`
-//! union's void tags auto-derived, plus hand-maintained aliases,
-//! shadow-checked against tag names), the workspace-scoped
-//! verbs (`workspace_N`, `move_to_workspace_N`, `toggle_tag_N`),
-//! the `auto_terminal` substitution, and the exec-fallback typo
-//! warnings. Pure parsing -- the actions land on the Config via
-//! binds.zig, and core/input/keybinds.zig turns them into keycodes at
-//! buildKeybinds time.
+//! Action-name grammar and auto_terminal substitution.
 
 const std = @import("std");
-/// Largest 1-based workspace number tolerated by the action/command parser
-/// before subtracting 1. Command parsing is intentionally one more lenient
-/// than `types.max_workspace_number_1based`: `workspace_N` verbs map cleanly
-/// onto the top 1-based index (255 -> index 255 via 256 - 1).
 const max_workspace_command_1based = types.max_workspace_number_1based + 1;
 const fallback = @import("fallback");
 const log = std.log.scoped(.action_names);
 const types = @import("types");
 
-/// Cached terminal probe. `auto_terminal` is resolved at parse time so a user
-/// config gets the same substitution the embedded fallback always had -- the
-/// PATH walk is a sequence of blocking exec probes, so it runs at most once
-/// per process. Holds a `'static` string (see fallback.detectTerminal).
 var cached_terminal: ?[]const u8 = null;
 
 fn resolveAutoTerminal(allocator: std.mem.Allocator) ![]const u8 {
@@ -28,19 +13,12 @@ fn resolveAutoTerminal(allocator: std.mem.Allocator) ![]const u8 {
     return allocator.dupe(u8, cached_terminal.?);
 }
 
-/// Every action key, as one hand-maintained table: the `Action` union's
-/// void tag names are usable verbatim (auto-derived below); these entries add
-/// the aliases / payload-carrying spellings. Adding a union member needs only
-/// the union edit for its tag name; forgetting an intended alias fails the
-/// parser's unknown-action typo detection.
 const action_entries = [_]struct { key: []const u8, action: types.Action }{
-    // Void-variant aliases (legacy spellings of the auto-derived void tags).
     .{ .key = "close", .action = .{ .close_window = {} } },
     .{ .key = "kill", .action = .{ .close_window = {} } },
     .{ .key = "fullscreen", .action = .{ .toggle_fullscreen = {} } },
     .{ .key = "minimize", .action = .{ .minimize_window = {} } },
     .{ .key = "prompt", .action = .{ .toggle_prompt = {} } },
-    // Payload variant spellings (one enum payload each).
     .{ .key = "toggle_layout", .action = .{ .cycle_layout = .forward } },
     .{ .key = "toggle_layout_reverse", .action = .{ .cycle_layout = .reverse } },
     .{ .key = "increase_master", .action = .{ .set_master_width = .forward } },
@@ -67,14 +45,12 @@ const action_map: std.StaticStringMap(types.Action) = blk: {
     const info = @typeInfo(types.Action).@"union";
     var kvs: [info.field_names.len + action_entries.len]struct { []const u8, types.Action } = undefined;
     var n: usize = 0;
-    // Void tag names auto-generated from union fields.
     for (info.field_names, info.field_types) |name, T| {
         if (T == void) {
             kvs[n] = .{ name, @field(types.Action, name) };
             n += 1;
         }
     }
-    // Hand entries, checked against everything already in the table.
     for (action_entries) |a| {
         for (kvs[0..n]) |kv| {
             if (std.mem.eql(u8, kv[0], a.key))
@@ -86,10 +62,6 @@ const action_map: std.StaticStringMap(types.Action) = blk: {
     break :blk .initComptime(kvs[0..n]);
 };
 
-/// Workspace-scoped actions: one spec per base name, the single source of
-/// truth shared by resolveAndParseAction (which checks glob expansion against
-/// `workspace_action_bases`) and parseAction (which parses the direct
-/// `NAME_N` form into a payload-bearing action via `make`).
 const workspace_action_specs = [_]struct {
     base: []const u8,
     make: *const fn (u8) types.Action,
@@ -109,8 +81,6 @@ fn workspaceToggleTag(ws: u8) types.Action {
     return .{ .toggle_tag = ws };
 }
 
-/// Membership set of the workspace-action base names, derived from
-/// `workspace_action_specs` so the two stay in sync.
 pub const workspace_action_bases = std.StaticStringMap(void).initComptime(block: {
     var kvs: [workspace_action_specs.len]struct { []const u8, void } = undefined;
     for (workspace_action_specs, 0..) |spec, i| kvs[i] = .{ spec.base, {} };
@@ -124,10 +94,6 @@ fn tryParseWorkspace(command: []const u8, prefix: []const u8) ?u8 {
     return @intCast(num - 1);
 }
 
-/// Action verb stems used to spot a keybind action that was *meant* to be one
-/// of hana's built-in actions but is spelled wrong. Anything not matching one
-/// of these and not containing a shell metacharacter is treated as an ordinary
-/// exec command and left alone (e.g. "firefox", "foot", "/usr/bin/emacs").
 const action_verb_prefixes = [_][]const u8{
     "toggle_",     "increase_", "decrease_", "grow_",      "stack_", "swap_",
     "move_",       "move_to_",  "focus_",    "close_",     "kill_",  "minimize_",
@@ -135,10 +101,6 @@ const action_verb_prefixes = [_][]const u8{
     "pin_",
 };
 
-/// True when `cmd` is a bare identifier (letters, digits, underscores only,
-/// nothing a real shell command would need) that starts with a known action
-/// verb stem, i.e. it looks like a misspelled built-in action rather than a
-/// legitimate external program.
 fn looksLikeActionWord(cmd: []const u8) bool {
     if (cmd.len == 0) return false;
     for (cmd) |c| {
@@ -150,10 +112,6 @@ fn looksLikeActionWord(cmd: []const u8) bool {
     return false;
 }
 
-/// True when `cmd` still carries a `{kill}` token or a `{...}` placeholder
-/// fragment. The `{kill}` substitution runs before parseAction, so this should
-/// never be true for a config action; it is a defensive guard so an unresolved
-/// placeholder can never be handed to the shell verbatim.
 fn hasPlaceholderFragment(cmd: []const u8) bool {
     if (std.mem.indexOf(u8, cmd, "{kill}") != null) return true;
     const lbrace = std.mem.indexOfScalar(u8, cmd, '{') orelse return false;
@@ -165,19 +123,12 @@ pub fn parseAction(allocator: std.mem.Allocator, cmd: []const u8) !types.Action 
     inline for (workspace_action_specs) |spec| {
         if (tryParseWorkspace(cmd, spec.base ++ "_")) |ws| return spec.make(ws);
     }
-    // Resolved here, not in the fallback loader: a USER config binding
-    // "auto_terminal" would otherwise reach the shell verbatim, where it is
-    // not a command, so the bind parses fine and then silently does nothing.
     if (std.mem.eql(u8, cmd, "auto_terminal")) {
         return .{ .exec = try resolveAutoTerminal(allocator) };
     }
-    // The fallback is exec so any shell command can be bound, but a bare word
-    // resembling a built-in action is almost always a typo, and running it as
-    // an exec (which fails or does nothing) hides the mistake, so warn.
     if (looksLikeActionWord(cmd))
         log.warn("Unrecognized action '{s}': running it as an exec command: " ++
             "check the spelling (action names are matched exactly)", .{cmd});
-    // Never let an unresolved `{...}` placeholder reach the shell verbatim.
     if (hasPlaceholderFragment(cmd))
         log.warn("Action '{s}' still contains a '{{...}}' placeholder; executing it verbatim", .{cmd});
     return .{ .exec = try allocator.dupe(u8, cmd) };

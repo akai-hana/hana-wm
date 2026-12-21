@@ -149,7 +149,7 @@ Spectacle = "float"
 5 = ["steam", "steam.exe", "wine", "proton", "noita", "noita.exe", "osu!", "DDNet", "isaac-ng.exe", "java", "Minecraft", "Etterna", "ULTRAKILL", "ULTRAKILL.exe"]
 # Editors
 6 = ["emacs"]
-# Media
-7 = ["prismlauncher", "freetube", "gimp", "stremio", "stremio-enhanced", "mpv"]
-# Torrenting
-8 = ["deluge"]
+# Game launchers & Media editing
+7 = ["prismlauncher", "freetube", "gimp"]
+# Media & Torrenting
+8 = ["deluge", "stremio", "stremio-enhanced", "mpv"]

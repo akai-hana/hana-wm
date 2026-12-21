@@ -1034,7 +1034,7 @@ test "composed knob schema: the --dump-config-schema inventory is complete and v
     // The dump is a comptime constant (composed.knob_schema_json), so the
     // flag loads no config; this pins that the constant is REAL: it parses
     // as JSON, carries exactly one row per declared knob, and each row
-    // reports the type, default, range and reader the table guarantees.
+    // reports the type, default and range the table guarantees.
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, composed.knob_schema_json, .{});
     defer parsed.deinit();
     try testing.expect(std.meta.activeTag(parsed.value) == .array);
@@ -1071,7 +1071,7 @@ test "composed knob schema: the --dump-config-schema inventory is complete and v
     try testing.expectEqualStrings("bottom", position.object.get("values").?.array.items[1].string);
 
     const carousel = schemaRow(rows, "bar.carousel_enabled") orelse return error.CarouselMissing;
-    try testing.expectEqualStrings("title", carousel.object.get("reader").?.string);
+    try testing.expectEqualStrings("bool", carousel.object.get("type").?.string);
 
     const bg = schemaRow(rows, "bar.bg") orelse return error.BgMissing;
     try testing.expectEqualStrings("color", bg.object.get("type").?.string);

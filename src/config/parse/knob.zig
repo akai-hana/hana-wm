@@ -1,13 +1,4 @@
-//! Knob vocabulary + the generic reflection engine + the comptime coverage
-//! helper. Every scalar config knob is declared once, as data, in the fragment
-//! table that owns its field; this module owns the shared vocab and the engine
-//! that applies any table onto its fragment root (targets relative to that
-//! root: a bar knob reads `target = "bg"`, not `"bar.bg"`).
-//!
-//! `validateTable` turns three schema-wide requirements into per-fragment
-//! comptime checks: every target names a real field, every scalar leaf is
-//! either a knob target or listed bespoke, and every `needs` dependency is
-//! supplied by an earlier knob in the same table.
+//! Knob vocabulary and the reflection engine applying fragment knob tables.
 
 const std = @import("std");
 const log = std.log.scoped(.knob);
@@ -16,106 +7,55 @@ const types = @import("types");
 const scaling = @import("scaling");
 const color = @import("color");
 
-/// One accepted location for a knob: a section name and the key spelling
-/// used inside it.
 pub const Placement = struct {
     section: []const u8,
     key: []const u8,
 };
 
-/// Table-literal shorthand so entries stay one-liner-readable.
 pub fn place(section: []const u8, key: []const u8) Placement {
     return .{ .section = section, .key = key };
 }
 
-/// Plain knob with no `requires` gate.
 pub fn knob(places: []const Placement, target: []const u8, kind: Kind) Knob {
     return .{ .places = places, .target = target, .kind = kind };
 }
 
-/// Knob gated on `requires` (whole knob skipped unless that section exists).
 pub fn knobGated(places: []const Placement, target: []const u8, kind: Kind, requires: []const u8) Knob {
     return .{ .places = places, .target = target, .kind = kind, .requires = requires };
 }
 
-/// Knob whose only reader is the optional module `reader`.
-pub fn readerOf(places: []const Placement, target: []const u8, kind: Kind, reader: []const u8) Knob {
-    return .{ .places = places, .target = target, .kind = kind, .reader = reader };
-}
-
-/// How an enum-valued knob is parsed.
 pub const EnumRead = struct {
     T: type,
-    /// true = case-insensitive lookup through types.enumFromString (the alias
-    /// map, e.g. MasterSide's "l"/"left"); false = exact-case stringToEnum.
     ci: bool = false,
-    /// Warn (mentioning `default_label`) when the value doesn't parse;
-    /// otherwise fall back silently. Either way the field keeps its default.
     warn: bool = false,
     default_label: []const u8 = "",
 };
 
-/// What kind of value a knob accepts, and which reader enforces it.
-///
-/// Flat on purpose: each variant is ONE read-and-warn policy, dispatched in
-/// one arm of applyAll's switch. Folding the near-neighbours together would
-/// trade those arms for a flag apiece and push the branching back inside
-/// them -- more to read at the call site, not less.
 pub const Kind = union(enum) {
     b,
-    /// Integer with optional inclusive bounds (warn-and-revert outside).
     int: struct { T: type, min: ?comptime_int = null, max: ?comptime_int = null },
-    /// ScalableValue (px or %) rejecting negative raw .value with a warning.
     scalable: f32,
-    /// Assigned whenever present, NO local bound (master_width: validate()
-    /// owns the ratio/negative policy).
     scalable_free,
-    /// Optional ScalableValue; absent means "auto", a negative warns back to auto.
     auto_scalable,
-    /// Color accepting #RRGGBB / #RRGGBBAA / 0xRRGGBB / 0xRRGGBBAA / integer.
     color,
-    /// Color defaulting to the CURRENT value of a named sibling field of the
-    /// SAME fragment root (e.g. run_bg->bg); `copy_when_absent` also assigns
-    /// it when the knob's section is absent.
     color_from: []const u8,
-    /// Like color_from, but assigned only when the KEY itself exists.
     color_opt: []const u8,
-    /// [0,1] ratio: bare integers are percentages, `1` resolves to 1% with a warning.
     ratio,
-    /// [0,1] ratio that rejects bare integers (only a decimal or `%` parses);
-    /// `transparency` uses this so `= 1` can never be misread as 1%.
     ratio_strict,
-    /// Optional heap-dup'd string; absent leaves the field untouched.
     str,
-    /// Optional float; absent = null ("auto"). Out-of-range warns and reverts
-    /// to absent, matching `int`.
     opt_float: struct { min: f32, max: f32 },
-    /// Enum parsed per EnumRead.
     enum_read: EnumRead,
 };
 
 pub const Knob = struct {
-    /// Accepted locations, first-present-wins.
     places: []const Placement,
-    /// Dotted path from the fragment root to the field this knob feeds.
     target: []const u8,
     kind: Kind,
-    /// When non-empty the whole knob is skipped unless this section exists.
     requires: []const u8 = "",
-    /// Assign the fallback default even when no placement matched.
     copy_when_absent: bool = false,
-    /// Optional module stem that owns the knob's only reader.
-    reader: []const u8 = "",
-    /// Targets this knob READS to resolve its value (the sibling a
-    /// `color_from` falls back to), by dotted path. The ORDERING constraint
-    /// as data: without it a knob moved up would silently read the DEFAULT
-    /// instead of the configured sibling. `validateTable` makes it a build
-    /// failure.
     needs: []const []const u8 = &.{},
 };
 
-/// Resolves a dotted path from `root` to the FIELD TYPE it names, or null
-/// when any step is missing. Comptime only.
 fn fieldTypeAt(comptime root: type, comptime path: []const u8) ?type {
     comptime {
         var cur = root;
@@ -123,9 +63,7 @@ fn fieldTypeAt(comptime root: type, comptime path: []const u8) ?type {
         while (it.next()) |seg| {
             const idx = std.meta.fieldIndex(cur, seg) orelse return null;
             const t = @typeInfo(cur).@"struct".field_types[idx];
-            // Last segment is the answer even when its type is a struct
-            // (ScalableValue IS one); treating it as a waypoint would make
-            // every size knob look like a dangling path.
+            // Last segment is the answer even when its type is a struct (ScalableValue is one).
             if (it.peek() == null) return t;
             if (@typeInfo(t) != .@"struct" or t == f64) return null;
             cur = t;
@@ -134,11 +72,8 @@ fn fieldTypeAt(comptime root: type, comptime path: []const u8) ?type {
     }
 }
 
-/// The field type at the dotted `path`, or a build failure when it names
-/// nothing: declaration-time validity is established by `validateTable`.
 pub fn FieldType(comptime T: type, comptime path: []const u8) type {
     comptime {
-        // Ceiling on comptime work, not depth: one instantiation per target.
         @setEvalBranchQuota(50_000);
         return fieldTypeAt(T, path) orelse @compileError(
             "knob: '" ++ path ++ "' does not name a field of " ++ @typeName(T),
@@ -146,7 +81,6 @@ pub fn FieldType(comptime T: type, comptime path: []const u8) type {
     }
 }
 
-/// Mutable pointer to `base`'s field at the dotted `path`.
 inline fn walkPtr(comptime T: type, base: *T, comptime path: []const u8) *FieldType(T, path) {
     const dot = comptime std.mem.indexOfScalar(u8, path, '.');
     if (dot) |d| {
@@ -157,7 +91,6 @@ inline fn walkPtr(comptime T: type, base: *T, comptime path: []const u8) *FieldT
     return &@field(base, path);
 }
 
-/// Read-only view of `base`'s field at the dotted `path`.
 inline fn walkVal(comptime T: type, base: *const T, comptime path: []const u8) FieldType(T, path) {
     const dot = comptime std.mem.indexOfScalar(u8, path, '.');
     if (dot) |d| {
@@ -168,15 +101,10 @@ inline fn walkVal(comptime T: type, base: *const T, comptime path: []const u8) F
     return @field(base, path);
 }
 
-/// Read-only view of a fragment's target field (a read-only test seam, the
-/// mirror of applyAll's assignment).
 pub fn value(comptime CfgT: type, cfg: *const CfgT, comptime path: []const u8) FieldType(CfgT, path) {
     return walkVal(CfgT, cfg, path);
 }
 
-/// True when `t` names a field a knob table may own: bool, int, float, a
-/// config value type, a string slice, or an enum. Containers and nested
-/// structs are excluded -- they are the bespoke cases, declared per fragment.
 fn isScalarLeaf(comptime t: type) bool {
     if (t == types.ScalableValue or t == types.Color) return true;
     return switch (@typeInfo(t)) {
@@ -187,16 +115,8 @@ fn isScalarLeaf(comptime t: type) bool {
     };
 }
 
-/// The comptime contract every fragment runs on its OWN table, with its OWN
-/// Config as the root:
-///   1. every knob target names a real field (a typo otherwise parses and
-///      assigns into nothing -- no build fails);
-///   2. every scalar leaf is either a knob target or listed `bespoke`
-///      (otherwise it stays at its initializer forever -- a DEAD field);
-///   3. every bespoke entry names a real field (a stale exemption would let
-///      a future rename escape check 2);
-///   4. every `needs` dependency is supplied by an EARLIER knob in the same
-///      table (the base-colors-before-the-color_from-chain rule).
+/// Comptime contract: targets exist, scalar leaves are covered or bespoke,
+/// bespoke names exist, and `needs` precede their consumers.
 pub fn validateTable(
     comptime CfgT: type,
     comptime knobs: []const Knob,
@@ -209,9 +129,8 @@ pub fn validateTable(
                 "knob table: target '" ++ k.target ++ "' does not name a field of " ++ @typeName(CfgT),
             );
         }
-        // Plain comptime string accumulation, not an ArrayList: a method call
-        // on a local list resolves to the UNBOUND `append` in a
-        // container-scope comptime block and reports a bogus arity error.
+        // Plain comptime string accumulation: calling append on a local ArrayList
+        // in container-scope comptime resolves to the unbound method.
         var unclaimed: []const u8 = "";
         var unclaimed_n: usize = 0;
         const cfg_info = @typeInfo(CfgT).@"struct";
@@ -256,8 +175,6 @@ pub fn validateTable(
     }
 }
 
-/// Warn-and-return-default for an out-of-range value, shared by getInRange's
-/// integer path so the warning wording lives once.
 fn reject(
     comptime T: type,
     key: []const u8,
@@ -273,8 +190,6 @@ fn reject(
     return default;
 }
 
-/// Returns `default` when the key is absent, the wrong type, or out of range
-/// (values are warn-and-revert, not clamped).
 fn getInRange(
     comptime T: type,
     section: *parser.Section,
@@ -292,9 +207,7 @@ fn getInRange(
         }
     }
     const i = section.getAsOrWarn(i64, key) orelse return default;
-    // The type's own span, checked BEFORE the cast so no @intCast trap is
-    // reachable: minInt fits i64 for every int (unsigned minInt is 0);
-    // maxInt is clamped because u64's does not. Then the knob's min/max.
+    // Check the type's span before casting so @intCast cannot trap.
     const lo: i64 = std.math.minInt(T);
     const hi: i64 = @min(std.math.maxInt(T), std.math.maxInt(i64));
     if (i < lo) return reject(i64, key, i, "below minimum", lo, default);
@@ -305,10 +218,6 @@ fn getInRange(
     return val;
 }
 
-/// Reads `section.key` as a ScalableValue, warn-and-return-`default` below
-/// `min`. `fallback_label` names the fallback in the warning ("default" or
-/// "auto"). Only a lower bound on the raw `.value` is enforced (no meaningful
-/// ceiling), enough to reject a negative like `gap_width = -50`.
 fn getScalableInRange(
     section: *parser.Section,
     key: []const u8,
@@ -327,14 +236,6 @@ fn getScalableInRange(
     return val;
 }
 
-/// Reads `section.key` into a [0.0, 1.0] ratio, falling back to `default`
-/// when the key is absent or out of range.
-///
-/// `ints_are_percent` selects the bare-integer policy: the legacy one
-/// (`.ratio`) reads a bare integer as a percentage 0-100 (`= 1` resolving to
-/// 1% with a warning); the strict one (`.ratio_strict`) rejects bare integers
-/// outright, so `transparency = 1` reverts to the default instead of being
-/// misread as 1% while `= 1.0` means 100%.
 fn getRatio(comptime ints_are_percent: bool, section: *parser.Section, key: []const u8, default: f32) f32 {
     const val = section.get(key) orelse return default;
     if (val.asScalar(i64)) |i| {
@@ -344,8 +245,6 @@ fn getRatio(comptime ints_are_percent: bool, section: *parser.Section, key: []co
                 return default;
             }
             if (i == 1) {
-                // Ambiguous (1% or 1.0); resolves to 1% per the percentages
-                // rule, but warn so a user who meant 1.0 writes `1.0`/`100%`.
                 log.warn("{s} value 1 is ambiguous (1% or 1.0 ratio?); " ++
                     "treating as 1%. Use '1.0' or '100%' for 100%.", .{key});
                 return 0.01;
@@ -374,7 +273,7 @@ fn getRatio(comptime ints_are_percent: bool, section: *parser.Section, key: []co
             "{s} value '{s}' is quoted; write it unquoted (e.g. {s} = 0.5), using default",
             .{ key, str, key },
         )
-    else if (val != .array) // a non-string, non-number scalar (boolean, ...)
+    else if (val != .array)
         log.warn(
             "{s} expects a number or ratio, got an unreadable value; using default",
             .{key},
@@ -382,21 +281,12 @@ fn getRatio(comptime ints_are_percent: bool, section: *parser.Section, key: []co
     return default;
 }
 
-/// Dupes `val` into `*view`, freeing the previous value first. `*view` must
-/// already hold a heap allocation (or null), so Config.deinit frees every
-/// owned string unconditionally. Dupe BEFORE free: the key-absent fallback
-/// passes `view.*` as `val`.
 pub fn assignStr(allocator: std.mem.Allocator, view: *?[]const u8, val: []const u8) !void {
     const copy = try allocator.dupe(u8, val);
     if (view.*) |old| allocator.free(old);
     view.* = copy;
 }
 
-/// Applies every knob of `knobs` from a parsed Document onto `cfg` (a
-/// fragment root). The single table-driven scalar pass; OOM from string dupes
-/// propagates; everything else warns-and-reverts in place. The
-/// document-global palette must already be collected before color knobs read.
-/// Does NOT lint the document or run any bespoke tail -- the caller's job.
 pub fn applyAll(
     comptime CfgT: type,
     doc: *parser.Document,
@@ -410,9 +300,6 @@ pub fn applyAll(
             if (doc.getSection(k.requires) == null) break :knob;
         }
         const hit: ?struct { sec: *parser.Section, key: []const u8 } = blk: {
-            // First section present wins; only its paired key spelling is read
-            // (presence of `[tiling.layouts.master-stack]` makes flat
-            // `[tiling]` master_count unrecognized).
             for (k.places) |pl| {
                 if (doc.getSection(pl.section)) |sec| break :blk .{ .sec = sec, .key = pl.key };
             }
@@ -465,7 +352,6 @@ pub fn applyAll(
             },
             .opt_float => |spec| if (hit) |h| {
                 if (h.sec.getAsOrWarn(f32, h.key)) |v| {
-                    // Out of range warns and leaves the field null (auto).
                     if (v < spec.min or v > spec.max) {
                         log.warn(
                             "{s}.{s} = {d} is outside {d}..{d}; ignoring and detecting instead",
@@ -494,20 +380,6 @@ pub fn applyAll(
     }
 }
 
-// ---------------------------------------------------------------------------
-// The knob schema dump backing `hana --dump-config-schema`.
-//
-// The tables are comptime data with a validated contract; this renders them
-// -- plus each field's default, which lives in the fragment root's field
-// initializers rather than in the table -- to a machine-readable JSON array
-// at COMPILE time. The flag is then a print of one constant string: no
-// config is loaded, no file is read, no display or diagnostics are needed,
-// and every build mode sees the identical inventory.
-// ---------------------------------------------------------------------------
-
-/// One knob's schema row. `places` are the accepted `section.key` spellings
-/// (first-present-wins at parse time); `default`, `range` and `values` are
-/// pre-rendered JSON (null/number/bool bare, strings quoted+escaped).
 pub const SchemaEntry = struct {
     places: []const []const u8,
     target: []const u8,
@@ -516,21 +388,13 @@ pub const SchemaEntry = struct {
     range: []const u8,
     values: []const []const u8,
     requires: []const u8,
-    reader: []const u8,
 };
 
-/// A fragment's knob table paired with the root type that owns the field
-/// defaults the dump reports (the table itself carries no defaults).
 pub const SchemaTable = struct {
     root: type,
     knobs: []const Knob,
 };
 
-/// Collects every table's entries in declaration order -- core first, then
-/// the discovered fragments in owner order; the generated composed module
-/// passes exactly that list. A fragment without a `knobs` decl contributes
-/// none, so deleting an optional subsystem shortens the inventory with the
-/// rest of its config trace.
 pub fn collectSchema(comptime tables: []const SchemaTable) []const SchemaEntry {
     comptime {
         @setEvalBranchQuota(400_000);
@@ -544,8 +408,6 @@ pub fn collectSchema(comptime tables: []const SchemaTable) []const SchemaEntry {
     }
 }
 
-/// The inventory as a pretty JSON array, one object per knob. Comptime, so
-/// the flag's runtime cost is a single write of a constant string.
 pub fn schemaJson(comptime entries: []const SchemaEntry) []const u8 {
     comptime {
         @setEvalBranchQuota(400_000);
@@ -565,8 +427,7 @@ pub fn schemaJson(comptime entries: []const SchemaEntry) []const u8 {
                 if (vi != 0) s = s ++ ",";
                 s = s ++ jsonString(v);
             }
-            s = s ++ "],\"requires\":" ++ jsonString(e.requires) ++
-                ",\"reader\":" ++ jsonString(e.reader) ++ "}";
+            s = s ++ "],\"requires\":" ++ jsonString(e.requires) ++ "}";
             if (i + 1 != entries.len) s = s ++ ",";
             s = s ++ "\n";
         }
@@ -574,8 +435,6 @@ pub fn schemaJson(comptime entries: []const SchemaEntry) []const u8 {
     }
 }
 
-/// One row: every accepted spelling, the value family, the rendered default,
-/// the local range, and the enum's allowed spellings (empty otherwise).
 fn schemaEntry(comptime root: type, comptime k: Knob) SchemaEntry {
     comptime {
         var places: []const []const u8 = &.{};
@@ -594,12 +453,10 @@ fn schemaEntry(comptime root: type, comptime k: Knob) SchemaEntry {
             .range = rangeOf(k.kind),
             .values = valueLabels(k.kind),
             .requires = k.requires,
-            .reader = k.reader,
         };
     }
 }
 
-/// The TOML-level value family: what the user may spell for this knob.
 fn typeLabel(comptime kind: Kind) []const u8 {
     return switch (kind) {
         .b => "bool",
@@ -613,8 +470,6 @@ fn typeLabel(comptime kind: Kind) []const u8 {
     };
 }
 
-/// Inclusive bounds as "min..max" (absent side omitted), "" when the kind
-/// has no local bound (the policy lives in validate() instead).
 fn rangeOf(comptime kind: Kind) []const u8 {
     return switch (kind) {
         .int => |i| blk: {
@@ -629,9 +484,6 @@ fn rangeOf(comptime kind: Kind) []const u8 {
     };
 }
 
-/// The enum type's variant names, the spellings an `enum_read` knob accepts
-/// (exact-case spelling; `ci` aliases resolve case-insensitively on top).
-/// Empty for every non-enum kind.
 fn valueLabels(comptime kind: Kind) []const []const u8 {
     return switch (kind) {
         .enum_read => |er| comptime blk: {
@@ -643,9 +495,6 @@ fn valueLabels(comptime kind: Kind) []const []const u8 {
     };
 }
 
-/// One default as a JSON token: strings quoted+escaped, null/bool/numbers
-/// bare, enums by tag, ScalableValue in its TOML spelling ("24" / "50%"),
-/// colors as "0xAARRGGBB" (packed alpha + RGB).
 fn fmtDefault(comptime kind: Kind, comptime T: type, comptime v: T) []const u8 {
     comptime {
         const is_color = switch (kind) {
@@ -676,7 +525,6 @@ fn fmtDefault(comptime kind: Kind, comptime T: type, comptime v: T) []const u8 {
     }
 }
 
-/// A JSON string token: quoted, with the escapes a config value can need.
 fn jsonString(comptime s: []const u8) []const u8 {
     comptime {
         var out: []const u8 = "\"";

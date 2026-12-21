@@ -1,7 +1,4 @@
-//! Config file discovery: ceiling-bounded read/merge (`include` joining one
-//! level deep), the config-dir walk, and the user-config search order.
-//! A config dir contributes exactly ONE file (`entry_file`) plus its
-//! `include`s; other top-level `.toml` files are inert, never merged.
+//! Config discovery: bounded file reads, one-level includes, and search paths.
 
 const std = @import("std");
 const log = std.log.scoped(.discover);
@@ -10,29 +7,16 @@ const composed = @import("composed");
 
 pub const max_file_bytes = 1024 * 1024;
 
-/// Ceilings for ONE config load. `max_file_bytes` bounds a single file; these
-/// two bound the load as a whole (thousands of small files / include names all
-/// stay under the per-file cap). Exceeding either FAILS the load rather than
-/// warning and skipping: silently dropping config files yields a config that
-/// is subtly NOT the user's. Both bounds sit far above any real config.
 pub const max_config_files = 128;
 const max_total_config_bytes = 8 * 1024 * 1024;
 
-/// The files one load consumed, in merge order, plus their running byte total.
-/// Both counters move in one place (`mergeAndRecord`), the choke point every
-/// read passes through, so a new file-reading path cannot forget to check them.
 pub const ReadSet = struct {
     paths: std.ArrayList([]const u8) = .empty,
     bytes: usize = 0,
 };
 
-/// Initial allocation for the read-with-growth path (stat failed or reported
-/// zero, e.g. procfs/sysfs/pipes). Doubles until the whole file is read.
 const read_growth_initial_bytes = 64 * 1024;
 
-/// Reads `path`, returning `error.FileTooLarge` when it exceeds
-/// `max_file_bytes`. The returned slice may alias a larger allocation (loading
-/// is arena-backed, so all ownership is released together by the arena reset).
 pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const io = std.Options.debug_io;
     const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| {
@@ -40,21 +24,15 @@ pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         return err;
     };
     defer file.close(io);
-    // A successful stat reporting size 0 is as untrustworthy as a failed one:
-    // procfs/sysfs/pipes report 0 while carrying content, so they take the
-    // same read-with-growth path.
+    // Procfs/sysfs/pipes report size 0 while carrying content.
     const stat: ?std.Io.File.Stat = file.stat(io) catch null;
     const known_size: usize = if (stat) |st| size: {
         if (st.size > max_file_bytes) return error.FileTooLarge;
         break :size @intCast(st.size);
     } else 0;
 
-    // One spare byte past the stat size: an unchanged file reports EOF there,
-    // avoiding a grow-then-shrink realloc around one extra read. A stat that
-    // lied still grows through the loop below (and hits the ceiling check).
+    // One spare byte past stat size lets an unchanged file hit EOF without shrinking.
     const initial: usize = if (known_size > 0) known_size + 1 else read_growth_initial_bytes;
-    // Single ownership throughout: the armed errdefer frees the whole buffer
-    // exactly once on every error path.
     var buf = try allocator.alloc(u8, initial);
     errdefer allocator.free(buf);
     var total: usize = 0;
@@ -64,35 +42,22 @@ pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
             buf = try allocator.realloc(buf, buf.len * 2);
         }
         const n = try file.readPositionalAll(io, buf[total..], total);
-        if (n == 0) break; // EOF
+        if (n == 0) break;
         total += n;
     }
     if (total > max_file_bytes) return error.FileTooLarge;
     if (total == buf.len) return buf;
-    // Hand the caller an owned buffer of the exact size; shrinking via realloc
-    // transfers ownership instead of leaking a subslice the caller would
-    // double-free.
     return allocator.realloc(buf, total);
 }
 
-/// Reads and parses the .toml at `path`, returning null for an empty file.
-/// `allocator` must be arena-backed: the file buffer and the parsed Document
-/// alias it, released together by the caller's load-scoped arena reset.
 pub fn parseTomlFile(allocator: std.mem.Allocator, path: []const u8) !?ParsedToml {
     const raw = try readFileAlloc(allocator, path);
     if (raw.len == 0) return null;
-    // `raw.len`, not a stat: the count of bytes actually READ, so the load
-    // ceiling cannot be evaded by a file whose stat lies.
     return .{ .doc = try parser.parse(allocator, raw, path), .bytes = raw.len };
 }
 
-/// A parsed file plus the number of bytes it came from.
 pub const ParsedToml = struct { doc: parser.Document, bytes: usize };
 
-/// The ReadSet choke point: byte ceiling, tally, merge into `dst`, log and
-/// path record. Every contributing file passes through here. A file that
-/// fails before reaching this is not recorded, so `read` holds exactly the
-/// files that contributed.
 pub fn mergeAndRecord(
     allocator: std.mem.Allocator,
     dst: *parser.Document,
@@ -113,9 +78,6 @@ pub fn mergeAndRecord(
     try read.paths.append(allocator, path);
 }
 
-/// Read-merge-log path `include` resolution takes: refuse an over-limit tree
-/// BEFORE the read it was about to do, then read (skipping a broken file with
-/// `had_errors` set) and hand bookkeeping to mergeAndRecord.
 fn parseAndMerge(
     allocator: std.mem.Allocator,
     dst: *parser.Document,
@@ -123,17 +85,12 @@ fn parseAndMerge(
     path: []const u8,
     comptime msg: []const u8,
 ) !?parser.Document {
-    // Ceiling first, so a tree over the limit costs a counter check rather
-    // than the read it was about to do.
     if (read.paths.items.len >= max_config_files) {
         log.err("Config load reads more than {d} files (at '{s}'); refusing to continue. " ++
             "A config dir or include list that large is almost certainly not a config.", .{ max_config_files, path });
         return error.TooManyConfigFiles;
     }
-    // Warn-and-skip is the "never crash on bad config" path `include`
-    // resolution takes: a bad file marks the destination `had_errors` rather
-    // than propagating. An entry file or single-file location deliberately
-    // does NOT take this path (see config.parseFileDoc).
+    // Included files warn-and-skip so bad config never crashes the WM.
     const parsed = parseTomlFile(allocator, path) catch |err| {
         dst.had_errors = true;
         log.warn("Skipping '{s}': {}", .{ path, err });
@@ -147,10 +104,6 @@ fn parseAndMerge(
     return owned.doc;
 }
 
-/// Merges files listed in `include = [...]` from `src_doc` into `dst`;
-/// `dir_path` is the base for relative paths. Includes resolve one level deep
-/// only: an included file's own `include` is skipped, keeping the graph
-/// cycle-free by construction (no cycle-detection machinery).
 pub fn mergeIncludes(
     allocator: std.mem.Allocator,
     dst: *parser.Document,
@@ -158,11 +111,6 @@ pub fn mergeIncludes(
     read: *ReadSet,
     dir_path: []const u8,
 ) !void {
-    // Each included file is merged into `dst` while we walk `src_doc`'s
-    // `include` list; the arena never moves an existing allocation, so the
-    // `includes` slice stays valid. The `include` key is copied into `dst` by
-    // mergeDocumentsInto, so mark it consumed there too (warnUnconsumed
-    // would otherwise flag it as a typo).
     dst.root.markConsumed("include");
     const inc_val = src_doc.root.get("include") orelse return;
     const includes = inc_val.asArray() orelse {
@@ -190,11 +138,6 @@ fn sliceLessThan(_: void, a: []u8, b: []u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-/// Collects the `*.toml` files directly inside `dir_path` (alphabetical
-/// order; subdirectories only via explicit `include`), excluding the
-/// embedded `fallback.toml`. The caller owns the returned list and strings.
-/// Does NOT decide what loads -- that is `entry_file` plus its `include`s --
-/// it is the inventory the two reports below are written against.
 fn discoverDirNames(allocator: std.mem.Allocator, dir_path: []const u8) !std.ArrayList([]u8) {
     var names: std.ArrayList([]u8) = .empty;
     errdefer {
@@ -229,18 +172,8 @@ fn discoverDirNames(allocator: std.mem.Allocator, dir_path: []const u8) !std.Arr
     return names;
 }
 
-/// The one file a config directory auto-loads, relative to the directory
-/// root. Everything else is inert until this file names it in `include`.
-/// Also the name the single-file search locations resolve, so "the entry
-/// file" is spelled once for both branches.
 pub const entry_file = "config.toml";
 
-/// Reports every top-level `*.toml` in `dir_path` the load did NOT consume.
-/// A dropped-in file is inert until an `include` names it -- and an inert
-/// file the user meant to be live is the silent-drop failure this module's
-/// ceilings exist to prevent. Membership is checked against `read` (what was
-/// actually read), so a named-but-broken file is reported beside its own
-/// parse warning. Intended for the load's arena allocator.
 pub fn warnInertSiblings(allocator: std.mem.Allocator, dir_path: []const u8, read: *const ReadSet) void {
     var names = discoverDirNames(allocator, dir_path) catch return;
     defer {
@@ -263,11 +196,6 @@ pub fn warnInertSiblings(allocator: std.mem.Allocator, dir_path: []const u8, rea
     }
 }
 
-/// Reports a config dir that holds `.toml` files but no `entry_file`: the
-/// search skips such a directory, and skipping it SILENTLY would boot
-/// whatever config answers next with nothing on stderr to explain the tree on
-/// disk. No report when there is nothing to skip -- an absent or empty
-/// directory is the ordinary "no config here" the search walks past.
 pub fn warnEntrylessDir(allocator: std.mem.Allocator, dir_path: []const u8) void {
     var names = discoverDirNames(allocator, dir_path) catch return;
     defer {
@@ -277,26 +205,10 @@ pub fn warnEntrylessDir(allocator: std.mem.Allocator, dir_path: []const u8) void
     log.warn("Config dir '{s}' has no {s}; ignoring its {d} .toml file(s)", .{ dir_path, entry_file, names.items.len });
 }
 
-/// Errors that mean "nothing to load HERE", so the search moves on without a
-/// warning. One list shared by the dir and file loops so they cannot drift.
-/// (NotDir is inert for a single-file path, which is why one set fits both.)
-///
-/// The pinned-snapshot branch in `loadConfigDefault` also treats fatal load
-/// errors as non-fatal: a broken snapshot must not swap the embedded fallback
-/// over an otherwise-fine user config, so it falls through to the normal
-/// search instead of propagating them.
 const silent_missing = [_]anyerror{ error.FileNotFound, error.NotDir };
 
-/// Load failures that mean "this config cannot be used", as opposed to "there
-/// is nothing here". Handled identically at both ends: `load` (boot) falls
-/// back to the embedded config; the reload path lets them propagate so the
-/// live config is kept. Named so the search's hard-fail list, boot's fallback
-/// list, and the pinned-snapshot fall-through cannot drift apart.
 pub fn isFatalLoadError(err: anyerror) bool {
     return switch (err) {
-        // InvalidConfig is part of the list: a fragment's validate fails
-        // inside composed.parse, so an out-of-range value must propagate
-        // exactly like a TOML parse failure rather than warn-and-skip.
         error.ConfigParseFailed, error.TooManyConfigFiles, error.TooManyConfigBytes, error.InvalidConfig => true,
         else => false,
     };
@@ -309,10 +221,6 @@ pub fn tryLoadOrWarn(
     comptime err_msg: []const u8,
 ) !?composed.Config {
     return loader(allocator, path) catch |err| {
-        // A parse error must reach the caller: on reload it makes the swap
-        // fail so the live config is kept; at boot `load` falls back to the
-        // embedded config. Swallowing it here would silently install the
-        // fallback over a user's typo'd config.
         if (isFatalLoadError(err)) return err;
         for (silent_missing) |e| if (err == e) return null;
         log.warn(err_msg, .{ path, err });
@@ -320,11 +228,6 @@ pub fn tryLoadOrWarn(
     };
 }
 
-/// The directory and single-file locations searched for a user config, in
-/// priority order. Single source of truth shared by the loader
-/// (loadConfigDefault) so the search order cannot drift; loadConfigDefault
-/// also reports which source supplied the config, so the reload path needs
-/// no separate existence probe.
 pub const SearchPaths = struct {
     xdg_dir: []u8,
     local_dir: []u8,
@@ -339,13 +242,8 @@ pub const SearchPaths = struct {
     }
 };
 
-/// The shape every search location's loader has: both the dir and
-/// single-file loaders take exactly (allocator, path).
 pub const LoadFn = *const fn (std.mem.Allocator, []const u8) anyerror!composed.Config;
 
-/// The user-config search order, declared ONCE. Adding a location is a new
-/// enum tag plus one line in `loadConfigDefault`'s switch; the priority order,
-/// loader, "nothing here" error set and warn wording all follow the tag.
 pub const search_order = [_]SearchLoc{
     .xdg_dir,
     .local_dir,
@@ -355,31 +253,16 @@ pub const search_order = [_]SearchLoc{
 
 pub const SearchLoc = enum { xdg_dir, local_dir, xdg_file, local_file };
 
-/// XDG config-home resolution, the one place that policy lives.
-///
-/// `$XDG_CONFIG_HOME` wins when set AND non-empty; otherwise `$HOME/.config`.
-/// An EMPTY value counts as unset, per the XDG spec and for a concrete
-/// reason: joining `""` with the app name yields a RELATIVE path, so
-/// `XDG_CONFIG_HOME=""` would silently redirect the search to the cwd -- a
-/// config that boots differently depending on where hana was started.
 pub fn configHome(buf: []u8, xdg: ?[]const u8, home: []const u8) ![]const u8 {
     if (xdg) |x| {
         if (x.len != 0) return std.fmt.bufPrint(buf, "{s}", .{x}) catch error.NameTooLong;
     }
-    // The caller passes "/" for an unset HOME (so the result stays absolute);
-    // a bare "{s}/.config" would then be "//.config" -- harmless, but it
-    // leaks into every warning and path comparison that mentions the config
-    // home. Join semantics, not string concatenation.
     if (home.len != 0 and home[home.len - 1] == '/')
         return std.fmt.bufPrint(buf, "{s}.config", .{home}) catch error.NameTooLong;
     return std.fmt.bufPrint(buf, "{s}/.config", .{home}) catch error.NameTooLong;
 }
 
 pub fn searchPaths(allocator: std.mem.Allocator) !SearchPaths {
-    // An unset or empty HOME taken as "/" with no word to the user would
-    // silently become `/.config/hana` and then `./config/` -- a WM that came
-    // up with a different config than every other launch. Name the
-    // substitution instead.
     const home: []const u8 = if (std.c.getenv("HOME")) |h| blk: {
         const s = std.mem.span(h);
         break :blk if (s.len == 0) "/" else s;
@@ -389,16 +272,10 @@ pub fn searchPaths(allocator: std.mem.Allocator) !SearchPaths {
     };
     const xdg_config_home: ?[]const u8 = if (std.c.getenv("XDG_CONFIG_HOME")) |ch| blk: {
         const s = std.mem.span(ch);
-        // Empty means unset (XDG spec) -- see configHome. Passing it on
-        // as-is would make the config dir relative to the cwd.
         break :blk if (s.len == 0) null else s;
     } else null;
     var ch_buf: [std.fs.max_path_bytes]u8 = undefined;
     const config_home = try configHome(&ch_buf, xdg_config_home, home);
-    // Joined through a stack buffer and duped once: `fs.path.join` allocates
-    // its result in the arena, and this is an intermediate (the owned copy
-    // below is what SearchPaths returns) -- an arena-allocated join would be
-    // freed only by the arena reset, a leak the load-scoped-arena tests catch.
     var xdg_buf: [std.fs.max_path_bytes]u8 = undefined;
     const xdg_dir = try allocator.dupe(u8, try std.fmt.bufPrint(&xdg_buf, "{s}/hana", .{config_home}));
     errdefer allocator.free(xdg_dir);

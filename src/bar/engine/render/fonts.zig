@@ -1,36 +1,27 @@
-//! Pango font book: the layout/description/metrics lifecycle for one draw
-//! target (`FontBook`), the one-shot text run, the metric probe, the
-//! sized-font list, and the Xft->Pango name conversion.
+//! Pango font state, one-shot text runs, measurement cache, and bar metric
+//! resolution. Metric policy is pure over an injected probe; live adapters
+//! sit at the bottom.
 
 const std = @import("std");
 const log = std.log.scoped(.fonts);
+const core = @import("core");
+const scale = @import("dpi");
+const types = @import("types");
 const bar_config = @import("bar.config");
 const bindings = @import("bindings");
 
-/// Default point size for scaled metrics; also the size in the fallback
-/// font description, so the last-resort font and the metric probe always
-/// agree. Lives HERE so this file needs no metrics import (metrics.zig's
-/// probe adapters import this file; the number must not force a cycle).
+/// Default point size for scaled metrics and the fallback font description.
 pub const default_scaled_font_size: u16 = 10;
 
-/// Fallback Pango description when no configured font loads: monospace at
-/// `default_scaled_font_size`.
+/// Fallback Pango description when no configured font loads.
 pub const default_fallback_font: [:0]const u8 =
     std.fmt.comptimePrint("monospace:size={d}", .{default_scaled_font_size});
 
 const fallbackFont = default_fallback_font;
 
-/// One piece of text together with the exact Pango state it will be
-/// measured and painted with: its own layout, attribute list, and font
-/// description.
-///
-/// The point is that the state is NOT shared. A measure is a SIDE EFFECT --
-/// it sets the layout's text -- so on one shared layout, measuring a string
-/// and then painting something else paints the measurement unless the text
-/// is reset; style attributes attached for one draw and not detached change
-/// every LATER draw. A run's layout is private, and its attributes die with
-/// it. Draw helpers are infallible: a failed run measures 0 and paints
-/// nothing.
+/// One piece of text together with its own Pango layout, attributes and font
+/// description. State is not shared: measuring sets the layout text and style
+/// attributes persist until unref'd, so sharing would leak between draws.
 pub const TextRun = struct {
     /// Null exactly when the run could not be built; every method tolerates it.
     layout: ?*bindings.PangoLayout = null,
@@ -38,13 +29,11 @@ pub const TextRun = struct {
     /// Size-suffixed description, borrowed from the FontBook.
     sized_font: ?*bindings.PangoFontDescription = null,
 
-    /// Width in pixels of the run's text, 0 for an empty run.
     pub fn measure(self: *TextRun) u16 {
         const l = self.layout orelse return 0;
         var width: c_int = undefined;
         bindings.pango_layout_get_pixel_size(l, &width, null);
-        const w: c_int = std.math.clamp(width, 0, @as(c_int, std.math.maxInt(u16)));
-        return @intCast(w);
+        return @intCast(std.math.clamp(width, 0, @as(c_int, std.math.maxInt(u16))));
     }
 
     pub fn deinit(self: *TextRun) void {
@@ -57,24 +46,17 @@ pub const TextRun = struct {
     }
 };
 
-/// Bound on the text-width cache: a full cache is cleared wholesale rather
-/// than evicted entry-by-entry -- a measure is cheap to recompute.
+/// A full cache clears wholesale; measuring is cheap to recompute.
 const measure_cache_max: u32 = 512;
-
-/// `sized_px` sentinel for "no size override" (the key carries the dimension
-/// so a sized measure can join without colliding with an unsized one).
+/// Sentinel for "no size override" in the content-keyed measure key.
 const no_sized_px: u16 = std.math.maxInt(u16);
 
-/// Cache key: measured text content plus the style bits and size that derived
-/// its width. Content-keyed, never pointer-keyed (a font swap would alias).
 const MeasureKey = struct {
-    /// Borrowed on lookup, owned by the map on insert (`MeasureEntry`).
     text: []const u8,
     props: u8,
     sized_px: u16,
 };
 
-/// Map payload: the width plus the owned text backing `MeasureKey.text`.
 const MeasureEntry = struct {
     owned_text: []const u8,
     width: u16,
@@ -96,39 +78,25 @@ const MeasureContext = struct {
 
 const MeasureCache = std.HashMapUnmanaged(MeasureKey, MeasureEntry, MeasureContext, 80);
 
-/// Owns all Pango font state for one draw target: the layout, the resolved
-/// base font description, its cached metrics, and the size-suffixed
-/// description the indicator-glyph path needs.
-///
-/// One owner. `loadFont` is the only thing that swaps the base description,
-/// so the sized cache key is just `sized_px` -- no pointer comparison. The
-/// text-width cache follows the same rule: keyed by TEXT CONTENT + style
-/// bits + size, never by a pointer; a font swap drops every width.
+/// Owns all Pango font state for one draw target. Widths are keyed by text
+/// content + style bits + size, never pointers; a font swap drops every width.
 pub const FontBook = struct {
     allocator: std.mem.Allocator,
     pango_layout: *bindings.PangoLayout,
     current_font_desc: ?*bindings.PangoFontDescription = null,
     /// Cached (ascent, descent) in pixels; invalidated by loadFont.
     cached_metrics: ?struct { i16, i16 } = null,
-    /// Bounded (text, style bits, size) -> pixel width map. Replaces a
-    /// per-call Pango layout alloc for the common case of measuring the same
-    /// label repeatedly. Cleared wholesale, not LRU: a measure is cheap.
     measure_cache: MeasureCache = .empty,
-    /// Uncached (real Pango) measures since construction; the observable
-    /// a "static label measures once per config" test asserts against.
+    /// Real Pango measures since construction (observable for cache tests).
     measure_misses: u32 = 0,
-    /// Size-suffixed copy of `current_font_desc`, rebuilt only when
-    /// `sized_px` differs. Never outlives a base-description swap.
+    /// Size-suffixed copy of `current_font_desc`, rebuilt when `sized_px` differs.
     sized_desc: ?*bindings.PangoFontDescription = null,
     sized_px: u16 = 0,
-    /// The description the layout currently has set, so a sized draw can skip
-    /// the set/restore pair when it is already the sized one.
+    /// Description currently set on `pango_layout`.
     layout_font: ?*bindings.PangoFontDescription = null,
 
     pub fn deinit(self: *FontBook) void {
         self.clearMeasureCache();
-        // clearMeasureCache retains the map's metadata allocation; only the
-        // real teardown releases it.
         self.measure_cache.deinit(self.allocator);
         if (self.sized_desc) |d| bindings.pango_font_description_free(d);
         if (self.current_font_desc) |desc| bindings.pango_font_description_free(desc);
@@ -145,13 +113,12 @@ pub const FontBook = struct {
     fn loadFont(self: *FontBook, font_name: []const u8) !void {
         const pango_name_z = try convertFontName(self.allocator, font_name);
         defer self.allocator.free(pango_name_z);
-        const new_desc = bindings.pango_font_description_from_string(pango_name_z.ptr);
-        var desc = new_desc;
+        var desc = bindings.pango_font_description_from_string(pango_name_z.ptr);
         if (desc == null) {
             log.warn("Failed to load font '{s}', using default", .{font_name});
             desc = bindings.pango_font_description_from_string(fallbackFont);
         }
-        // Install the new description only after it exists so a failed
+        // Install only after the new description exists so a failed
         // conversion cannot leave `current_font_desc` dangling.
         if (self.current_font_desc) |old| bindings.pango_font_description_free(old);
         self.current_font_desc = desc;
@@ -162,9 +129,8 @@ pub const FontBook = struct {
         self.invalidateSized();
     }
 
-    /// Drops the size-suffixed copy after a base-description swap. The
-    /// layout may still reference the freed sized description, so re-seat
-    /// it on the base; the next sized draw sets its own before painting.
+    /// Drops the sized copy after a base swap; the layout may still reference
+    /// the freed sized description, so re-seat it on the base.
     fn invalidateSized(self: *FontBook) void {
         if (self.sized_desc) |d| bindings.pango_font_description_free(d);
         self.sized_desc = null;
@@ -175,13 +141,10 @@ pub const FontBook = struct {
         }
     }
 
-    /// The base description scaled to `size_px`, cached by size alone. The
-    /// only failure is having no base description to copy.
     fn sizedDesc(self: *FontBook, size_px: u16) !*bindings.PangoFontDescription {
         const desc = self.current_font_desc orelse return error.NoFont;
         if (self.sized_desc == null or self.sized_px != size_px) {
-            // Copy FIRST, then free the old: freeing before the copy leaves
-            // a dangling `sized_desc` if the copy fails.
+            // Copy before freeing the old so a copy failure cannot dangle.
             const temp = bindings.pango_font_description_copy(desc) orelse
                 return error.PangoDescCopyFailed;
             if (self.sized_desc) |old| bindings.pango_font_description_free(old);
@@ -192,8 +155,6 @@ pub const FontBook = struct {
         return self.sized_desc.?;
     }
 
-    /// Returns (ascent, descent) in pixels; cached per font description,
-    /// invalidated by loadFont.
     pub fn getMetrics(self: *FontBook) struct { i16, i16 } {
         if (self.cached_metrics) |m| return m;
         const metrics = bindings.pango_context_get_metrics(
@@ -208,21 +169,14 @@ pub const FontBook = struct {
         return .{ ascent, descent };
     }
 
-    /// Measures `text` with no style, through the bounded width cache. A
-    /// hit returns the stored width; a miss builds a throwaway run and stores.
     pub fn measureTextWidth(self: *FontBook, text: []const u8) u16 {
         return self.measureCached(text, .{}, null);
     }
 
-    /// Measures `text` with `props` styling through the same cache. Styled
-    /// and unstyled measures of one string are distinct keys, so a width can
-    /// never be served from an entry that measured something else.
     pub fn measureTextWidthStyled(self: *FontBook, text: []const u8, props: bar_config.SegmentProps) u16 {
         return self.measureCached(text, props, props.size);
     }
 
-    /// Cache lookup by content; on a miss, measure in a throwaway run and
-    /// store. `measure_misses` counts the real Pango measures.
     fn measureCached(self: *FontBook, text: []const u8, props: bar_config.SegmentProps, sized_px: ?u16) u16 {
         const key = MeasureKey{ .text = text, .props = props.styleBits(), .sized_px = sized_px orelse no_sized_px };
         if (self.measure_cache.get(key)) |entry| return entry.width;
@@ -234,9 +188,8 @@ pub const FontBook = struct {
         return width;
     }
 
-    /// Inserts an owned copy of `key`'s text plus the measured width. An
-    /// allocation failure (or a full cache) just leaves the entry unstored:
-    /// the width is still returned, so a full cache never fails a measure.
+    /// An allocation failure or full cache leaves the entry unstored; the
+    /// width is still returned.
     fn storeMeasure(self: *FontBook, key: MeasureKey, width: u16) void {
         if (self.measure_cache.count() >= measure_cache_max) self.clearMeasureCache();
         const owned = self.allocator.dupe(u8, key.text) catch return;
@@ -247,16 +200,13 @@ pub const FontBook = struct {
         };
     }
 
-    /// Frees every owned key text and empties the map, retaining capacity;
-    /// called on a base-description swap (`loadFont`) and at `deinit`.
     fn clearMeasureCache(self: *FontBook) void {
         var it = self.measure_cache.valueIterator();
         while (it.next()) |entry| self.allocator.free(entry.owned_text);
         self.measure_cache.clearRetainingCapacity();
     }
 
-    /// Builds a run for `text` under `props` (and `sized_px` when non-null),
-    /// with its own layout. Never errors: a failed run is empty.
+    /// Builds a private run for `text`; never errors (a failed run is empty).
     pub fn beginRun(
         self: *FontBook,
         text: []const u8,
@@ -266,8 +216,6 @@ pub const FontBook = struct {
         const l = bindings.pango_layout_new(bindings.pango_layout_get_context(self.pango_layout)) orelse
             return .{};
         var run = TextRun{ .layout = l };
-        // Sized runs need a base description to copy. Unsized runs fall back
-        // to Pango's default when none is loaded.
         if (sized_px) |px| {
             const sized = self.sizedDesc(px) catch {
                 run.deinit();
@@ -284,9 +232,7 @@ pub const FontBook = struct {
         return run;
     }
 
-    /// Builds a book around a fresh Pango layout on `ctx`. The ONLY place
-    /// a layout is created: the live context and the probe both go through
-    /// it, so a change to layout setup cannot reach one path and miss the other.
+    /// Single layout-creation path shared by live contexts and probes.
     pub fn initBook(allocator: std.mem.Allocator, ctx: *bindings.cairo_t, dpi: f32) !FontBook {
         return .{
             .allocator = allocator,
@@ -294,8 +240,7 @@ pub const FontBook = struct {
         };
     }
 
-    /// Loads `font_names` into a throwaway detached book and returns its
-    /// metrics. Single layout-bootstrap path shared by the probe and live context.
+    /// Loads `font_names` into a throwaway book and returns its metrics.
     pub fn probe(
         allocator: std.mem.Allocator,
         dpi: f32,
@@ -303,7 +248,6 @@ pub const FontBook = struct {
     ) ?FontMetrics {
         const surface = bindings.cairo_image_surface_create(.ARGB32, 1, 1) orelse return null;
         defer bindings.cairo_surface_destroy(surface);
-        // The cairo context exists only to obtain the Pango layout.
         const ctx = bindings.cairo_create(surface) orelse return null;
         defer bindings.cairo_destroy(ctx);
         var book = initBook(allocator, ctx, dpi) catch return null;
@@ -326,13 +270,10 @@ inline fn pxToPango(px: u16) f64 {
     return @as(f64, @floatFromInt(px)) * bindings.pango_scale;
 }
 
-/// Builds a one-shot attribute list encoding the non-default flags of
-/// `props`, or null when no flags are set. Caller owns the returned list.
+/// One-shot attribute list encoding the non-default flags of `props`.
 fn buildStyleAttrs(props: bar_config.SegmentProps) ?*bindings.PangoAttrList {
     if (props.isDefault()) return null;
     const list = bindings.pango_attr_list_new() orelse return null;
-    // On a partial attribute-creation failure, unref the list (which frees
-    // any attrs already inserted) and degrade to unstyled drawing.
     if (props.underline) {
         const attr = bindings.pango_attr_underline_new(.SINGLE) orelse {
             bindings.pango_attr_list_unref(list);
@@ -357,34 +298,23 @@ fn buildStyleAttrs(props: bar_config.SegmentProps) ?*bindings.PangoAttrList {
     return list;
 }
 
-// One-shot font metrics probing (used by the bar height / font-size calc).
-
 /// Font metrics pair (ascent, descent) in pixels.
 pub const FontMetrics = struct { ascent: i16, descent: i16 };
 
-/// Owned, size-suffixed copies of the configured font list. A VALUE that
-/// owns what it built: every entry is an owned copy, so deinit has nothing
-/// to infer. Ownership is never read back from the live config -- inferring
-/// it from POINTER IDENTITY is wrong whenever a config swap between build
-/// and free (a reload mid-frame) hands out a borrowed entry to free or an
-/// owned one to leak. `fonts` and `font_size` are REQUIRED: a trial-size
-/// prober passes the trial; a bar drawer passes resolved metrics.
+/// Owned, size-suffixed copies of the configured font list. Every entry is an
+/// owned copy so deinit never infers ownership from live config pointers.
 pub const SizedFontList = struct {
     allocator: std.mem.Allocator,
     items: [][]const u8,
 
     pub fn build(allocator: std.mem.Allocator, fonts: []const []const u8, font_size: u16) !SizedFontList {
         const items = try allocator.alloc([]const u8, fonts.len);
-        // A later allocPrint can fail after earlier entries were copied; free
-        // those partial entries too, not just the outer slice.
         var built: usize = 0;
         errdefer {
             for (items[0..built]) |s| allocator.free(s);
             allocator.free(items);
         }
         for (fonts, items) |f, *out| {
-            // Even at font_size 0 this COPIES rather than borrowing: every
-            // entry must be owned for deinit to need no inference.
             out.* = if (font_size > 0)
                 try std.fmt.allocPrint(allocator, "{s}:size={}", .{ f, font_size })
             else
@@ -407,9 +337,8 @@ fn createPangoLayout(ctx: *bindings.cairo_t, dpi: f32) !*bindings.PangoLayout {
     return layout;
 }
 
-/// Converts Xft `"FontName:size=N:weight=bold"` (or a comma-joined fallback
-/// chain) to Pango `"FontName,OtherFont Bold N"`. Comma-joined families stay
-/// a Pango family list, so multi-font configs get real per-glyph fallback.
+/// Converts Xft `"FontName:size=N:weight=bold"` (or a comma-joined chain) to
+/// Pango `"FontName,OtherFont Bold N"`; commas stay a Pango fallback list.
 fn convertFontName(allocator: std.mem.Allocator, xft_name: []const u8) ![:0]const u8 {
     if (std.mem.indexOfScalar(u8, xft_name, ':') == null and
         std.mem.indexOfScalar(u8, xft_name, ',') == null)
@@ -425,8 +354,6 @@ fn convertFontName(allocator: std.mem.Allocator, xft_name: []const u8) ![:0]cons
     var fonts = std.mem.splitScalar(u8, xft_name, ',');
     var first_family = true;
     while (fonts.next()) |font| {
-        // Bound each family to its own Xft spec. The description is
-        // family-first, so emit families up front and let option tokens trail.
         if (!first_family) try result.append(allocator, ',');
         first_family = false;
 
@@ -465,4 +392,82 @@ fn convertFontName(allocator: std.mem.Allocator, xft_name: []const u8) ![:0]cons
     }
 
     return result.toOwnedSliceSentinel(allocator, 0);
+}
+
+// Derived bar metrics: pure policy over injected inputs plus live adapters.
+
+/// Trial point size for measuring configured fonts; only the ascent+descent
+/// ratio matters, so the absolute value cancels out.
+const probe_trial_pt: u16 = 100;
+
+pub const Metrics = struct {
+    font_size: u16 = default_scaled_font_size,
+    height: u16 = 0,
+};
+
+pub const Inputs = struct {
+    font_size: types.ScalableValue,
+    /// `null` means the fonts decide the height.
+    height: ?types.ScalableValue = null,
+    screen_height: u16,
+};
+
+pub const Probe = *const fn (trial_pt: u16) ?u32;
+
+/// A configured height is final; a percentage font size refines against it;
+/// with no configured height the fonts decide.
+pub fn resolve(in: Inputs, probe: Probe) Metrics {
+    const base = scale.scaleFontSizeForHeight(in.font_size, in.screen_height);
+
+    if (in.height) |h| {
+        const height = scale.scaleBarHeight(h, in.screen_height);
+        if (in.font_size.is_percentage) {
+            if (percentageOf(in, height, probe)) |size| {
+                return .{ .font_size = size, .height = height };
+            }
+        }
+        return .{ .font_size = base, .height = height };
+    }
+
+    const total = probe(base) orelse
+        return .{ .font_size = base, .height = scale.bar_height_policy.default_px };
+    // Cap before i32 cast: Probe is public and may return maxInt(u32).
+    const measured: i32 = @intCast(@min(total, std.math.maxInt(i32)));
+    return .{ .font_size = base, .height = scale.clampBarHeight(@max(1, measured)) };
+}
+
+fn percentageOf(in: Inputs, bar_height: u16, probe: Probe) ?u16 {
+    const trial = probe_trial_pt;
+    const total = probe(trial) orelse return null;
+    const px_per_pt = @as(f32, @floatFromInt(@max(1, total))) /
+        @as(f32, @floatFromInt(trial));
+    const max_size_pt = @as(f32, @floatFromInt(bar_height)) / px_per_pt;
+    const cfg_pct = in.font_size.value / 100.0;
+    const clamped = std.math.clamp(
+        max_size_pt * cfg_pct,
+        1.0,
+        @as(f32, std.math.maxInt(u16)),
+    );
+    return @as(u16, @intFromFloat(@round(clamped)));
+}
+
+pub fn resolveBarMetrics() Metrics {
+    const cs = core.getState();
+    return resolve(.{
+        .font_size = cs.config.bar.font_size,
+        .height = cs.config.bar.height,
+        .screen_height = cs.screen.height_in_pixels,
+    }, probeTextHeight);
+}
+
+/// Configured fonts' ascent+descent at a trial point size, or null.
+fn probeTextHeight(trial_pt: u16) ?u32 {
+    const cs = core.getState();
+    var sized = SizedFontList.build(cs.alloc, cs.config.bar.fonts.items, trial_pt) catch return null;
+    defer sized.deinit();
+    const m = FontBook.probe(cs.alloc, core.dpi(), sized.items) orelse return null;
+    // Floor negative totals to "no measurement" before the unsigned cast.
+    const total: i32 = @as(i32, m.ascent) + @as(i32, m.descent);
+    if (total <= 0) return null;
+    return @intCast(total);
 }

@@ -1,4 +1,4 @@
-//! The center-row layout math (bar/center_row.zig), lifted out of
+//! The center-row layout math (bar/render.zig), lifted out of
 //! bar.zig so the budget/share derivation is unit-testable without a
 //! live bar, a DrawContext, or Pango -- the metrics.zig pattern: pure
 //! policy over injected inputs.
@@ -11,7 +11,7 @@
 const std = @import("std");
 const testing = std.testing;
 
-const center_row = @import("center_row");
+const render = @import("render");
 const segmod = @import("segment");
 const bar_config = @import("bar.config");
 
@@ -23,15 +23,15 @@ const self_ticking_ids = segmod.self_ticking_ids;
 test "centerShare splits evenly, leftmost slots carry the remainder" {
     // 100 across 3: 34/33/33 -- the leading slot carries the extra
     // pixel, so the shares sum to exactly 100 with no residue.
-    try testing.expectEqual(@as(u16, 34), center_row.centerShare(100, 3, 0));
-    try testing.expectEqual(@as(u16, 33), center_row.centerShare(100, 3, 1));
-    try testing.expectEqual(@as(u16, 33), center_row.centerShare(100, 3, 2));
+    try testing.expectEqual(@as(u16, 34), render.centerShare(100, 3, 0));
+    try testing.expectEqual(@as(u16, 33), render.centerShare(100, 3, 1));
+    try testing.expectEqual(@as(u16, 33), render.centerShare(100, 3, 2));
     // Exact division: no remainder to distribute.
-    try testing.expectEqual(@as(u16, 25), center_row.centerShare(100, 4, 3));
+    try testing.expectEqual(@as(u16, 25), render.centerShare(100, 4, 3));
     // A single slot takes the whole budget.
-    try testing.expectEqual(@as(u16, 100), center_row.centerShare(100, 1, 0));
+    try testing.expectEqual(@as(u16, 100), render.centerShare(100, 1, 0));
     // A zero budget splits to zero, whatever the count.
-    try testing.expectEqual(@as(u16, 0), center_row.centerShare(0, 3, 2));
+    try testing.expectEqual(@as(u16, 0), render.centerShare(0, 3, 2));
 }
 
 fn centerLayout(segments: []const []const u8) !bar_config.BarLayout {
@@ -44,7 +44,7 @@ test "centerRowBudget is empty for non-center rows" {
     var lay = bar_config.BarLayout{ .position = .left, .segments = .empty };
     defer lay.segments.deinit(testing.allocator);
     const frame = segmod.Frame{};
-    const budget = center_row.centerRowBudget(lay, 1000, 10, &frame, 0);
+    const budget = render.centerRowBudget(lay, 1000, 10, &frame, 0);
     try testing.expectEqual(@as(u16, 0), budget.remaining);
     try testing.expectEqual(@as(u16, 0), budget.center_count);
 }
@@ -57,7 +57,7 @@ test "centerRowBudget reserves a trailing gap per non-center segment" {
     const frame = segmod.Frame{};
     var lay = try centerLayout(&.{ "nosuch_a", "nosuch_b" });
     defer lay.segments.deinit(testing.allocator);
-    const budget = center_row.centerRowBudget(lay, 300, 10, &frame, 0);
+    const budget = render.centerRowBudget(lay, 300, 10, &frame, 0);
     try testing.expectEqual(@as(u16, 0), budget.center_count);
     // claim = 2 gaps = 20, off the 290-px clamped budget.
     try testing.expectEqual(@as(u16, 290 - 20), budget.remaining);
@@ -69,7 +69,7 @@ test "centerRowBudget counts a center slot without measuring it" {
     const frame = segmod.Frame{};
     var lay = try centerLayout(&.{"title"});
     defer lay.segments.deinit(testing.allocator);
-    const budget = center_row.centerRowBudget(lay, 300, 10, &frame, 0);
+    const budget = render.centerRowBudget(lay, 300, 10, &frame, 0);
     try testing.expectEqual(@as(u16, 1), budget.center_count);
     try testing.expectEqual(@as(u16, 290), budget.remaining);
 }
@@ -81,12 +81,12 @@ test "centerRowBudget floors a thin budget at the title minimum" {
     const frame = segmod.Frame{};
     var lay = try centerLayout(&.{"title"});
     defer lay.segments.deinit(testing.allocator);
-    const budget = center_row.centerRowBudget(lay, 150, 100, &frame, 0);
+    const budget = render.centerRowBudget(lay, 150, 100, &frame, 0);
     try testing.expectEqual(@as(u16, 1), budget.center_count);
     try testing.expectEqual(@as(u16, segmod.title_min_width), budget.remaining);
     // Below the floor entirely the ceiling wins: the budget is the
     // whole (tiny) row, not a phantom reservation off-screen.
-    const tiny = center_row.centerRowBudget(lay, 50, 10, &frame, 0);
+    const tiny = render.centerRowBudget(lay, 50, 10, &frame, 0);
     try testing.expectEqual(@as(u16, 50), tiny.remaining);
 }
 
@@ -115,5 +115,5 @@ test "mergedClockWidth is the max self-ticker span plus double padding" {
         if (segmod.segmentAt(cid).measureString) |ms|
             expected = @max(expected, stubWidth({}, ms(), config.segmentProps(segmod.segmentAt(cid).name)) + 2 * padding);
     }
-    try testing.expectEqual(expected, center_row.mergedClockWidth({}, &config, height, stubWidth));
+    try testing.expectEqual(expected, render.mergedClockWidth({}, &config, height, stubWidth));
 }

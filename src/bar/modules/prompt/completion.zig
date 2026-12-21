@@ -1,9 +1,7 @@
-//! The prompt's completion provider: the sorted `$PATH` executable table,
-//! the ghost-completion suffix, and the run-history ring (newest first,
-//! persisted append-only under `$HOME`). The in-memory state lives in this
-//! module's fixed globals so hot lookups never allocate; history loading is
-//! the one allocating path (a bounded tail-read buffer plus a dedup map per
-//! file). The package core (`prompt.zig`) owns activation and key routing.
+//! The prompt's completion provider: the sorted `$PATH` executable table, the
+//! ghost suffix, and the run-history ring (newest first, append-only under
+//! `$HOME`). Fixed globals keep hot lookups allocation-free; only history
+//! loading allocates (one bounded tail read plus a dedup set).
 
 const std = @import("std");
 
@@ -11,28 +9,24 @@ const log = std.log.scoped(.completion);
 const spawn = @import("spawn");
 const fallback = @import("fallback");
 const snapshot = @import("snapshot");
-const editor = @import("editor");
 
 const max_completions: usize = 1024;
 const max_completion_len: usize = 64;
 const max_history: usize = 128;
-const max_history_line: usize = editor.default_max_input;
-// History-file path scratch size (HOME + suffix); shared by the append and
-// load paths so the two buffers can't drift apart.
+// Matches the prompt's input capacity: a longer line could never be typed.
+const max_history_line: usize = 256;
+// History-file path scratch (HOME + suffix), shared by append and load.
 const history_path_buf_len = 512;
 
-/// drun history path relative to $HOME; shared by the append and the
-/// load-order list so both spell the same file.
+/// drun history path relative to $HOME, shared by append and load.
 const run_history_suffix = ".local/share/drun/history";
 
 const CompState = struct {
-    // Completion table: `max_completions` fixed 65-byte zero-terminated slots,
-    // embedded in the global so no allocation/partial-OOM bookkeeping exists.
-    // `comp_count` is the live length; slots beyond it are stale.
+    // `max_completions` fixed zero-terminated slots; `comp_count` is the live
+    // length and later slots are stale.
     comp_names: [max_completions][max_completion_len + 1:0]u8 = @splat(@splat(0)),
     comp_count: usize = 0,
 
-    // Ghost text: the completion suffix shown dimmed after the cursor.
     ghost_buf: [max_completion_len:0]u8 = @splat(0),
     ghost_len: usize = 0,
 
@@ -40,44 +34,38 @@ const CompState = struct {
     hist_count: usize = 0,
     hist_head: usize = 0,
     is_hist_loaded: bool = false,
-    // Tracks whether the $PATH scan has run at all, separate from comp_count:
-    // a legitimately empty result leaves comp_count at 0, and gating on that
-    // would re-scan $PATH on every activation.
+    // Attempted-at-all flag, separate from comp_count: an empty result must not
+    // re-scan $PATH on every activation.
     is_completions_loaded: bool = false,
 };
 
 var g: CompState = .{};
 
-/// The current ghost-completion suffix (empty when none). The slice aliases
-/// this module's storage and is valid until the next table or history
-/// rebuild -- the lifetime the caller's buffer already had.
+/// The current ghost suffix (empty when none); valid until the next table or
+/// history rebuild.
 pub fn ghost() []const u8 {
     return g.ghost_buf[0..g.ghost_len];
 }
 
-/// Clears the ghost suffix (prompt activation resets it).
 pub fn clearGhost() void {
     g.ghost_len = 0;
 }
 
-/// True once the `$PATH` scan has been ATTEMPTED (a legitimately
-/// empty result still counts), so activation never re-scans.
+/// True once the `$PATH` scan has been attempted (an empty result counts).
 pub fn isCompletionsLoaded() bool {
     return g.is_completions_loaded;
 }
 
-/// True once the history files have been loaded, so activation
-/// never re-reads them.
+/// True once the history files have been loaded.
 pub fn isHistLoaded() bool {
     return g.is_hist_loaded;
 }
 
-/// Scan every directory in $PATH and collect executable names into the static
-/// completion table. Called once on first activation.
+/// Scan every `$PATH` directory for executable names. Called once on first
+/// activation.
 pub fn loadCompletions() void {
     g.comp_count = 0;
-    // Mark attempted up front: a missing $PATH or an empty result must not
-    // re-trigger the scan on the next activation.
+    // Mark attempted up front so a missing $PATH never re-triggers the scan.
     g.is_completions_loaded = true;
     const path_env_ptr = std.c.getenv("PATH") orelse return;
     const path_env = std.mem.span(path_env_ptr);
@@ -86,16 +74,13 @@ pub fn loadCompletions() void {
 
     var dir_it = fallback.dirIterator(path_env);
     outer: while (dir_it.next()) |dir_path| {
-        // `cwd()` keeps a relative $PATH entry relative; an absolute entry is
-        // opened as-is. A missing or unreadable directory is simply skipped.
         var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch continue;
         defer dir.close(io);
 
         var entries = dir.iterate();
         while (entries.next(io) catch null) |entry| {
-            // `unknown` (a filesystem without d_type) stays a candidate: it
-            // rules out only "obviously not a plain file"; the executable
-            // probe inside isRunnableFile is the real test.
+            // `unknown` (no d_type) stays a candidate; the executable probe is
+            // the real test.
             if (entry.kind != .unknown and entry.kind != .file and entry.kind != .sym_link) continue;
             if (!isRunnableFile(dir_path, entry.name)) continue;
             if (offerCompletion(entry.name)) break :outer;
@@ -111,9 +96,7 @@ pub fn loadCompletions() void {
     }.lt);
 }
 
-/// True when `name` under `dir_path` is an executable regular file, so it can
-/// be offered as a command completion. Filters empty/oversized/dot-prefixed
-/// names and probes the joined path.
+/// True when `name` under `dir_path` is an executable regular file.
 fn isRunnableFile(dir_path: []const u8, name: []const u8) bool {
     if (name.len == 0 or name.len > max_completion_len) return false;
     if (name[0] == '.') return false;
@@ -122,8 +105,8 @@ fn isRunnableFile(dir_path: []const u8, name: []const u8) bool {
     return fallback.exeInDir(&full_path_buf, dir_path, name);
 }
 
-/// Stores `name` into the next completion slot. Returns true when the table is
-/// full and the $PATH scan should stop.
+/// Stores `name` into the next slot. Returns true when the table is full and
+/// the scan should stop.
 fn offerCompletion(name: []const u8) bool {
     const slot = &g.comp_names[g.comp_count];
     @memcpy(slot[0..name.len], name);
@@ -132,9 +115,7 @@ fn offerCompletion(name: []const u8) bool {
     return g.comp_count >= max_completions;
 }
 
-/// Binary searches the sorted completion table for the first entry >= `prefix`.
-/// Returns the insertion index (0..comp_count); existence is an eql() at the
-/// returned index, inlined at the call site.
+/// First index whose entry is `>= prefix`; existence is an eql() there.
 fn compLowerBound(prefix: []const u8) usize {
     var lo: usize = 0;
     var hi: usize = g.comp_count;
@@ -153,8 +134,7 @@ fn histEntry(i: usize) []const u8 {
     return std.mem.sliceTo(&g.hist_entries[(g.hist_head + i) % max_history], 0);
 }
 
-/// Clamps `suffix` into g.ghost_buf/g.ghost_len.  Shared by both updateGhost
-/// branches, which only differ in how they find the match.
+/// Clamps `suffix` into g.ghost_buf/g.ghost_len.
 inline fn setGhost(suffix: []const u8) void {
     const n = @min(suffix.len, max_completion_len);
     @memcpy(g.ghost_buf[0..n], suffix[0..n]);
@@ -163,13 +143,8 @@ inline fn setGhost(suffix: []const u8) void {
 
 /// The word under the cursor: the buffer up to the cursor, back to the last
 /// space, as {token, byte offset of the token's first byte}.
-///
-/// Word-at-cursor is what the completion sources need: they match a token,
-/// not a prefix of a line. `cursor` is passed rather than read so the split
-/// is a pure function of (buffer, cursor), testable without module state.
 const WordAtCursor = struct {
     token: []const u8,
-    /// Byte offset of `token` within the buffer it came from.
     start: usize,
 };
 
@@ -179,27 +154,16 @@ pub fn wordAtCursor(buf: []const u8, cursor: usize) WordAtCursor {
     return .{ .token = upto[start..], .start = start };
 }
 
-/// Where a candidate match comes from.
-///
-/// The two sources need different lookups -- one walks a ring newest first,
-/// the other binary-searches a sorted table -- but they are the same QUESTION
-/// ("what extends this token?"), and a union keeps the priority order in one
-/// place instead of two loops kept in sync by hand.
+/// Where a candidate match comes from. History outranks executables.
 pub const CompletionSource = enum {
-    /// The history ring, newest entry first: what the user actually ran
-    /// before, which outranks anything merely installed.
+    /// The history ring, newest entry first.
     history,
-    /// The sorted executable table, lower-bounded to the first entry >=
-    /// `token`. The first entry past the bound that starts with the token and
-    /// is longer IS the lexicographically first match, since the table is
-    /// sorted (not necessarily the shortest extension).
+    /// The sorted executable table, lower-bounded to the first entry >= token.
     executables,
 };
 
-/// Ghost for `token` from `source`, or null when that source has no
-/// completion. The suffix only: `setGhost` receives text to APPEND to what is
-/// already typed. Returned slices point into the module's own storage (the
-/// ring and comp table), valid until the next table or history rebuild.
+/// Ghost suffix for `token` from `source`, or null when none. Returned slices
+/// alias module storage until the next table or history rebuild.
 fn completeToken(token: []const u8, source: CompletionSource) ?[]const u8 {
     if (token.len == 0) return null;
     return switch (source) {
@@ -209,18 +173,13 @@ fn completeToken(token: []const u8, source: CompletionSource) ?[]const u8 {
 }
 
 /// Completion suffix from one history entry, or null when it cannot extend
-/// `token`. Pure, so the "match the token under the cursor, not the entry's
-/// first word" rule is pinned without the module's global ring.
+/// `token`. Matches the token under the CURSOR, not the entry's first word, so
+/// "git ch" completes from "git checkout".
 pub fn historyCompletion(token: []const u8, entry: []const u8) ?[]const u8 {
     if (token.len == 0 or entry.len == 0) return null;
-    // Match the token under the CURSOR, not the entry's first word: a
-    // multi-word history line completes its last-word continuation, so
-    // "git ch" can complete from "git checkout".
     const target = wordAtCursor(entry, entry.len).token;
     if (target.len <= token.len) return null;
     if (!std.mem.startsWith(u8, target, token)) return null;
-    // `target` is already split at the last space, so the rest of the token
-    // is the completion suffix.
     const rest = target[token.len..];
     return if (rest.len == 0) null else rest;
 }
@@ -244,21 +203,17 @@ fn completeFromExecutables(token: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Recompute the ghost-text suggestion based on the current buffer.
+/// Recompute the ghost-text suggestion for `buf`/`cursor`.
 /// Priority: history (newest first) -> any executable match.
-/// INSERT mode only, and only with the cursor at the end of the buffer: a
-/// ghost is a suggestion about text about to be appended, which a mid-buffer
-/// cursor has no room for. `vim_state` is the package core's editor state.
-pub fn updateGhost(vim_state: *const editor.EditorState) void {
+/// Insert mode only, and only with the cursor at the end of the buffer: a
+/// ghost is a suggestion about text about to be appended.
+pub fn updateGhost(is_insert: bool, buf: []const u8, cursor: usize) void {
     g.ghost_len = 0;
 
-    if (vim_state.mode != .insert or vim_state.len == 0 or
-        vim_state.cursor != vim_state.len) return;
+    if (!is_insert or buf.len == 0 or cursor != buf.len) return;
 
-    // The token under the cursor, so an ARGUMENT completes. The cost of the
-    // scan is nil because the buffer is at most `max_input` (256) bytes and
-    // every candidate lookup below reads it anyway.
-    const word = wordAtCursor(vim_state.buf[0..vim_state.len], vim_state.len);
+    // The token under the cursor, so an ARGUMENT completes.
+    const word = wordAtCursor(buf, buf.len);
     if (word.token.len == 0) return;
 
     for ([_]CompletionSource{ .history, .executables }) |source| {
@@ -269,13 +224,11 @@ pub fn updateGhost(vim_state: *const editor.EditorState) void {
     }
 }
 
-/// Prepend `cmd` to the in-memory history ring (newest at index 0), shifting
-/// entries right by one slot. Returns true when the entry was inserted;
-/// empty, oversized, and consecutive-duplicate commands are no-ops.
+/// Prepend `cmd` to the in-memory ring (newest at index 0). Empty, oversized
+/// and consecutive-duplicate commands are rejected.
 fn histPrepend(cmd: []const u8) bool {
     if (cmd.len == 0 or cmd.len > max_history_line) return false;
-    // Skip consecutive duplicates (shell convention): when the newest entry
-    // already equals this command, re-running it must not stack the ring.
+    // Shell convention: re-running the newest command must not stack the ring.
     if (g.hist_count > 0 and std.mem.eql(u8, histEntry(0), cmd)) return false;
 
     g.hist_head = if (g.hist_head == 0) max_history - 1 else g.hist_head - 1;
@@ -314,8 +267,8 @@ fn histAppendToFile(cmd: []const u8) void {
         return;
     };
 
-    // `truncate = false` appends: the create options have no append flag,
-    // so the write offset comes from the current end of file.
+    // `truncate = false` appends: there is no append flag, so the write offset
+    // comes from the current end of file.
     var file = std.Io.Dir.cwd().createFile(io, file_path, .{
         .truncate = false,
         .permissions = @fromBackingInt(@intCast(snapshot.restricted_file_mode)),
@@ -339,8 +292,8 @@ fn histAppendToFile(cmd: []const u8) void {
 }
 
 /// Parse one line from a shell history file into `out`, returning its length
-/// (0 to skip).  Understands fish `"- cmd: ..."`, zsh `": <ts>:<elapsed>;..."` or
-/// bare lines, and bash/run bare lines (`#` timestamp markers skipped).
+/// (0 to skip). Understands fish `"- cmd: ..."`, zsh `": <ts>:<elapsed>;..."`
+/// and bare lines; bash `#` timestamp markers are skipped.
 fn histParseLine(line: []const u8, out: []u8) usize {
     if (line.len == 0) return 0;
 
@@ -363,27 +316,23 @@ fn histParseLine(line: []const u8, out: []u8) usize {
     return cmd.len;
 }
 
-/// Fixed byte window read from a history file's tail: an overgrown
-/// file must not push its newest entries out of reach of one bounded read.
+/// Fixed tail-read window, so an overgrown file cannot push its newest entries
+/// out of reach of one bounded read.
 const hist_read_window: usize = 256 * 1024 - 1;
 
-/// Load the newest `budget` distinct entries from `path` into the in-memory
-/// ring. Entries are picked newest-first (so dedup keeps the most recent
-/// occurrence), then inserted oldest-first so `histPrepend` leaves the newest
-/// entry at index 0.
-/// One history-file line's span into the read window: written together
-/// on every scan step, read together when the line is consumed.
+/// One history-file line's span into the read window.
 const LineSpan = struct { start: usize, end: usize };
 
+/// Load the newest `budget` distinct entries from `path` into the ring: picked
+/// newest-first (dedup keeps the most recent occurrence), inserted oldest-first
+/// so `histPrepend` leaves the newest at index 0.
 fn histLoadFile(allocator: std.mem.Allocator, path: []const u8, budget: usize) void {
     if (budget == 0 or g.hist_count >= max_history) return;
     const io = std.Options.debug_io;
     const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return;
     defer file.close(io);
 
-    // History semantics want the NEWEST entries, which live at the file's
-    // tail. Position the read window at EOF - window so an overgrown file
-    // can't push recent entries out of the fixed read.
+    // Newest entries live at the tail, so position the window at EOF - window.
     const fsize: u64 = if (file.stat(io) catch null) |st| st.size else 0;
     const read_off: u64 = if (fsize > hist_read_window) fsize - hist_read_window else 0;
 
@@ -399,10 +348,8 @@ fn histLoadFile(allocator: std.mem.Allocator, path: []const u8, budget: usize) v
         text = text[nl + 1 ..];
     }
 
-    // Only the trailing max_lines lines are eligible: history consumers walk
-    // them newest-first, so dropping the head of an overgrown file keeps the
-    // freshest entries visible. The spans live in a ring indexed modulo
-    // max_lines.
+    // Only the trailing max_lines lines are eligible; consumers walk them
+    // newest-first, so dropping the head keeps the freshest entries visible.
     const max_lines = max_history * 2;
     var spans: [max_lines]LineSpan = undefined;
     var total: usize = 0;
@@ -417,8 +364,7 @@ fn histLoadFile(allocator: std.mem.Allocator, path: []const u8, budget: usize) v
 
     var out_line: [max_history_line]u8 = undefined;
 
-    // Build a hash set of already-loaded entries so duplicate detection is O(1)
-    // instead of O(n^2).  Pre-populate with any entries that were prepended by
+    // Hash set for O(1) duplicate detection, pre-populated with entries from
     // earlier histLoadFile calls in the same session.
     var seen = std.AutoHashMapUnmanaged(u64, void){};
     defer seen.deinit(allocator);
@@ -457,13 +403,12 @@ fn histLoadFile(allocator: std.mem.Allocator, path: []const u8, budget: usize) v
     }
 }
 
-/// Minimum slots reserved for each later history source so one overgrown file
-/// (typically the never-rotated run-history file) cannot starve the shells.
+/// Minimum slots reserved for each later history source, so one overgrown file
+/// cannot starve the shells.
 const min_history_per_source: usize = 8;
 
-/// Load history from run -> bash -> zsh -> fish (load order).
-/// Because `histPrepend()` inserts at index 0, later files end up with the
-/// highest suggestion priority in `updateGhost`.
+/// Load history from run -> bash -> zsh -> fish. Later files end up with the
+/// highest suggestion priority because each is prepended at index 0.
 pub fn loadHistory(allocator: std.mem.Allocator) void {
     g.is_hist_loaded = true;
     var path_buf: [history_path_buf_len]u8 = undefined;
@@ -488,12 +433,9 @@ pub fn loadHistory(allocator: std.mem.Allocator) void {
     }
 }
 
-/// Records the command in the run-history ring and file on success, then hands
-/// the exec to the global spawn facility (core/process/spawn.zig):
-/// WM-as-subreaper with a spawn-report pipe, plus workspace routing for any
-/// window the command opens (spawn-crossing suppression: it lands where the
-/// prompt was invoked). Returns false when the spawn failed; failed commands
-/// are not recorded in history.
+/// Records the command in the ring and history file, then hands the exec to
+/// the global spawn facility. Returns false when the spawn failed; failed
+/// commands are not recorded.
 pub fn spawnCommand(cmd: []const u8) bool {
     spawn.executeShellCommand(cmd) catch |err| {
         log.err("prompt: spawn failed ({s}): {s}", .{ @errorName(err), cmd });

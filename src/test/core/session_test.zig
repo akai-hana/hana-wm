@@ -46,12 +46,14 @@ fn buildFixtureModel(m: *model.Model) !void {
 
     m.current = model.WSId.fromIndex(1);
     m.all_view_active = true;
+    m.ws[0].params.kind = 1;
     m.ws[0].params.primary_width = 0.6;
     m.ws[0].params.primary_count = 2;
+    m.ws[1].params.kind = 2;
     m.ws[1].params.viewport_offset = -1;
     // The all-view owns a separate params record; give it values that differ
     // from every workspace so the round trip proves it is not borrowed.
-    m.all_view_params = .{ .primary_width = 0.75, .primary_count = 3 };
+    m.all_view_params = .{ .kind = 3, .primary_width = 0.75, .primary_count = 3 };
     m.all_view_params_seeded = true;
 }
 
@@ -84,6 +86,7 @@ test "F10: save/load keeps every window record and workspace field" {
     try testing.expectEqual(@as(?model.WindowId, 1), recorded.focused);
     try testing.expect(recorded.all_view_active);
     try testing.expect(recorded.all_view_params_seeded);
+    try testing.expectEqual(@as(u8, 3), recorded.all_view_params.kind);
     try testing.expectEqual(@as(f32, 0.75), recorded.all_view_params.primary_width);
     try testing.expectEqual(@as(u8, 3), recorded.all_view_params.primary_count);
 
@@ -106,11 +109,13 @@ test "F10: save/load keeps every window record and workspace field" {
 
     // Workspace records carry params, tiled order and mru.
     const ws0 = recorded.workspaces[0];
+    try testing.expectEqual(@as(u8, 1), ws0.params.kind);
     try testing.expectEqual(@as(f32, 0.6), ws0.params.primary_width);
     try testing.expectEqual(@as(u8, 2), ws0.params.primary_count);
     try testing.expectEqualSlices(model.WindowId, &.{ 2, 1 }, ws0.tiled);
     try testing.expectEqualSlices(model.WindowId, &.{1}, ws0.mru);
     const ws1 = recorded.workspaces[1];
+    try testing.expectEqual(@as(u8, 2), ws1.params.kind);
     try testing.expectEqual(@as(i32, -1), ws1.params.viewport_offset);
     try testing.expectEqualSlices(model.WindowId, &.{3}, ws1.tiled);
 }
@@ -204,11 +209,14 @@ test "F10: applyModelLevel restores focus, workspace state and every membership"
     try testing.expectEqualSlices(model.WindowId, &.{ 2, 1 }, restored.ws[0].tiled_order.constSlice());
     try testing.expectEqualSlices(model.WindowId, &.{1}, restored.ws[0].focus_mru.constSlice());
     try testing.expectEqualSlices(model.WindowId, &.{3}, restored.ws[1].tiled_order.constSlice());
+    try testing.expectEqual(@as(u8, 1), restored.ws[0].params.kind);
     try testing.expectEqual(@as(f32, 0.6), restored.ws[0].params.primary_width);
     try testing.expectEqual(@as(u8, 2), restored.ws[0].params.primary_count);
+    try testing.expectEqual(@as(u8, 2), restored.ws[1].params.kind);
     try testing.expectEqual(@as(i32, -1), restored.ws[1].params.viewport_offset);
     // The view's own record survives beside the workspace params.
     try testing.expect(restored.all_view_params_seeded);
+    try testing.expectEqual(@as(u8, 3), restored.all_view_params.kind);
     try testing.expectEqual(@as(f32, 0.75), restored.all_view_params.primary_width);
     try testing.expectEqual(@as(u8, 3), restored.all_view_params.primary_count);
 

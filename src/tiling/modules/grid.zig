@@ -1,5 +1,4 @@
-//! Grid tiling layout.
-//! Splits the work area into equal cells, rigid or relaxed per the variant.
+//! Grid layout: equal cells, rigid or relaxed last row.
 
 const tiling = @import("tiling");
 const model = @import("model");
@@ -11,32 +10,20 @@ const variants = [_]tiling.Variant{
 
 const variant_relaxed: u8 = tiling.variantIndex(&variants, "relaxed");
 
-/// Even share of `total` across `count` cells, with a full `gap` between every
-/// pair plus one at each outer edge -- the cell math behind grid's rigid and
-/// widened-last-row shapes.
 inline fn paneCell(total: u16, count: u16, gap: u16) u16 {
     return (total -| (count + 1) *| gap) / count;
 }
 
-/// Compute grid layout. Full gap between cells and at screen edges; u16
-/// integer-divided cells, last partial row wider in relaxed mode.
 fn compute(v: *const tiling.View, out: *tiling.List) void {
     const ctx = tiling.LayoutCtx.init(v, out);
     const n = v.order.len;
-
     const m = ctx.m;
     const grid = calcGridShape(n);
     const bm = model.doubledBorder(m);
-
     const screen_w = tiling.waWidth(v.workarea);
     const screen_h = tiling.waHeight(v.workarea);
-
     const cell_w = paneCell(screen_w, grid.cols, m.gap);
     const cell_h = paneCell(screen_h, grid.rows, m.gap);
-    // A cell that cannot host a border-inset window (panes saturate to zero
-    // when the workarea is smaller than the seams need, or sit under the
-    // border) would let shrinkCapped's >=1 floor flare the window out of its
-    // own cell and, on a degenerate workarea, off the screen: park everything.
     if (!tiling.insetFits(cell_w, cell_h, bm)) {
         tiling.emitAllHidden(out, v.order);
         return;
@@ -45,7 +32,6 @@ fn compute(v: *const tiling.View, out: *tiling.List) void {
     const win_w = tiling.shrinkCapped(cell_w, bm);
     const wa_y: u16 = @intCast(tiling.waY(v.workarea));
 
-    // In relaxed mode a partial last row shares the full screen width.
     const last_row_count = n % grid.cols;
     const partial_cell_w: u16 = if (v.params.variant_idx == variant_relaxed and last_row_count != 0)
         paneCell(screen_w, @intCast(last_row_count), m.gap)
@@ -57,10 +43,7 @@ fn compute(v: *const tiling.View, out: *tiling.List) void {
         const col: u16 = @intCast(i % grid.cols);
         const row: u16 = @intCast(i / grid.cols);
         const is_partial_row = last_row_count != 0 and row == grid.rows - 1;
-        // Partial-row columns are spaced by the wider partial cell so the
-        // relaxed cells don't overlap each other.
         const spacing_w: u16 = if (is_partial_row) partial_cell_w else cell_w;
-
         tiling.emitRect(
             v,
             out,
@@ -73,8 +56,6 @@ fn compute(v: *const tiling.View, out: *tiling.List) void {
     }
 }
 
-/// Column/row counts of the smallest square grid holding `n` windows; `n == 3`
-/// deliberately uses 3 columns and 1 row. Integer ceiling-sqrt loop.
 inline fn calcGridShape(n: usize) struct { cols: u16, rows: u16 } {
     if (n == 3) return .{ .cols = 3, .rows = 1 };
     var cols: u16 = 1;

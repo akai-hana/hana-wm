@@ -1,4 +1,4 @@
-//! The bar's metric resolution rules (bar/metrics.zig).
+//! The bar's metric resolution rules (bar/fonts.zig).
 //!
 //! `resolve` is pure and takes the font probe as a callback, so every branch
 //! below is testable headlessly -- including the ones a real screen would
@@ -7,7 +7,7 @@
 const std = @import("std");
 
 const dpi = @import("dpi");
-const metrics = @import("metrics");
+const fonts = @import("fonts");
 const types = @import("types");
 
 const px = types.ScalableValue;
@@ -23,7 +23,7 @@ fn Probe(PerPoint: u32) type {
     };
 }
 
-fn probeLinear(comptime per_point: u32) metrics.Probe {
+fn probeLinear(comptime per_point: u32) fonts.Probe {
     return Probe(per_point).p;
 }
 
@@ -34,7 +34,7 @@ fn probeFails(_: u16) ?u32 {
 
 test "a configured height is final: the fonts cannot change it" {
     // 12pt font, 40px bar. The font is irrelevant to the height here.
-    const m = metrics.resolve(.{
+    const m = fonts.resolve(.{
         .font_size = px.absolute(12),
         .height = px.absolute(40),
         .screen_height = 1080,
@@ -47,14 +47,14 @@ test "with no configured height the fonts decide it" {
     // 10pt of a font measuring 2px per point => 20px of text. That is below
     // the policy floor, so the clamp is what decides -- and it is the policy
     // floor, not 0 and not the raw measurement.
-    const m = metrics.resolve(.{
+    const m = fonts.resolve(.{
         .font_size = px.absolute(10),
         .screen_height = 1080,
     }, probeLinear(2));
     try std.testing.expectEqual(policy.min_px, m.height);
 
     // A big font lands inside the range untouched.
-    const big = metrics.resolve(.{
+    const big = fonts.resolve(.{
         .font_size = px.absolute(10),
         .screen_height = 1080,
     }, probeLinear(15));
@@ -63,7 +63,7 @@ test "with no configured height the fonts decide it" {
 
 test "an auto-sized height is still capped by the policy" {
     // A huge fallback font must not take the whole screen.
-    const m = metrics.resolve(.{
+    const m = fonts.resolve(.{
         .font_size = px.absolute(10),
         .screen_height = 1080,
     }, probeLinear(100));
@@ -71,12 +71,12 @@ test "an auto-sized height is still capped by the policy" {
 }
 
 test "an outsized probe clamps instead of trapping" {
-    const huge: metrics.Probe = struct {
+    const huge: fonts.Probe = struct {
         fn p(_: u16) ?u32 {
             return std.math.maxInt(u32);
         }
     }.p;
-    const m = metrics.resolve(.{
+    const m = fonts.resolve(.{
         .font_size = px.absolute(10),
         .screen_height = 1080,
     }, huge);
@@ -84,7 +84,7 @@ test "an outsized probe clamps instead of trapping" {
 }
 
 test "an unmeasurable font falls back to the policy default, not to a crash" {
-    const m = metrics.resolve(.{
+    const m = fonts.resolve(.{
         .font_size = px.absolute(10),
         .screen_height = 1080,
     }, probeFails);
@@ -97,7 +97,7 @@ test "an unmeasurable font falls back to the policy default, not to a crash" {
 test "a percentage font size refines against the bar height" {
     // 40px bar, font measuring 2px per point => 20pt is the largest size that
     // fills it exactly. 50% of that is 10pt.
-    const m = metrics.resolve(.{
+    const m = fonts.resolve(.{
         .font_size = px.percentage(50),
         .height = px.absolute(40),
         .screen_height = 1080,
@@ -109,7 +109,7 @@ test "a percentage font size refines against the bar height" {
 test "a percentage is a fraction of the largest size that FILLS the bar" {
     // 40px bar, 2px-per-point font: 20pt is exactly what fills it, and the
     // percentage is taken of THAT, not of the configured absolute size.
-    const full = metrics.resolve(.{
+    const full = fonts.resolve(.{
         .font_size = px.percentage(100),
         .height = px.absolute(40),
         .screen_height = 1080,
@@ -121,7 +121,7 @@ test "a percentage is a fraction of the largest size that FILLS the bar" {
     // one). Pinned because it is a real, reachable config -- not because it is
     // desirable: the bar clips, and a >100% font_size should be treated as a
     // config question.
-    const over = metrics.resolve(.{
+    const over = fonts.resolve(.{
         .font_size = px.percentage(500),
         .height = px.absolute(40),
         .screen_height = 1080,
@@ -134,7 +134,7 @@ test "a percentage font size with no configured height uses the DPI-scaled base"
     // against the screen the way any other scalable value does. The height
     // then comes from measuring that size -- no second guessing of the size
     // the user asked for.
-    const m = metrics.resolve(.{
+    const m = fonts.resolve(.{
         .font_size = px.percentage(1.5),
         .screen_height = 1080,
     }, probeLinear(1));
@@ -147,7 +147,7 @@ test "a percentage font size with no configured height uses the DPI-scaled base"
 test "a failed percentage probe keeps the DPI-scaled base rather than inventing one" {
     // The bar still has to render, so the fallback is the plain scaled size --
     // not zero, and not a size derived from no measurement at all.
-    const m = metrics.resolve(.{
+    const m = fonts.resolve(.{
         .font_size = px.percentage(50),
         .height = px.absolute(40),
         .screen_height = 1080,
@@ -163,18 +163,18 @@ test "a failed percentage probe keeps the DPI-scaled base rather than inventing 
 test "resolution is a function of its inputs alone" {
     // Purity matters: with any shared state, the same config could resolve to
     // different font sizes depending on what a previous resolve wrote.
-    const in: metrics.Inputs = .{
+    const in: fonts.Inputs = .{
         .font_size = px.percentage(50),
         .height = px.absolute(40),
         .screen_height = 1080,
     };
-    const a = metrics.resolve(in, probeLinear(2));
+    const a = fonts.resolve(in, probeLinear(2));
     // Something else resolving in between must not move the answer.
-    _ = metrics.resolve(.{
+    _ = fonts.resolve(.{
         .font_size = px.absolute(99),
         .height = px.absolute(4),
         .screen_height = 480,
     }, probeLinear(9));
-    const b = metrics.resolve(in, probeLinear(2));
+    const b = fonts.resolve(in, probeLinear(2));
     try std.testing.expectEqual(a, b);
 }

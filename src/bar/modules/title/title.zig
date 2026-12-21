@@ -1,11 +1,6 @@
 //! Title bar segment: focused window title on the status bar, with a split
-//! view when minimized windows are present. The title render/snapshot
-//! machinery and the `DrawCtx`/`Frame` vocabulary live in `segment.zig`;
-//! this module only owns the title slot and the prompt overlay.
+//! view when minimized windows are present.
 
-// The title reads no global state: config arrives per draw on the render
-// context, and even the refresh rate is only *read* (`bar.init` primes the
-// hz memo). A DRAW must not detect it, because detection writes that memo.
 const hz = @import("hz");
 
 const bar_config = @import("bar.config");
@@ -15,85 +10,55 @@ const segmod = @import("segment");
 const geom = @import("geom");
 const vocab = @import("vocab");
 const contract = @import("bar.contract");
-// The scrolling title addon binds its hooks to this contract; membership in
-// the generated `title_subs` registry is file-presence driven, so this module
-// never names it; dropping carousel.zig leaves static (ellipsis) rendering.
 const core = @import("core");
-/// The whole scroll decoration for one frame, as ONE value. Declared HERE,
-/// in the contract, not in the extensor: this contract's shape must not
-/// depend on whether carousel.zig is present.
+
+/// The whole scroll decoration for one frame.
 pub const Scroll = struct {
-    /// Sub-pixel x offset for the title head (0 = resting position).
+    /// Sub-pixel x offset for the title head (0 = resting).
     off: f32,
-    /// Period in px: the offset wraps at this, and the scrolled text run is
+    /// Period in px: the offset wraps at this, and the scrolled run is
     /// [x0, x0 + cycle).
     cycle: f32,
-    /// True when this frame should render through the scroller, including
-    /// the first overflowing frame at offset 0. False when the title fits or
-    /// scrolling is disabled. Marquee frames repaint moving pixels whose data
-    /// has not changed, so the title's needsRepaint hook forwards exactly
-    /// this bit.
+    /// True when this frame renders through the scroller, including the
+    /// first overflowing frame at offset 0.
     active: bool,
 };
 
 pub const Scroller = struct {
-    /// `enabled` is the overflow permission (the config's carousel enable
-    /// bit); the scroller owns the overflow and hysteresis decision.
+    /// `enabled` is the config enable bit; the scroller owns overflow and
+    /// hysteresis.
     offsetFor: *const fn (win: u32, title: []const u8, text_w: u16, avail_w: u16, enabled: bool, speed_px_s: u16, gap_px: u16, now_ms: i64) Scroll,
     /// Rebase the motion clock at the next `offsetFor` so a hidden gap does
-    /// not teleport the marquee (overlay close and bar shown).
+    /// not teleport the marquee.
     pivot: *const fn () void,
-    /// Next frame deadline in ms for the marquee at the display refresh rate
-    /// `hz`, or -1 when idle.
+    /// Next frame deadline in ms at refresh rate `hz`, or -1 when idle.
     pollDeadlineMs: *const fn (now_ms: i64, hz: f64) i32,
-    /// Stop motion immediately: clears the scroller's active/scroll state so
-    /// no later poll deadline is armed until a draw re-activates it.
+    /// Stop motion immediately until a draw re-activates it.
     retire: *const fn () void,
 };
 
-/// The registry-facing spelling of this contract: build.zig types the
-/// generated `title_subs` array through it, so no module names the struct.
 pub const Binding = Scroller;
-// The scroller is a SINGLETON slot, and taking `subs[0]` says nothing
-// about that: a second `Scroller` addon would be silently dropped while the
-// registry still looks like a registry. One decorator composes.
 const subs = @import("bar.title_subs").subs;
 comptime {
     if (subs.len > 1) @compileError("title: at most one Scroller addon");
 }
 const scroller: ?Scroller = if (subs.len != 0) subs[0] else null;
 
-/// Whether the generated title sub-registry bound a scroller addon. Tests use
-/// this capability probe instead of importing `bar.title_subs` directly, so
-/// removing the title package does not leave a dangling sub-registry import
-/// in an uncompiled test file.
 pub const has_scroller = scroller != null;
 
-/// The scroller's pivot, resolved once with the null check the call sites
-/// (overlay close, bar shown) would otherwise each repeat.
 fn noPivot() void {}
 const pivot: *const fn () void = if (scroller) |s| s.pivot else noPivot;
 
-/// Retire the marquee when no focused cell was drawn this frame. Without this
-/// a title that disappears (workspace emptied, focused title cleared) leaves
-/// the carousel's `scrolling` bit and `scroll_active` set, so the bar keeps
-/// waking and repainting a slot that no longer has anything to animate.
 fn retireScroller() void {
     if (scroller) |s| s.retire();
     g.scroll_active = false;
 }
 
-/// Bar creation/reload lifecycle reset: retire the singleton scroller and
-/// clear the draw-observed gate. A reload that removes the title from the
-/// layout (or a re-enabled bar before its first draw) then contributes no
-/// poll deadline or repaint work; a later title draw re-arms both.
 fn resetLifecycle() void {
     g.overlay_was_active = false;
     retireScroller();
 }
 
-// The prompt overlays this slot when active: it binds a runtime-overlay value
-// (contract.BarOverlay) on its Segment, found through the bar segment registry.
 const overlay: ?contract.BarOverlay = blk: {
     for (segmod.all()) |seg| {
         if (seg.overlay) |o| break :blk o;
@@ -114,10 +79,6 @@ const SegmentGeometry = struct {
 
 const title_lead_px: u16 = 4;
 
-/// One title cell as the renderer paints it: the lone-window slot and one
-/// split-view tile share this shape so focus/minimized/foreground decisions
-/// cannot diverge between the single and split paths. Focus and minimized
-/// are per-window facts, never workspace-wide guesses.
 pub const TitleCell = struct {
     window: u32,
     title: []const u8,
@@ -129,8 +90,6 @@ fn isFocused(focused: ?u32, win: u32) bool {
     return focused != null and focused.? == win;
 }
 
-/// Resolves the lone-window cell from `entries[0]` (null when empty): the
-/// same entry the single-window click hit-test names.
 pub fn singleCell(snapshot: vocab.TitleSnapshot) ?TitleCell {
     if (snapshot.entries.len == 0) return null;
     const entry = snapshot.entries[0];
@@ -142,8 +101,7 @@ pub fn singleCell(snapshot: vocab.TitleSnapshot) ?TitleCell {
     };
 }
 
-/// Shared body of all title draw entry points. Entries are read from the
-/// snapshot (in-process caches); no X11, no owned buffers, all infallible.
+/// Shared body of all title draw entry points.
 fn drawInner(
     ctx: vocab.TitleRenderContext,
     snapshot: vocab.TitleSnapshot,
@@ -153,9 +111,7 @@ fn drawInner(
         retireScroller();
         return end_x;
     }
-    // No refresh-rate detection here: `bar.init` primes it once at startup,
-    // and detection writes global state, so calling it from a DRAW would
-    // make a render mutate the state the next frame's pacing depends on.
+    // Detection writes global state; boot primes the hz memo instead.
     const padding = ctx.config.scaledSegmentPadding(ctx.height);
     const baseline_y = ctx.dc.baselineY(ctx.height);
     if (snapshot.entries.len == 1)
@@ -179,12 +135,8 @@ fn drawSingleWindow(
         retireScroller();
 }
 
-/// Paints one cell's background, then its title text unless it is empty or too
-/// narrow for text (`avail_w == 0`). Minimized cells still show their title,
-/// statically in the minimized accent; they never enter the carousel. Returns
-/// whether this cell is the focused cell, so the caller can retire the scroller
-/// when no focused cell was handled; a focused cell that cannot draw also
-/// retires here.
+/// Paints one cell's background and title text; minimized cells never scroll.
+/// Returns whether this cell is focused.
 fn drawTitleCell(
     ctx: vocab.TitleRenderContext,
     baseline_y: u16,
@@ -210,9 +162,8 @@ fn drawTitleCell(
     return cell.focused;
 }
 
-/// Draws the focused window's title: live marquee if it overflows and
-/// scrolling is enabled, ellipsised title if it overflows and is not, plain
-/// text if it fits. `text_w` is measured here: all three cases want it.
+/// Draws the focused title: marquee if enabled, ellipsis if overflowing, plain
+/// text if it fits.
 fn drawFittedTitle(
     ctx: vocab.TitleRenderContext,
     baseline_y: u16,
@@ -225,10 +176,7 @@ fn drawFittedTitle(
     const text_w = ctx.dc.measureTextWidth(title);
     const now = core.monotonicMs();
 
-    // Unfocused cells never touch the carousel: it tracks exactly one cell per
-    // frame, the focused one. Pass only the config enable bit; overflow and
-    // its exit hysteresis belong to the scroller, not a caller-side width
-    // comparison that would discard the hysteresis.
+    // The scroller tracks one cell per frame and owns overflow hysteresis.
     if (scroll_enabled) {
         if (scroller) |s| {
             const scroll = s.offsetFor(
@@ -241,12 +189,8 @@ fn drawFittedTitle(
                 ctx.config.carousel_gap_px,
                 now,
             );
-            // The scroller's one call carries the active bit, recorded here
-            // for the one consumer that is not a draw (needsRepaintHook).
             g.scroll_active = scroll.active;
             if (scroll.active) {
-                // Anchor at the padded text start (same spot static mode
-                // uses), so enabling the carousel continues seamlessly.
                 const x0: f64 = @as(f64, @floatFromInt(sg.text_x)) - scroll.off;
                 ctx.dc.drawTextScrolled(
                     sg.seg_x,
@@ -269,8 +213,6 @@ fn drawFittedTitle(
         ctx.dc.drawTextEllipsis(sg.text_x, baseline_y, title, sg.avail_w, text_fg);
 }
 
-/// Accent colour for a title segment: focused wins, then minimized, then the
-/// unfocused fallback.
 inline fn accentFor(
     config: *const bar_config.Config,
     is_focused: bool,
@@ -294,16 +236,12 @@ fn titleTextGeom(padding: u16, seg_x: u16, seg_w: u16) SegmentGeometry {
     };
 }
 
-/// Renders one title segment per window in a horizontal split-view layout.
-/// The gather and the width pass are computed fresh each frame.
 fn drawSegmentedTitles(
     ctx: vocab.TitleRenderContext,
     snapshot: vocab.TitleSnapshot,
     padding: u16,
     baseline_y: u16,
 ) void {
-    // No empty-workspace guard here: `drawInner` has already dispatched the
-    // zero case, so the gather cannot see an empty list from this path.
     var scratch: geom.GatherScratch = .{};
     const sorted = scratch.gather(snapshot) orelse {
         retireScroller();
@@ -324,8 +262,6 @@ fn drawSegmentedTitles(
         if (drawTitleCell(ctx, baseline_y, padding, ctx.start_x + bounds.x, bounds.w, cell))
             focused_handled = true;
     }
-    // No focused cell was drawable (no focus or a zero-width tile): retire
-    // any marquee left over from the previous frame.
     if (!focused_handled) retireScroller();
 }
 

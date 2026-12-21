@@ -30,9 +30,6 @@ fn init() anyerror!void {}
 fn pollTimeoutMs() ?i32 {
     return null;
 }
-fn isFalse() bool {
-    return false;
-}
 fn handleExpose(_: *const xcb.xcb_expose_event_t) void {}
 fn chromeHandleKeypress(_: *const xcb.xcb_key_press_event_t, _: u32, _: ?*const types.Action) bool {
     return false;

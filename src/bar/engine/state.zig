@@ -13,7 +13,7 @@ const drawing = @import("drawing");
 const segmod = @import("segment");
 const vocab = @import("vocab");
 const barwin = @import("win");
-const center_row = @import("center_row");
+const render = @import("render");
 
 // The capability sets live in segment.zig (their one home); these aliases
 // keep state's remaining reader (`title_id`) unqualified.
@@ -275,7 +275,7 @@ pub const State = struct {
         const s = try allocator.create(State);
         // Styled, matching the draw's own probe, so the reservation and the
         // paint agree for a [bar.properties]-styled clock.
-        const clock_width = center_row.mergedClockWidth(dc, &config, height, drawing.DrawContext.measureTextWidthStyled);
+        const clock_width = render.mergedClockWidth(dc, &config, height, drawing.DrawContext.measureTextWidthStyled);
         s.* = .{
             .win = .{
                 .conn = conn,

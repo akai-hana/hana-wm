@@ -11,7 +11,6 @@ const bar_config = @import("bar.config");
 const xcb = core.xcb;
 
 const drawing = @import("drawing");
-const surface = @import("surface");
 
 const atom = @import("atoms");
 const BarAtoms = struct {
@@ -134,7 +133,7 @@ pub fn destroyBarWindow(conn: core.Connection, win_id: u32, colormap: u32) void 
 /// error. A successful colormap is freed if window creation fails.
 pub fn createBarWindow(height: u16, y_pos: i16, want_transparency: bool) !BarWindowSetup {
     const cs = core.getState();
-    const argb_visual = if (want_transparency) surface.findVisualByDepth(cs.screen, 32) else null;
+    const argb_visual = if (want_transparency) drawing.findVisualByDepth(cs.screen, 32) else null;
     const has_argb = argb_visual != null;
     const visual_id = argb_visual orelse cs.screen.root_visual;
     const depth: u8 = if (has_argb) 32 else xcb.XCB_COPY_FROM_PARENT;

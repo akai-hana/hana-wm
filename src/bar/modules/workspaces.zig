@@ -1,10 +1,4 @@
-//! Workspace tag indicator.
-//! Renders workspace labels and activity glyphs on the status bar.
-//!
-//! Naming: the registered segment and the config-visible `segments` name are
-//! both "workspaces". The file is `workspaces.zig` too; module names are
-//! scoped to their owning system, so it registers as `bar.workspaces` and
-//! coexists with `window/modules/workspaces.zig` (`window.workspaces`).
+//! Workspace tag indicator: labels and activity glyphs on the status bar.
 
 const std = @import("std");
 
@@ -19,9 +13,6 @@ const segmod = @import("segment");
 const contract = @import("bar.contract");
 const model = @import("model");
 
-/// Comptime number strings "1".."64" for workspace display labels. Sized to
-/// the shared workspace ceiling so the table cannot disagree with the model's
-/// fixed-size workspace array.
 const workspace_labels: [model.max_workspaces][]const u8 = blk: {
     @setEvalBranchQuota(10_000);
     var labels: [model.max_workspaces][]const u8 = undefined;
@@ -29,22 +20,12 @@ const workspace_labels: [model.max_workspaces][]const u8 = blk: {
     break :blk labels;
 };
 
-/// Reserved row width when the workspaces module is compiled in but reports
-/// zero workspaces (width policy belongs to the segment that owns the
-/// pixels). WITH the module removed entirely this
-/// reserve is not just unused, it is wrong: nothing can be drawn, so the
-/// honest answer is zero -- see naturalWidthHook.
+/// Reserve used before the first paint; zero when the workspaces module is
+/// absent entirely.
 const fallback_width: u16 = 270;
 
-/// Owner state for the tags segment: label/geometry caches plus
-/// the all-view collapse widths and indicator position. The
-/// ws_current/ws_all_active pair is the cache key: the selected tag is
-/// measured bold (wider), so a stale-key cache would center the newly
-/// selected tag against the wrong width.
-/// All-view (all_workspaces / Mod+5) collapse: every workspace tag is
-/// replaced by ONE "花" cell, at least the standard tag width, growing for
-/// the CJK glyph. cached_ind_x_off / cached_ind_y: indicator glyph position
-/// within a cell, constant across cells.
+/// All-view collapses every tag into one "花" cell. The current/all-active
+/// pair keys the cache because the selected tag may measure bold.
 const all_view_label = "花";
 const TagsState = struct {
     label_widths: [workspace_labels.len]u16 = @splat(0),
@@ -59,19 +40,16 @@ const TagsState = struct {
 };
 var g: TagsState = .{};
 
-/// Display label for workspace `i`, falling back through icons, labels, "?".
 inline fn getLabel(i: usize, config: *const bar_config.Config) []const u8 {
     if (i < config.workspace_icons.items.len) return config.workspace_icons.items[i];
     if (i < workspace_labels.len) return workspace_labels[i];
     return "?";
 }
 
-/// Invalidates the segment cache; next draw remeasures labels and cell widths.
 fn invalidate() void {
     g.cache_valid = false;
 }
 
-/// Rebuilds the label-width and geometry cache if stale.
 fn ensureCache(
     dc: *drawing.DrawContext,
     config: *const bar_config.Config,
@@ -81,25 +59,18 @@ fn ensureCache(
 ) void {
     if (g.cache_valid and g.cache_ws_current == ws_current and g.cache_ws_all_active == ws_all_active) return;
     const count = @min(query.getWorkspaceCount(), g.label_widths.len);
-    // Measure each label with ITS per-state styling: the selected tag may
-    // render bold (workspaces_selected), so its glyph is wider than its
-    // neighbors.
+    // Each label uses its per-state styling; selected may be bold.
     for (g.label_widths[0..count], 0..) |*w, i| {
         const is_current = ws_all_active or (i == ws_current);
         w.* = dc.measureTextWidthStyled(getLabel(i, config), config.workspaceIconProps(is_current));
     }
     g.ws_width = config.scaledWorkspaceWidth(height);
-    // Measure the all-view collapse label with the SELECTED styling: the single
-    // all-view cell renders as the current tag, and its CJK glyph is wider than
-    // the default numeric tags.
     g.all_view_label_width = dc.measureTextWidthStyled(all_view_label, config.workspaceIconProps(true));
     g.all_view_cell_width = @max(g.ws_width, g.all_view_label_width);
     g.cache_valid = true;
     g.cache_ws_current = ws_current;
     g.cache_ws_all_active = ws_all_active;
 
-    // All geometry inputs are constant between reloads, so the indicator
-    // position holds until the next invalidate() + ensureCache() cycle.
     const ind_size = config.scaledIndicatorSize(height);
     const pos = indicatorPos(
         g.ws_width,
@@ -109,12 +80,10 @@ fn ensureCache(
         config.indicator_location,
         config.indicator_padding,
     );
-    // pos.x is already the intra-cell offset (computed without a cell_x base).
     g.cached_ind_x_off = pos.x;
     g.cached_ind_y = pos.y;
 }
 
-/// Computes the top-left pixel position of an indicator item within a workspace cell.
 fn indicatorPos(
     cell_w: u16,
     bar_height: u16,
@@ -126,8 +95,6 @@ fn indicatorPos(
     const cw: f32 = @floatFromInt(cell_w);
     const bh: f32 = @floatFromInt(bar_height);
 
-    // (x, y) anchoring fractions, one per indicator location: the horizontal
-    // and vertical anchoring axes respectively.
     const corner: struct { x: f32, y: f32 } = switch (location) {
         .left => .{ .x = 0.0, .y = 0.5 },
         .right => .{ .x = 1.0, .y = 0.5 },
@@ -149,9 +116,7 @@ fn indicatorPos(
     return .{ .x = ix, .y = iy };
 }
 
-/// Draws one workspace tag cell: background, centered label, and the window
-/// indicator glyph when `has_windows`. Shared by the regular per-workspace tags
-/// and the single all-view collapse cell.
+/// Draws one tag cell: background, centered label, optional indicator glyph.
 fn drawCell(
     dc: *drawing.DrawContext,
     config: *const bar_config.Config,
@@ -168,7 +133,6 @@ fn drawCell(
 
     dc.paintSegmentBg(config, x, 0, cell_w, height, bg);
 
-    // baselineY returns the same value for every cell; hoist it once outside.
     const text_x = x + (cell_w -| label_w) / 2;
     dc.drawTextStyled(text_x, dc.baselineY(height), label, fg, config.workspaceIconProps(is_current));
 
@@ -178,24 +142,16 @@ fn drawCell(
         else
             config.indicator_unfocused orelse types.default_indicator_unfocused;
         const color = config.workspaceIndicatorColor(is_current);
-        // Use the pre-cached intra-cell offset; avoids per-workspace float arithmetic.
         try dc.drawTextSized(x + g.cached_ind_x_off, g.cached_ind_y, glyph, config.scaledIndicatorSize(height), color);
     }
 }
 
-/// Whether any workspace carries at least one window (drives the indicator
-/// glyph on the all-view collapse cell).
 fn anyWorkspaceHasWindows(ws_has_windows: []const bool) bool {
     for (ws_has_windows) |hw| if (hw) return true;
     return false;
 }
 
-/// Draw workspace tags.
-///
-/// `ws_current`: index of the currently active workspace. `ws_has_windows`:
-/// one bool per workspace; true when it has at least one window (drives the
-/// indicator glyph). While `ws_all_active` (the all_workspaces / Mod+5 view)
-/// the 8+ tags collapse into a single "花" tag rendered as current.
+/// Draws tags; all-view collapses them into one current "花" cell.
 fn drawFrame(
     dc: *drawing.DrawContext,
     config: *const bar_config.Config,
@@ -232,9 +188,6 @@ fn drawFrame(
     return contract.Painted.span(start_x, x);
 }
 
-/// Draw workspace tags: the per-frame frame state (current workspace,
-/// per-workspace window flags, all-view) lives in the shared DrawCtx the bar
-/// builds every frame, so no separate frame-arg draw signature is needed.
 fn draw(ctx: *segmod.DrawCtx, start_x: u16) !contract.Painted {
     const f = ctx.frame;
     return drawFrame(
@@ -248,36 +201,21 @@ fn draw(ctx: *segmod.DrawCtx, start_x: u16) !contract.Painted {
     );
 }
 
-/// The per-workspace cell width measured by the last draw, or 0 when nothing
-/// has ever been drawn -- the reservation and the click hit-test must agree on
-/// that 0, so they both read the same cache.
 fn cellWidth() u16 {
     return g.ws_width;
 }
 
-/// This module's bar-segment contribution (registry binding).
 fn naturalWidthHook(f: *const contract.Frame, _: u16) u16 {
-    // Without the workspaces module the bar never fills workspace_count (the
-    // only writer is build_options.has_workspaces-gated), so a fixed reserve
-    // would hold 270px for a segment that can never paint. Reserve what there
-    // is.
+    // Without the workspaces module the bar never fills workspace_count.
     if (comptime !build_options.has_workspaces) return 0;
-    // Nothing to draw and nothing ever measured: the honest reserve is the
-    // same fallback the hot-cache miss below uses.
     if (f.workspace_count == 0) return fallback_width;
-    // All-view collapses 8 tags -> 1: the row reservation narrows with it.
     if (f.is_all_view_active) {
         if (g.all_view_cell_width > 0) return g.all_view_cell_width;
         return fallback_width;
     }
-    // Hot cache (cellWidth); if nothing has ever been drawn, reserve the same
-    // honest fallback the empty case uses rather than workspace_count * 0,
-    // which showed a visible zero-width tags slot on the very first layout.
     const cell_w = cellWidth();
     if (cell_w > 0) {
-        // u16 * u16 arithmetic would overflow (and panic in Debug) on a
-        // very large font at a very wide cell; the reservation is a bar
-        // width, so clamp to the representable max instead.
+        // Widen before multiplying; clamp to u16 bar width.
         const total: u64 = @as(u64, f.workspace_count) * @as(u64, cell_w);
         return @intCast(@min(total, std.math.maxInt(u16)));
     }
@@ -285,8 +223,6 @@ fn naturalWidthHook(f: *const contract.Frame, _: u16) u16 {
 }
 
 fn resolveWorkspaceClick(offset: u16) ?usize {
-    // In all-view the single "花" cell represents every workspace at once; a
-    // click cannot map onto one workspace, so it is a no-op.
     if (query.isAllViewActive()) return null;
     const cell_w = cellWidth();
     if (cell_w == 0) return null;

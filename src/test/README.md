@@ -36,5 +36,5 @@ Fuzzing: `dev/scripts/xtest.sh zig build test -Dtest-filter=fuzz_test --fuzz=100
 
 `harness/` holds the shared fixtures: `helpers.zig` (model fixtures and
 goldens), `fixture.zig` (X11-backed integration fixture), `test_sink.zig` (the
-recording `Sink` double), and `cfg.zig` (config section test case). End-to-end
+recording `Sink` double). End-to-end
 scenario scripts live in `dev/harness/`.

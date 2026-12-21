@@ -40,7 +40,6 @@ const state = @import("state");
 const render = @import("render");
 const drawing = @import("drawing");
 const segmod = @import("segment");
-const center_row = @import("center_row");
 const bar_config = @import("bar.config");
 const input_events = @import("input_events");
 const masks = @import("masks");
@@ -240,10 +239,10 @@ test "solveRowPlan partitions the row: forward cursor from 0, right cluster at w
     try lay.segments.append(testing.allocator, try testing.allocator.dupe(u8, "title"));
     const left_claim: u32 = plan.slots[0].w + plan.slots[1].w + 2 * @as(u32, spacing);
     const avail: u16 = @intCast(@as(u32, bar_w) - @as(u32, plan.right_total) - left_claim);
-    const budget = center_row.centerRowBudget(lay, avail, spacing, &ctx.frame, s.clock.width);
+    const budget = render.centerRowBudget(lay, avail, spacing, &ctx.frame, s.clock.width);
     try testing.expectEqual(@as(u16, 1), budget.center_count);
     try testing.expectEqual(
-        center_row.centerShare(budget.remaining, budget.center_count, 0),
+        render.centerShare(budget.remaining, budget.center_count, 0),
         plan.slots[2].w,
     );
 }
@@ -768,7 +767,7 @@ test "titleClickAction: minimized restores even when focused; else minimize; els
 }
 
 test "premultiplied ARGB packing matches XRender's channel meaning" {
-    const surface = @import("surface");
+    const surface = @import("drawing");
     // Opaque colors pass through unchanged; transparent ones zero the RGB.
     try testing.expectEqual(@as(u32, 0xFF_0D0D14), surface.premultiply(0xFF_0D0D14, 0xFF));
     try testing.expectEqual(@as(u32, 0x00_000000), surface.premultiply(0x00_0D0D14, 0x00));
@@ -784,7 +783,7 @@ test "premultiplied ARGB packing matches XRender's channel meaning" {
 }
 
 test "packFill: six-digit colors keep the legacy straight-alpha bar look" {
-    const surface = @import("surface");
+    const surface = @import("drawing");
     // Six-digit #ac3232 (alpha FF) + global 0% keeps its RGB with alpha 0.
     // The compositor's premultiplied blend then contributes the full accent
     // over the content behind the bar, exactly like the pre-RGBA bar --
@@ -811,7 +810,7 @@ test "packFill: six-digit colors keep the legacy straight-alpha bar look" {
 }
 
 test "packFill: explicit color alpha owns the fade instead of the bar-wide knob" {
-    const surface = @import("surface");
+    const surface = @import("drawing");
     // Explicit #ac323200 is genuinely transparent (all zero), not an
     // additive tint.
     try testing.expectEqual(
@@ -836,7 +835,7 @@ test "packFill: explicit color alpha owns the fade instead of the bar-wide knob"
 }
 
 test "packFill: #RRGGBB and #RRGGBBFF take different paths" {
-    const surface = @import("surface");
+    const surface = @import("drawing");
     // Both parse to 0xFF_AC3232, but only the explicit spelling ignores the
     // bar-wide fade. The legacy six-digit color keeps its straight-alpha look.
     try testing.expectEqual(
@@ -850,7 +849,7 @@ test "packFill: #RRGGBB and #RRGGBBFF take different paths" {
 }
 
 test "packFill: no compositor falls back to opaque straight RGB" {
-    const surface = @import("surface");
+    const surface = @import("drawing");
     // Without a compositor the server ignores the window's alpha and shows
     // the stored RGB. A near-opaque accent at a zero global alpha must stay
     // its color instead of premultiplying down to black.
@@ -871,7 +870,7 @@ test "packFill: no compositor falls back to opaque straight RGB" {
 }
 
 test "compositor probe backoff doubles from the initial delay to the cap" {
-    const surface = @import("surface");
+    const surface = @import("drawing");
     // The boot race wants fast retries: 100ms, 200ms, 400ms, 800ms, then the
     // 1s idle cap. A missing compositor must not keep paying sub-second
     // round trips for the whole session.

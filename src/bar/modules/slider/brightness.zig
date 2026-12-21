@@ -1,36 +1,26 @@
-//! Brightness slider sub. Shows the display backlight level and controls it,
-//! bound to the slider core's `Sub` contract. This module owns the device's
-//! TRUTH -- sysfs discovery, reads, writes, display format -- while the
-//! slider core owns the shared render shell, interaction, poll, commit clock.
+//! Brightness slider sub: shows and controls the display backlight level,
+//! bound to the slider core's `Sub` contract.
 //!
-//! Backends are a generic ladder (`ladder.zig`):
+//! Backends are an ordered ladder:
 //!   1. kernel sysfs (`/sys/class/backlight/<dev>/brightness` plus
 //!      `max_brightness`), one tiny file write when the user may write it;
-//!   2. `brightnessctl`, used when sysfs cannot write (EACCES/EPERM/EROFS) or
-//!      no sysfs device answers.
-//! The ladder latches one backend for every direction: after a denied sysfs
-//! write it moves to `brightnessctl` for reads and writes alike, and stays
-//! there. When only sysfs can read (no writable backend), the level still
-//! displays and interactions no-op (`writable` is false). A total failure is
-//! negative-cached by the ladder.
+//!   2. `brightnessctl`, when sysfs cannot write (EACCES/EPERM/EROFS) or no
+//!      sysfs device answers.
+//! A denied sysfs write latches `brightnessctl` for reads and writes alike.
+//! When only sysfs can read, the level still displays and interactions no-op.
 //!
-//! Device selection: auto-discovery scans `/sys/class/backlight/*` (accepting
-//! sysfs symlinks) and picks the lexicographically smallest device with a
-//! positive `max_brightness`. The optional `brightness_device` config pin
-//! selects a specific backlight, or -- with a `led:` prefix -- an LED-class
-//! device. The pin is read from live config before the first read and any
-//! change resets the resolved path.
-//!
-//! The sysfs I/O helpers take an explicit `base` root ("" = the real `/`),
-//! so tests can point them at a fabricated tree.
+//! Device selection scans `/sys/class/backlight/*` and picks the
+//! lexicographically smallest device with a positive `max_brightness`; the
+//! optional `brightness_device` config pin selects a backlight, or an LED-class
+//! device with a `led:` prefix. The sysfs I/O helpers take an explicit `base`
+//! root ("" = the real `/`) so tests can point them at a fabricated tree.
 
 const std = @import("std");
 const core = @import("core");
 const bar_config = @import("bar.config");
 const slider = @import("slider");
-const ladder = @import("bar.ladder");
+const shell = @import("shell");
 const drawing = @import("drawing");
-const spawn_capture = @import("spawn_capture");
 
 const c = @import("c_libc");
 
@@ -47,7 +37,7 @@ const miss_tolerance: u8 = 3;
 /// How long an absent module goes unattempted before one more try.
 const absent_reprobe_ms: i64 = 30_000;
 
-const Ladder = ladder.Ladder(u8);
+const Ladder = slider.Ladder(u8);
 const Backend = Ladder.Backend;
 
 /// Owner state: resolved device, pin copy, display value, and whether sysfs
@@ -273,9 +263,9 @@ fn sysfsWritable() bool {
 /// is positive).
 fn brightnessctlRead() ?u8 {
     var buf: [64]u8 = undefined;
-    const raw_s = spawn_capture.runOut(bt_get_cmd, &buf);
+    const raw_s = shell.runOut(bt_get_cmd, &buf);
     if (std.fmt.parseUnsigned(u32, std.mem.trim(u8, raw_s, " \n\r"), 10)) |raw| {
-        const max_s = spawn_capture.runOut(bt_max_cmd, &buf);
+        const max_s = shell.runOut(bt_max_cmd, &buf);
         return pctFromRaw(
             raw,
             std.fmt.parseUnsigned(u32, std.mem.trim(u8, max_s, " \n\r"), 10) catch return null,
@@ -286,7 +276,7 @@ fn brightnessctlRead() ?u8 {
 fn brightnessctlWrite(pct: u8) bool {
     var buf: [64]u8 = undefined;
     const cmd = std.fmt.bufPrint(&buf, "brightnessctl set {d}%", .{slider.clampPct(pct)}) catch return false;
-    return spawn_capture.runOk(cmd);
+    return shell.runOk(cmd);
 }
 
 const backends = [_]Backend{

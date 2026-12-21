@@ -19,8 +19,8 @@ const query = @import("query");
 const window = @import("window");
 
 const drawing = @import("drawing");
-const metrics = @import("metrics");
-const Metrics = metrics.Metrics;
+const fonts = @import("fonts");
+const Metrics = fonts.Metrics;
 const segmod = @import("segment");
 const barwin = @import("win");
 
@@ -135,7 +135,7 @@ pub fn init() !void {
     const cs = core.getState();
     std.debug.assert(cs.config.bar.enabled);
     barwin.initAtoms();
-    const m = metrics.resolveBarMetrics();
+    const m = fonts.resolveBarMetrics();
     const bar = try createBar(m, barwin.calcBarYPos(cs.config.bar.bar_position, cs.screen.height_in_pixels, m.height));
     gBar.state = bar.state;
     errdefer deinit();
@@ -178,7 +178,7 @@ pub fn reload() void {
         deinit();
         return;
     }
-    applyReload(old, metrics.resolveBarMetrics()) catch |err| {
+    applyReload(old, fonts.resolveBarMetrics()) catch |err| {
         log.err("Bar reload failed ({s}), keeping old bar", .{@errorName(err)});
     };
 }

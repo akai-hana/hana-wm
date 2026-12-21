@@ -1,104 +1,52 @@
-//! Pure ICCCM property-reply parsing: the WM_CLASS split (identity) and the
-//! WM_NORMAL_HINTS field walk (size hints). Both take the reply BYTES and
-//! derive model values: no X round trips, no cache writes — unit-testable
-//! without a connection (reply_test.zig). The caller owns the wire read
-//! (icccm.firePropQuery + reply drain) and where the result lands (the model
-//! entry, threaded as a parameter at admission). The X-wired query/refresh
-//! half stays in icccm.zig.
+//! Pure ICCCM reply parsing: WM_CLASS split and WM_NORMAL_HINTS walk.
 
 const std = @import("std");
 const model = @import("model");
 const scaling = @import("scaling");
 
-/// The two WM_CLASS components: `instance` (the res_name, e.g. "alacritty")
-/// and `class` (the res_class, e.g. "Alacritty").
-pub const WmClass = struct {
-    instance: []const u8,
-    class: []const u8,
-};
+pub const WmClass = struct { instance: []const u8, class: []const u8 };
 
-/// Splits a WM_CLASS property value: two consecutive null-terminated
-/// strings, "instance\x00class\x00". Trailing nulls are trimmed per
-/// component, not on the whole buffer: trimming the whole buffer first
-/// turns "instance\x00\x00" (empty class) into "instance" with no
-/// separator, silently skipping the instance lookup. Null when no
-/// separator is present at all.
+/// Splits "instance\x00class\x00"; trailing nulls trimmed per component.
 pub fn parseWmClass(data: []const u8) ?WmClass {
     const sep = std.mem.indexOfScalar(u8, data, 0) orelse return null;
-    const instance = data[0..sep];
-
-    const class_start = sep + 1;
-    const class_raw = if (class_start < data.len) data[class_start..] else "";
+    const class_raw = if (sep + 1 < data.len) data[sep + 1 ..] else "";
     const class_end = std.mem.indexOfScalar(u8, class_raw, 0) orelse class_raw.len;
-    return .{ .instance = instance, .class = class_raw[0..class_end] };
+    return .{ .instance = data[0..sep], .class = class_raw[0..class_end] };
 }
 
-/// ICCCM flag bits (the PMinSize/PMaxSize/... word of the reply).
 const p_min_size: u32 = 0x10;
 const p_max_size: u32 = 0x20;
 const p_resize_inc: u32 = 0x40;
 const p_aspect: u32 = 0x80;
 const p_base_size: u32 = 0x100;
-
-/// Reply length for the property query: flags + 17 fields (up to
-/// base_size/win_gravity).
 pub const wm_normal_hints_long_length: u32 = 18;
 
-/// The shared 2-field pattern: max_size and resize_inc extraction use it.
 const SizePair = struct { width: u16, height: u16 };
 
-fn extractFieldPair(
-    fields: [*]const u32,
-    field_count: u32,
-    want: bool,
-    comptime off: usize,
-) SizePair {
-    if (want and field_count >= off + 2) return .{
-        .width = scaling.clampToU16(fields[off]),
-        .height = scaling.clampToU16(fields[off + 1]),
-    };
+fn extractFieldPair(fields: [*]const u32, field_count: u32, want: bool, comptime off: usize) SizePair {
+    if (want and field_count >= off + 2) return .{ .width = scaling.clampToU16(fields[off]), .height = scaling.clampToU16(fields[off + 1]) };
     return .{ .width = 0, .height = 0 };
 }
 
-const Aspect = struct { min: f32, max: f32 };
-
-/// Parses a WM_NORMAL_HINTS reply's u32 fields into the model's SizeHints,
-/// or null when no constraint flag is set.
-///
-/// PMinSize/PBaseSize feed the floating drag-resize floor: tiling does not
-/// ENFORCE declared minimums outright, but when both are declared the
-/// effective floor is the larger. PBaseSize is ALSO forwarded separately
-/// (`base_width`/`base_height`) so the tiling increment snap can anchor at
-/// the ICCCM grid origin even when a larger PMinSize wins the floor.
-///
-/// PAspect: fields[11..14] = min_aspect.x/y, max_aspect.x/y. dwm
-/// convention: min_aspect = y/x (upper bound on h/w), max_aspect = x/y
-/// (upper bound on w/h).
+/// Parses WM_NORMAL_HINTS into SizeHints; null when unconstrained. PMin/PBase
+/// both raise the floor; PBase stays separate for tiling increment origin.
+/// PAspect uses dwm's y/x min, x/y max convention.
 pub fn parse(fields: [*]const u32, field_count: u32) ?model.SizeHints {
     if (field_count == 0) return null;
     const flags = fields[0];
-
     const want_min = flags & p_min_size != 0;
     const want_base = flags & p_base_size != 0;
     const want_max = flags & p_max_size != 0;
     const want_inc = flags & p_resize_inc != 0;
     const want_asp = flags & p_aspect != 0;
-
     if (!want_min and !want_base and !want_max and !want_inc and !want_asp) return null;
-
     const min_pair = extractFieldPair(fields, field_count, want_min, 5);
     const base_pair = extractFieldPair(fields, field_count, want_base, 15);
     const max_pair = extractFieldPair(fields, field_count, want_max, 7);
     const inc_pair = extractFieldPair(fields, field_count, want_inc, 9);
-
-    const aspect: Aspect = if (want_asp and field_count >= 15)
-        .{
-            .min = if (fields[11] > 0) @as(f32, @floatFromInt(fields[12])) / @as(f32, @floatFromInt(fields[11])) else 0.0,
-            .max = if (fields[14] > 0) @as(f32, @floatFromInt(fields[13])) / @as(f32, @floatFromInt(fields[14])) else 0.0,
-        }
-    else
-        .{ .min = 0.0, .max = 0.0 };
-
+    const asp_ok = want_asp and field_count >= 15;
+    const min_aspect = if (asp_ok and fields[11] > 0) @as(f32, @floatFromInt(fields[12])) / @as(f32, @floatFromInt(fields[11])) else 0.0;
+    const max_aspect = if (asp_ok and fields[14] > 0) @as(f32, @floatFromInt(fields[13])) / @as(f32, @floatFromInt(fields[14])) else 0.0;
     return .{
         .min_width = @max(min_pair.width, base_pair.width),
         .min_height = @max(min_pair.height, base_pair.height),
@@ -108,7 +56,7 @@ pub fn parse(fields: [*]const u32, field_count: u32) ?model.SizeHints {
         .max_height = max_pair.height,
         .inc_width = inc_pair.width,
         .inc_height = inc_pair.height,
-        .min_aspect = aspect.min,
-        .max_aspect = aspect.max,
+        .min_aspect = min_aspect,
+        .max_aspect = max_aspect,
     };
 }

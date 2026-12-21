@@ -17,12 +17,10 @@
 # Format: first token is the stem, the rest of the line is the rationale.
 
 bar             bar composition/draw root; reached via the bar module registry tests and e2e S25 pixel goldens
-bindings        bar render column bindings; needs the cairo surface, covered by e2e bar pixels
 client_events   ConfigureRequest/ClientMessage/Crossing handlers; X-event paths covered by e2e S11/S18/S24
 cursor          one startup X call (root cursor theme); the pure mouse-bind report is mouse's (mouse_test)
 diagnostic      dumpState over live core state; covered by the e2e STATE DUMP log assertions
 dispatch        action execution against live model/X; covered by e2e and the X-gated action tests through seams
-bar.editor          prompt line editor; needs the chrome overlay fixture
 tiling.fibonacci       layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
 tiling.grid            layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
 hz              display refresh-rate probe (X RandR); needs a display, covered by e2e boot
@@ -31,7 +29,6 @@ main            process entry (X connect, config load, event loop); covered by e
 tiling.leaf            layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
 tiling.master          layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
 tiling.monocle         layout module; reached through the registry sweep (tiling_test computeOf), not by direct import
-bar.overlay         prompt overlay chrome; needs the bar surface fixture
 profile         opt-in latency instrumentation; compiled out unless -Dprofile-key/-Dbench
 reconcile_tails window-layer sync tails; reached via reconcile/borders tests through the window seam and e2e
 snapshot        re-exported through config; its API is driven by the config snapshot tests via config.*

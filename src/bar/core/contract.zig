@@ -41,16 +41,6 @@ pub const BarOverlay = struct {
     needsRepaint: *const fn () bool,
 };
 
-/// X-free per-frame environment for a segment's draw.
-pub const DrawEnv = struct {
-    config: *const bar_config.Config,
-    height: u16,
-    allocator: std.mem.Allocator,
-    width: u16 = 0,
-    name: []const u8 = "",
-    frame: Frame,
-};
-
 /// What a segment painted. Zero width is a valid success, not an error.
 pub const Painted = struct {
     end_x: u16,

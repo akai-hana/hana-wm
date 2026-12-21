@@ -2,12 +2,11 @@
 //! quantized backend read-backs (odd and low-range spans), and the pending
 //! commit target surviving a read between optimistic preview and flush.
 
-// build-gate: seg_slider, level
+// build-gate: seg_slider
 
 const std = @import("std");
 const shell = @import("bar.shell");
 const slider = @import("bar.slider");
-const submod = @import("bar.sub");
 const bar_config = @import("bar.config");
 const drawing = @import("drawing");
 const testing = std.testing;
@@ -109,13 +108,10 @@ fn backendRead(st: *shell.SubState) bool {
     return changed;
 }
 
-test "leaf contract is shared by the slider core, shell and registry binding" {
-    try testing.expect(submod.Binding == submod.Sub);
-    try testing.expect(slider.Sub == submod.Sub);
-    try testing.expect(slider.Write == submod.Write);
-    try testing.expect(slider.CommitCost == submod.CommitCost);
-    try testing.expect(shell.Write == submod.Write);
-    try testing.expect(shell.CommitCost == submod.CommitCost);
+test "contract is shared by the slider core, shell and registry binding" {
+    try testing.expect(slider.Binding == slider.Sub);
+    try testing.expect(shell.Write == slider.Write);
+    try testing.expect(shell.CommitCost == slider.CommitCost);
 }
 
 test "wheel cursor survives quantized read-back on an odd span" {

@@ -23,6 +23,10 @@ const libc = @import("c_libc");
 const io = std.Options.debug_io;
 const wordAtCursor = prompt.wordAtCursor;
 
+fn updateGhost(es: *const prompt.EditorState) void {
+    completion.updateGhost(es.mode == .insert, es.buf[0..es.len], es.cursor);
+}
+
 test "a single-word buffer is one token at offset 0" {
     const w = wordAtCursor("git", 3);
     try testing.expectEqualStrings("git", w.token);
@@ -163,17 +167,17 @@ test "history load keeps file-newest first and reserves slots for later sources"
 
     // Within one file, the newest entry wins (last line on disk).
     prompt.insertSlice(&es, "prefix_");
-    completion.updateGhost(&es);
+    updateGhost(&es);
     try testing.expectEqualStrings("new", completion.ghost());
 
     prompt.EditorState.reset(&es);
     prompt.insertSlice(&es, "run");
-    completion.updateGhost(&es);
+    updateGhost(&es);
     try testing.expectEqualStrings("139", completion.ghost());
 
     // The bash entry survived the run file's budget reservation.
     prompt.EditorState.reset(&es);
     prompt.insertSlice(&es, "bash_u");
-    completion.updateGhost(&es);
+    updateGhost(&es);
     try testing.expectEqualStrings("nique_command", completion.ghost());
 }

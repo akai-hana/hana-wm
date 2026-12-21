@@ -1,31 +1,23 @@
 //! Dependency-free ALSA control backend for the volume segment.
 //!
-//! Talks straight to the kernel's sound control interface
-//! (`/dev/snd/controlC*`, `SNDRV_CTL_IOCTL_*`) with classic POSIX fds and
-//! ioctls -- no libasound, no `amixer` subprocess. One commit is a single
-//! ioctl syscall (microseconds, no fork/exec/pipe), which is what makes
-//! per-event, un-throttled volume scrolls/drags possible on ALSA-only
-//! machines (pure ALSA, no PulseAudio/PipeWire).
+//! Talks straight to `/dev/snd/controlC*` with POSIX fds and
+//! `SNDRV_CTL_IOCTL_*` -- no libasound, no `amixer` subprocess -- so one
+//! commit is a single ioctl and can run un-throttled per drag event.
 //!
 //! Activation gate: attach only when no PulseAudio runtime is present. With
-//! PipeWire/PulseAudio in the mix the system's default `Master` is a
-//! software mixer element (PipeWire's `pipewire-alsa` softvol, 0-65536), so
-//! writing the raw card control would change a different element than the
-//! one `amixer`/`pactl` display. On a pure-ALSA box the default `Master`
-//! *is* the card's `Master Playback Volume` control, making a direct ioctl
+//! PipeWire/PulseAudio the default `Master` is a software mixer element
+//! (`pipewire-alsa` softvol), so a raw card write would change a different
+//! element than `amixer`/`pactl` display. On a pure-ALSA box the default
+//! `Master` is the card's `Master Playback Volume` control, making an ioctl
 //! byte-identical to `amixer set Master N%`.
 //!
-//! Device selection: scan `controlC0..controlC31`, enumerate each card's
-//! elements, and take the first MIXER-interface INTEGER control named
-//! `Master Playback Volume` (falling back to `Master`) that is readable and
-//! writable; the optional `Master Playback Switch` (BOOLEAN) attaches the
-//! same way.
+//! Device selection: scan `controlC0..controlC31` and take the first mixer
+//! INTEGER control named `Master Playback Volume` (falling back to `Master`)
+//! that is readable and writable; an optional `Master Playback Switch`
+//! (BOOLEAN) attaches the same way.
 //!
-//! Everything below is pure kernel ABI. The structs are pinned by runtime
-//! verification against the live device (sizes id=64 list=80 info=272
-//! value=1224 on x86_64/aarch64/riscv64) and encode exactly the UAPI layout
-//! in `include/uapi/sound/asound.h`; percent mapping follows `amixer`'s
-//! linear [min..max] <-> 0-100 scale.
+//! Structs pin the kernel UAPI layout in `include/uapi/sound/asound.h`;
+//! percent mapping follows `amixer`'s linear [min..max] <-> 0-100 scale.
 
 const std = @import("std");
 const slider = @import("slider");

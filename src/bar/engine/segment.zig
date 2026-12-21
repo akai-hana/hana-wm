@@ -56,18 +56,6 @@ pub const DrawCtx = struct {
     current_ws_entries: []const vocab.TitleEntry = &.{},
     minimized_set: *const std.AutoHashMapUnmanaged(u32, void) = &.{},
 
-    /// Projects X-free fields into the contract type.
-    pub fn drawEnv(self: *const DrawCtx) contract.DrawEnv {
-        return .{
-            .config = self.config,
-            .height = self.height,
-            .allocator = self.allocator,
-            .width = self.width,
-            .name = self.name,
-            .frame = self.frame,
-        };
-    }
-
     /// Title renderer context; start_x/width are the segment's box.
     pub fn titleRenderContext(self: *const DrawCtx, start_x: u16, width: u16) vocab.TitleRenderContext {
         return .{

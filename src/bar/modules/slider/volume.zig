@@ -1,29 +1,22 @@
-//! Volume slider sub: shows the default sink's level and mute state and
-//! controls it, bound to the slider core's `Sub` contract. This module owns
-//! the sink's TRUTH (backend probe, reads, writes, display format); the
-//! slider core owns the shared render shell, interaction, poll and commit
-//! clock.
+//! Volume slider sub: shows and controls the default sink's level and mute
+//! state, bound to the slider core's `Sub` contract.
 //!
-//! Backends are a generic ladder (`ladder.zig`), tried in this order:
+//! Backends are an ordered ladder:
 //!   1. `pactl`  -- PulseAudio and PipeWire (`pipewire-pulse`).
 //!   2. `amixer` -- ALSA, when alsa-utils is installed.
 //!   3. `/dev/snd/controlC*` ioctls (`native_alsa.zig`) -- the ALSA floor.
 //! The first backend that answers a read is latched; reads, writes and mute
-//! toggles all go through that one path. A failed operation drops the latch
-//! and walks the ladder again, so a dead daemon or card falls through in
-//! every direction. A ladder that found nothing is negative-cached until the
-//! slow deadline or a Pulse socket reachability flip.
-//!
-//! `commit_cost` is per-rung: in-process ioctls are `.immediate`, spawned
-//! commands are `.rate_limited` by the slider core's throttle.
+//! toggles all route through it, and a failure drops the latch so every
+//! direction falls through. A total failure is negative-cached until the slow
+//! deadline or a Pulse socket reachability flip. `commit_cost` is per rung:
+//! ioctls are `.immediate`, spawned commands `.rate_limited`.
 
 const std = @import("std");
 const log = std.log.scoped(.volume);
 const bar_config = @import("bar.config");
 const slider = @import("slider");
-const ladder = @import("bar.ladder");
+const shell = @import("shell");
 const drawing = @import("drawing");
-const spawn_capture = @import("spawn_capture");
 const core = @import("core");
 const native_alsa = @import("native_alsa");
 
@@ -35,7 +28,7 @@ const default_muted_format = "MUTE";
 pub const reprobe_interval_ms: i64 = 15_000;
 
 pub const Reading = struct { pct: u8, muted: bool };
-const Ladder = ladder.Ladder(Reading);
+const Ladder = slider.Ladder(Reading);
 pub const Backend = Ladder.Backend;
 
 /// A backend driven through shell commands. `mute_get` is the command whose
@@ -51,9 +44,9 @@ fn shellRung(
         .read = struct {
             fn f() ?Reading {
                 var buf: [1024]u8 = undefined;
-                var out = spawn_capture.runOut(get, &buf);
+                var out = shell.runOut(get, &buf);
                 const pct = parsePercent(out) orelse return null;
-                if (mute_get.len != 0) out = spawn_capture.runOut(mute_get, &buf);
+                if (mute_get.len != 0) out = shell.runOut(mute_get, &buf);
                 return .{ .pct = pct, .muted = std.mem.indexOf(u8, out, muted_token) != null };
             }
         }.f,
@@ -61,12 +54,12 @@ fn shellRung(
             fn f(r: Reading) bool {
                 var buf: [64]u8 = undefined;
                 const cmd = std.fmt.bufPrint(&buf, set_fmt, .{r.pct}) catch return false;
-                return spawn_capture.runOk(cmd);
+                return shell.runOk(cmd);
             }
         }.f,
         .secondary = struct {
             fn f(_: Reading) bool {
-                return spawn_capture.runOk(toggle);
+                return shell.runOk(toggle);
             }
         }.f,
     };

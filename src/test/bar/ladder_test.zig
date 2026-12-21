@@ -6,9 +6,9 @@
 // build-gate: seg_slider
 
 const std = @import("std");
-const ladder = @import("bar.ladder");
+const slider = @import("bar.slider");
 
-const Ladder = ladder.Ladder(u8);
+const Ladder = slider.Ladder(u8);
 const Backend = Ladder.Backend;
 
 var a_read_value: ?u8 = 8;
