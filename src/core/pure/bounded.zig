@@ -1,22 +1,14 @@
-//! Bounded, allocation-free collections with fixed capacity (linear lists and
-//! sorted-key Store) for process-lifetime tables; xcb-free.
+//! Bounded, allocation-free collections with fixed capacity (linear lists and insertion-ordered key/value stores).
 
 const std = @import("std");
 
 const log = std.log.scoped(.bounded);
 
-/// Generic fixed-capacity, allocation-free collection backed by a plain
-/// array. Linear scan is the right tool at the counts these call sites deal
-/// with (tens to low hundreds of entries): cache-local, branch-predictor-
-/// friendly, no allocator, no OOM error surface.
 pub fn BoundedList(comptime T: type, comptime capacity: usize) type {
     return struct {
         items: [capacity]T = undefined,
         len: usize = 0,
 
-        /// One-shot overflow latch (per list type): the first dropped append
-        /// warns; later ones stay silent. Keeps the unconditional warn from
-        /// flooding a hot retry loop.
         var overflow_reported: bool = false;
 
         const Self = @This();
@@ -29,20 +21,13 @@ pub fn BoundedList(comptime T: type, comptime capacity: usize) type {
             return self.items[0..self.len];
         }
 
-        /// Returns the index of the first item whose field named `field_name`
-        /// equals `id`, or null.
-        pub fn indexOfByIdField(
-            self: *const Self,
-            comptime field_name: std.meta.FieldEnum(T),
-            id: u32,
-        ) ?usize {
+        pub fn indexOfByIdField(self: *const Self, comptime field_name: std.meta.FieldEnum(T), id: u32) ?usize {
             for (self.items[0..self.len], 0..) |item, i| {
                 if (@field(item, @tagName(field_name)) == id) return i;
             }
             return null;
         }
 
-        /// Returns the index of the first item equal to `scalar`, or null.
         pub fn indexOfScalar(self: *const Self, scalar: T) ?usize {
             for (self.items[0..self.len], 0..) |item, i| {
                 if (item == scalar) return i;
@@ -50,8 +35,6 @@ pub fn BoundedList(comptime T: type, comptime capacity: usize) type {
             return null;
         }
 
-        /// Appends `item` if there's room. Returns false and leaves the
-        /// collection untouched if full.
         pub fn append(self: *Self, item: T) bool {
             if (self.len >= capacity) {
                 // Unconditional (not `runtime_safety`-gated): a dropped
@@ -69,26 +52,16 @@ pub fn BoundedList(comptime T: type, comptime capacity: usize) type {
             return true;
         }
 
-        /// O(1) removal that does *not* preserve the relative order of the
-        /// remaining elements: the slot at `i` is filled with the current
-        /// last element. Use when ordering carries no meaning (caches, sets).
         pub fn swapRemove(self: *Self, i: usize) void {
             self.len -= 1;
             self.items[i] = self.items[self.len];
         }
 
-        /// O(n) removal that preserves the relative order of the remaining
-        /// elements. Use when insertion order is meaningful, e.g. LIFO/FIFO
-        /// replay.
         pub fn orderedRemove(self: *Self, i: usize) void {
             self.len -= 1;
             std.mem.copyForwards(T, self.items[i..self.len], self.items[i + 1 .. self.len + 1]);
         }
 
-        /// Inserts `item` at the FRONT, first evicting the tail (oldest) entry
-        /// if the list is at `capacity`. This is the "newest N" pattern (an MRU
-        /// list): a hand-rolled `if (len == cap) evict_tail` then
-        /// `insert(0, item)` invites getting the order wrong.
         pub fn pushFrontEvictingTail(self: *Self, item: T) bool {
             if (capacity == 0) return false;
             if (self.len < capacity) self.len += 1;
@@ -99,14 +72,7 @@ pub fn BoundedList(comptime T: type, comptime capacity: usize) type {
             return true;
         }
 
-        /// Removes the first item matching `match`, order-preserving. pub for
-        /// the plugin templates (a sample provider's per-window record
-        /// cleanup) and the id-keyed form below.
-        pub fn removeWhere(
-            self: *Self,
-            context: anytype,
-            comptime match: fn (@TypeOf(context), T) bool,
-        ) bool {
+        pub fn removeWhere(self: *Self, context: anytype, comptime match: fn (@TypeOf(context), T) bool) bool {
             for (self.items[0..self.len], 0..) |item, i| {
                 if (match(context, item)) {
                     self.orderedRemove(i);
@@ -116,7 +82,6 @@ pub fn BoundedList(comptime T: type, comptime capacity: usize) type {
             return false;
         }
 
-        /// Removes the first item whose `field_name` equals `id` (order-preserving).
         pub fn removeById(self: *Self, comptime field_name: std.meta.FieldEnum(T), id: u32) bool {
             return self.removeWhere(id, struct {
                 fn match(key: u32, item: T) bool {
@@ -125,47 +90,27 @@ pub fn BoundedList(comptime T: type, comptime capacity: usize) type {
             }.match);
         }
 
-        /// Removes the first item equal to `scalar` (order-preserving), i.e.
-        /// the find-then-remove pair in one name. Returns whether anything was
-        /// removed.
         pub fn removeValue(self: *Self, v: T) bool {
             const i = self.indexOfScalar(v) orelse return false;
             self.orderedRemove(i);
             return true;
         }
 
-        /// Inserts `item` at index `i` (clamped to len), shifting the tail
-        /// right. Returns false (untouched) when full; true otherwise.
         pub fn insert(self: *Self, i: usize, item: T) bool {
             if (self.len >= capacity) return false;
             const idx = @min(i, self.len);
             self.len += 1;
-            std.mem.copyBackwards(
-                T,
-                self.items[idx + 1 .. self.len],
-                self.items[idx .. self.len - 1],
-            );
+            std.mem.copyBackwards(T, self.items[idx + 1 .. self.len], self.items[idx .. self.len - 1]);
             self.items[idx] = item;
             return true;
         }
 
-        /// Resets to empty without touching capacity or contents of unused slots.
         pub fn clear(self: *Self) void {
             self.len = 0;
         }
     };
 }
 
-/// Bounded, allocation-free key-value collection with sorted-key binary
-/// search. Parameterised by key type, value type, and a hard capacity ceiling
-/// (stack-allocated arrays). Keys stay sorted: get / getPtr / has use O(log n)
-/// binary search; put and remove shift arrays to keep order. Single-threaded
-/// like BoundedList (event-loop thread). Capacity is absolute: put returns
-/// error.CapacityFull once full, no eviction.
-///
-/// The backing arrays are contiguous, so a *V from getPtr/put stays valid as
-/// long as its key's slot does not move; slots move only on remove(k) or
-/// inserting a NEW key before k.
 pub fn Store(comptime K: type, comptime V: type, comptime capacity: usize) type {
     return struct {
         const Self = @This();
@@ -185,11 +130,7 @@ pub fn Store(comptime K: type, comptime V: type, comptime capacity: usize) type 
             var hi: usize = self.len;
             while (lo < hi) {
                 const mid = lo + (hi - lo) / 2;
-                if (self.keys[mid] < k) {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
+                if (self.keys[mid] < k) lo = mid + 1 else hi = mid;
             }
             return lo;
         }
@@ -225,8 +166,6 @@ pub fn Store(comptime K: type, comptime V: type, comptime capacity: usize) type 
             return &self.vals[pos];
         }
 
-        /// Sorted-shift-remove: elements after `i` shift left to fill the gap.
-        /// O(n); iteration order stays sorted-by-key.
         pub fn remove(self: *Self, k: K) bool {
             if (self.exactAt(k)) |i| {
                 const last = self.len - 1;
@@ -240,10 +179,6 @@ pub fn Store(comptime K: type, comptime V: type, comptime capacity: usize) type 
 
         pub const Item = struct { key: K, val: *const V };
 
-        /// Sorted-key row iterator: yields every stored (key, value) in order,
-        /// so scans never hand-roll the `0..count()`/`, at(k)` bounds dance.
-        /// Row pointer valid until the store mutates (see getPtr). Early-exit
-        /// mid-iteration is safe.
         pub const Iterator = struct {
             store: *const Self,
             pos: usize = 0,
@@ -258,9 +193,6 @@ pub fn Store(comptime K: type, comptime V: type, comptime capacity: usize) type 
             return .{ .store = self };
         }
 
-        /// Indexed accessor: requires count() > 0 (callers check it; asserted
-        /// in safety-checked builds). `seq` beyond the last row clamps to it,
-        /// so an off-by-one index cannot index out of bounds in ReleaseFast.
         pub fn at(self: *const Self, seq: usize) Item {
             std.debug.assert(self.len > 0);
             const idx = @min(seq, self.len -| 1);
@@ -271,7 +203,6 @@ pub fn Store(comptime K: type, comptime V: type, comptime capacity: usize) type 
             return self.len;
         }
 
-        /// Index of the entry keyed `k`, or null when absent.
         pub inline fn indexOf(self: *const Self, k: K) ?usize {
             return self.exactAt(k);
         }

@@ -3,8 +3,6 @@
 //! The module is pure deadline/offset math driven by an injected monotonic
 //! clock, so every scenario below is deterministic: no sleeps, no rendering.
 
-// Declared here, next to the imports that make it necessary, rather than in a
-// build.zig table that had to be kept in agreement with them by hand.
 // build-gate: seg_carousel
 
 const std = @import("std");

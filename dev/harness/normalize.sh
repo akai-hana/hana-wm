@@ -19,7 +19,7 @@ for f in "$@"; do
 		while (<>) {
 			s/\e\[[0-9;]*[A-Za-z]//g;
 			next if /^Fontconfig warning:/;   # intermittent fontconfig init noise
-			# P1-43 entry diagnostics name file:line (an unrecognized key in
+			# Entry diagnostics name file:line (an unrecognized key in
 			# an include names THAT include). The harness config-home path
 			# differs per out/<SC> run dir, so reduce it to the basename the
 			# golden pins; the line number after it is untouched. No single

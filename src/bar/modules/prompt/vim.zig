@@ -1,5 +1,4 @@
 //! Vim modal editing engine for the prompt segment.
-//! Imports prompt.zig for basic input types and registers enhanced handlers.
 
 const std = @import("std");
 const core = @import("core");
@@ -20,36 +19,14 @@ const xk_right = prompt.xk_right;
 const xk_home = prompt.xk_home;
 const xk_end = prompt.xk_end;
 
-const Arg = union(enum) {
-    none,
-    find_char: u8,
-    g_prefix,
-};
+const Arg = union(enum) { none, find_char: u8, g_prefix };
 
-const Prefix = struct {
-    count: u32 = 0,
-    op: u8 = 0,
-    op_count: u32 = 0,
-    arg: Arg = .none,
-};
+const Prefix = struct { count: u32 = 0, op: u8 = 0, op_count: u32 = 0, arg: Arg = .none };
 
-/// Owner state for the vim engine: the pending command prefix, the
-/// last f/t find (for `;` / `,` repeat), and the yank register. Single
-/// main-thread instance; no loose module-level scalars.
-const VimState = struct {
-    prefix: Prefix = .{},
-    last_find_kind: u8 = 0,
-    last_find_ch: u8 = 0,
-    yank_buf: []u8 = &.{},
-    yank_len: usize = 0,
-};
+const VimState = struct { prefix: Prefix = .{}, last_find_kind: u8 = 0, last_find_ch: u8 = 0, yank_buf: []u8 = &.{}, yank_len: usize = 0 };
 var g: VimState = .{};
 
-const MotionResult = struct {
-    pos: usize,
-    inclusive: bool = false,
-    range_start_override: ?usize = null,
-};
+const MotionResult = struct { pos: usize, inclusive: bool = false, range_start_override: ?usize = null };
 
 fn resetPrefix() void {
     g.prefix = .{};
@@ -64,10 +41,6 @@ fn enterInsert(vs: *EditorState) void {
     vs.mode = .insert;
 }
 
-/// Handle a Ctrl-modified key.  Returns `.deactivate` for Ctrl+C. In insert
-/// mode the readline editing set (Ctrl-U/A/E/K/H) falls through to the base
-/// prompt handler so vim keeps the bare-prompt Ctrl behavior; normal mode
-/// leaves the rest untouched (no vim semantics defined for them).
 pub fn handleCtrl(vs: *EditorState, sym: xcb.xcb_keysym_t) Action {
     if (sym == 'c') return .deactivate;
     if (sym == 'w' and vs.mode == .insert) {
@@ -88,9 +61,6 @@ pub fn handleInsert(vs: *EditorState, sym: xcb.xcb_keysym_t) Action {
     return prompt.insertChar(vs, sym);
 }
 
-/// Arms an operator (d/c/y) on the first press, or on a doubled press
-/// (dd/cc/yy) applies it to the whole (single-line) buffer. The prompt has
-/// only one line, so doubled operators ignore any count prefix.
 fn handleOperatorArm(vs: *EditorState, sym: xcb.xcb_keysym_t) Action {
     const op: u8 = @truncate(sym);
     if (g.prefix.op == 0) {
@@ -159,7 +129,6 @@ pub fn handleNormal(vs: *EditorState, sym: xcb.xcb_keysym_t) Action {
     return execNormalKey(vs, sym, effectiveCount());
 }
 
-/// Clamp cursor to the last valid position for normal mode.
 inline fn clampCursorForMode(vs: *EditorState) void {
     if (vs.len == 0) return;
     if (vs.cursor >= vs.len) vs.cursor = vs.len - 1;
@@ -183,7 +152,6 @@ fn tryArmFindPrefix(sym: xcb.xcb_keysym_t) bool {
     return false;
 }
 
-/// Position resolver for g-prefix motions (ge, gE, gg, g0, g$).
 fn resolveGPrefixPos(vs: *EditorState, sym: xcb.xcb_keysym_t, cnt: u32) ?usize {
     return switch (sym) {
         'e' => wordScanBwd(true, vs, false, cnt),
@@ -194,10 +162,7 @@ fn resolveGPrefixPos(vs: *EditorState, sym: xcb.xcb_keysym_t, cnt: u32) ?usize {
     };
 }
 
-const MotionKeyResult = struct {
-    mr: ?MotionResult = null,
-    op: u8 = 0,
-};
+const MotionKeyResult = struct { mr: ?MotionResult = null, op: u8 = 0 };
 
 inline fn commitMotion(mr: MotionResult) MotionKeyResult {
     const op = g.prefix.op;
@@ -223,9 +188,7 @@ fn resolveMotionKey(vs: *EditorState, sym: xcb.xcb_keysym_t) ?MotionKeyResult {
         return .{};
     }
 
-    if (resolveSimpleMotion(vs, sym, cnt)) |mr| {
-        return commitMotion(mr);
-    }
+    if (resolveSimpleMotion(vs, sym, cnt)) |mr| return commitMotion(mr);
 
     if (tryArmFindPrefix(sym)) return .{};
 
@@ -291,12 +254,6 @@ fn clearAndYankAll(vs: *EditorState) void {
     vs.cursor = 0;
 }
 
-/// `p` pastes after the cursor, `P` before it: the same insert, differing only
-/// in whether the cursor advances first. At end-of-buffer there is no "after"
-/// position, so `p` leaves the cursor where it is and the two coincide.
-/// On success the normal-mode cursor lands on the last pasted character;
-/// returns false when nothing could be inserted (register empty or buffer
-/// already at capacity).
 fn paste(vs: *EditorState, after: bool) bool {
     if (g.yank_len == 0 or g.yank_len > g.yank_buf.len) return false;
     // A full buffer rejects the insert, so advancing first would move the
@@ -367,10 +324,6 @@ fn execDirectSym(vs: *EditorState, sym: u8, cnt: u32) void {
     applyOperator(vs, op, .{ .pos = pos });
 }
 
-/// Counts of 0 mean 1 (vim convention: no count = repeat once). Saturating
-/// multiply: chained count prefixes can push the product past u32 max (1e6 x
-/// 1e6); consumers clamp against buffer bounds anyway, so saturate instead of
-/// overflowing.
 fn effectiveCount() u32 {
     return @max(g.prefix.count, 1) *| @max(g.prefix.op_count, 1);
 }
@@ -379,7 +332,6 @@ inline fn isWordChar(ch: u8) bool {
     return std.ascii.isAlphanumeric(ch) or ch == '_';
 }
 
-/// Character class for word motions.  `big=true` collapses to space/non-space.
 inline fn charClass(big: bool, ch: u8) u2 {
     if (ch == ' ') return 0;
     return if (big or isWordChar(ch)) 2 else 1;
@@ -483,21 +435,7 @@ pub fn deinit(allocator: std.mem.Allocator) void {
 }
 
 pub fn register() void {
-    prompt.registerHandlers(.{
-        .handle_insert = handleInsert,
-        .handle_normal = handleNormal,
-        .handle_ctrl = handleCtrl,
-        .on_deactivate = onDeactivate,
-        .mode_label = modeLabel,
-    });
+    prompt.registerHandlers(.{ .handle_insert = handleInsert, .handle_normal = handleNormal, .handle_ctrl = handleCtrl, .on_deactivate = onDeactivate, .mode_label = modeLabel });
 }
 
-/// This module's prompt-addon binding. Membership in `prompt_subs.subs`
-/// comes from file presence alone (build.zig's sub-registry generation), so
-/// dropping this file silently reverts the prompt to its basic editor with no
-/// core edits.
-pub const sub: prompt.Addon = .{
-    .register = register,
-    .init = init,
-    .deinit = deinit,
-};
+pub const sub: prompt.Addon = .{ .register = register, .init = init, .deinit = deinit };

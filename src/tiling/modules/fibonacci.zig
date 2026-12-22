@@ -12,12 +12,7 @@ const SpiralDirection = enum(u2) {
     up,
 
     const Step = struct { split_x: bool, forward: bool };
-    const steps = [_]Step{
-        .{ .split_x = true, .forward = true },
-        .{ .split_x = false, .forward = true },
-        .{ .split_x = true, .forward = false },
-        .{ .split_x = false, .forward = false },
-    };
+    const steps = [_]Step{ .{ .split_x = true, .forward = true }, .{ .split_x = false, .forward = true }, .{ .split_x = true, .forward = false }, .{ .split_x = false, .forward = false } };
 
     inline fn step(self: SpiralDirection) Step {
         return steps[@backingInt(self)];

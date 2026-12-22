@@ -180,7 +180,7 @@ test "routeFor: events hana never subscribes to are unknown, and type 0 is not a
     try testing.expectEqual(events.Route.ignore, events.routeFor(0));
 }
 
-test "routeFor: FOCUS_IN routes to core; FOCUS_OUT stays unhandled (P1-09)" {
+test "routeFor: FOCUS_IN routes to core; FOCUS_OUT stays unhandled" {
     // FocusChange is selected on every managed window (masks.managed_window),
     // but the dispatch table had no FOCUS_IN entry until the reassert handler
     // landed -- which is how a client's XSetInputFocus moved the server focus
@@ -191,7 +191,7 @@ test "routeFor: FOCUS_IN routes to core; FOCUS_OUT stays unhandled (P1-09)" {
     try testing.expectEqual(events.Route.ignore, events.routeFor(xcb.XCB_FOCUS_OUT));
 }
 
-// P1-13: the poll-error burst latch logs once per burst (the sleep itself
+// The poll-error burst latch logs once per burst (the sleep itself
 // runs on every failed iteration; only the log line is leading-edge). Pure
 // state, so this pins the rule without forcing a real poll failure.
 test "events: poll-error latch fires once per burst" {
@@ -211,15 +211,15 @@ test "events: poll-error latch fires once per burst" {
     // the public surface is exactly note(true/false) as wired in run().
 }
 
-// P2-73: the post-poll drain predicate. A non-X wake (timeout/signal/spawn)
+// The post-poll drain predicate. A non-X wake (timeout/signal/spawn)
 // must still drain the X queue in the SAME iteration -- events that arrived
 // while the wake was being handled would otherwise strand until the next
 // poll round reports the fd readable again.
 test "shouldDrainX: non-X wakes drain the X queue in the same iteration" {
     const poll_in: i16 = @intCast(std.posix.POLL.IN);
-    // X fd readable: the pre-P2-73 path, unchanged.
+    // X fd readable: always drained regardless of the wake source.
     try testing.expect(events.shouldDrainX(poll_in, 0, false, 1));
-    // Timeout wake (ready == 0): the stranded-queue case P2-73 fixes.
+    // Timeout wake (ready == 0): drain the queue that would otherwise strand.
     try testing.expect(events.shouldDrainX(0, 0, false, 0));
     // Signal-only and spawn-only wakes: same reasoning.
     try testing.expect(events.shouldDrainX(0, poll_in, false, 1));

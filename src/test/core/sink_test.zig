@@ -106,7 +106,7 @@ test "an empty configure is mask 0, so the shim drops it" {
 }
 
 // ---------------------------------------------------------------------------
-// _NET_WM_STATE write decision (planStateWrite, P1-36). The shim's guarantee
+// _NET_WM_STATE write decision (planStateWrite). The shim's guarantee
 // on the dispatch path is what these pin: a toggle that would leave the list
 // identical must send NOTHING (no spurious PropertyNotify), a wire list
 // longer than the read buffer must not be truncated by the REPLACE, and a

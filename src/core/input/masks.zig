@@ -1,9 +1,4 @@
-//! Input-layer protocol vocabulary: modifier masks, event masks, mouse button codes,
-//! and the binding-mask helpers. A member of the pure shelf (build.zig's
-//! pureLayerAllows), so config/ may import it; it lives beside its consumers in
-//! src/core/input/. Constants are spelled as their X protocol values rather than
-//! `@import("xcb")` names, keeping the file xcb-free; masks_test.zig pins every
-//! literal against the XCB names so a divergence fails there.
+//! Input-layer protocol vocabulary: modifier masks, event masks, mouse button codes, and keysym helpers.
 
 // Modifier masks (X protocol: Shift=1<<0, Lock=1<<1, Control=1<<2, Mod1..Mod5=1<<3..1<<7).
 // u16 as the XCB API's modifier fields require.
@@ -29,37 +24,16 @@ pub const mouse_button_scroll_down: u8 = 5;
 pub const modifier_keysym_lo: u32 = 0xFFE0;
 pub const modifier_keysym_hi: u32 = 0xFFEF;
 
-/// True when `keysym` is in the modifier band (see above): a bare modifier press can
-/// never match a binding, so callers stay silent rather than log keystroke noise.
 pub inline fn isModifierKeysym(keysym: u32) bool {
     return keysym >= modifier_keysym_lo and keysym <= modifier_keysym_hi;
 }
 
-/// Lock key combinations grabbed alongside every keybinding so binds work regardless
-/// of NumLock / CapsLock / ScrollLock state: all 2^3 subsets of the three lock
-/// modifiers, in the historical grab order (size 0, singles, pairs, triple).
-/// Consumers only iterate it / use `.len`.
 pub const lock_bits: u16 = mod_capslock | mod_numlock | mod_scrolllock;
 
-pub const lock_modifiers: [8]u16 = .{
-    0,
-    mod_capslock,
-    mod_numlock,
-    mod_scrolllock,
-    mod_capslock | mod_numlock,
-    mod_capslock | mod_scrolllock,
-    mod_numlock | mod_scrolllock,
-    mod_capslock | mod_numlock | mod_scrolllock,
-};
+pub const lock_modifiers: [8]u16 = .{ 0, mod_capslock, mod_numlock, mod_scrolllock, mod_capslock | mod_numlock, mod_capslock | mod_scrolllock, mod_numlock | mod_scrolllock, mod_capslock | mod_numlock | mod_scrolllock };
 
-/// Strips the XCB synthetic-event bit (bit 7) from a raw event `response_type` to
-/// recover the core event code: core codes are 0..0x7F and the top bit marks a
-/// SendEvent delivery, which preserves the low 7 bits. Callers fold through
-/// `coreEventType` rather than spelling the mask.
 pub const core_event_code_mask: u8 = 0x7f;
 
-/// THE one spelling of "strip the SendEvent bit": dispatch routing, window
-/// extraction, trace naming and the prompt's key filter all fold through here.
 pub inline fn coreEventType(response_type: u8) u8 {
     return response_type & core_event_code_mask;
 }
@@ -101,41 +75,21 @@ pub const EventMasks = struct {
         1 << 17; // StructureNotify (DWM: StructureNotifyMask)
 };
 
-/// The four modifiers a binding can be expressed in, as a 4-bit value.
-///
-/// A raw `u16` carries lock bits (NumLock, CapsLock, ScrollLock) and pointer button
-/// bits that can never match a configured mask, which made an un-normalized value a
-/// SILENT failure: the binding simply never fires, with no compiler hint. At four bits
-/// the type cannot represent those bits, so the mistake becomes a compile error at the
-/// call site -- the only place it can be diagnosed, since the symptom is "my binding
-/// is dead" weeks later.
 pub const BindingMods = packed struct(u4) {
     shift: bool = false,
     control: bool = false,
     alt: bool = false,
     super: bool = false,
 
-    /// True when no binding modifier is held.
     pub inline fn isEmpty(m: BindingMods) bool {
         return @as(u4, @bitCast(m)) == 0;
     }
 };
 
-/// Strips lock-key and pointer-button bits from a raw event modifier state, leaving
-/// only the bits the WM uses for keybind matching. A mask operation, so it lives with
-/// the masks it filters; the input layer is the only caller.
 pub inline fn normalizeModifiers(state: u16) BindingMods {
-    return .{
-        .shift = state & mod_shift != 0,
-        .control = state & mod_control != 0,
-        .alt = state & mod_alt != 0,
-        .super = state & mod_super != 0,
-    };
+    return .{ .shift = state & mod_shift != 0, .control = state & mod_control != 0, .alt = state & mod_alt != 0, .super = state & mod_super != 0 };
 }
 
-/// Widens back to a `u16` mask for paths comparing against a config's stored masks
-/// (mouse binds) or printing one. The reverse of `normalizeModifiers` and lossy in
-/// the same way: bits outside the four are not representable.
 pub inline fn toMask(m: BindingMods) u16 {
     var mask: u16 = 0;
     if (m.shift) mask |= mod_shift;

@@ -1,14 +1,10 @@
-//! WM state + vocabulary (MVC): identifiers, value records, mask/tag helpers,
-//! per-window store, workspace arrays, and pure state queries. No X11 or
-//! feature imports; only the shared bounded shelf is imported. Single-threaded.
+//! WM state + vocabulary (MVC): identifiers, value records, mask/tag helpers, workspace/window state, layout params, and invariant checks.
 const builtin = @import("builtin");
 const bounded = @import("bounded");
 const std = @import("std");
 
 pub const WindowId = u32;
 
-/// Workspace id. `.index` is directly usable as an array index; range validity
-/// is separate (`fromIndex` lenient, `fromIndexChecked` asserts).
 pub const WorkspaceId = struct {
     index: u8,
 
@@ -33,20 +29,16 @@ pub const WorkspaceId = struct {
 
 pub const WSId = WorkspaceId;
 
-/// Single validity notion for workspace indices across masks, arrays, and config.
 pub fn isValidWorkspaceIndex(i: anytype) bool {
     return @as(usize, @intCast(i)) < max_workspaces;
 }
 
-/// Hard workspace ceiling (mask width and fixed-size tables depend on it).
 pub const max_workspaces: usize = 64;
 pub const max_tiled_windows: usize = 64;
 
-/// Bounds on the primary-column width ratio.
 pub const min_master_width: f32 = 0.05;
 pub const max_master_width: f32 = 0.95;
 
-/// Position and dimensions of a managed window, relative to the root window.
 pub const Rect = struct {
     x: i16,
     y: i16,
@@ -55,33 +47,26 @@ pub const Rect = struct {
     border_width: u16 = 0,
 
     pub inline fn eql(self: Rect, other: Rect) bool {
-        return self.x == other.x and self.y == other.y and self.width == other.width and
-            self.height == other.height and self.border_width == other.border_width;
+        return self.x == other.x and self.y == other.y and self.width == other.width and self.height == other.height and self.border_width == other.border_width;
     }
 
-    /// Geometry comparison ignoring `border_width`.
     pub inline fn eqlGeom(self: Rect, other: Rect) bool {
-        return self.x == other.x and self.y == other.y and self.width == other.width and
-            self.height == other.height;
+        return self.x == other.x and self.y == other.y and self.width == other.width and self.height == other.height;
     }
 };
 
-/// Width/height without a position (resize-while-parked wire shape).
 pub const Dims = struct { width: u16, height: u16 };
 
 pub const Margins = struct { gap: u16 = 0, border: u16 = 0 };
 
-/// Twice the border width (the left+right / top+bottom inset).
 pub inline fn doubledBorder(m: Margins) u16 {
     return 2 *| m.border;
 }
 
-/// Saturating i32 -> i16 coordinate clamp.
 pub inline fn satI16(v: i32) i16 {
     return @intCast(std.math.clamp(v, std.math.minInt(i16), std.math.maxInt(i16)));
 }
 
-/// Centers `w`x`h` over `parent`, clamped to `bounds` (clamp wins over centering).
 pub fn centerRectIn(parent: Rect, w: u16, h: u16, bounds: Rect) Rect {
     const bx: i32 = bounds.x;
     const by: i32 = bounds.y;
@@ -94,12 +79,10 @@ pub fn centerRectIn(parent: Rect, w: u16, h: u16, bounds: Rect) Rect {
     return .{ .x = satI16(x), .y = satI16(y), .width = w, .height = h, .border_width = 0 };
 }
 
-/// Reinterprets a signed i16 coordinate as the u32 XCB configure value expects.
 pub inline fn toXcbCoord(v: i16) u32 {
     return @bitCast(@as(i32, v));
 }
 
-/// Modulo-wraps `idx` by `dir` into [0, n); 0 for an empty range.
 pub inline fn wrapIndex(idx: usize, dir: i32, n: usize) usize {
     if (n == 0) return 0;
     return @intCast(@mod(@as(i64, @intCast(idx)) + dir, @as(i64, @intCast(n))));
@@ -123,7 +106,6 @@ pub inline fn maskedOn(mask: Mask, ws: WSId) bool {
 
 pub const ALL_MASK: Mask = ~@as(Mask, 0);
 
-/// Size-hints record and the only store.
 pub const SizeHints = struct {
     min_width: u16 = 0,
     min_height: u16 = 0,
@@ -131,22 +113,15 @@ pub const SizeHints = struct {
     max_height: u16 = 0,
     inc_width: u16 = 0,
     inc_height: u16 = 0,
-    /// Snap origin for PResizeInc; 0 falls back to `min_width`. Not a floor.
     base_width: u16 = 0,
     base_height: u16 = 0,
     min_aspect: f32 = 0.0,
     max_aspect: f32 = 0.0,
 
     pub fn isEmpty(self: SizeHints) bool {
-        return self.min_width == 0 and self.min_height == 0 and
-            self.max_width == 0 and self.max_height == 0 and
-            self.inc_width == 0 and self.inc_height == 0 and
-            self.base_width == 0 and self.base_height == 0 and
-            self.min_aspect == 0.0 and self.max_aspect == 0.0;
+        return self.min_width == 0 and self.min_height == 0 and self.max_width == 0 and self.max_height == 0 and self.inc_width == 0 and self.inc_height == 0 and self.base_width == 0 and self.base_height == 0 and self.min_aspect == 0.0 and self.max_aspect == 0.0;
     }
 
-    /// Shrink-only PAspect fit into `1/min_aspect <= w/h <= max_aspect`.
-    /// Both bounds are required (one bound alone returns size unchanged).
     pub fn aspectFit(self: SizeHints, w: u16, h: u16) struct { width: u16, height: u16 } {
         if (self.min_aspect <= 0.0 or self.max_aspect <= 0.0)
             return .{ .width = w, .height = h };
@@ -172,40 +147,17 @@ inline fn roundAspectDim(product: f32) u16 {
     return @intFromFloat(clamped);
 }
 
-/// Hard ceiling on distinct layouts (u8 registry index/override boundary).
 pub const max_layouts = 256;
 
-pub const LayoutParams = struct {
-    /// Index into build-generated `tiling_modules`; registry-free model.
-    kind: u8 = 0,
-    variant_idx: u8 = 0,
-    primary_width: f32 = 0.5,
-    primary_count: u8 = 1,
-    secondary_balance: f32 = 0,
-    viewport_offset: i32 = 0,
-    viewport_prev_count: u32 = 0,
-};
+pub const LayoutParams = struct { kind: u8 = 0, variant_idx: u8 = 0, primary_width: f32 = 0.5, primary_count: u8 = 1, secondary_balance: f32 = 0, viewport_offset: i32 = 0, viewport_prev_count: u32 = 0 };
 
-pub const BaseMode = union(enum) {
-    /// Home membership is derived from the one `tiled_order` holding the window.
-    tiled,
-    floating: Rect,
-};
+pub const BaseMode = union(enum) { tiled, floating: Rect };
 
-/// Visibility pattern: present/layoutable, parked/hidden, or covering the screen.
 pub const Presence = enum { present, parked, covering };
 
-/// Restore order over minimized windows (fifo oldest-first, lifo newest-first).
 pub const RestoreOrder = enum { lifo, fifo };
 
-/// Partial floating geometry update; null leaves the current value.
-pub const ConfigureReq = struct {
-    x: ?i16 = null,
-    y: ?i16 = null,
-    width: ?u16 = null,
-    height: ?u16 = null,
-    border_width: ?u16 = null,
-};
+pub const ConfigureReq = struct { x: ?i16 = null, y: ?i16 = null, width: ?u16 = null, height: ?u16 = null, border_width: ?u16 = null };
 
 pub const HonorDecision = enum { geometry_applied, border_only, ignored };
 
@@ -219,7 +171,6 @@ pub fn capPrimaryCount(count: u8) u8 {
 pub const mru_capacity = 16;
 pub const max_tiled_per_ws = max_tiled_windows;
 
-/// Lowest set bit in `m`, or null for the zero mask.
 pub fn lowestBit(m: Mask) ?WSId {
     if (m == 0) return null;
     return WSId.fromIndex(@ctz(m));
@@ -229,20 +180,9 @@ const OrderList = bounded.BoundedList(WindowId, max_tiled_per_ws);
 const MruList = bounded.BoundedList(WindowId, mru_capacity);
 const StoreT = Store(WindowId, Entry, store_capacity);
 
-pub const Entry = struct {
-    mask: Mask,
-    anchor: BaseMode,
-    size_hints: SizeHints = .{},
-    presence: Presence = .present,
-    /// Workspace this window's covering intent anchors to; kept while parked.
-    covering_ws: ?WSId = null,
-};
+pub const Entry = struct { mask: Mask, anchor: BaseMode, size_hints: SizeHints = .{}, presence: Presence = .present, covering_ws: ?WSId = null };
 
-pub const WsState = struct {
-    tiled_order: OrderList = .{},
-    focus_mru: MruList = .{},
-    params: LayoutParams = .{},
-};
+pub const WsState = struct { tiled_order: OrderList = .{}, focus_mru: MruList = .{}, params: LayoutParams = .{} };
 
 pub const Model = struct {
     store: StoreT = .{},
@@ -250,7 +190,6 @@ pub const Model = struct {
     current: WSId = WSId.fromIndex(0),
     focused: ?WindowId = null,
     all_view_active: bool = false,
-    /// All-view's own tiling config, persisted across view toggles.
     all_view_params: LayoutParams = .{},
     all_view_params_seeded: bool = false,
 
@@ -278,31 +217,20 @@ pub fn removeValue(list: anytype, win: WindowId) void {
     _ = list.removeValue(win);
 }
 
-/// Workspace whose `tiled_order` holds `win`, or null. Lists are the single
-/// source (no cached home); panics in Debug if single-membership breaks.
 pub fn findHome(m: *const Model, win: WindowId) ?WSId {
     var found: ?WSId = null;
     for (0..m.ws.len) |i| {
         if (m.ws[i].tiled_order.indexOfScalar(win) == null) continue;
         if (builtin.mode == .debug) {
-            if (found) |prev| std.debug.panic(
-                "findHome: window 0x{x} listed on workspaces {d} and {d} (single-membership violated)",
-                .{ win, prev.index, i },
-            );
+            if (found) |prev| std.debug.panic("findHome: window 0x{x} listed on workspaces {d} and {d} (single-membership violated)", .{ win, prev.index, i });
         }
         found = WSId.fromIndex(i);
     }
     return found;
 }
 
-pub const InvariantViolation = error{
-    StrandedWindow,
-    DuplicateMembership,
-    OrphanedListEntry,
-};
+pub const InvariantViolation = error{ StrandedWindow, DuplicateMembership, OrphanedListEntry };
 
-/// Membership invariant: exactly one list holds a present/tiled window, and
-/// every listed id exists in the store. Returns the first violation.
 pub fn checkInvariants(m: *const Model) InvariantViolation!void {
     for (0..m.store.count()) |i| {
         const it = m.store.at(i);
@@ -321,16 +249,11 @@ pub fn checkInvariants(m: *const Model) InvariantViolation!void {
     }
 }
 
-/// Debug-only boundary check for single-writer membership invariants.
 pub fn debugCheckInvariants(m: *const Model) void {
     if (builtin.mode != .debug) return;
-    checkInvariants(m) catch |err| std.debug.panic(
-        "model single-writer invariant violated: {s} (debug hook at reconcileGrab)",
-        .{@errorName(err)},
-    );
+    checkInvariants(m) catch |err| std.debug.panic("model single-writer invariant violated: {s} (debug hook at reconcileGrab)", .{@errorName(err)});
 }
 
-/// Tiled -> floating detach: seeds floating rect and drops home membership.
 pub fn detachTiledToFloating(m: *Model, e: *Entry, win: WindowId, rect: Rect) void {
     if (findHome(m, win)) |home| removeValue(&m.ws[home.index].tiled_order, win);
     e.anchor = .{ .floating = rect };
@@ -362,7 +285,6 @@ pub inline fn taggedOn(e: Entry, ws: WSId) bool {
     return maskedOn(e.mask, ws);
 }
 
-/// Current workspace if tagged there, else lowest tagged workspace, else null.
 pub fn preferredSeat(e: Entry, current: WSId) ?WSId {
     if (taggedOn(e, current)) return current;
     return lowestBit(e.mask);
@@ -373,9 +295,6 @@ pub fn tiledCountOnWs(m: *const Model, ws: WSId) usize {
     return tiledOrderOnWs(m, ws, &buf);
 }
 
-/// Fills `buf` with tiled windows laid out on `ws`, in slot order. Local
-/// tagged members come first, then foreign pinned tiled windows, plus all
-/// visible tiled windows while all-view is active.
 pub fn tiledOrderOnWs(m: *const Model, ws: WSId, buf: []WindowId) usize {
     var n: usize = 0;
     for (m.ws[ws.index].tiled_order.constSlice()) |w| {
@@ -412,16 +331,8 @@ pub fn isCoveringOn(m: *const Model, win: WindowId, ws: WSId) bool {
     return fws.eql(ws);
 }
 
-/// Rule deciding workspace occupancy for a covering window.
-pub const OccupantRule = enum {
-    /// Anchor OR visibility union (reconciler rule and border sweep table).
-    anchored_or_visible,
-    /// Anchor AND visibility (current screen-owner query).
-    anchored_and_visible,
-};
+pub const OccupantRule = enum { anchored_or_visible, anchored_and_visible };
 
-/// Covering occupant owning `ws` under the given rule (single scan; no
-/// anchor assertion because intermediate states are allowed here).
 pub fn coveringOccupantOn(m: *const Model, ws: WSId, rule: OccupantRule) ?WindowId {
     var it = m.store.iterator();
     while (it.next()) |row| {
@@ -442,7 +353,6 @@ pub fn coveringOccupantOn(m: *const Model, ws: WSId, rule: OccupantRule) ?Window
     return null;
 }
 
-/// Fills `buf` with each workspace's covering occupant in one store pass.
 pub fn coveringOccupants(m: *const Model, buf: []?WindowId) void {
     if (builtin.mode == .debug) assertOneAnchorPerWs(m);
     for (buf) |*slot| slot.* = null;
@@ -460,7 +370,6 @@ pub fn coveringOccupants(m: *const Model, buf: []?WindowId) void {
     }
 }
 
-/// Debug-only: no two covering entries may share `covering_ws`.
 fn assertOneAnchorPerWs(m: *const Model) void {
     if (builtin.mode != .debug) return;
     var anchored: [max_workspaces]?WindowId = @splat(null);
@@ -469,10 +378,7 @@ fn assertOneAnchorPerWs(m: *const Model) void {
         if (row.val.presence != .covering) continue;
         const cws = row.val.covering_ws orelse continue;
         if (cws.index >= anchored.len) continue; // WSId.fromIndex is lenient
-        if (anchored[cws.index]) |prev| std.debug.panic(
-            "two anchored covering occupants on workspace {d}: 0x{x} and 0x{x} (single-anchor rule violated)",
-            .{ cws.index, prev, row.key },
-        );
+        if (anchored[cws.index]) |prev| std.debug.panic("two anchored covering occupants on workspace {d}: 0x{x} and 0x{x} (single-anchor rule violated)", .{ cws.index, prev, row.key });
         anchored[cws.index] = row.key;
     }
 }

@@ -211,7 +211,7 @@ test "drag resize: aspect wins over a conflicting PMin floor" {
     try testing.expectEqual(@as(u16, 281), r.height); // round(500 * 9/16) < min_h
 }
 
-// P1-39: floating binds init/deinit into the window lifecycle, so the
+// floating binds init/deinit into the window lifecycle, so the
 // uniform fan-out window.init/window.deinit perform reaches it like
 // minimize's and fullscreen's. dispatchAll(.deinit, .{}) is the exact call
 // window.deinit makes over the compiled-in window modules.
@@ -234,7 +234,7 @@ test "window lifecycle fan-out resets a leaked floating drag" {
     try testing.expect(!floating.isDragging());
 }
 
-// --- D26: tiled edge-drag split adjustment (pure seams) -------------------
+// --- Tiled edge-drag split adjustment (pure seams) -------------------------
 //
 // The full path (press -> plan -> per-motion commit -> retile) needs the
 // live pipeline; these cover the two halves the acceptance criterion asks
@@ -252,7 +252,7 @@ test "grabEdge: nearest edge in band, corner ties vertical, center falls through
     try testing.expect(floating.grabEdge(109, 200, r) == null);
     // a corner grab resolves to the vertical edge (master boundary wins ties)
     try testing.expectEqual(floating.GrabEdge.left, floating.grabEdge(100, 50, r).?);
-    // center press: the D26 detach arm
+    // center press: the detach arm
     try testing.expect(floating.grabEdge(300, 200, r) == null);
 }
 

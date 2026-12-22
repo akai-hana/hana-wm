@@ -11,21 +11,11 @@ pub fn runtimeFile(alloc: std.mem.Allocator, base: []const u8, ext: []const u8) 
 
 pub const restricted_file_mode: u32 = 0o600;
 
-pub const DefaultSource = enum {
-    user,
-    fallback,
-};
+pub const DefaultSource = enum { user, fallback };
 
-const GoodSource = struct {
-    path: []u8,
-    is_dir: bool,
-    files: []SourceFile,
-};
+const GoodSource = struct { path: []u8, is_dir: bool, files: []SourceFile };
 
-const SourceFile = struct {
-    path: []u8,
-    stamp: ?FileStamp = null,
-};
+const SourceFile = struct { path: []u8, stamp: ?FileStamp = null };
 
 const FileStamp = struct { size: u64, mtime: i96 };
 
@@ -58,12 +48,7 @@ fn sameSourceList(a: []const SourceFile, b: []const SourceFile) bool {
     return true;
 }
 
-pub fn rememberGoodSource(
-    allocator: std.mem.Allocator,
-    path: []const u8,
-    is_dir: bool,
-    read_paths: []const []const u8,
-) void {
+pub fn rememberGoodSource(allocator: std.mem.Allocator, path: []const u8, is_dir: bool, read_paths: []const []const u8) void {
     const duped = allocator.dupe(u8, path) catch return;
     const files = dupeSourceFiles(allocator, read_paths) catch {
         allocator.free(duped);
@@ -131,13 +116,7 @@ fn relativeTo(allocator: std.mem.Allocator, root: []const u8, path: []const u8) 
     return try allocator.dupe(u8, rel);
 }
 
-fn snapshotCurrent(
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    snap: []const u8,
-    files: []const SnapFile,
-    prev: []const SourceFile,
-) bool {
+fn snapshotCurrent(io: std.Io, allocator: std.mem.Allocator, snap: []const u8, files: []const SnapFile, prev: []const SourceFile) bool {
     if (prev.len != files.len) return false;
     for (prev, files) |p, f| {
         const a = p.stamp orelse return false;
@@ -260,12 +239,7 @@ pub fn refreshSnapshot(allocator: std.mem.Allocator) void {
     }
 }
 
-fn writeSnapshot(
-    io: std.Io,
-    src: std.Io.Dir,
-    staging: []const u8,
-    files: []const SnapFile,
-) bool {
+fn writeSnapshot(io: std.Io, src: std.Io.Dir, staging: []const u8, files: []const SnapFile) bool {
     std.Io.Dir.createDirAbsolute(io, staging, .default_dir) catch return false;
     var dest = std.Io.Dir.openDirAbsolute(io, staging, .{ .iterate = true }) catch return false;
     defer dest.close(io);

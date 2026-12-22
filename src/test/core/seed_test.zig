@@ -8,8 +8,6 @@
 //! worth pinning lives in those halves, which take an explicit
 //! `*const types.TilingConfig` precisely so this file can.
 
-// Declared here, next to the imports that make it necessary, rather than in a
-// build.zig table that had to be kept in agreement with them by hand.
 // build-gate: tiling
 
 const std = @import("std");

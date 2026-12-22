@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, dev]
   pull_request:
-  # Weekly full-parity run (P1-41): a scheduled run has no diff for
+  # Weekly full-parity run: a scheduled run has no diff for
   # paths-filter, so `changes` special-cases it to code=true and only the
   # harness job opts into running on schedule (see its `if:`) -- off-peak
   # minute chosen to avoid the top-of-hour stampede.
@@ -12,7 +12,7 @@ on:
     - cron: '17 4 * * 1'
 
 # One run per ref: a newer push to the same branch cancels the stale run
-# instead of letting both burn a 4-core runner to completion (P1-41).
+# instead of letting both burn a 4-core runner to completion.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -87,7 +87,7 @@ jobs:
           sudo apt-get install -y libxcb1-dev libxcb-xkb-dev libxcb-keysyms1-dev libxcb-randr0-dev libxcb-cursor-dev libxkbcommon-dev libxkbcommon-x11-dev libcairo2-dev libpango1.0-dev libxrandr-dev
 
       # Living docs must not rot: every path-like token in README/AGENTS/
-      # config README still exists (P2-77). Pure python3 scan, no zig — runs
+      # config README still exists. Pure python3 scan, no zig — runs
       # before the fmt gate so a docs-only PR still gets checked (the `test`
       # job ignores the paths-filter `code` output on purpose).
       - name: Doc path guard
@@ -96,11 +96,11 @@ jobs:
       - name: zig fmt --check
         run: zig fmt --check src
 
-      # `check` is a no-emit type-check + plugin-template gate + layer guards
-      # (build.zig wireCheckSteps): full Sema, no codegen. Checked before the
+      # `check` is a no-emit type-check + check-layers.sh guard (build.zig
+      # `check` step): full Sema, no codegen. Checked before the
       # tests because it is the cheaper signal. Debug keeps it identical to
       # `check-before-commit.sh`.
-      - name: Type-check + plugin-template + layer guards
+      - name: Type-check + layer guards
         run: zig build check -Doptimize=Debug
 
       # xtest.sh starts an isolated Xvfb and sets HANA_REQUIRE_X=1 so every
@@ -143,7 +143,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxcb1-dev libxcb-xkb-dev libxcb-keysyms1-dev libxcb-randr0-dev libxcb-cursor-dev libxkbcommon-dev libxkbcommon-x11-dev libcairo2-dev libpango1.0-dev libxrandr-dev xvfb xdotool x11-utils x11-xserver-utils
 
-      # Debug build (D2): the log-based golden assertions (STATE DUMP,
+      # Debug build: the log-based golden assertions (STATE DUMP,
       # Focused:, S22/S23 greps) need the info/debug log sites a release
       # build comptime-elides.
       - name: Build Debug (the harness runs the installed binary)
@@ -170,7 +170,7 @@ jobs:
           cd dev/harness
           ./run-scenario.sh --compare S01-spawn-tiled S02-close S11-configure-honored S18-ewmh-fullscreen S22-restore S24-dialog-float
 
-      # A red e2e run must leave downloadable diagnosis (P1-41): every
+      # A red e2e run must leave downloadable diagnosis: every
       # scenario's out/<SC>/ (snapshots, hana.log, xvfb.log, normalized
       # artifacts) plus the per-scenario golden diffs the compare step writes
       # to ${TMPDIR:-/tmp}. Absolute paths are fine in upload-artifact, and
@@ -232,8 +232,8 @@ jobs:
 
   # Behavioral parity harness: boots a private Xvfb and replays the scenarios
   # against recorded goldens. Runs on pushes to dev only (slow), and only when
-  # the push touched more than markdown -- plus the weekly scheduled run
-  # (P1-41), which lands on the default branch and carries code=true from the
+  # the push touched more than markdown -- plus the weekly scheduled run,
+  # which lands on the default branch and carries code=true from the
   # changes job's override, so the FULL set replays once a week on main.
   #
   # GATING: all S01–S24 goldens were recaptured against the current
@@ -256,7 +256,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y xvfb xdotool x11-utils x11-xserver-utils libxcb1-dev libxcb-xkb-dev libxcb-keysyms1-dev libxcb-randr0-dev libxcb-cursor-dev libxkbcommon-dev libxkbcommon-x11-dev libcairo2-dev libpango1.0-dev libxrandr-dev perl
 
-      # Debug build (D2): the scenarios' log-based assertions need the
+      # Debug build: the scenarios' log-based assertions need the
       # info/debug log sites a release build comptime-elides.
       - name: Build Debug
         run: zig build -Doptimize=Debug
@@ -265,7 +265,7 @@ jobs:
         working-directory: dev/harness
         run: ./run-scenario.sh --compare $(ls scenarios/*.sh | sed 's|scenarios/||; s|\.sh$||')
 
-      # Same diagnosis artifacts as e2e-smoke (P1-41): the full run's
+      # Same diagnosis artifacts as e2e-smoke: the full run's
       # out/<SC>/ tree and the golden diffs under ${TMPDIR:-/tmp}.
       - name: Upload diagnosis artifacts (on failure)
         if: failure()

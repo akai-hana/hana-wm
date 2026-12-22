@@ -1,5 +1,4 @@
-//! ICCCM property support: WM_HINTS/WM_PROTOCOLS cache, input-model
-//! resolution, WM_TAKE_FOCUS dispatch, event timestamp, and WM_DELETE_WINDOW.
+//! ICCCM property support: WM_HINTS/WM_PROTOCOLS cache, input-model resolution, and focus/property helpers.
 
 const std = @import("std");
 const core = @import("core");
@@ -18,7 +17,6 @@ pub const InputModel = enum { no_input, passive, locally_active, globally_active
 
 pub const InputModelResolution = struct { model: InputModel, take_focus: bool };
 
-/// Cached WM_HINTS/WM_PROTOCOLS verdicts; kept in sync via PropertyNotify.
 pub const CachedProps = struct { accepts_input: bool, wm_delete: bool, take_focus: bool };
 
 const max_window_cache: usize = idmap.max_window_cache;
@@ -50,12 +48,10 @@ fn resolve(cp: CachedProps) InputModelResolution {
     return .{ .model = inputModelFrom(cp.take_focus, cp.accepts_input), .take_focus = cp.take_focus };
 }
 
-/// Cache-only resolution; null on miss so the focus hot path never blocks.
 pub fn peekInputModelResolved(win: u32) ?InputModelResolution {
     return if (peek(win)) |p| resolve(p) else null;
 }
 
-/// Miss-path fallback: dwm-style provisional focus without blocking query.
 pub fn provisionalResolution() InputModelResolution {
     return .{ .model = .passive, .take_focus = false };
 }
@@ -84,7 +80,6 @@ pub fn sendWMTakeFocusKnown(conn: core.Connection, win: u32, time: u32, advertis
     sendTakeFocusEvent(conn, win, time, focusAtoms() orelse return);
 }
 
-/// Refreshes only the property half invalidated by PropertyNotify.
 pub fn refreshCachedPropHalf(conn: core.Connection, win: u32, atom: u32) void {
     const is_protocols = atom == atoms.getAtomOrZero("WM_PROTOCOLS");
     const existing: ?CachedProps = peek(win);
@@ -138,7 +133,6 @@ pub fn supportsWMDeleteCached(conn: core.Connection, win: u32) bool {
     return getOrQueryCachedProps(conn, win).wm_delete;
 }
 
-/// Shared ICCCM close path: WM_DELETE_WINDOW client message, else destroy.
 pub fn closeViaProtocol(win: u32) void {
     const conn = core.getState().conn;
     if (supportsWMDeleteCached(conn, win)) blk: {

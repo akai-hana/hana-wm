@@ -20,12 +20,13 @@ carries no segment logic of its own.
 - `engine/segment.zig` provides the registry helpers: capability sets, hook
   runners, and the shared segment bounds.
 - `engine/render/` turns model facts and dirty bits into a painted bar
-  (`render.zig`, `drawing.zig`, `metrics.zig`, `fonts.zig`, `surface.zig`,
-  `center_row.zig`, `bindings.zig`).
-- `engine/wire/` is the X11 edge: `win.zig` for window setup and EWMH
-  properties, `input_events.zig` for input.
+  (`render.zig`, `drawing.zig`, `fonts.zig`, `bindings.zig`).
 - `engine/visibility.zig` is the pure show/hide policy; the wire calls stay in
   `bar.zig`.
+- `engine/wire/` is the X11 edge: `win.zig` for window setup and EWMH
+  properties, `input_events.zig` for input.
+- `engine/polled_segment.zig` is the shared read/repaint scheduler used by
+  polled modules and slider controls.
 
 `core/` and `engine/` are naming tiers. `src/bar/core/<name>.zig` and
 `src/bar/modules/**/<name>.zig` register as `bar.<name>` in the flat module
@@ -34,11 +35,14 @@ detail and `modules/` holds the drop-in segments.
 
 ## Segments
 
-Every segment under `src/bar/modules/` (or under `modules/systatus/` and
-`modules/slider/` for readouts and controls) declares a `pub const module`
-bound to `bar.contract.Segment`. `build.zig` scans those directories and emits
-`bar_modules.modules`, so adding or removing a segment is a file move plus a
-recompile.
+A standalone segment under `src/bar/modules/` exports `pub const module`
+bound to `bar.contract.Segment`. Packages group addons around a core component:
+the core file exports `pub const Binding`, each optional sibling exports
+`pub const sub`, and the core adds either `pub const segments` keyed to those
+bindings (`slider/`, `systatus/`) or its own `pub const module`
+(`title/`, `prompt/`). `build.zig`'s single source walk emits `bar_modules`
+(plus `<core>_subs` registries for packages), so adding or removing a segment
+or component is a file move plus a recompile.
 
 A readout with nothing to show (no battery, unreadable file) returns
 `Painted.nothing`: zero width, still a success. A failed draw is a separate

@@ -1,27 +1,10 @@
 //! Systatus CPU readout.
-//! Computes aggregate core utilization % from the delta of the first
-//! /proc/stat line. The very first read has no previous sample to subtract, so
-//! it takes one short real measurement of its own (see `bootAverage`) and
-//! reports that: the segment renders on the first frame like RAM/VOL/BRT do,
-//! rather than staying collapsed for a tick.
-//!
-//! Only that first line is read, and it is read into a buffer sized for a line.
-//! /proc/stat carries one line per logical CPU (3.1 KiB on 16 cores, ~25 KiB on
-//! 128), so any buffer smaller than the file reads back "truncated"; a
-//! readout that rejected truncation outright would return null on every tick
-//! forever. Sizing for the line and accepting a short read that still contains
-//! the whole line (see `aggregateLineComplete`) is what makes the buffer size a
-//! detail instead of a core-count cliff.
 
 const std = @import("std");
 const systatus = @import("systatus");
 
-/// One aggregate-CPU sample: total jiffies and idle (idle+iowait) jiffies.
 pub const Sample = struct { total: u64, idle: u64 };
 
-/// Parses the leading aggregate "cpu " line of /proc/stat into a sample. Pure,
-/// so the field order and the idle/iowait pairing are testable without a live
-/// /proc. Null when the line is missing or malformed.
 pub fn parseCpuLine(s: []const u8) ?Sample {
     if (!std.mem.startsWith(u8, s, "cpu ")) return null;
 
@@ -59,9 +42,6 @@ pub fn parseCpuLine(s: []const u8) ?Sample {
     return .{ .total = total, .idle = idle };
 }
 
-/// Busy % between two samples, or null when the interval is not usable: a
-/// zero/rewound total (a VM suspend/resume resets the kernel counters) or no
-/// elapsed jiffies at all.
 pub fn utilBetween(prev: Sample, cur: Sample) ?u8 {
     if (prev.total == 0 or cur.total < prev.total) return null;
     const d_total = cur.total - prev.total;
@@ -71,12 +51,6 @@ pub fn utilBetween(prev: Sample, cur: Sample) ?u8 {
     return @intCast(@min(busy, 100));
 }
 
-/// Busy % over the whole span the kernel has been counting, i.e. since
-/// boot: the first sample, which by definition has no predecessor. Every
-/// later sample uses `utilBetween` (an interval reading), so this lives
-/// exactly one frame. A genuine measurement (counters are cumulative from
-/// boot), just answering "since boot" instead of "since the last tick".
-/// Null only when the kernel has counted nothing yet.
 pub fn bootAverage(cur: Sample) ?u8 {
     // Computed directly rather than via a zeroed predecessor to
     // `utilBetween`: that helper treats `total == 0` as an unusable
@@ -86,22 +60,9 @@ pub fn bootAverage(cur: Sample) ?u8 {
     return @intCast(@min(busy * 100 / cur.total, 100));
 }
 
-/// Owner state: the previous /proc/stat sample (for the util delta)
-/// plus the format scratch buffer. Single main-thread instance; no loose
-/// module-level scalars.
-const CpuState = struct {
-    prev: ?Sample = null,
-    num: [16]u8 = undefined,
-};
+const CpuState = struct { prev: ?Sample = null, num: [16]u8 = undefined };
 var g: CpuState = .{};
 
-/// Whether a short read still yielded a whole aggregate line. PURE, so the
-/// "truncated is fine here, truncated *inside line 1* is not" rule is
-/// testable without a live multi-core /proc.
-///
-/// Per-CPU lines past line 1 are safe to lose; a read that stopped INSIDE
-/// the aggregate line parses as a smaller total and yields a wrong delta.
-/// A newline inside the buffer proves line 1 is whole.
 pub fn aggregateLineComplete(bytes: []const u8, truncated: bool) bool {
     if (!truncated) return true;
     return std.mem.indexOfScalar(u8, bytes, '\n') != null;
@@ -123,10 +84,4 @@ fn read() ?systatus.Sample {
     return systatus.percentSample(&g.num, pct orelse return null);
 }
 
-/// This readout's binding to the systatus surface (`systatus.Sub`): the
-/// config name, the rendered label, and the readout function.
-pub const sub: systatus.Sub = .{
-    .name = "cpu",
-    .label = "CPU",
-    .read = read,
-};
+pub const sub: systatus.Sub = .{ .name = "cpu", .label = "CPU", .read = read };

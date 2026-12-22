@@ -1,6 +1,6 @@
-# Test-coverage allowlist (P1-28/D24)
+# Test-coverage allowlist
 #
-# Production stems (every src/**/*.zig except *_test.zig and src/test/**)
+# Production module stems (every src/**/*.zig except *_test.zig and src/test/**)
 # that NO test file directly @imports. Enforced bidirectionally by
 # src/test/core/coverage_test.zig: a production stem missing from this file
 # fails the suite ("add a direct test or list it here with a rationale"),
@@ -9,10 +9,7 @@
 #
 # Growth policy: adding a stem here is the deliberate, reviewable act --
 # pair it with WHY the stem is reached some other way (a registry sweep,
-# a seam, e2e goldens) or with a plan to test it directly. Priority stems
-# from the plan (cursor, xkb, keys, dispatch, client_events, reload,
-# diagnostic) that gain direct tests leave this file: keys (input_test),
-# reload (reload_test) and xkb (xkb_test) already did.
+# a seam, e2e goldens) or with a plan to test it directly.
 #
 # Format: first token is the stem, the rest of the line is the rationale.
 

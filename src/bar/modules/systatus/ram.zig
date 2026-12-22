@@ -1,5 +1,4 @@
-//! Systatus memory readout: used % from MemTotal vs MemAvailable in
-//! /proc/meminfo. Null when meminfo is unreadable; the segment skips it.
+//! Systatus memory readout: used % from MemTotal vs MemAvailable in `/proc/meminfo`.
 
 const std = @import("std");
 const systatus = @import("systatus");
@@ -16,24 +15,15 @@ pub fn parseRamField(s: []const u8, key: []const u8) ?u64 {
     return null;
 }
 
-/// Used memory %: 100 * (total - available) / total, clamped at 100 for the
-/// (real) case of available exceeding total. Pure, so the clamp is testable.
 pub fn usedPct(total: u64, avail: u64) ?u8 {
     if (total == 0) return null;
     const used = total -| avail;
     return @intCast(@min((used * 100) / total, 100));
 }
 
-/// Owner state: the format scratch buffer `percentSample` writes into. No
-/// loose module-level scalars.
-const RamState = struct {
-    num: [16]u8 = undefined,
-};
+const RamState = struct { num: [16]u8 = undefined };
 var g: RamState = .{};
 
-/// Used memory %, or null when meminfo is unreadable or -- because the read
-/// is truncation-aware -- too large to trust whole: a meminfo past the
-/// buffer is an I/O problem, not "no RAM".
 fn read() ?systatus.Sample {
     var buf: [4096]u8 = undefined;
     const r = systatus.readFileChecked("/proc/meminfo", &buf) orelse return null;
@@ -44,8 +34,4 @@ fn read() ?systatus.Sample {
     return systatus.percentSample(&g.num, pct);
 }
 
-pub const sub: systatus.Sub = .{
-    .name = "ram",
-    .label = "RAM",
-    .read = read,
-};
+pub const sub: systatus.Sub = .{ .name = "ram", .label = "RAM", .read = read };

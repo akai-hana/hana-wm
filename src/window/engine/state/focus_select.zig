@@ -29,7 +29,6 @@ pub fn previousFocusCandidate(m: *const model_mod.Model, ws: model_mod.WSId, foc
     return null;
 }
 
-/// Fallback order: focus MRU newest-first, reversed tiled order, floating.
 pub fn fallbackFocusCandidate(m: *const model_mod.Model, ws: model_mod.WSId, excluded: ?model_mod.WindowId) ?model_mod.WindowId {
     const ws_state = &m.ws[ws.index];
     for (ws_state.focus_mru.constSlice()) |cand| if (qualifies(m, cand, ws, excluded)) return cand;
@@ -48,7 +47,6 @@ pub fn fallbackFocusCandidate(m: *const model_mod.Model, ws: model_mod.WSId, exc
     return null;
 }
 
-/// Visible windows of `ws` in on-screen order for cycling.
 pub fn collectCyclePool(m: *const model_mod.Model, ws: model_mod.WSId, buf: []model_mod.WindowId) usize {
     if (model_mod.coveringOccupantOn(m, ws, .anchored_or_visible)) |occ| {
         if (buf.len == 0) return 0;

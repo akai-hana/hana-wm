@@ -1,4 +1,4 @@
-//! Pango text-width cache (REFACTOR-PLAN P2-60): `FontBook` serves repeated
+//! Pango text-width cache: `FontBook` serves repeated
 //! measures of the same (text, style bits) from a bounded content-keyed map
 //! instead of building a Pango layout per call, and a font swap drops every
 //! cached width.
@@ -19,7 +19,7 @@ const drawing = @import("drawing");
 const fonts = @import("fonts");
 const bar_config = @import("bar.config");
 
-test "P2-60: repeated measure of one label is one Pango measure" {
+test "repeated measure of one label is one Pango measure" {
     const dc = try drawing.DrawContext.initImage(testing.allocator, 64, 16, 96.0);
     defer dc.deinit();
 
@@ -36,7 +36,7 @@ test "P2-60: repeated measure of one label is one Pango measure" {
     try testing.expectEqual(@as(u32, 1), dc.fonts.measure_misses);
 }
 
-test "P2-60: styled and unstyled measures of one string are distinct keys" {
+test "styled and unstyled measures of one string are distinct keys" {
     const dc = try drawing.DrawContext.initImage(testing.allocator, 64, 16, 96.0);
     defer dc.deinit();
 
@@ -58,7 +58,7 @@ test "P2-60: styled and unstyled measures of one string are distinct keys" {
     try testing.expectEqual(@as(u32, 2), dc.fonts.measure_misses);
 }
 
-test "P2-60: font reload invalidates every cached width" {
+test "font reload invalidates every cached width" {
     const dc = try drawing.DrawContext.initImage(testing.allocator, 64, 16, 96.0);
     defer dc.deinit();
 
@@ -73,7 +73,7 @@ test "P2-60: font reload invalidates every cached width" {
     try testing.expectEqual(@as(u32, 2), dc.fonts.measure_misses);
 }
 
-test "P2-60: distinct strings fill the cache without cross-talk" {
+test "distinct strings fill the cache without cross-talk" {
     const dc = try drawing.DrawContext.initImage(testing.allocator, 64, 16, 96.0);
     defer dc.deinit();
 
@@ -86,7 +86,7 @@ test "P2-60: distinct strings fill the cache without cross-talk" {
     try testing.expectEqual(@as(u32, strings.len), dc.fonts.measure_misses);
 }
 
-test "P2-64: a segment's configured size is its own cache key" {
+test "a segment's configured size is its own cache key" {
     const dc = try drawing.DrawContext.initImage(testing.allocator, 64, 16, 96.0);
     defer dc.deinit();
 

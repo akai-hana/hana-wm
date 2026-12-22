@@ -3,10 +3,7 @@
 const tiling = @import("tiling");
 const model = @import("model");
 
-const variants = [_]tiling.Variant{
-    .{ .name = "rigid", .indicator = "[#]" },
-    .{ .name = "relaxed", .indicator = "[~]" },
-};
+const variants = [_]tiling.Variant{ .{ .name = "rigid", .indicator = "[#]" }, .{ .name = "relaxed", .indicator = "[~]" } };
 
 const variant_relaxed: u8 = tiling.variantIndex(&variants, "relaxed");
 
@@ -44,15 +41,7 @@ fn compute(v: *const tiling.View, out: *tiling.List) void {
         const row: u16 = @intCast(i / grid.cols);
         const is_partial_row = last_row_count != 0 and row == grid.rows - 1;
         const spacing_w: u16 = if (is_partial_row) partial_cell_w else cell_w;
-        tiling.emitRect(
-            v,
-            out,
-            win,
-            @as(i32, @intCast(m.gap +| tiling.cellStride(spacing_w, m.gap, col))) + tiling.waX(v.workarea),
-            @intCast(wa_y +| m.gap +| tiling.cellStride(cell_h, m.gap, row)),
-            if (is_partial_row) partial_win_w else win_w,
-            win_h,
-        );
+        tiling.emitRect(v, out, win, @as(i32, @intCast(m.gap +| tiling.cellStride(spacing_w, m.gap, col))) + tiling.waX(v.workarea), @intCast(wa_y +| m.gap +| tiling.cellStride(cell_h, m.gap, row)), if (is_partial_row) partial_win_w else win_w, win_h);
     }
 }
 

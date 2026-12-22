@@ -281,7 +281,7 @@ test "a sectionless document binds nothing" {
     try testing.expectEqual(@as(usize, 0), cfg.mouse_bindings.items.len);
 }
 
-// P1-14 config lint: a `,`-sequence exec step routes through
+// Config lint: a `,`-sequence exec step routes through
 // spawn.execSynchronous (WM-blocking, deadline-capped) and must be reported
 // at parse time. A non-exec sequence and a bare fire-and-forget exec stay
 // silent.

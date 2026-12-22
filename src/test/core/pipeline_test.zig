@@ -4,8 +4,6 @@
 //! logged placements, plus the covering (fullscreen) winner/park branches.
 //! Self-skips without a server so `zig build test` stays green headless.
 
-// Declared here, next to the imports that make it necessary, rather than in a
-// build.zig table that had to be kept in agreement with them by hand.
 // build-gate: tiling, fullscreen
 
 const std = @import("std");
@@ -379,7 +377,7 @@ test "pipeline: an explicit fullscreen SET still switches an existing occupant" 
 }
 
 test "pipeline: a client's XSetInputFocus is reasserted back to model focus" {
-    // P1-09/D7: FocusChange was selected on every managed window but nothing
+    // FocusChange was selected on every managed window but nothing
     // consumed the events, so a client that legally XSetInputFocus-ed its own
     // toplevel left the SERVER focus stranded on the stealer while the model
     // (the truth source for borders and _NET_ACTIVE_WINDOW) kept naming the

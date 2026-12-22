@@ -17,19 +17,14 @@ pub fn colorFromValue(val: Value) ?types.Color {
         if (digits.len == 6 or digits.len == 8) return parser.parseColor(digits) catch null;
         return null;
     }
-    if (val.asScalar([]const u8)) |s| {
-        return parser.parseColor(s) catch null;
-    }
+    if (val.asScalar([]const u8)) |s| return parser.parseColor(s) catch null;
     return null;
 }
 
 const max_mix_operands = 8;
 const mix_percent_total: u32 = 100;
 
-const MixOperand = struct {
-    color: types.Color,
-    weight: ?u32 = null,
-};
+const MixOperand = struct { color: types.Color, weight: ?u32 = null };
 
 fn resolveMixOperand(operand: []const u8, palette: *const std.StringHashMap(types.Color)) ?types.Color {
     if (parser.parseColor(operand)) |c| return c else |_| {}
@@ -49,11 +44,7 @@ fn pushMixOperand(out: *[max_mix_operands]MixOperand, count: *usize, color: type
     return true;
 }
 
-fn extractMixOperands(
-    val: Value,
-    palette: *const std.StringHashMap(types.Color),
-    out: *[max_mix_operands]MixOperand,
-) ?usize {
+fn extractMixOperands(val: Value, palette: *const std.StringHashMap(types.Color), out: *[max_mix_operands]MixOperand) ?usize {
     var count: usize = 0;
 
     // Match on the variant: asScalar would descend into an array's last element.
@@ -174,13 +165,9 @@ fn mixColors(parts: []const MixOperand) types.Color {
     const r = (acc_r + wsum / 2) / wsum;
     const g = (acc_g + wsum / 2) / wsum;
     const b = (acc_b + wsum / 2) / wsum;
-    return .{
-        .argb = (@as(u32, @intCast(a)) << 24) |
-            (@as(u32, @intCast(r)) << 16) |
-            (@as(u32, @intCast(g)) << 8) |
-            @as(u32, @intCast(b)),
-        .explicit_alpha = explicit_alpha,
-    };
+    return .{ .argb = (@as(u32, @intCast(a)) << 24) |
+        (@as(u32, @intCast(r)) << 16) | (@as(u32, @intCast(g)) << 8) |
+        @as(u32, @intCast(b)), .explicit_alpha = explicit_alpha };
 }
 
 pub fn resolveColorExpr(val: Value, palette: *const std.StringHashMap(types.Color)) ?types.Color {
@@ -243,10 +230,7 @@ pub fn collectPalette(doc: *parser.Document) void {
 
     for (last, 0..) |may, i| {
         if (may != null) {
-            log.warn(
-                "Palette variable '{s}' is a cyclic or unresolvable color expression; ignoring (referencing colors fall back to defaults)",
-                .{parser.palette_var_names[i]},
-            );
+            log.warn("Palette variable '{s}' is a cyclic or unresolvable color expression; ignoring (referencing colors fall back to defaults)", .{parser.palette_var_names[i]});
         }
     }
 }
@@ -262,12 +246,7 @@ fn isMixAttempt(val: parser.Value) bool {
     return false;
 }
 
-pub fn getColorFromValue(
-    key: []const u8,
-    val: parser.Value,
-    default: types.Color,
-    palette: *const std.StringHashMap(types.Color),
-) types.Color {
+pub fn getColorFromValue(key: []const u8, val: parser.Value, default: types.Color, palette: *const std.StringHashMap(types.Color)) types.Color {
     if (colorFromValue(val)) |c| return c;
     if (resolveColorExpr(val, palette)) |c| return c;
     if (isMixAttempt(val)) {

@@ -4,7 +4,6 @@
 //! file-backed read/write and device-resolution paths: an inline test in an
 //! imported module is never analyzed by this harness.
 
-// Declared here, next to the imports that make it necessary.
 // build-gate: seg_brightness
 
 const std = @import("std");

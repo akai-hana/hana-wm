@@ -1,4 +1,4 @@
-//! P1-36: burst dedup on the RandR dispatch path.
+//! Burst dedup on the RandR dispatch path.
 //!
 //! One physical mode change (resolution switch, rotate, monitor plug) fires
 //! an event BURST at refreshScreenGeometry -- and the trailing events of that

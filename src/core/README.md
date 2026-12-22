@@ -21,10 +21,10 @@ name.
   config pointer, fact revisions) plus the `init`/`getState` entry points.
 - `model.zig` is the pure window/workspace model: windows, workspaces, tags,
   focus, and tiled order. It is deliberately X11-free.
-- `architecture/` holds the cross-engine contracts. `contract_dispatch.zig`
-  provides `providerOf`/`callAll`; `layout_port.zig` is the generic layout
-  port core, window, bar, and config speak, with the tiling adapter supplied
-  by the subsystem when present.
+- `architecture/layout_port.zig` is the generic layout port core, window,
+  bar, and config speak; the tiling subsystem supplies the adapter when
+  present, and a null provider otherwise. Other cross-engine hooks are
+  resolved through generated registries and contract structs.
 - `input/` is keyboard and mouse handling (`dispatch`, `keybinds`, `keymap`,
   `keys`, `masks`, `mouse`, `xkb`, `cursor`).
 - `loop/` is the event loop and pipeline (`events.zig`, `pipeline.zig`).

@@ -1,8 +1,4 @@
-//! Key event handlers: the press/release half of the dispatch table, the one concern
-//! in input.zig that is genuinely per-EVENT (everything else is lifecycle: XKB state,
-//! bind compilation, grabs, theming). No wire traffic -- a press either resolves to
-//! an action through keybinds' dispatch map or is dropped, and the action itself runs
-//! in dispatch.zig.
+//! Key event handlers: the press/release half of the dispatch table, owning key state, keybind lookup, and action routing.
 const std = @import("std");
 const core = @import("core");
 const xcb = core.xcb;
@@ -19,43 +15,26 @@ const dispatch = @import("dispatch");
 // Key-dispatch latency: wall-clock from event receipt to the bound action's dispatch,
 // accumulated over a window so a periodic summary can be logged. Gated by
 // `build_options.profile_key` so release WMs compile it out entirely.
-const key_profile = profile.WindowedProfiler(
-    build_options.profile_key,
-    "[KPROF] receive->action last {} keys: avg={d:.0}ns min={d}ns max={d}ns",
-    log.info,
-);
+const key_profile = profile.WindowedProfiler(build_options.profile_key, "[KPROF] receive->action last {} keys: avg={d:.0}ns min={d}ns max={d}ns", log.info);
 
-/// The pressed-key set, keyed by keycode: an action fires only on the false→true
-/// transition, so a held combo cannot re-trigger side-effecting actions (exec /
-/// reload / close_window) at the X auto-repeat rate. The `[core] key_repeat` knob
-/// (default false) restores universal repeat by firing every press. Pure on purpose:
-/// X-facing handlers only feed it keycodes, so the transition rule is unit-testable
-/// headless.
 pub const PressedKeys = struct {
     down: [256]bool = @splat(false),
 
-    /// Records a press of `keycode`; returns true when the action should fire (a fresh
-    /// press, or any press when repeat is allowed).
     pub fn press(self: *PressedKeys, keycode: u8, repeat_allowed: bool) bool {
         const was_down = self.down[keycode];
         self.down[keycode] = true;
         return repeat_allowed or !was_down;
     }
 
-    /// Records a release, re-arming the keycode's next press.
     pub fn release(self: *PressedKeys, keycode: u8) void {
         self.down[keycode] = false;
     }
 
-    /// Clears every held keycode (a full reset; the set has no other writer).
     pub fn reset(self: *PressedKeys) void {
         self.down = @splat(false);
     }
 };
 
-/// Singleton pressed set for the live keyboard. With detectable auto-repeat (xkb.zig)
-/// a held key re-delivers KeyPress with no interleaved release, so the false→true
-/// transition is exactly "physically pressed again".
 pub var pressed: PressedKeys = .{};
 
 pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) void {
@@ -94,9 +73,7 @@ pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) void {
         // Per-key dispatch logs are `.debug` so release WMs (default log level `.info`)
         // compile them out of the hot path; folding them into a summary keeps tracing
         // available without per-key formatting+write.
-        log.debug("[KEY] mods=0x{x} keysym=0x{x} action={s}", .{
-            masks.toMask(mods), keysym, @tagName(action.*),
-        });
+        log.debug("[KEY] mods=0x{x} keysym=0x{x} action={s}", .{ masks.toMask(mods), keysym, @tagName(action.*) });
         if (key_profile.enabled) key_profile.note(core.monotonicNs() - key_t0);
         dispatch.executeAction(action);
     } else if (!mods.isEmpty() or !masks.isModifierKeysym(keysym)) {
@@ -105,10 +82,6 @@ pub fn handleKeyPress(event: *const xcb.xcb_key_press_event_t) void {
     }
 }
 
-/// Tracks the event timestamp for focus machinery on release, and re-arms the keycode
-/// in the pressed set so the next press is a fresh transition. (With detectable
-/// auto-repeat a held key's repeats arrive with no interleaved release, so this
-/// release is only ever a real one.)
 pub fn handleKeyRelease(event: *const xcb.xcb_key_release_event_t) void {
     pressed.release(event.detail);
     if (xkb.getXkbState()) |state| state.noteKeyUp(event.detail);

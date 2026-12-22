@@ -27,56 +27,24 @@ const requests = @import("requests");
 
 const alloc = std.heap.c_allocator;
 const log = std.log.scoped(.main);
-/// Debug keeps full diagnostics; release keeps only errors (config warnings
-/// can be retained with `-Dconfig-warn`).
 const log_warn_available = builtin.mode == .debug;
 
-/// Config-family scopes whose warn sites `-Dconfig-warn` retains in release.
-const config_warn_scopes: []const std.log.ScopeLevel = if (build_options.config_warn and !log_warn_available) &.{
-    .{ .scope = .config, .level = .warn },
-    .{ .scope = .parser, .level = .warn },
-    .{ .scope = .document, .level = .warn },
-    .{ .scope = .knob, .level = .warn },
-    .{ .scope = .color, .level = .warn },
-    .{ .scope = .discover, .level = .warn },
-    .{ .scope = .fallback, .level = .warn },
-    .{ .scope = .binds, .level = .warn },
-    .{ .scope = .action_names, .level = .warn },
-    .{ .scope = .reload, .level = .warn },
-    .{ .scope = .snapshot, .level = .warn },
-    .{ .scope = .model_config, .level = .warn },
-} else &.{};
+const config_warn_scopes: []const std.log.ScopeLevel = if (build_options.config_warn and !log_warn_available) &.{ .{ .scope = .config, .level = .warn }, .{ .scope = .parser, .level = .warn }, .{ .scope = .document, .level = .warn }, .{ .scope = .knob, .level = .warn }, .{ .scope = .color, .level = .warn }, .{ .scope = .discover, .level = .warn }, .{ .scope = .fallback, .level = .warn }, .{ .scope = .binds, .level = .warn }, .{ .scope = .action_names, .level = .warn }, .{ .scope = .reload, .level = .warn }, .{ .scope = .snapshot, .level = .warn }, .{ .scope = .model_config, .level = .warn } } else &.{};
 
-pub const std_options: std.Options = .{
-    .log_level = if (log_warn_available) .debug else .err,
-    .log_scope_levels = config_warn_scopes,
-    .enable_segfault_handler = log_warn_available,
-    .allow_stack_tracing = log_warn_available,
-    .signal_stack_size = if (log_warn_available) (1 << 18) else null,
-    .logFn = logFn,
-};
+pub const std_options: std.Options = .{ .log_level = if (log_warn_available) .debug else .err, .log_scope_levels = config_warn_scopes, .enable_segfault_handler = log_warn_available, .allow_stack_tracing = log_warn_available, .signal_stack_size = if (log_warn_available) (1 << 18) else null, .logFn = logFn };
 
-/// Process-wide log sink: captures into `--check-config`'s bag and prints
-/// "[scope] message" (tag baked into the format to avoid `defaultLog`'s own scope prefix).
-fn logFn(
-    comptime message_level: std.log.Level,
-    comptime scope: @EnumLiteral(),
-    comptime format: []const u8,
-    args: anytype,
-) void {
+fn logFn(comptime message_level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
     diagnostics.capture(message_level, scope, format, args);
     std.log.defaultLog(message_level, .default, "[{t}] " ++ format, .{scope} ++ args);
 }
 
 const check_line_buf = 1024;
 
-/// Pre-X11 command-line modes (checked before any connection or WM claim).
 const EarlyMode = enum {
     none,
     check_config,
     dump_config_schema,
 
-    /// Scans argv once (excluding argv[0]); `--check-config` wins if both are set.
     fn fromArgs(args: std.process.Args) EarlyMode {
         var check_config = false;
         var dump_schema = false;
@@ -92,14 +60,9 @@ const EarlyMode = enum {
     }
 };
 
-/// Runs `--check-config` and exits: 0 clean, 1 diagnostics, 2 cannot validate
-/// (diagnostics compiled out or config unreadable).
 fn runCheckConfig() noreturn {
     if (comptime !log_warn_available and !build_options.config_warn) {
-        std.debug.print(
-            "hana --check-config: config diagnostics are compiled out of this build ({s}); rebuild with -Doptimize=Debug or -Dconfig-warn to validate\n",
-            .{@tagName(builtin.mode)},
-        );
+        std.debug.print("hana --check-config: config diagnostics are compiled out of this build ({s}); rebuild with -Doptimize=Debug or -Dconfig-warn to validate\n", .{@tagName(builtin.mode)});
         std.process.exit(2);
     }
     var diag: diagnostics.Diagnostics = .{ .allocator = alloc };
@@ -120,7 +83,6 @@ fn runCheckConfig() noreturn {
     std.process.exit(if (n == 0) 0 else 1);
 }
 
-/// Prints the comptime knob schema JSON; needs no config, file, or display.
 fn runDumpConfigSchema() noreturn {
     const io = std.Options.debug_io;
     var buf: [4096]u8 = undefined;
@@ -210,11 +172,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Re-exec session hand-off: restore_env gates adoption and is read once.
     const restore_path_z = process.restorePathFromEnv();
-    if (restore_path_z) |path_z| {
-        admission.adoptSession(std.mem.span(path_z));
-    } else {
-        session.discardOrphan(alloc);
-    }
+    if (restore_path_z) |path_z| admission.adoptSession(std.mem.span(path_z)) else session.discardOrphan(alloc);
 
     events.run();
 
@@ -228,8 +186,6 @@ pub fn main(init: std.process.Init) !void {
     log.info("Shutting down gracefully...", .{});
 }
 
-/// Owned X connection. `xcb_disconnect` on an errored connection can crash,
-/// so teardown goes through `disconnectIfHealthy`.
 const XSession = struct {
     conn: core.Connection,
     screen: core.Screen,
@@ -240,8 +196,6 @@ const XSession = struct {
     }
 };
 
-/// Disconnects only a healthy connection; a request failure may mean the
-/// connection already errored mid-flight.
 fn disconnectIfHealthy(conn: core.Connection) void {
     if (xcb.xcb_connection_has_error(conn) != 0) return;
     xcb.xcb_disconnect(conn);
@@ -258,9 +212,7 @@ fn connectToX() !XSession {
     // Live connection: release on every later exit path.
     errdefer disconnectIfHealthy(conn);
 
-    const screen = xcb.xcb_setup_roots_iterator(
-        xcb.xcb_get_setup(conn),
-    ).data orelse return error.X11ScreenFailed;
+    const screen = xcb.xcb_setup_roots_iterator(xcb.xcb_get_setup(conn)).data orelse return error.X11ScreenFailed;
 
     // Claim SubstructureRedirectMask on the root window to become the WM.
     try requests.claimWindowManagerRole(conn, screen.*.root);

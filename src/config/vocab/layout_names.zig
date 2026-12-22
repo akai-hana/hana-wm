@@ -4,17 +4,12 @@ const std = @import("std");
 const types = @import("types");
 
 pub fn canonicalLayoutName(name: []const u8) []const u8 {
-    if (std.ascii.eqlIgnoreCase(name, "master-stack") or
-        std.ascii.eqlIgnoreCase(name, "master_stack"))
+    if (std.ascii.eqlIgnoreCase(name, "master-stack") or std.ascii.eqlIgnoreCase(name, "master_stack"))
         return types.canon_master_layout;
     return name;
 }
 
-pub const layout_name_grammar = std.StaticStringMap(void).initComptime(.{
-    .{ "master", {} },  .{ "master-stack", {} }, .{ "master_stack", {} },
-    .{ "monocle", {} }, .{ "grid", {} },         .{ "fibonacci", {} },
-    .{ "leaf", {} },    .{ "scroll", {} },
-});
+pub const layout_name_grammar = std.StaticStringMap(void).initComptime(.{ .{ "master", {} }, .{ "master-stack", {} }, .{ "master_stack", {} }, .{ "monocle", {} }, .{ "grid", {} }, .{ "fibonacci", {} }, .{ "leaf", {} }, .{ "scroll", {} } });
 
 pub const max_layout_name = types.max_config_name;
 

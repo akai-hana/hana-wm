@@ -5,11 +5,10 @@
 //!     cp contrib/plugin-template/readout.zig src/bar/modules/systatus/myreadout.zig
 //!
 //! then edit the TODO markers. Nothing else needs to change:
-//! build.zig's sub-registry generation (`systatus_subs`) picks the
-//! file up from FILE PRESENCE plus the `pub const sub` self-declaration,
-//! and the systatus core turns every bound readout into one
-//! standalone bar segment named `.name`, selectable in
-//! `[bar.layout.*]`.
+//! build.zig's sub-registry generation (`bar.systatus_subs`) picks the
+//! file up from its `pub const sub` export, and the systatus core
+//! turns every bound readout into one standalone bar segment named
+//! `.name`, selectable in `[bar.layout.*]`.
 //!
 //! This file is INTENTIONALLY inert: its `.name` never appears in
 //! any shipped config, so the bar never renders it, and its `read`
@@ -20,8 +19,8 @@
 //! `pub const sub: systatus.Sub`. A sibling WITHOUT the binding is
 //! a private implementation file (importable by stem, never bound).
 //!
-//! `check-plugin-template` compiles this file against the real
-//! systatus module, so contract drift self-fails on `zig build check`.
+//! contrib/ and is not part of the build; copy it beside the systatus core
+//! and `zig build check` type-checks it through `bar.systatus_subs`.
 
 const systatus = @import("bar.systatus");
 
@@ -46,7 +45,7 @@ fn read() ?systatus.Sample {
 
 /// This readout's binding to the systatus surface (`systatus.Sub`):
 /// the config identity, the label prefix rendered before the value,
-/// and the readout function. Membership in `systatus_subs` — and
+/// and the readout function. Membership in `bar.systatus_subs` — and
 /// therefore a bar segment named after this readout — comes from
 /// file presence alone, so dropping this file removes the segment
 /// with zero core edits.

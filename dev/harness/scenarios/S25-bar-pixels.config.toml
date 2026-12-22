@@ -1,4 +1,4 @@
-# S25 config override: a FIXED bar for the P1-21 golden-pixel scenario.
+# S25 config override: a FIXED bar for the golden-pixel scenario.
 # Everything that reaches the pixmap is pinned here: absolute height and
 # font size (no font-metrics-derived auto sizing), an explicit font family
 # (the harness fonts/ dir is the ONLY font source -- run-scenario.sh points

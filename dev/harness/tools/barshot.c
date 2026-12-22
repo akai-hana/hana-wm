@@ -1,4 +1,4 @@
-/* barshot.c -- P1-21 golden-pixel capture for the hana harness.
+/* barshot.c -- golden-pixel capture for the hana harness.
  *
  * Finds the bar (the root child carrying _NET_WM_WINDOW_TYPE_DOCK), reads its
  * pixels, and prints a NORMALIZED cell-ink grid: the window split into

@@ -1,7 +1,7 @@
 //! `parseBar` (src/bar/core/config.zig) unit tests: the bar's non-scalar structures
 //! the comptime schema walk does not cover -- fonts, the indicator mirror
 //! pair, workspace icons (array/string/pad forms), the per-anchor bar layout
-//! columns with the default-layout fallbacks, and the P1-46 fail bar on an
+//! columns with the default-layout fallbacks, and the rejection of an
 //! unknown segment name. All owned strings land on the Config with
 //! testing.allocator (leak-checked by cfg.deinit); the document lives in a
 //! per-test arena.
@@ -105,7 +105,7 @@ test "an unknown layout segment name fails the load with the file:line, once per
     var cfg: bar_config.Config = .{};
     defer cfg.deinit(testing.allocator);
 
-    // P1-46: a typo'd segment name used to load clean and silently render
+    // A typo'd segment name used to load clean and silently render
     // nothing. The rejection logs err before returning, and the test
     // runner's log() hands it to the bag instead of stderr (assertable
     // needles), so the file:line attribution is part of the contract.

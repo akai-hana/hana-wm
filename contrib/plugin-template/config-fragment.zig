@@ -18,9 +18,8 @@
 //! This file is INTENTIONALLY inert: it lives in contrib/, so the `src/`
 //! discovery walk never sees it, and after a copy the `[template]` sections
 //! simply never appear in any shipped config — every place stays unfired
-//! and the struct keeps its field-initializer defaults. The gate compiles
-//! this file against the REAL modules on every `zig build check` (the
-//! check-plugin-template step), so contract drift fails here first.
+//! and the struct keeps its field-initializer defaults. Copy it into `src/`
+//! and `zig build check` type-checks it through the generated facade.
 //!
 //! THE FRAGMENT CONTRACT (the generated facade requires all four):
 //!   `Config`   — the subtree struct. Field INITIALIZERS are the defaults:
@@ -30,14 +29,14 @@
 //!   `validate` — `fn (*const Config) !void`. `error.InvalidConfig` FAILS
 //!                the whole load (boot falls back; reload keeps the live
 //!                config). Warn-and-continue belongs in `parse` instead
-//!                (see tiling_config's master_width ratio policy).
+//!                (see the tiling fragment's master-width ratio policy).
 //!   `deinit`   — method on Config; `parse`'s `errdefer` calls it on the
 //!                error path, so it must tolerate a partially-filled Config.
 //!
-//! THE D13 SECTION-KNOWLEDGE CONTRACT (P2-50) — section knowledge lives in
-//! THIS file, not in the core. Export the five policy lists (the generated
-//! `composed` facade unions every present fragment's lists; each defaults
-//! to empty, so a fragment without one still compiles):
+//! THE SECTION-KNOWLEDGE CONTRACT — section knowledge lives in
+//! THIS file, not in the core. Export the policy lists the fragment needs
+//! (the generated `composed` facade unions every present fragment's lists;
+//! each declaration is optional):
 //!   `sections`          — the exact section names this fragment owns:
 //!                         the mis-case lint's inventory, so a case-variant
 //!                         of your header (`[Template]`) gets the warn that
@@ -55,12 +54,6 @@
 //!                         tables): a scalar read of the accumulated array
 //!                         must not warn "later wins". `key` = "" exempts
 //!                         every key in the section.
-//!   `fallback_sections` — section HEADS that appear in the shipped
-//!                         `config/fallback.toml`: the build's fallback
-//!                         filter strips a `[head...]` block when this
-//!                         fragment's owner module is absent from the
-//!                         tree. Empty unless your sections ship in the
-//!                         fallback (an unknown head is always kept).
 //! Adding a section is an edit to THIS file plus, if you want the shared
 //! spelling, a `pub const section_<name>` in `src/config/types.zig`.
 
@@ -70,9 +63,9 @@ const parser = @import("parser");
 const types = @import("types");
 const knob = @import("knob");
 
-// Section names. Upstream these live as `types.section_*` constants (check
-// the D13 checklist above); a local const is what a fork may use, and the
-// dotted subsection demonstrates the parent-gate pattern.
+// Section names. Upstream these live as `types.section_*` constants (see the
+// contract above); a local const is what a fork may use, and the dotted
+// subsection demonstrates the parent-gate pattern.
 const section_template = "template";
 const section_advanced = section_template ++ ".advanced";
 const section_notes = section_template ++ ".notes";
@@ -142,15 +135,6 @@ pub const knobs = [_]knob.Knob{
         .copy_when_absent = true,
         .needs = &.{"accent"},
     },
-    // Module-owned knobs: use `knob.readerOf(...)` / `readerOfGated(...)` —
-    // or set `.reader = "mything"` like `barBool` does — when the field's
-    // only reader is an OPTIONAL module, and list every (target, stem) pair
-    // in knob_reader_modules below. validateOwnership (comptime) fails the
-    // build if the tables drift, and check-knob-readers.py excuses a
-    // target whose reader module has been deleted instead of calling it
-    // dead. Empty `.reader` (every entry above) means "a reader must exist
-    // in the tree" — right for a fragment read by its own always-present
-    // owner module.
 };
 
 /// Config fields that are legitimately NOT knobs: each entry is a contract,
@@ -159,38 +143,24 @@ const bespoke_fields = [_][]const u8{
     "detail_level",
 };
 
-/// Ownership pairs for module-owned knobs (see the reader note above).
-/// Empty while every entry above is fragment-read; add `.{ "field", "stem" }`
-/// when you set a `.reader`.
-pub const knob_reader_modules = [_][2][]const u8{};
-
 comptime {
-    // Both checks run when this file is imported (container-level comptime
-    // blocks are evaluated on import), so a copy that drifts fails at build
-    // time: validateTable proves every scalar field is written by a knob or
-    // claimed bespoke (and the `needs` ordering); validateOwnership pins the
-    // reader/pair tables to each other.
+    // Evaluated when this file is imported, so a copy that drifts fails at
+    // build time: validateTable proves every scalar field is written by a
+    // knob or claimed bespoke (and checks the `needs` ordering).
     knob.validateTable(Config, &knobs, &bespoke_fields);
-    knob.validateOwnership(&knobs, &knob_reader_modules, "template");
 }
 
-/// The section names this fragment owns (D13/P2-50, see the contract at the
-/// top of the file): the composed facade unions every present fragment's
-/// list into the mis-case lint's inventory. Local consts are fine — the
-/// names need not live in types.zig unless other modules share them.
+/// The section names this fragment owns (see the contract at the top of the
+/// file): the composed facade unions every present fragment's list into the
+/// mis-case lint's inventory. Local consts are fine — the names need not
+/// live in types.zig unless other modules share them.
 pub const sections = &[_][]const u8{
     section_template,
     section_advanced,
     section_notes,
 };
 
-/// The template's sections never ship in config/fallback.toml, so nothing
-/// is fallback-gated (a tree without this module strips no `[template]`
-/// blocks — there are none). Non-empty ONLY for section heads that actually
-/// appear in the shipped fallback, else the head is kept unconditionally.
-pub const fallback_sections = &[_][]const u8{};
-
-/// Parent-gated family (D13): [template.advanced]/[template.notes] are
+/// Parent-gated family: [template.advanced]/[template.notes] are
 /// read only when bare [template] is present; the load warns when a child
 /// shows up without its parent, which would leave those knobs inert.
 pub const inert_families = &[_]types.InertFamily{.{
@@ -255,12 +225,6 @@ fn parseNotes(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *Config)
     }
 }
 
-/// The check-plugin-template gate binds this (spec `.decl`): resolving the
-/// tuple forces the four contract pieces — Config, parse, validate,
-/// Config.deinit — through analysis against the REAL modules on every
-/// `zig build check`, and (being in this file) pulls the container-level
-/// validateTable/validateOwnership blocks with it. Function bodies follow
-/// the gate's documented residual gap: a helper renamed inside a body is
-/// flagged once the tree's own modules use the new name (same as every
-/// other template here).
-pub const binding = .{ Config, parse, validate, Config.deinit };
+// The section-knowledge exports and parse entry are real code; copy the
+// file beside a module and `zig build check` wires it into the generated
+// facade.

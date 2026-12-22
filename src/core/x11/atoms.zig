@@ -1,6 +1,4 @@
 //! X atom interning: the name -> atom-id table every property request reads.
-//! Interning is a round trip with the server's atom table, not wire I/O, and
-//! it is a distinct concern from the request shims that consume the ids.
 
 const std = @import("std");
 
@@ -52,15 +50,12 @@ pub const AtomCache = struct {
     // X resource-database atom: read by display/dpi.zig for Xft.dpi.
     RESOURCE_MANAGER: u32,
     // Compositor-manager selection: the bar probes its owner to decide
-    // whether ARGB alpha is blended (see bar/render/surface.zig).
+    // whether ARGB alpha is blended (see src/bar/engine/render/drawing.zig).
     _NET_WM_CM_S0: u32,
 };
 
 var atom_cache: ?AtomCache = null;
 
-/// Interns all atoms in a single round-trip batch. Atom names come from
-/// `AtomCache`'s field names at comptime, so adding a field is the only change
-/// required -- no parallel array, no index-order mismatch risk.
 pub fn initAtomCache(conn: Connection) !void {
     const names = @typeInfo(AtomCache).@"struct".field_names;
     var cookies: [names.len]xcb.xcb.xcb_intern_atom_cookie_t = undefined;
@@ -80,25 +75,16 @@ pub fn initAtomCache(conn: Connection) !void {
     atom_cache = cache;
 }
 
-/// Looks up a cached atom by name, or null when the atom cache isn't ready.
-/// Unknown names produce a compile error rather than a silent runtime failure.
 pub inline fn getAtomCached(comptime name: []const u8) ?u32 {
     comptime if (!@hasField(AtomCache, name)) @compileError("atom not in cache: " ++ name);
     const cache = atom_cache orelse return null;
     return @field(cache, name);
 }
 
-/// Like getAtomCached but returns 0 (the X11 "no atom" sentinel) instead of
-/// null when the cache isn't ready. Callers guard `if (atom != 0)`.
 pub inline fn getAtomOrZero(comptime name: []const u8) u32 {
     return getAtomCached(name) orelse 0;
 }
 
-/// Test seam: install a replacement atom cache and hand back the one it
-/// displaced, so a test can drive the primed-then-cleared sequences that pin
-/// consumers' latch rules (`title_cache_test`) without a connection and still
-/// restore whatever real cache a previous test set up. Production only ever
-/// writes `atom_cache` in `initAtomCache`.
 pub fn swapAtomCacheForTest(cache: ?AtomCache) ?AtomCache {
     const prev = atom_cache;
     atom_cache = cache;

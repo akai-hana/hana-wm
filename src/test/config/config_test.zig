@@ -494,7 +494,7 @@ test "a non-array include is warned instead of silently ignored" {
     try testing.expect(bag.contains("include must be an array"));
 }
 
-// P1-43 acceptance: a typo in an INCLUDED file is attributed to that file
+// A typo in an INCLUDED file is attributed to that file
 // (file:line), not to the entry config.toml -- the whole point of Entry.file.
 // Real files through the real load: config.toml includes theme.toml, the
 // typo'd key lives on theme.toml's line 2, and the captured warn says so.
@@ -748,7 +748,7 @@ test "checkConfig reports the lint warns (mis-cased section, inert family)" {
     try testing.expect(lay_inert.contains("inert"));
     config.deinitGoodSource(alloc);
 
-    // The rule-table families (D13 extension, P2-50): [rules.*] without
+    // The rule-table families: [rules.*] without
     // [rules], and [workspace.rules.*] without [workspace.rules], warn the
     // same way the tiling family does.
     try box.write("hana/config.toml", "[rules.foo]\nbogus = 1\n");
@@ -774,7 +774,7 @@ test "checkConfig reports the lint warns (mis-cased section, inert family)" {
     try testing.expect(diagnostics.diagnostics == null);
 }
 
-test "checkConfig: duplicate-accumulate exemptions come from the fragments (D13)" {
+test "checkConfig: duplicate-accumulate exemptions come from the fragments" {
     // A duplicated scalar key NOT on any fragment's exemption list warns
     // "later wins"; the fragment-declared pairs (here [tiling] layouts,
     // from tiling_config) accumulate silently. The install path is
@@ -809,9 +809,9 @@ test "the shipped example config loads cleanly through the real pipeline" {
     // points at it): if config.toml / binds.toml / themes/akai.toml drift
     // into something the loader rejects, this is the test that says so --
     // the same load a user's first run performs, includes and merge order
-    // included, not a hand-picked fragment. This is the CI gate P1-26 asks
-    // for; `--check-config` is the heavier manual cousin (it needs a
-    // -Dconfig-warn build to see warns).
+    // included, not a hand-picked fragment. This is the gate the shipped
+    // config is meant to pass; `--check-config` is the heavier manual
+    // cousin (it needs a -Dconfig-warn build to see warns).
     const alloc = testing.allocator;
     var box = try snapshot_test.Sandbox.init(alloc, "shipped");
     defer box.deinit(alloc);

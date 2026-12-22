@@ -105,7 +105,7 @@ test "at-capacity cache drops new entries but keeps overwrites" {
 }
 
 // ---------------------------------------------------------------------------
-// Title-atom latch (P1-37). `ensureAtoms` used to latch `atoms_resolved = true`
+// Title-atom latch. `ensureAtoms` used to latch `atoms_resolved = true`
 // BEFORE reading the atom cache, so a null answer (atom cache not ready yet)
 // disabled _NET_WM_NAME for the entire session. The latch rule: only a full
 // answer latches; init/deinit drop the latch with everything else. Both

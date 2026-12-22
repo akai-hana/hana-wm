@@ -1,17 +1,4 @@
-//! Systatus readout segments. Every readout sub is promoted to its OWN bar
-//! segment ("cpu", "ram", "batt", ...) via `segmentFor(i)`, so each is
-//! selected, ordered, and spaced independently in `[bar.layout.*]`. Readouts
-//! refresh on a 2 s poll. All reads are plain file reads on the main thread
-//! -- no subprocesses, no allocation -- so the cadence is effectively free.
-//!
-//! The readout modules keep binding `pub const sub: Sub`; this closed core
-//! owns the machinery every readout shares: arm-on-first-draw, the poll
-//! deadline, dirty redraw requests, and the "<label> <pct>%" render.
-//!
-//! The poll/redraw lifecycle itself lives in `engine/polled_segment.zig` and
-//! is shared with slider: a readout supplies only its cadence, its read and
-//! its absence policy. The slider's extra drag/scroll/commit machinery stays
-//! in its own shell; see slider.zig.
+//! Systatus readout segments. Every readout sub is promoted to its OWN bar segment through the generated `bar.systatus_subs` registry.
 
 const std = @import("std");
 const drawing = @import("drawing");
@@ -25,8 +12,6 @@ fn readIntervalMs() i64 {
     return core.getState().config.bar.systatus_interval_ms;
 }
 
-/// Length of the per-segment rendered-text buffers: room for "<label> <pct>%"
-/// (worst-case label plus a 3-digit readout).
 const render_buf_len: usize = 128;
 
 // Closed-core / open-module: the CLOSED CORE is this file (`Sub` + the
@@ -36,48 +21,20 @@ const render_buf_len: usize = 128;
 //
 // To add a readout: drop `foo.zig` beside this file exporting `pub const sub`.
 
-pub const Sub = struct {
-    /// Config identity ("ram", "cpu", ...): the name its bar segment is
-    /// selected by in `[bar.layout.*]`.
-    name: []const u8,
-    /// Label prefix rendered before the value.
-    label: []const u8,
-    /// Current readout, or null when unreadable / not present this tick (the
-    /// segment then renders nothing, zero width).
-    read: *const fn () ?Sample,
-};
+pub const Sub = struct { name: []const u8, label: []const u8, read: *const fn () ?Sample };
 
-/// The registry-facing spelling of this contract: build.zig types the
-/// generated `systatus_subs` array through it, so no module names the struct.
 pub const Binding = Sub;
 
-/// One reading from a readout, carrying its DISPLAY text: the module owns
-/// its own presentation; the core just paints two spans. `text` is borrowed
-/// from storage the module owns; the core COPIES it into the render buffer.
-pub const Sample = struct {
-    /// Display form, e.g. "42%". Rendered in the segment's value colour.
-    text: []const u8,
-};
+pub const Sample = struct { text: []const u8 };
 
-/// Builds a percentage `Sample` into `buf`, the common case.
 pub fn percentSample(buf: []u8, value: u8) Sample {
     return .{ .text = std.fmt.bufPrint(buf, "{d}%", .{value}) catch "?" };
 }
 
-/// The readout registry, generated from file presence (build.zig).
 pub const subs = @import("bar.systatus_subs").subs;
 
-/// One file read, with truncation reported rather than hidden.
-const FileRead = struct {
-    bytes: []const u8,
-    /// True when the read filled `buf` completely so the tail was dropped.
-    /// Keeps a /proc/meminfo larger than the buffer distinguishable from a
-    /// meminfo with no MemAvailable: truncation is an I/O problem, not "no RAM".
-    truncated: bool,
-};
+const FileRead = struct { bytes: []const u8, truncated: bool };
 
-/// Opens `path` and reads into `buf`, reporting whether the buffer was
-/// filled. Null when absent/unreadable.
 pub fn readFileChecked(path: []const u8, buf: []u8) ?FileRead {
     const io = std.Options.debug_io;
     var f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
@@ -86,44 +43,13 @@ pub fn readFileChecked(path: []const u8, buf: []u8) ?FileRead {
     return .{ .bytes = buf[0..n], .truncated = n == buf.len };
 }
 
-/// Consecutive failed reads tolerated before a readout collapses. One
-/// transient miss (a sysfs attribute mid-update, an EAGAIN on procfs) must
-/// not blank the segment: collapsing on a single failure causes a visible
-/// blink plus a spurious re-lay on every hiccup. After this many it is gone.
 const miss_tolerance: u8 = 3;
 
-/// How long a collapsed-ABSENT readout goes unprobed before one more chance.
-/// Without this, a desktop with no battery pays eight futile opens every
-/// 2 s forever; with a one-way latch it would never notice a hot-swapped
-/// battery. The absent readout is silent (no slot) but not abandoned.
 const absent_reprobe_ms: i64 = 30_000;
 
-/// One readout's mutable state, indexed by registry position (segment i ==
-/// subs[i]). `&g_readouts[idx]` hands the whole lifecycle to a helper.
-const Readout = struct {
-    /// Shared arm/poll/redraw lifecycle.
-    core: polled.CoreState = .{},
-    /// Consecutive failed reads; reset on every successful read. Drives the
-    /// sticky last-good window (see `miss_tolerance`).
-    misses: u8 = 0,
-    /// True once `misses` exhausted its tolerance: the segment reserves
-    /// nothing and its poll slows to `absent_reprobe_ms`. Cleared by the
-    /// first success.
-    absent: bool = false,
-    /// The last rendered text ("<label> <value>"), owned here so the sticky
-    /// last-good window (see `refresh`) can keep it without a second buffer.
-    last: [render_buf_len]u8 = undefined,
-    len: usize = 0,
-    /// Byte range of the numeric readout ("42%") inside `last`; `value_len == 0`
-    /// when there is no value this tick. The number paints in `_value`.
-    value_start: usize = 0,
-    value_len: usize = 0,
-};
+const Readout = struct { core: polled.CoreState = .{}, misses: u8 = 0, absent: bool = false, last: [render_buf_len]u8 = undefined, len: usize = 0, value_start: usize = 0, value_len: usize = 0 };
 var g_readouts: [subs.len]Readout = @splat(.{});
 
-/// The lifecycle policy for readouts: one fixed cadence, sticky absence with
-/// a slow re-probe, and a raw painted width (no declared probe) because a
-/// readout has no stable pre-paint size.
 const Policy = struct {
     pub const State = Readout;
     pub const width_redraw_on_consume = true;
@@ -163,18 +89,8 @@ const Policy = struct {
 };
 const Lifecycle = polled.Lifecycle(Policy);
 
-/// A rendered readout: the full segment text plus the span of the value within
-/// it. Offsets, not a subslice, so the painter never has to recover a
-/// position from an address.
-const Rendered = struct {
-    text: []const u8,
-    value_start: usize,
-    value_len: usize,
-};
+const Rendered = struct { text: []const u8, value_start: usize, value_len: usize };
 
-/// PURE: renders "<label> <value>" into `buf` from a sample. No globals,
-/// no I/O, no latching -- the absence and tolerance POLICY stays in `refresh`,
-/// so this half of the segment is directly testable.
 pub fn render(label: []const u8, sample: Sample, buf: []u8) Rendered {
     var n = appendText(buf, 0, label);
     n = appendText(buf, n, " ");
@@ -195,9 +111,6 @@ fn appendText(dst: []u8, start: usize, text: []const u8) usize {
     return start + n;
 }
 
-/// Re-reads readout `idx` and renders "<label> <pct>%" into its `last` slot;
-/// a failed read renders nothing (the segment goes zero-width). Returns true
-/// when the rendered text changed.
 fn refresh(idx: usize) bool {
     const sub = subs[idx];
     const st = &g_readouts[idx];
@@ -236,10 +149,6 @@ fn refresh(idx: usize) bool {
     return changed;
 }
 
-/// Config reload: disarm the poll lifecycle so a readout removed from the
-/// layout stops waking the loop; a surviving readout re-arms on its next draw.
-/// The cached painted width stays so the recreated bar's first layout does not
-/// collapse every readout to zero before repainting.
 fn invalidateFor(comptime idx: usize) void {
     Lifecycle.disarmFor(idx);
 }
@@ -272,9 +181,6 @@ fn drawFor(comptime idx: usize, ctx: *contract.DrawCtx, x: u16) !contract.Painte
     return contract.Painted.span(x, end_x);
 }
 
-/// The bar-module binding for readout `i` (comptime so each instantiation is
-/// a distinct segment with its own hooks into `subs[i]`'s state). Emitted by
-/// build.zig per discovered readout, in `subs` order.
 pub fn segmentFor(comptime i: usize) contract.Segment {
     const Hooks = struct {
         fn draw(ctx: *contract.DrawCtx, x: u16) anyerror!contract.Painted {
@@ -284,11 +190,7 @@ pub fn segmentFor(comptime i: usize) contract.Segment {
             invalidateFor(i);
         }
     };
-    return Lifecycle.segmentFor(i, .{
-        .name = subs[i].name,
-        .clickable = false,
-        .draw = Hooks.draw,
-    }, Hooks.invalidate);
+    return Lifecycle.segmentFor(i, .{ .name = subs[i].name, .clickable = false, .draw = Hooks.draw }, Hooks.invalidate);
 }
 
 pub const segments: [subs.len]contract.Segment = blk: {

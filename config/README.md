@@ -11,8 +11,9 @@ its `core/` tier (`src/<system>/core/config.zig`, registered as
 fragments it was compiled with. A `[tiling]` key in a bar-only build (or
 any section whose owning subsystem was deleted from the tree) is simply
 unrecognized: warned about like any unknown section and ignored. The
-embedded fallback config is pre-filtered the same way, so a minimal build
-boots silently with no inert-section noise.
+embedded fallback config skips the warning lints, so sections owned by
+absent fragments are ignored silently and a minimal build boots without
+inert-section noise.
 
 The stock split (arbitrary, and entirely up to you):
 

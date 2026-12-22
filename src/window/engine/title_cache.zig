@@ -1,6 +1,4 @@
-//! Per-window title cache: admission caches _NET_WM_NAME/WM_NAME, title
-//! PropertyNotify refreshes one window, and the bar reads via peekTitle() with
-//! no X11 on the draw path. Titles live in fixed inline buffers.
+//! Per-window title cache: admission caches _NET_WM_NAME/WM_NAME, title fetches are cookie-pipelined and stored in a bounded id map.
 
 const std = @import("std");
 const core = @import("core");
@@ -12,10 +10,7 @@ const idmap = @import("idmap");
 
 pub const max_title_len = 256;
 
-const WindowData = struct {
-    title_buf: [max_title_len]u8 = @splat(0),
-    title_len: u16 = 0,
-};
+const WindowData = struct { title_buf: [max_title_len]u8 = @splat(0), title_len: u16 = 0 };
 
 const max_entries = idmap.max_window_cache;
 var cache: idmap.IdMap(WindowData, max_entries) = .{};
@@ -46,10 +41,7 @@ const property_no_delete = icccm.property_no_delete;
 const TitleAtoms = struct { net_wm_name: u32, utf8_string: u32 };
 var title_atoms: ?TitleAtoms = null;
 
-pub const TitleCookies = struct {
-    net_wm: xcb.xcb_get_property_cookie_t,
-    wm_name: xcb.xcb_get_property_cookie_t,
-};
+pub const TitleCookies = struct { net_wm: xcb.xcb_get_property_cookie_t, wm_name: xcb.xcb_get_property_cookie_t };
 
 fn ensureAtoms() void {
     if (title_atoms != null) return;
@@ -64,14 +56,10 @@ pub fn resolveTitleAtomsForTest() struct { resolved: bool, net_wm_name: ?u32, ut
     return if (title_atoms) |a| .{ .resolved = true, .net_wm_name = a.net_wm_name, .utf8_string = a.utf8_string } else .{ .resolved = false, .net_wm_name = null, .utf8_string = null };
 }
 
-/// Fires both title queries up-front so WM_NAME fallback costs no extra trip.
 pub fn fireTitleCookies(conn: core.Connection, win: u32) TitleCookies {
     ensureAtoms();
     const utf_type = utf8Type();
-    return .{
-        .net_wm = xcb.xcb_get_property(conn, property_no_delete, win, if (title_atoms) |a| a.net_wm_name else 0, utf_type, 0, max_title_len),
-        .wm_name = xcb.xcb_get_property(conn, property_no_delete, win, xcb.XCB_ATOM_WM_NAME, xcb.XCB_ATOM_STRING, 0, max_title_len),
-    };
+    return .{ .net_wm = xcb.xcb_get_property(conn, property_no_delete, win, if (title_atoms) |a| a.net_wm_name else 0, utf_type, 0, max_title_len), .wm_name = xcb.xcb_get_property(conn, property_no_delete, win, xcb.XCB_ATOM_WM_NAME, xcb.XCB_ATOM_STRING, 0, max_title_len) };
 }
 
 pub fn discardTitleCookies(conn: core.Connection, cookies: TitleCookies) void {
@@ -121,7 +109,6 @@ fn takePropertyReply(conn: core.Connection, cookie: xcb.xcb_get_property_cookie_
     return buf[0..n];
 }
 
-/// Caches `title` for `win`; at capacity new windows are dropped, overwrites kept.
 pub fn storeTitle(win: u32, title: []const u8) void {
     const wd = cache.getPtr(win) orelse blk: {
         if (!cache.put(win, .{})) return;
@@ -130,7 +117,6 @@ pub fn storeTitle(win: u32, title: []const u8) void {
     setTitle(wd, title);
 }
 
-/// Truncates at max_title_len, backing up to a UTF-8 character boundary.
 fn setTitle(wd: *WindowData, title: []const u8) void {
     const cut_end: usize = @min(title.len, max_title_len);
     var n = cut_end;
@@ -144,7 +130,6 @@ fn setTitle(wd: *WindowData, title: []const u8) void {
     wd.title_len = @intCast(n);
 }
 
-/// Returns a slice borrowing the cache buffer; valid until the next store.
 pub fn peekTitle(win: u32) []const u8 {
     const wd = cache.getPtr(win) orelse return "";
     return wd.title_buf[0..wd.title_len];

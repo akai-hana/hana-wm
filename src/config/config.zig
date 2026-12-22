@@ -29,12 +29,7 @@ const SourceIdentity = struct { path: []const u8, is_dir: bool };
 fn loadConfigFromDir(allocator: std.mem.Allocator, dir_path: []const u8) !composed.Config {
     const entry_path = try std.fs.path.join(allocator, &.{ dir_path, discover.entry_file });
     defer allocator.free(entry_path);
-    const cfg = parseAndBuild(
-        allocator,
-        parseDirEntryDoc,
-        FileInput{ .path = entry_path, .base_dir = dir_path },
-        .{ .path = dir_path, .is_dir = true },
-    ) catch |err| switch (err) {
+    const cfg = parseAndBuild(allocator, parseDirEntryDoc, FileInput{ .path = entry_path, .base_dir = dir_path }, .{ .path = dir_path, .is_dir = true }) catch |err| switch (err) {
         error.FileNotFound => {
             discover.warnEntrylessDir(allocator, dir_path);
             return err;
@@ -57,8 +52,7 @@ pub fn loadConfigDefault(allocator: std.mem.Allocator, source: *DefaultSource, a
                 source.* = .user;
                 return cfg;
             } else |err| {
-                const unusable = err == error.FileNotFound or err == error.NotDir or
-                    discover.isFatalLoadError(err);
+                const unusable = err == error.FileNotFound or err == error.NotDir or discover.isFatalLoadError(err);
                 if (!unusable) return err;
                 log.warn("Re-exec config snapshot {s} unusable ({s}); falling back to the user's config", .{ env, @errorName(err) });
             }
@@ -100,12 +94,7 @@ fn loadConfigSource(allocator: std.mem.Allocator, path: []const u8) !composed.Co
 }
 
 fn loadConfigImpl(allocator: std.mem.Allocator, path: []const u8, record: bool) !composed.Config {
-    const cfg = parseAndBuild(
-        allocator,
-        parseFileDoc,
-        FileInput{ .path = path, .base_dir = std.fs.path.dirname(path) orelse "." },
-        if (record) SourceIdentity{ .path = path, .is_dir = false } else null,
-    ) catch |err| switch (err) {
+    const cfg = parseAndBuild(allocator, parseFileDoc, FileInput{ .path = path, .base_dir = std.fs.path.dirname(path) orelse "." }, if (record) SourceIdentity{ .path = path, .is_dir = false } else null) catch |err| switch (err) {
         error.ConfigEmpty => {
             log.info("Empty config file: {s}, using fallback", .{path});
             const fallback_cfg = try loadFallbackConfig(allocator);
@@ -146,12 +135,7 @@ fn parseFallbackDoc(a: std.mem.Allocator, read: *discover.ReadSet, in: FallbackI
     return doc;
 }
 
-fn parseAndBuild(
-    allocator: std.mem.Allocator,
-    comptime parse: anytype,
-    in: anytype,
-    record: ?SourceIdentity,
-) !composed.Config {
+fn parseAndBuild(allocator: std.mem.Allocator, comptime parse: anytype, in: anytype, record: ?SourceIdentity) !composed.Config {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -165,12 +149,7 @@ fn parseAndBuild(
 fn loadFallbackConfig(allocator: std.mem.Allocator) !composed.Config {
     const embedded = fallback.getFallbackToml();
     if (embedded == null) log.warn("Embedded fallback config missing; using the code defaults instead", .{});
-    const cfg = try parseAndBuild(
-        allocator,
-        parseFallbackDoc,
-        FallbackInput{ .toml = embedded orelse "" },
-        null,
-    );
+    const cfg = try parseAndBuild(allocator, parseFallbackDoc, FallbackInput{ .toml = embedded orelse "" }, null);
     if (embedded != null) log.info("Loaded fallback configuration with auto-detection", .{});
     return cfg;
 }
@@ -205,10 +184,7 @@ comptime {
     @setEvalBranchQuota(20_000);
     for (composed.known_section_names, 0..) |ea, i| {
         for (composed.known_section_names, 0..) |eb, j| {
-            if (i != j and std.mem.eql(u8, ea, eb)) @compileError(
-                "known_sections: section name '" ++ ea ++ "' is listed twice " ++
-                    "(two section_* constants or two fragments collapsed to the same spelling)",
-            );
+            if (i != j and std.mem.eql(u8, ea, eb)) @compileError("known_sections: section name '" ++ ea ++ "' is listed twice " ++ "(two section_* constants or two fragments collapsed to the same spelling)");
         }
     }
 }
@@ -227,9 +203,7 @@ fn warnMisCasedSections(doc: *parser.Document) void {
             continue;
         }
         for (known_section_prefixes) |pfx| {
-            if (name.len > pfx.len and std.ascii.startsWithIgnoreCase(name, pfx) and
-                !std.mem.startsWith(u8, name, pfx))
-            {
+            if (name.len > pfx.len and std.ascii.startsWithIgnoreCase(name, pfx) and !std.mem.startsWith(u8, name, pfx)) {
                 log.warn("Section [{s}] is mis-cased; hana recognizes the [{s}...] family (all lowercase), ignoring", .{ name, pfx });
                 break;
             }
@@ -243,15 +217,10 @@ fn warnInertSectionFamilies(doc: *parser.Document) void {
         var iter = doc.sections.iterator();
         while (iter.next()) |entry| {
             const name = entry.key_ptr.*;
-            const child = (fam.child_prefix.len > 0 and std.mem.startsWith(u8, name, fam.child_prefix)) or
-                (fam.child_exact.len > 0 and std.mem.eql(u8, name, fam.child_exact));
+            const child = (fam.child_prefix.len > 0 and std.mem.startsWith(u8, name, fam.child_prefix)) or (fam.child_exact.len > 0 and std.mem.eql(u8, name, fam.child_exact));
             if (!child) continue;
             var display_buf: [max_section_name_bytes]u8 = undefined;
-            const display = if (fam.child_exact.len > 0) fam.child_exact else std.fmt.bufPrint(
-                &display_buf,
-                "{s}*",
-                .{fam.child_prefix},
-            ) catch fam.child_prefix;
+            const display = if (fam.child_exact.len > 0) fam.child_exact else std.fmt.bufPrint(&display_buf, "{s}*", .{fam.child_prefix}) catch fam.child_prefix;
             log.warn("[{s}] present but [{s}] is missing; their knobs are inert", .{ display, fam.parent });
             break;
         }
@@ -283,9 +252,7 @@ fn loadFor(allocator: std.mem.Allocator, snapshot: bool) !composed.Config {
     return cfg;
 }
 
-pub const ConfigChanges = struct {
-    keys: bool = false,
-};
+pub const ConfigChanges = struct { keys: bool = false };
 
 fn keysChanged(old: *const composed.Config, new: *const composed.Config) bool {
     if (old.core.keybindings.items.len != new.core.keybindings.items.len) return true;

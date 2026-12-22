@@ -1,5 +1,4 @@
-//! Window-layer event handlers: ConfigureRequest, EWMH ClientMessage, and
-//! Enter/Leave crossing. Focus protocol and suppression live in focus.zig.
+//! Window-layer event handlers: ConfigureRequest, EWMH ClientMessage, and Enter/Leave crossing notifications.
 
 const std = @import("std");
 const core = @import("core");
@@ -31,8 +30,6 @@ fn sendConfigureNotify(win: u32, rect: model_mod.Rect) void {
     _ = xcb.xcb_send_event(core.getState().conn, 0, win, xcb.XCB_EVENT_MASK_STRUCTURE_NOTIFY, @ptrCast(&ev));
 }
 
-/// Resolves model/sync truth first (including covering screen pin), then a
-/// blocking geometry fallback on a cache miss.
 fn resolveConfigureGeometry(win: u32) ?model_mod.Rect {
     if (reconcile.truthRect(pipeline.state(), win)) |rect| {
         // Report the last-sent border width, not the global default; clients size from this echo.
@@ -47,13 +44,7 @@ fn sendSyntheticConfigureNotify(win: u32) void {
 }
 
 fn handleManagedConfigureRequest(win: u32, event: *const xcb.xcb_configure_request_event_t, mask: u16) void {
-    const req: model_mod.ConfigureReq = .{
-        .x = if (mask & xcb.XCB_CONFIG_WINDOW_X != 0) event.x else null,
-        .y = if (mask & xcb.XCB_CONFIG_WINDOW_Y != 0) event.y else null,
-        .width = if (mask & xcb.XCB_CONFIG_WINDOW_WIDTH != 0) event.width else null,
-        .height = if (mask & xcb.XCB_CONFIG_WINDOW_HEIGHT != 0) event.height else null,
-        .border_width = if (mask & xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH != 0) event.border_width else null,
-    };
+    const req: model_mod.ConfigureReq = .{ .x = if (mask & xcb.XCB_CONFIG_WINDOW_X != 0) event.x else null, .y = if (mask & xcb.XCB_CONFIG_WINDOW_Y != 0) event.y else null, .width = if (mask & xcb.XCB_CONFIG_WINDOW_WIDTH != 0) event.width else null, .height = if (mask & xcb.XCB_CONFIG_WINDOW_HEIGHT != 0) event.height else null, .border_width = if (mask & xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH != 0) event.border_width else null };
     const floating = registry.providerOf(.honorConfigureRequest) orelse {
         // ICCCM 4.1.5 still requires the synthetic echo when floating is absent.
         sendSyntheticConfigureNotify(win);
@@ -101,15 +92,8 @@ pub fn handleConfigureRequest(event: *const xcb.xcb_configure_request_event_t) v
     sendRequestedConfigure(win, event, mask);
 }
 
-/// Builds values in XCB_CONFIG_WINDOW_* bit order and sends ConfigureWindow.
 fn sendRequestedConfigure(win: u32, event: *const xcb.xcb_configure_request_event_t, mask: u16) void {
-    const fields = .{
-        .{ xcb.XCB_CONFIG_WINDOW_X, model_mod.toXcbCoord(event.x) },
-        .{ xcb.XCB_CONFIG_WINDOW_Y, model_mod.toXcbCoord(event.y) },
-        .{ xcb.XCB_CONFIG_WINDOW_WIDTH, event.width },
-        .{ xcb.XCB_CONFIG_WINDOW_HEIGHT, event.height },
-        .{ xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH, event.border_width },
-    };
+    const fields = .{ .{ xcb.XCB_CONFIG_WINDOW_X, model_mod.toXcbCoord(event.x) }, .{ xcb.XCB_CONFIG_WINDOW_Y, model_mod.toXcbCoord(event.y) }, .{ xcb.XCB_CONFIG_WINDOW_WIDTH, event.width }, .{ xcb.XCB_CONFIG_WINDOW_HEIGHT, event.height }, .{ xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH, event.border_width } };
     var values: [5]u32 = undefined;
     var n: usize = 0;
     inline for (fields) |f| if (mask & f[0] != 0) {
@@ -119,12 +103,7 @@ fn sendRequestedConfigure(win: u32, event: *const xcb.xcb_configure_request_even
     _ = xcb.xcb_configure_window(core.getState().conn, win, mask, &values);
 }
 
-const State = struct {
-    warned_unmanaged_fs_request: bool = false,
-    warned_active_ignore: bool = false,
-    warned_active_unreachable: bool = false,
-    warned_unmanaged_state: bool = false,
-};
+const State = struct { warned_unmanaged_fs_request: bool = false, warned_active_ignore: bool = false, warned_active_unreachable: bool = false, warned_unmanaged_state: bool = false };
 
 var state: State = .{};
 

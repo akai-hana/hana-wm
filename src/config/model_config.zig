@@ -11,20 +11,10 @@ const build_options = @import("build_options");
 
 pub fn templateFrom(cfg: anytype) model_mod.LayoutParams {
     const default_kind: u8 = port.kindFallingBack(&layout, cfg.defaultLayout(), port.default_kind);
-    return .{
-        .kind = default_kind,
-        .variant_idx = resolveVariant(cfg, default_kind, null),
-        .primary_count = model_mod.capPrimaryCount(cfg.master_count),
-        .primary_width = 0.5,
-        .secondary_balance = 0,
-    };
+    return .{ .kind = default_kind, .variant_idx = resolveVariant(cfg, default_kind, null), .primary_count = model_mod.capPrimaryCount(cfg.master_count), .primary_width = 0.5, .secondary_balance = 0 };
 }
 
-pub fn applyOverrides(
-    m: *model_mod.Model,
-    cfg: anytype,
-    default_kind: u8,
-) void {
+pub fn applyOverrides(m: *model_mod.Model, cfg: anytype, default_kind: u8) void {
     const layout_overrides = cfg.workspaceLayoutLookup();
     const count_overrides = cfg.masterCountLookup();
 
@@ -33,11 +23,7 @@ pub fn applyOverrides(
         if (layout_overrides[id]) |oi| {
             const o = cfg.workspace_layout_overrides.items[oi];
             const kind = if (o.layout_idx < cfg.layouts.items.len)
-                port.kindFallingBack(
-                    &layout,
-                    cfg.layouts.items[o.layout_idx],
-                    default_kind,
-                )
+                port.kindFallingBack(&layout, cfg.layouts.items[o.layout_idx], default_kind)
             else
                 default_kind;
             s.params.kind = kind;
@@ -74,11 +60,7 @@ pub fn applyConfigReload(m: *model_mod.Model, tpl: model_mod.LayoutParams) void 
     m.all_view_params_seeded = m.all_view_active;
 }
 
-fn resolveVariant(
-    cfg: anytype,
-    kind: u8,
-    override_variant: ?[]const u8,
-) u8 {
+fn resolveVariant(cfg: anytype, kind: u8, override_variant: ?[]const u8) u8 {
     var value_string: ?[]const u8 = override_variant;
     const status = layout.status(kind);
     var v_idx: u8 = 0;

@@ -1,6 +1,4 @@
-//! Status bar orchestrator: owns the bar window and drives segment lifecycle,
-//! polls, draw, width, and click uniformly over the generated registry. Batched
-//! redraw requests are capped by `max_batched_redraws`.
+//! Status bar orchestrator: owns the bar window and drives segment lifecycle, visibility, rendering, and chrome-surface services.
 
 const std = @import("std");
 
@@ -40,7 +38,6 @@ const renderBar = state.renderBar;
 const runVoidHook = segmod.runVoidHook;
 const self_ticking_ids = segmod.self_ticking_ids;
 
-/// Uniform poll wakeup: run module hooks, fold queued redraws, then draw.
 pub fn onPollWakeup() void {
     const s = gBar.state orelse return;
     s.owed_redraw = false;
@@ -49,7 +46,6 @@ pub fn onPollWakeup() void {
     render.performDraw();
 }
 
-/// Shortest non-negative module poll deadline, or null when none wants a wake.
 pub fn pollTimeoutMs() ?i32 {
     const s = gBar.state orelse return null;
     if (!s.vis.shown) return null;
@@ -70,22 +66,11 @@ pub fn pollTimeoutMs() ?i32 {
     return nearest;
 }
 
-/// Routes a keypress through every module that consumes one (chrome overlay).
-pub fn chromeHandleKeypress(
-    event: *const xcb.xcb_key_press_event_t,
-    resolved_keysym: u32,
-    matched: ?*const types.Action,
-) bool {
-    const key_event: contract.KeyPress = .{
-        .response_type = event.response_type,
-        .state = event.state,
-        .detail = event.detail,
-        .keysym = resolved_keysym,
-    };
+pub fn chromeHandleKeypress(event: *const xcb.xcb_key_press_event_t, resolved_keysym: u32, matched: ?*const types.Action) bool {
+    const key_event: contract.KeyPress = .{ .response_type = event.response_type, .state = event.state, .detail = event.detail, .keysym = resolved_keysym };
     return anyBoolHook(.handleKeypress, .{ &key_event, matched });
 }
 
-/// Toggles the chrome overlay through the resolved title module's click path.
 pub fn chromeToggleOverlay() void {
     const s = gBar.state orelse return;
     if (input_events.titleIdBound(s)) |tb| {
@@ -94,16 +79,10 @@ pub fn chromeToggleOverlay() void {
     }
 }
 
-/// Bar-lifetime service handles; segments retain this pointer, so it must
-/// outlive `init()`.
 var g_bar_handlers: segmod.BarHandlers = undefined;
 
-const BarSetup = struct {
-    setup: barwin.BarWindowSetup,
-    state: *State,
-};
+const BarSetup = struct { setup: barwin.BarWindowSetup, state: *State };
 
-/// Creates bar window, draw context, and live state; frees partial work on error.
 fn createBar(m: Metrics, y_pos: i16) !BarSetup {
     const height = m.height;
     const cs = core.getState();
@@ -112,20 +91,8 @@ fn createBar(m: Metrics, y_pos: i16) !BarSetup {
     barwin.setWindowProperties(setup.win_id, height);
     const dc = try barwin.createDrawContext(setup, height, m.font_size);
     errdefer dc.deinit();
-    log.info(
-        "Bar transparency: {s}",
-        .{if (setup.has_argb) "enabled (ARGB)" else "disabled (opaque)"},
-    );
-    const st = try State.init(
-        cs.alloc,
-        cs.conn,
-        setup.win_id,
-        setup.colormap,
-        cs.screen.width_in_pixels,
-        height,
-        dc,
-        cs.config.bar,
-    );
+    log.info("Bar transparency: {s}", .{if (setup.has_argb) "enabled (ARGB)" else "disabled (opaque)"});
+    const st = try State.init(cs.alloc, cs.conn, setup.win_id, setup.colormap, cs.screen.width_in_pixels, height, dc, cs.config.bar);
     return .{ .setup = setup, .state = st };
 }
 
@@ -146,11 +113,7 @@ pub fn init() !void {
     // Fold first-paint width reflows into the same initial frame.
     if (render.foldModuleRedraw(bar.state)) render.performDraw();
     _ = xcb.xcb_flush(cs.conn);
-    g_bar_handlers = .{
-        .presentForPrompt = presentForPrompt,
-        .dismissAfterPrompt = dismissAfterPrompt,
-        .isBarWindow = isBarWindow,
-    };
+    g_bar_handlers = .{ .presentForPrompt = presentForPrompt, .dismissAfterPrompt = dismissAfterPrompt, .isBarWindow = isBarWindow };
     for (segmod.all()) |seg| if (seg.init) |f| try f(cs.alloc, @ptrCast(cs.conn), &g_bar_handlers);
     syncScreenClaim();
 }
@@ -210,7 +173,6 @@ fn applyReload(old: *State, m: Metrics) !void {
 // Visibility wire glue: turns pure visibility policy into X11 map/unmap and
 // screen-claim writes.
 
-/// Publishes the bar's occupied edge pixels to core's usable-area math.
 fn syncScreenClaim() void {
     const s = gBar.state orelse return;
     const cs = core.getState();
@@ -221,16 +183,9 @@ fn syncScreenClaim() void {
 
 fn raiseBar() void {
     if (gBar.state) |s|
-        _ = xcb.xcb_configure_window(
-            s.win.conn,
-            s.win.win_id,
-            xcb.XCB_CONFIG_WINDOW_STACK_MODE,
-            &[_]u32{xcb.XCB_STACK_MODE_ABOVE},
-        );
+        _ = xcb.xcb_configure_window(s.win.conn, s.win.win_id, xcb.XCB_CONFIG_WINDOW_STACK_MODE, &[_]u32{xcb.XCB_STACK_MODE_ABOVE});
 }
 
-/// Forces the bar mapped and on top while the inline prompt is active; pair
-/// with `dismissAfterPrompt`.
 fn presentForPrompt() void {
     const s = gBar.state orelse return;
     if (!s.vis.shown) {
@@ -244,7 +199,6 @@ fn presentForPrompt() void {
     _ = xcb.xcb_flush(s.win.conn);
 }
 
-/// Undoes `presentForPrompt` on prompt exit, recomputing natural visibility.
 fn dismissAfterPrompt() void {
     const s = gBar.state orelse return;
     if (!gBar.prompt_forced_visible) return;
@@ -259,8 +213,6 @@ fn dismissAfterPrompt() void {
     if (!should_show) _ = xcb.xcb_flush(s.win.conn);
 }
 
-/// Applies a visibility decision: map/unmap, draw when shown, publish the claim,
-/// and optionally reconcile. `resize_parked` is true only for the user toggle.
 fn applyVisibility(s: *State, should_be_visible: bool, do_reconcile: bool, resize_parked: bool) void {
     s.vis.shown = should_be_visible;
     const conn = core.getState().conn;
@@ -273,11 +225,7 @@ fn applyVisibility(s: *State, should_be_visible: bool, do_reconcile: bool, resiz
     // Draw after map so the blit lands in a mapped window.
     if (should_be_visible) {
         runVoidHook(.onBarShown);
-        if (do_reconcile) {
-            render.submitDrawBlockingFull();
-        } else {
-            render.requestFullRedraw();
-        }
+        if (do_reconcile) render.submitDrawBlockingFull() else render.requestFullRedraw();
     }
     if (grab) |g| {
         g.reconcileNow(.{ .resize_parked = resize_parked });
@@ -285,12 +233,10 @@ fn applyVisibility(s: *State, should_be_visible: bool, do_reconcile: bool, resiz
     }
 }
 
-/// Applies visibility for `ws` without triggering a reconcile.
 fn updateBarVisibilityForWorkspace(ws: u8) void {
     applyVisibilityDecision(ws, false, false);
 }
 
-/// Unmaps the bar atomically from the fullscreen-enter grab; no-op when hidden.
 fn hideBarForFullscreen() void {
     const s = gBar.state orelse return;
     if (!s.vis.shown) return;
@@ -298,27 +244,21 @@ fn hideBarForFullscreen() void {
     applyVisibility(s, false, false, false);
 }
 
-/// Reacts to core's fullscreen-occupancy fact change.
 fn applyFullscreenVisibility(resize_parked: bool) void {
     applyVisibilityDecision(query.getCurrentWorkspace() orelse 0, true, resize_parked);
 }
 
-/// Computes desired visibility for `ws` and applies it when it differs.
 fn applyVisibilityDecision(ws: u8, do_reconcile: bool, resize_parked: bool) void {
     const s = gBar.state orelse return;
     if (gBar.prompt_forced_visible) return;
     const decision = visibility.desiredVisibility(pipeline.state(), ws, s.vis.preferred);
     if (decision.should_be_visible == s.vis.shown) return;
     applyVisibility(s, decision.should_be_visible, do_reconcile, resize_parked);
-    log.info(
-        "Bar {s} for workspace {d} ({s})",
-        .{ if (decision.should_be_visible) "shown" else "hidden", ws, @tagName(decision.reason) },
-    );
+    log.info("Bar {s} for workspace {d} ({s})", .{ if (decision.should_be_visible) "shown" else "hidden", ws, @tagName(decision.reason) });
 }
 
 // Public event handlers & queries
 
-/// Moves the bar window to the configured edge and publishes its claim.
 fn applyBarScreenPosition() i16 {
     const s = gBar.state orelse return 0;
     const cs = core.getState();
@@ -331,19 +271,13 @@ fn applyBarScreenPosition() i16 {
     // Claim publish stays inside the grab/flush token.
     const grab = pipeline.grabScoped();
     defer grab.deinit();
-    _ = xcb.xcb_configure_window(
-        cs.conn,
-        s.win.win_id,
-        xcb.XCB_CONFIG_WINDOW_Y,
-        &[_]u32{model.toXcbCoord(new_y)},
-    );
+    _ = xcb.xcb_configure_window(cs.conn, s.win.win_id, xcb.XCB_CONFIG_WINDOW_Y, &[_]u32{model.toXcbCoord(new_y)});
     // Publishes the new edge to core BEFORE the caller's reconcile
     // re-derives any placement from it.
     syncScreenClaim();
     return new_y;
 }
 
-/// Flips the bar's configured edge and re-anchors; caller reconciles.
 pub fn toggleBarSegmentAnchor() void {
     const cfg = &core.getState().config.bar;
     cfg.bar_position = switch (cfg.bar_position) {
@@ -357,7 +291,6 @@ pub fn isBarWindow(win: u32) bool {
     return if (gBar.state) |s| s.win.win_id == win else false;
 }
 
-/// User-level visibility toggle; the only path with `resize_parked = true`.
 pub fn setBarState(action: types.Action) void {
     const s = gBar.state orelse return;
     if (action == .toggle_bar_visibility) s.vis.preferred = !s.vis.preferred;
@@ -383,9 +316,7 @@ pub fn updateIfDirty() void {
     const layout_rev = core.layout.rev();
     if (s.facts.focus_rev != focus_rev) render.markDirtySource(s, .focus);
     if (s.facts.window_rev != window_rev) render.markDirtySource(s, .frame);
-    if (s.facts.layout_rev != layout_rev) {
-        render.requestFullRedraw();
-    }
+    if (s.facts.layout_rev != layout_rev) render.requestFullRedraw();
     s.facts.focus_rev = focus_rev;
     s.facts.window_rev = window_rev;
     s.facts.layout_rev = layout_rev;
@@ -406,8 +337,6 @@ pub fn updateIfDirty() void {
     }
 }
 
-/// Redraws the clock segment only when its content is stale; a width change
-/// reflows the row rather than ticking in place.
 pub fn updateClock() void {
     const s = gBar.state orelse return;
     if (!s.vis.shown) return;
@@ -424,14 +353,11 @@ pub fn updateClock() void {
     render.drawClockOnly(s);
 }
 
-/// Chrome-surface hook set. The generated no-bar surface provides one no-op
-/// value of this type so every build shares one shape.
 pub const Surfaces = struct {
     init: *const fn () anyerror!void,
     deinit: *const fn () void,
     // Event-loop hooks.
     handleExpose: *const fn (*const xcb.xcb_expose_event_t) void,
-    /// Errors are logged internally rather than propagated.
     updateIfDirty: *const fn () void,
     pollTimeoutMs: *const fn () ?i32,
     onPollWakeup: *const fn () void,
@@ -450,25 +376,4 @@ pub const Surfaces = struct {
     chromeToggleOverlay: *const fn () void,
 };
 
-/// UI-surface hooks core's event loop calls through the generated surfaces module.
-pub const surfaces = Surfaces{
-    .init = init,
-    .deinit = deinit,
-    .handleExpose = input_events.handleExpose,
-    .updateIfDirty = updateIfDirty,
-    .pollTimeoutMs = pollTimeoutMs,
-    .onPollWakeup = onPollWakeup,
-    .updateClock = updateClock,
-    .onReload = reload,
-    .chromeHandleKeypress = chromeHandleKeypress,
-    .isBarWindow = isBarWindow,
-    .handleButtonPress = input_events.handleButtonPress,
-    .handleButtonMotion = input_events.handleButtonMotion,
-    .handleButtonRelease = input_events.handleButtonRelease,
-    .setBarState = setBarState,
-    .hideBarForFullscreen = hideBarForFullscreen,
-    .updateBarVisibilityForWorkspace = updateBarVisibilityForWorkspace,
-    .toggleBarSegmentAnchor = toggleBarSegmentAnchor,
-    .barForcedHiddenByFullscreen = visibility.barForcedHiddenByFullscreen,
-    .chromeToggleOverlay = chromeToggleOverlay,
-};
+pub const surfaces = Surfaces{ .init = init, .deinit = deinit, .handleExpose = input_events.handleExpose, .updateIfDirty = updateIfDirty, .pollTimeoutMs = pollTimeoutMs, .onPollWakeup = onPollWakeup, .updateClock = updateClock, .onReload = reload, .chromeHandleKeypress = chromeHandleKeypress, .isBarWindow = isBarWindow, .handleButtonPress = input_events.handleButtonPress, .handleButtonMotion = input_events.handleButtonMotion, .handleButtonRelease = input_events.handleButtonRelease, .setBarState = setBarState, .hideBarForFullscreen = hideBarForFullscreen, .updateBarVisibilityForWorkspace = updateBarVisibilityForWorkspace, .toggleBarSegmentAnchor = toggleBarSegmentAnchor, .barForcedHiddenByFullscreen = visibility.barForcedHiddenByFullscreen, .chromeToggleOverlay = chromeToggleOverlay };

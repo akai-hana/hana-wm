@@ -39,32 +39,11 @@ pub fn exeInDir(buf: []u8, dir: []const u8, name: []const u8) bool {
     const full_path = std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ dir, name }, 0) catch return false;
     const st = std.Io.Dir.cwd().statFile(std.Options.debug_io, full_path, .{}) catch return false;
     if (st.kind != .file) return false;
-    const rc: isize = @bitCast(std.os.linux.faccessat(
-        std.os.linux.AT.FDCWD,
-        full_path,
-        std.posix.X_OK,
-        0,
-    ));
+    const rc: isize = @bitCast(std.os.linux.faccessat(std.os.linux.AT.FDCWD, full_path, std.posix.X_OK, 0));
     return rc == 0;
 }
 
-const terminals = [_][]const u8{
-    "ghostty",
-    "alacritty",
-    "kitty",
-    "wezterm",
-    "foot",
-    "st",
-    "urxvt",
-    "rxvt",
-    "xterm",
-    "konsole",
-    "gnome-terminal",
-    "xfce4-terminal",
-    "mate-terminal",
-    "lxterminal",
-    "terminator",
-};
+const terminals = [_][]const u8{ "ghostty", "alacritty", "kitty", "wezterm", "foot", "st", "urxvt", "rxvt", "xterm", "konsole", "gnome-terminal", "xfce4-terminal", "mate-terminal", "lxterminal", "terminator" };
 
 const fallback_terminal = "xterm";
 

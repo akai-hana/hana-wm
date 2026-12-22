@@ -1,4 +1,4 @@
-//! The bar render core headless (REFACTOR-PLAN P1-20): the four entry points
+//! The bar render core headless: the four entry points
 //! of `render.zig` and `input_events.zig` with a synthetic `*State` over an
 //! image-surface DrawContext -- no X connection anywhere. The bootstrap mirrors
 //! production shape at half cost: `core.init` once with a dummy connection and
@@ -19,9 +19,6 @@
 //!     display mode is the observable; scroll mapping incl. the no-onScroll
 //!     fall-through), and the title trampoline's pre-target guards.
 //!
-// Declared here, next to the imports that make it necessary,
-// rather than in a build.zig table that had to be kept in agreement
-// with them by hand.
 // build-gate: bar, workspaces, seg_clock, seg_title, seg_systatus
 
 const std = @import("std");
@@ -478,7 +475,7 @@ test "performDraw end-to-end: dirty consumed, bounds recorded, frame cached" {
     try testing.expect(render.recordedBound(s, segmod.segId("clock").?) != null);
 }
 
-test "P2-59 width-stable fast path: one dirty segment blits only its slot; fact bump scopes to declared segments" {
+test "width-stable fast path: one dirty segment blits only its slot; fact bump scopes to declared segments" {
     var fx = try Fixture.setup();
     defer fx.teardown();
     // Keep the row deterministic: the live CPU readout's text width can jump
@@ -569,7 +566,7 @@ test "a width-changing fact bump reflows the row with a full redraw" {
     try testing.expectEqual(bar_w, s.dirty.span_w);
 }
 
-test "P2-62 draw-failure log is rate-limited per segment id: first logs, repeats bounded" {
+test "draw-failure log is rate-limited per segment id: first logs, repeats bounded" {
     var fx = try Fixture.setup();
     defer fx.teardown();
     const s = fx.s;
@@ -597,7 +594,7 @@ test "P2-62 draw-failure log is rate-limited per segment id: first logs, repeats
     try testing.expect(s.drawFailLogDue(null, t0 + state.draw_fail_log_interval_ms));
 }
 
-test "P2-63 layout generation stamps scopes and bounds; a stale stamp is detectable" {
+test "layout generation stamps scopes and bounds; a stale stamp is detectable" {
     var fx = try Fixture.setup();
     defer fx.teardown();
     const s = fx.s;

@@ -10,8 +10,6 @@
 //! transitions). Each module named below is a `build-gate` feature: the gate
 //! line declares exactly what these imports make necessary.
 
-// Declared here, next to the imports that make it necessary, rather than in a
-// build.zig table that must be kept in agreement with them by hand.
 // build-gate: tiling, floating, minimize, workspaces, fullscreen
 
 const std = @import("std");
@@ -769,7 +767,7 @@ test "actions: an all-view toggle bumps the layout fact only when the effective 
     try std.testing.expectEqual(quiet, core.layout.rev());
 }
 
-// P1-10 / ICCCM 4.1.5: a DENIED ConfigureRequest must still be answered with
+// ICCCM 4.1.5: a DENIED ConfigureRequest must still be answered with
 // a synthetic ConfigureNotify carrying the geometry the window actually has,
 // so a self-resizing client learns the WM overruled it instead of wedging
 // mid-resize against its own idea of its size. The denial branch this pins is
@@ -816,7 +814,7 @@ test "actions: a denied ConfigureRequest gets a synthetic ConfigureNotify" {
     try fx.expectTiledGeometry(win);
 }
 
-// P1-11: a dialog (WM_TRANSIENT_FOR) must map floating and centered over its
+// A dialog (WM_TRANSIENT_FOR) must map floating and centered over its
 // parent -- the placement toolkits expect when they set the ICCCM hint
 // before mapping a dialog. Drives the PRODUCTION event entry
 // (handleMapRequest), which fires and drains the transient cookie; the
@@ -863,7 +861,7 @@ test "actions: a WM_TRANSIENT_FOR dialog maps floating, centered over its parent
     try std.testing.expect(want.eqlGeom(fx.sentGeometry(dialog) orelse return error.NoLedgerEntry));
 }
 
-// P1-12: a rename-looping client's PropertyNotify storm must coalesce into
+// A rename-looping client's PropertyNotify storm must coalesce into
 // ONE title fetch per event batch: each notify only MARKS the window, the
 // cache is untouched until the batch-end flush, and the flush converges on
 // the property's FINAL value (not an intermediate one).
@@ -995,7 +993,7 @@ test "actions: a title cut mid-character caches the last whole character" {
     try std.testing.expect(std.unicode.utf8ValidateSlice(got));
 }
 
-// P1-15: global_layout must make a layout cycle propagate to EVERY
+// global_layout must make a layout cycle propagate to EVERY
 // workspace; with the flag off, only the current workspace changes. This
 // pins the flag as real behavior (it was a parsed-but-inert knob before).
 test "actions: global_layout propagates a layout cycle to all workspaces" {
@@ -1032,7 +1030,7 @@ test "actions: global_layout propagates a layout cycle to all workspaces" {
     try std.testing.expectEqual(cycled, m.all_view_params.kind);
 }
 
-// P1-19 / P1-40: onWindowGone must fan out EXACTLY once per window
+// onWindowGone must fan out EXACTLY once per window
 // lifecycle. Every hook binding it is idempotent (find-then-clear), so
 // module state alone cannot show a double fire -- only registry's dispatch
 // fire count can. The events.zig pre-fire that used to fire BEFORE

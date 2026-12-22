@@ -1,8 +1,4 @@
-//! DPI detection and scaling utilities: detects display DPI and scales bar
-//! dimensions for consistent appearance across resolutions. The display-free
-//! half (RESOURCE_MANAGER parsing, geometry→DPI formula, sanity band) lives
-//! here too, to serve the detection path; `dpi_test.zig` exercises it without
-//! an X server.
+//! DPI detection and scaling utilities: detects display DPI and scales bar metrics and coordinates.
 
 const std = @import("std");
 
@@ -17,27 +13,13 @@ const scaling = @import("scaling");
 
 const baseline_dpi = core.baseline_dpi;
 
-/// Reasonable-DPI band applied to both the geometry-derived and Xft.dpi paths.
-/// Values outside this range (or non-finite) are rejected as misconfiguration
-/// rather than fed straight into Pango, where 0/negative/NaN DPI would produce
-/// divide-by-zero or garbage font metrics.
 const min_reasonable_dpi: f32 = 50.0;
 const max_reasonable_dpi: f32 = 300.0;
 
-/// Inches per meter, i.e. mm per inch: converts screen mm to pixels-per-inch.
 const mm_per_inch: f32 = 25.4;
 
-/// Geometry inputs to the DPI formula, in the units X reports them. A struct
-/// so the formula cannot be called with the four values in the wrong order.
-pub const Geometry = struct {
-    width_px: u32,
-    height_px: u32,
-    width_mm: u32,
-    height_mm: u32,
-};
+pub const Geometry = struct { width_px: u32, height_px: u32, width_mm: u32, height_mm: u32 };
 
-/// Index of the first occurrence of `key` at a LINE BOUNDARY (string head, or
-/// the byte after a newline), or null when there is none.
 fn lineStartOf(haystack: []const u8, key: []const u8) ?usize {
     var from: usize = 0;
     while (from + key.len <= haystack.len) {
@@ -49,12 +31,6 @@ fn lineStartOf(haystack: []const u8, key: []const u8) ?usize {
     return null;
 }
 
-/// Finds and parses the Xft.dpi value within a raw RESOURCE_MANAGER string.
-///
-/// The key is matched at a LINE BOUNDARY, not as a bare substring. A plain
-/// `indexOf` would let any key ending in "Xft.dpi:" match -- e.g. a client's
-/// "NotXft.dpi: 96" read as hana's own setting. X resources are one binding
-/// per line.
 pub fn parseXftDpi(resource_str: []const u8) ?f32 {
     const prefix = "Xft.dpi:";
     const start = lineStartOf(resource_str, prefix) orelse return null;
@@ -66,9 +42,6 @@ pub fn parseXftDpi(resource_str: []const u8) ?f32 {
     return std.fmt.parseFloat(f32, value) catch null;
 }
 
-/// Computes DPI from physical screen dimensions, or null when the screen
-/// reports 0mm (virtual displays and headless X). Null rather than a silent
-/// baseline: the caller owns the decision and the log message.
 pub fn calcDpiFromGeometry(g: Geometry) ?f32 {
     if (g.width_mm == 0 or g.height_mm == 0) return null;
     const width_px: f32 = @floatFromInt(g.width_px);
@@ -80,7 +53,6 @@ pub fn calcDpiFromGeometry(g: Geometry) ?f32 {
     return (dpi_x + dpi_y) / 2.0;
 }
 
-/// True when `dpi` is finite and inside the sanity band.
 pub fn isReasonableDpi(dpi: f32) bool {
     return std.math.isFinite(dpi) and dpi >= min_reasonable_dpi and dpi <= max_reasonable_dpi;
 }
@@ -89,54 +61,20 @@ pub fn isReasonableDpi(dpi: f32) bool {
 // resolution, so font sizing degrades more gracefully on smaller screens.
 const font_baseline_height: f32 = 1080.0;
 
-/// The bar-height policy as ONE value. Three loose pub consts would leave a
-/// caller to apply them together, and nothing would stop someone clamping
-/// against the min and forgetting the cap.
-const BarHeightPolicy = struct {
-    /// Minimum bar height in pixels; `scaleBarHeight` clamps an explicit
-    /// `height` up to this floor.
-    min_px: u16 = 20,
-    /// Pixel cap on an auto-sized bar (no explicit `height`): an unconfigured
-    /// bar derives its height from font metrics, and this bounds that so a huge
-    /// fallback font can't take over the whole screen.
-    max_px: u16 = 200,
-    /// Fallback bar height when even font metrics are unavailable: a small
-    /// strip-sized default that stays in proportion on any screen.
-    default_px: u16 = 24,
-};
+const BarHeightPolicy = struct { min_px: u16 = 20, max_px: u16 = 200, default_px: u16 = 24 };
 
 pub const bar_height_policy: BarHeightPolicy = .{};
 
-/// Clamps an auto-derived bar height (from font metrics, in pixels) into the
-/// policy's range, BOTH ends.
 pub fn clampBarHeight(px: i32) u16 {
-    return @intCast(std.math.clamp(
-        px,
-        @as(i32, @intCast(bar_height_policy.min_px)),
-        @as(i32, @intCast(bar_height_policy.max_px)),
-    ));
+    return @intCast(std.math.clamp(px, @as(i32, @intCast(bar_height_policy.min_px)), @as(i32, @intCast(bar_height_policy.max_px))));
 }
 
-/// Maximum u32 words to request for RESOURCE_MANAGER (4 KB). Xft.dpi is almost
-/// always near the start; a smaller fetch is faster and sufficient.
 const resource_manager_max_len: u32 = 1024;
 
-/// Larger retry fetch (16 KB) used when Xft.dpi is not in the first probe.
 const resource_manager_retry_len: u32 = 4096;
 
-/// Result of probing RESOURCE_MANAGER. `.got_string` is true when a
-/// structurally valid string came back, so callers can tell "entry not in this
-/// window" from "unreadable".
-const XftProbe = struct {
-    got_string: bool = false,
-    dpi: ?f32 = null,
-    /// True when the fetch was cut short (reply.bytes_after > 0). Distinguishes
-    /// "Xft.dpi genuinely absent from this window" from "the probe was too
-    /// small to see it".
-    possibly_truncated: bool = false,
-};
+const XftProbe = struct { got_string: bool = false, dpi: ?f32 = null, possibly_truncated: bool = false };
 
-/// Fetches RESOURCE_MANAGER (up to `max_len` u32 words) and parses Xft.dpi.
 fn probeXftDpi(conn: core.Connection, root: xcb.xcb_window_t, atom: u32, max_len: u32) XftProbe {
     const prop_cookie = xcb.xcb_get_property(conn, 0, root, atom, xcb.XCB_ATOM_STRING, 0, max_len);
     const prop_reply = xcb.xcb_get_property_reply(conn, prop_cookie, null) orelse return .{};
@@ -158,8 +96,6 @@ fn probeXftDpi(conn: core.Connection, root: xcb.xcb_window_t, atom: u32, max_len
     };
 }
 
-/// Reads the Xft.dpi value from the X RESOURCE_MANAGER property, if present.
-/// Null when the property is absent, empty, or holds no Xft.dpi entry.
 fn readXftDpi(conn: core.Connection, screen: core.Screen) ?f32 {
     // Resolve the atom from the shared cache; a request with atom 0 comes
     // back empty, so a cache miss reads as "no Xft.dpi".
@@ -178,9 +114,6 @@ fn readXftDpi(conn: core.Connection, screen: core.Screen) ?f32 {
     return probeXftDpi(conn, root, atom, resource_manager_retry_len).dpi;
 }
 
-/// Detect DPI: Xft.dpi from X resources -> geometry calculation -> baseline_dpi
-/// (96). Called once at startup; `core.setDpi` records the result for the
-/// process lifetime (and on a RandR size change, which can move it).
 pub fn detectDpi(conn: core.Connection, screen: core.Screen) f32 {
     if (readXftDpi(conn, screen)) |xft_dpi| {
         if (isReasonableDpi(xft_dpi)) {
@@ -192,12 +125,7 @@ pub fn detectDpi(conn: core.Connection, screen: core.Screen) f32 {
 
     // The formula is pure and returns null for a 0mm screen (the virtual
     // display case), so the decision and its log stay here.
-    const geometry_dpi = calcDpiFromGeometry(.{
-        .width_px = screen.width_in_pixels,
-        .height_px = screen.height_in_pixels,
-        .width_mm = screen.width_in_millimeters,
-        .height_mm = screen.height_in_millimeters,
-    }) orelse {
+    const geometry_dpi = calcDpiFromGeometry(.{ .width_px = screen.width_in_pixels, .height_px = screen.height_in_pixels, .width_mm = screen.width_in_millimeters, .height_mm = screen.height_in_millimeters }) orelse {
         log.warn("Display reports 0mm dimensions, using baseline DPI", .{});
         return baseline_dpi;
     };
@@ -209,12 +137,6 @@ pub fn detectDpi(conn: core.Connection, screen: core.Screen) f32 {
     return geometry_dpi;
 }
 
-/// Scales a font size value against the screen HEIGHT, clamped to a minimum
-/// of 1px. Percentage values are relative to font_baseline_height (1080px)
-/// rather than the screen baseline.
-///
-/// Takes the height as a plain value rather than a `core.Screen`: a swap of
-/// width for height compiles silently.
 pub fn scaleFontSizeForHeight(value: types.ScalableValue, screen_height_px: u16) u16 {
     const screen_height: f32 = @floatFromInt(screen_height_px);
     const raw = if (value.is_percentage)
@@ -224,8 +146,6 @@ pub fn scaleFontSizeForHeight(value: types.ScalableValue, screen_height_px: u16)
     return scaling.roundToU16(raw, 1.0);
 }
 
-/// Converts a scalable bar height value to pixels, clamped into the bar-height
-/// policy's range.
 pub fn scaleBarHeight(value: types.ScalableValue, screen_height: u16) u16 {
     const screen_height_f: f32 = @floatFromInt(screen_height);
     const scaled_px: f32 = scaling.scaleToPixels(value, screen_height_f);

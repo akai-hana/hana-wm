@@ -13,10 +13,7 @@ const surfaces = @import("surfaces").Surfaces;
 const window_mods = @import("window_modules").modules;
 const atoms = @import("atoms");
 
-pub const PendingBar = struct {
-    win: u32,
-    hide: bool,
-};
+pub const PendingBar = struct { win: u32, hide: bool };
 
 pub const PendingBarTable = struct {
     pub const max = 8;
@@ -222,19 +219,4 @@ pub fn fullscreenSetWindow(win: model.WindowId, want: ?bool) void {
     }
 }
 
-pub const module: @import("window.contract").WindowModule = .{
-    .name = "fullscreen",
-    .init = init,
-    .deinit = deinit,
-    .notifyConfigureIfPending = notifyConfigureIfPending,
-    .onWindowGone = onWindowGone,
-    .setEwmhFullscreenState = setEwmhFullscreenState,
-    .armPendingBarHide = armPendingBarHide,
-    .armPendingBarShow = armPendingBarShow,
-    .resolvePendingBarNow = resolvePendingBarNow,
-    .toggleCovering = toggleFullscreen,
-    .releaseCovering = releaseCovering,
-    .moveCoveringTo = moveFullscreenTo,
-    .toggleFullscreenWindow = fullscreenToggleWindow,
-    .setFullscreenWindow = fullscreenSetWindow,
-};
+pub const module: @import("window.contract").WindowModule = .{ .name = "fullscreen", .init = init, .deinit = deinit, .notifyConfigureIfPending = notifyConfigureIfPending, .onWindowGone = onWindowGone, .setEwmhFullscreenState = setEwmhFullscreenState, .armPendingBarHide = armPendingBarHide, .armPendingBarShow = armPendingBarShow, .resolvePendingBarNow = resolvePendingBarNow, .toggleCovering = toggleFullscreen, .releaseCovering = releaseCovering, .moveCoveringTo = moveFullscreenTo, .toggleFullscreenWindow = fullscreenToggleWindow, .setFullscreenWindow = fullscreenSetWindow };

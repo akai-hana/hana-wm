@@ -2,11 +2,7 @@
 
 const std = @import("std");
 
-pub const Diagnostic = struct {
-    level: std.log.Level,
-    module: []const u8,
-    message: []const u8,
-};
+pub const Diagnostic = struct { level: std.log.Level, module: []const u8, message: []const u8 };
 
 pub const Diagnostics = struct {
     allocator: std.mem.Allocator,
@@ -32,10 +28,7 @@ pub const Diagnostics = struct {
         return false;
     }
 
-    pub const Line = struct {
-        text: []const u8,
-        truncated: bool,
-    };
+    pub const Line = struct { text: []const u8, truncated: bool };
 
     pub fn line(d: Diagnostic, buf: []u8) Line {
         if (std.fmt.bufPrint(buf, "[{s}] {s}", .{ d.module, d.message })) |text| {
@@ -55,12 +48,7 @@ pub const Diagnostics = struct {
 
 pub var diagnostics: ?*Diagnostics = null;
 
-pub fn capture(
-    comptime level: std.log.Level,
-    comptime scope: @EnumLiteral(),
-    comptime format: []const u8,
-    args: anytype,
-) void {
+pub fn capture(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
     const c = diagnostics orelse return;
     if (level != .warn and level != .err) return;
     const message = std.fmt.allocPrint(c.allocator, format, args) catch {

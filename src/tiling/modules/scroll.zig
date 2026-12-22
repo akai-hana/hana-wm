@@ -76,8 +76,4 @@ fn preReconcileHook(p: model.LayoutParams, n: usize, wa_width: u16) model.Layout
     return next;
 }
 
-pub const module = tiling.layoutModule("scroll", "[|]", compute, &.{}, .{
-    .slotWidth = slotWidth,
-    .maxOffset = maxOffset,
-    .preReconcile = preReconcileHook,
-});
+pub const module = tiling.layoutModule("scroll", "[|]", compute, &.{}, .{ .slotWidth = slotWidth, .maxOffset = maxOffset, .preReconcile = preReconcileHook });

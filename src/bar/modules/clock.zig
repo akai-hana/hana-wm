@@ -1,13 +1,4 @@
-//! Clock bar segment. Renders wall-clock time and schedules its own
-//! repaints: the event loop asks bar.pollTimeoutMs() for the nearest timer
-//! deadline (this segment contributes the ms-to-next-boundary value) and
-//! wakes exactly at whole-second boundaries; `bar.updateClock` then redraws
-//! when content has gone stale. The three display modes -- date-time
-//! (default, configured format), time-only, date-only -- cycle by clicking
-//! the segment: left-click advances, right-click reverses. A cycle also
-//! moves the reserved slot width, so the bar re-lays the row (see
-//! bar.updateClock). Single-threaded by construction -- all state lives on
-//! the main thread, so there are no locks, flags, or drain races.
+//! Clock bar segment. Renders wall-clock time and schedules its own second-aligned wakeups.
 
 const std = @import("std");
 const bar_config = @import("bar.config");
@@ -22,14 +13,9 @@ const ns_per_s = std.time.ns_per_s;
 
 const clock_measure_string: []const u8 = "0000-00-00 00:00:00";
 
-/// Width probes for the narrower display modes, so the segment reserves the
-/// span of the ACTIVE view rather than always the full date-time span.
 const time_measure_string: []const u8 = "00:00:00";
 const date_measure_string: []const u8 = "0000-00-00";
 
-/// The mode-specific width probe: the string whose measured width the
-/// segment reserves for that view. Stable within a mode, so per-second text
-/// drift never re-lays the row. Pure, so tests can pin each mode's probe.
 pub fn measureStringFor(m: DisplayMode) []const u8 {
     return switch (m) {
         .date_time => clock_measure_string,
@@ -38,52 +24,24 @@ pub fn measureStringFor(m: DisplayMode) []const u8 {
     };
 }
 
-/// The clock's reserved-width probe: the string the bar measures at layout
-/// width. At most one module provides a `measureString` hook.
 fn measureString() []const u8 {
     return measureStringFor(g.mode);
 }
 
-/// Display modes cycled by clicking the segment. date_time is the default
-/// and renders the configured `clock_format`; time and date render
-/// built-in strftime formats on their own.
 pub const DisplayMode = enum(u2) { date_time, time, date };
 
 const time_format: []const u8 = "%H:%M:%S";
 const date_format: []const u8 = "%Y-%m-%d";
 
-/// The format-byte clip shared by the render record's store and compare.
 pub const fmt_limit: usize = 128;
 
-/// Owner state: the live display mode plus the on-screen render record (the
-/// epoch second last rendered, the mode rendered under, and an OWNED copy
-/// of the effective format -- a fixed buffer, never a slice into config
-/// memory). Single main-thread instance. Comparing the second
-/// catches the passage of time; the format's BYTES catch config reloads;
-/// the mode catches display-mode cycles whose effective format happens to
-/// be byte-identical, where the bytes alone would read "unchanged" even
-/// though the mode's width probe moved.
-const ClockState = struct {
-    mode: DisplayMode = .date_time,
-    /// True while this segment is represented in the live bar layout (set by
-    /// draw, cleared by reload invalidation). Gates both the poll deadline and
-    /// staleness so a clock removed from the layout stops waking the loop.
-    on_screen: bool = false,
-    rendered_sec: i64 = -1,
-    rendered_mode: DisplayMode = .date_time,
-    rendered_fmt_buf: [fmt_limit]u8 = undefined,
-    rendered_fmt_len: usize = 0,
-};
+const ClockState = struct { mode: DisplayMode = .date_time, on_screen: bool = false, rendered_sec: i64 = -1, rendered_mode: DisplayMode = .date_time, rendered_fmt_buf: [fmt_limit]u8 = undefined, rendered_fmt_len: usize = 0 };
 var g: ClockState = .{};
 
-/// The live display mode: how a test observes that a click actually reached
-/// `onClickHook` (the cycle itself has no other externally visible effect).
 pub inline fn displayMode() DisplayMode {
     return g.mode;
 }
 
-/// The format `m` maps `base` (the configured format) to: the config format
-/// unchanged in date_time mode, a fixed built-in otherwise. Pure.
 pub fn effectiveFormatFor(base: []const u8, m: DisplayMode) []const u8 {
     return switch (m) {
         .date_time => base,
@@ -92,8 +50,6 @@ pub fn effectiveFormatFor(base: []const u8, m: DisplayMode) []const u8 {
     };
 }
 
-/// The next mode after `m` when cycling in direction `forward` (left-click
-/// = +1, right-click = -1), wrapping through the three states. Pure.
 pub fn cycledMode(m: DisplayMode, forward: bool) DisplayMode {
     return switch (m) {
         .date_time => if (forward) .time else .date,
@@ -102,23 +58,11 @@ pub fn cycledMode(m: DisplayMode, forward: bool) DisplayMode {
     };
 }
 
-/// Store and compare both truncate `fmt` here so they see the same bytes;
-/// an unrenderable format compares on its clip and stays stable.
 fn clip(fmt: []const u8) []const u8 {
     return fmt[0..@min(fmt.len, fmt_limit)];
 }
 
-/// Pure staleness predicate. Keyed on the format's BYTES not its pointer:
-/// a reload frees the old config arena, so a recycled address would read
-/// "unchanged". The mode compare drives post-cycle width re-derivation.
-pub fn stalenessFor(
-    sec: i64,
-    rendered_sec_val: i64,
-    m: DisplayMode,
-    rendered_mode_val: DisplayMode,
-    fmt: []const u8,
-    rendered_fmt_val: []const u8,
-) bool {
+pub fn stalenessFor(sec: i64, rendered_sec_val: i64, m: DisplayMode, rendered_mode_val: DisplayMode, fmt: []const u8, rendered_fmt_val: []const u8) bool {
     if (sec != rendered_sec_val) return true;
     if (m != rendered_mode_val) return true;
     const want = clip(fmt);
@@ -126,11 +70,6 @@ pub fn stalenessFor(
     return !std.mem.eql(u8, want, rendered_fmt_val);
 }
 
-/// True when the segment on screen no longer matches (sec, mode, fmt).
-/// Callers pass the base configured format so reloads invalidate without a
-/// separate flag; the segment folds its own display-mode format in on top
-/// of it and compares the mode itself. Drawing clears staleness as a side
-/// effect; a failed draw leaves it stale so the next boundary retries.
 fn secondElapsed(base_fmt: []const u8) bool {
     if (!g.on_screen) return false;
     const sec = currentEpochSeconds();
@@ -138,9 +77,6 @@ fn secondElapsed(base_fmt: []const u8) bool {
     return stalenessFor(sec, g.rendered_sec, g.mode, g.rendered_mode, fmt, g.rendered_fmt_buf[0..g.rendered_fmt_len]);
 }
 
-/// Records (sec, mode, format) as on-screen state, copying the format so a
-/// reload cannot leave a slice into freed memory. Called BEFORE the
-/// fallible formatTime so a render failure still records the attempt.
 fn recordRendered(sec: i64, m: DisplayMode, fmt: []const u8) void {
     g.rendered_sec = sec;
     g.rendered_mode = m;
@@ -149,30 +85,21 @@ fn recordRendered(sec: i64, m: DisplayMode, fmt: []const u8) void {
     @memcpy(g.rendered_fmt_buf[0..src.len], src);
 }
 
-/// ms from `now_ms` to the next whole-second boundary: always in [1, 1000].
-/// poll()'s timeout is only a lower bound (POSIX); render is lazy in draw().
 pub fn deadlineFromMs(now_ms: i64) i32 {
     return @intCast(1000 - @mod(now_ms, 1000));
 }
 
-/// ms until the next whole-second boundary, via bar.pollTimeoutMs(), or -1
-/// when the clock is not laid out (no wake is needed to render nothing).
 fn tickDeadlineMs() i32 {
     if (!g.on_screen) return -1;
     return deadlineFromMs(core.realtimeMs());
 }
 
-/// Bar (re)creation / config reload: the next draw must re-establish that the
-/// clock is still in the layout; until then it contributes no timer.
 fn invalidateFor() void {
     g.on_screen = false;
 }
 
 // Drawing
 
-/// Draws the current time at `start_x`, formatting at most once per
-/// wall-second. Covers the reserved slot with the mode's own probe so a
-/// region-scoped repaint leaves no stale pixels.
 fn draw(dc: *drawing.DrawContext, config: *const bar_config.Config, height: u16, start_x: u16) !contract.Painted {
     var buf: [64]u8 = undefined;
     g.on_screen = true;
@@ -187,30 +114,17 @@ fn draw(dc: *drawing.DrawContext, config: *const bar_config.Config, height: u16,
     // Propagation is fine: the record above is already written, so a
     // failure still leaves the next retry one boundary away.
     const str = try formatTime(&buf, sec, fmt);
-    return contract.Painted.span(start_x, try drawing.drawPaddedSegment(
-        dc,
-        config,
-        height,
-        start_x,
-        "clock",
-        str,
-        measureStringFor(g.mode),
-        config.segmentProps("clock"),
-    ));
+    return contract.Painted.span(start_x, try drawing.drawPaddedSegment(dc, config, height, start_x, "clock", str, measureStringFor(g.mode), config.segmentProps("clock")));
 }
 
 fn currentEpochSeconds() i64 {
     return @intCast(core.realtimeNs() / ns_per_s);
 }
 
-/// Formats `sec` into `buf` using `fmt` as a strftime(3) format string.
-/// Uses localtime_r for the local timezone, falling back to gmtime_r when
-/// timezone data is unavailable. Both are POSIX-guaranteed reentrant.
 fn formatTime(buf: []u8, sec: i64, fmt: []const u8) ![]const u8 {
     var raw_sec: c.time_t = @intCast(sec);
     var tm_buf: c.struct_tm = undefined;
-    const tm_ptr = c.localtime_r(&raw_sec, &tm_buf) orelse
-        c.gmtime_r(&raw_sec, &tm_buf);
+    const tm_ptr = c.localtime_r(&raw_sec, &tm_buf) orelse c.gmtime_r(&raw_sec, &tm_buf);
     if (tm_ptr == null) return error.TimeFailed;
 
     var fmt_z: [fmt_limit]u8 = undefined;
@@ -223,40 +137,20 @@ fn formatTime(buf: []u8, sec: i64, fmt: []const u8) ![]const u8 {
     return buf[0..n];
 }
 
-/// Cycles the clock's display mode: left-click advances date-time -> time
-/// -> date -> date-time, right-click the opposite. The repaint rides the
-/// existing staleness path: the mode change makes the next secondElapsed
-/// report stale, so the bar's end-of-batch updateClock runs this same
-/// batch. That path re-derives the clock budget and re-lays the row for
-/// the new mode's slot width (a narrower mode's text cannot be blitted
-/// into the outgoing mode's wider reservation), which is why this hook
-/// neither redraws nor measures anything itself.
 fn onClickHook(ctx: *const contract.ClickCtx) bool {
     g.mode = cycledMode(g.mode, ctx.is_left);
     return true;
 }
 
-/// This module's bar-segment contribution (registry binding). Reserved
-/// width is the bar's merged clock budget (State.Clock.width), passed in
-/// as the `naturalWidth` argument and returned unmodified. There is
-/// deliberately no clock-local width store: the budget is re-derived at
-/// State.init, on the mode-aware staleness path (bar.updateClock), and
-/// within one second of any config change on a surviving bar, always from
-/// the same live probe the draw measures.
-pub const module = segmod.module(
-    "clock",
-    draw,
-    null,
-    .{
-        .self_ticking = true,
-        .invalidate = invalidateFor,
-        .invalidateReloadCaches = invalidateFor,
-        .on_click = onClickHook,
-        .pollTimeoutMs = tickDeadlineMs,
-        .secondsElapsed = secondElapsed,
-        .measureString = measureString,
-        // Reserved width is measured per mode, not observed from what
-        // painted -- see SlotMode.self_measured.
-        .mode = .self_measured,
-    },
-);
+pub const module = segmod.module("clock", draw, null, .{
+    .self_ticking = true,
+    .invalidate = invalidateFor,
+    .invalidateReloadCaches = invalidateFor,
+    .on_click = onClickHook,
+    .pollTimeoutMs = tickDeadlineMs,
+    .secondsElapsed = secondElapsed,
+    .measureString = measureString,
+    // Reserved width is measured per mode, not observed from what
+    // painted -- see SlotMode.self_measured.
+    .mode = .self_measured,
+});

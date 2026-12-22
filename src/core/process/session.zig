@@ -1,6 +1,4 @@
-//! Pure serialize/deserialize of WM model state to a temp file for re-exec
-//! hand-off; X11-free, arena-based loading, JSON wire format over shadow
-//! records with feature-owned extension blobs.
+//! Pure serialize/deserialize of WM model state to a temp file for re-exec restore and session persistence.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -16,27 +14,12 @@ const window_mods = @import("window_modules").modules;
 
 const MAX_WS = model.max_workspaces;
 
-/// Wire-format revision of the restore file; failed or older revisions are
-/// rejected in loadToGlobal, never migrated. Bumped only for a BREAKING record
-/// change; additive fields keep the version. The per-blob header is versioned
-/// separately (`ext_format_version`).
 const handoff_version: u32 = 5;
 
-/// Per-window feature blob header format:
-/// `[ext_format_version][name length][module name][payload]`.
 pub const ext_format_version: u8 = 2;
 
-/// One blob's decoded header. `decodeExt` is the ONLY place the on-disk header
-/// format is interpreted, so format changes happen there alone.
-const ExtHeader = struct {
-    /// Bytes after the header; equals `blob` verbatim when unrecognized.
-    payload: []const u8,
-    claimed_name: ?[]const u8,
-    legacy_ordinal: ?usize,
-};
+const ExtHeader = struct { payload: []const u8, claimed_name: ?[]const u8, legacy_ordinal: ?usize };
 
-/// Decodes a stored ext blob's header. A foreign or truncated header yields
-/// `payload = blob` -- passed through whole.
 pub fn decodeExt(blob: []const u8) ExtHeader {
     const miss = ExtHeader{ .payload = blob, .claimed_name = null, .legacy_ordinal = null };
     if (blob.len < 2) return miss;
@@ -57,46 +40,18 @@ const max_stamped_name_len: usize = 255;
 pub const ext_format_version_ordinal: u8 = 1;
 const max_restore_bytes = 1 << 20;
 
-/// Per-window record: identity + anchor, matched by XID during adoption.
-pub const WindowRecord = struct {
-    win: u32,
-    mask: model.Mask,
-    anchor: model.BaseMode,
-    presence: model.Presence = .present,
-    covering_ws: ?model.WSId = null,
-    ext: ?[]const u8 = null,
-};
+pub const WindowRecord = struct { win: u32, mask: model.Mask, anchor: model.BaseMode, presence: model.Presence = .present, covering_ws: ?model.WSId = null, ext: ?[]const u8 = null };
 
-const WsRecord = struct {
-    params: model.LayoutParams,
-    tiled: []const u32,
-    mru: []const u32,
-};
+const WsRecord = struct { params: model.LayoutParams, tiled: []const u32, mru: []const u32 };
 
-const StateFile = struct {
-    version: u32,
-    current: u8,
-    focused: ?u32,
-    all_view_active: bool,
-    /// Defaulted so a version-5 file written before the view owned its params
-    /// still parses; restore then seeds it from the entered workspace.
-    all_view_params: model.LayoutParams = .{},
-    all_view_params_seeded: bool = false,
-    workspaces: [MAX_WS]WsRecord,
-    windows: []const WindowRecord,
-};
+const StateFile = struct { version: u32, current: u8, focused: ?u32, all_view_active: bool, all_view_params: model.LayoutParams = .{}, all_view_params_seeded: bool = false, workspaces: [MAX_WS]WsRecord, windows: []const WindowRecord };
 
-/// Parsed restore file, if loadToGlobal succeeded. Its arena holds every slice
-/// the records reference; freed and replaced by the next loadToGlobal.
 var loaded_parsed: ?std.json.Parsed(StateFile) = null;
 
 pub fn defaultStatePath(alloc: std.mem.Allocator) ![]u8 {
     return snapshot.runtimeFile(alloc, "hana-restore", ".json");
 }
 
-/// Cold-boot housekeeping: adoption is gated on `restart.restore_env` (set only
-/// by `execNext`), so without that gate a restore file is a crash leftover.
-/// XIDs may have been recycled, so no boot ever adopts it -- discard, once.
 pub fn discardOrphan(alloc: std.mem.Allocator) void {
     const path = defaultStatePath(alloc) catch |err| {
         log.warn("handoff: no restore path ({s}); skipping orphan cleanup", .{@errorName(err)});
@@ -113,8 +68,6 @@ pub fn discardOrphan(alloc: std.mem.Allocator) void {
     log.info("handoff: discarded restore file left by a session that did not exit cleanly ({s})", .{path});
 }
 
-/// One save session's flat records; owner allocations live here so one deinit
-/// covers success and partial-built error paths.
 const Snapshot = struct {
     allocator: std.mem.Allocator,
     windows: []WindowRecord,
@@ -134,12 +87,7 @@ const Snapshot = struct {
 };
 
 fn saveSnapshot(allocator: std.mem.Allocator, m: *const model.Model) !Snapshot {
-    var snap: Snapshot = .{
-        .allocator = allocator,
-        .windows = try allocator.alloc(WindowRecord, m.store.count()),
-        .workspaces = undefined,
-        .ws_filled = 0,
-    };
+    var snap: Snapshot = .{ .allocator = allocator, .windows = try allocator.alloc(WindowRecord, m.store.count()), .workspaces = undefined, .ws_filled = 0 };
     errdefer snap.deinit();
 
     var widx: usize = 0;
@@ -156,14 +104,7 @@ fn saveSnapshot(allocator: std.mem.Allocator, m: *const model.Model) !Snapshot {
                 }
             }
         }
-        snap.windows[widx] = .{
-            .win = item.key,
-            .mask = item.val.mask,
-            .anchor = item.val.anchor,
-            .presence = item.val.presence,
-            .covering_ws = item.val.covering_ws,
-            .ext = blob,
-        };
+        snap.windows[widx] = .{ .win = item.key, .mask = item.val.mask, .anchor = item.val.anchor, .presence = item.val.presence, .covering_ws = item.val.covering_ws, .ext = blob };
     }
 
     for (&m.ws, 0..) |*s, i| {
@@ -178,28 +119,15 @@ fn saveSnapshot(allocator: std.mem.Allocator, m: *const model.Model) !Snapshot {
     return snap;
 }
 
-/// Stamps a module's serialized extension with its stable name/header and
-/// returns an allocator-owned blob. Consumes `body`.
-fn stampBlob(
-    allocator: std.mem.Allocator,
-    mod_name: []const u8,
-    idx: usize,
-    body: []const u8,
-) ![]const u8 {
+fn stampBlob(allocator: std.mem.Allocator, mod_name: []const u8, idx: usize, body: []const u8) ![]const u8 {
     if (mod_name.len > max_stamped_name_len) {
-        log.warn(
-            "handoff: module name '{s}' is {} bytes, over the {} byte stamp limit; not stamping this window",
-            .{ mod_name, mod_name.len, max_stamped_name_len },
-        );
+        log.warn("handoff: module name '{s}' is {} bytes, over the {} byte stamp limit; not stamping this window", .{ mod_name, mod_name.len, max_stamped_name_len });
         return body;
     }
     if (mod_name.len == 0) {
         // Cannot happen (the generated registry rejects an empty name at compile
         // time); an unstamped blob still degrades to the magic-byte scan.
-        log.warn(
-            "handoff: module #{} serializes windows but has no name; stamping an unnamed header (adoption will fall back to the magic-byte scan)",
-            .{idx},
-        );
+        log.warn("handoff: module #{} serializes windows but has no name; stamping an unnamed header (adoption will fall back to the magic-byte scan)", .{idx});
     }
     const header_len = 2 + mod_name.len;
     const wrapped = allocator.alloc(u8, header_len + body.len) catch |err| {
@@ -214,8 +142,6 @@ fn stampBlob(
     return wrapped;
 }
 
-/// Writes `bytes` to `path` atomically through a temp sibling + rename so a
-/// crash mid-save never leaves a truncated restore file behind.
 fn atomicWrite(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
     const io = std.Options.debug_io;
     // Pid-qualified: two instances racing one temp path could have the loser's
@@ -247,22 +173,11 @@ fn createExclusive(io: std.Io, path: []const u8) !std.Io.File {
     return std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = @fromBackingInt(@intCast(snapshot.restricted_file_mode)) });
 }
 
-/// Serializes the live model to `path`. Any error aborts the re-exec and keeps
-/// running.
 pub fn save(allocator: std.mem.Allocator, m: *const model.Model, path: []const u8) !void {
     var snap = try saveSnapshot(allocator, m);
     defer snap.deinit();
     // Snapshot OWNS duped records + blobs; StateFile is the pure wire value.
-    const state = StateFile{
-        .version = handoff_version,
-        .current = @intCast(m.current.index),
-        .focused = m.focused,
-        .all_view_active = m.all_view_active,
-        .all_view_params = m.all_view_params,
-        .all_view_params_seeded = m.all_view_params_seeded,
-        .workspaces = snap.workspaces,
-        .windows = snap.windows,
-    };
+    const state = StateFile{ .version = handoff_version, .current = @intCast(m.current.index), .focused = m.focused, .all_view_active = m.all_view_active, .all_view_params = m.all_view_params, .all_view_params_seeded = m.all_view_params_seeded, .workspaces = snap.workspaces, .windows = snap.windows };
     var aw: std.Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
     try std.json.Stringify.value(state, .{ .whitespace = .indent_2 }, &aw.writer);
@@ -270,16 +185,8 @@ pub fn save(allocator: std.mem.Allocator, m: *const model.Model, path: []const u
     try atomicWrite(allocator, path, aw.written());
 }
 
-/// Parses the restore file into the module-global `loaded_parsed`. Returns false
-/// (after a warn) on any failure so boot proceeds without restore.
 pub fn loadToGlobal(allocator: std.mem.Allocator, path: []const u8) bool {
-    const raw = std.Io.Dir.readFileAlloc(
-        std.Io.Dir.cwd(),
-        std.Options.debug_io,
-        path,
-        allocator,
-        std.Io.Limit.limited(max_restore_bytes),
-    ) catch |err| {
+    const raw = std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), std.Options.debug_io, path, allocator, std.Io.Limit.limited(max_restore_bytes)) catch |err| {
         log.warn("handoff: no usable restore file ({s}); booting fresh", .{@errorName(err)});
         return false;
     };
@@ -307,16 +214,12 @@ pub fn loaded() ?*const StateFile {
     return null;
 }
 
-/// The degraded-restore fallback layout kind: active config's default layout
-/// name resolved against the provider's registry, else index 0.
 fn resumableDefaultKind() u8 {
     if (comptime !build_options.has_tiling) return port.default_kind;
     const layout_name = core.getState().config.tiling.defaultLayout();
     return pipeline_mod.defaultIndexForLayoutName(config_mod.canonicalLayoutName(layout_name));
 }
 
-/// Clears `list` and repopulates it from `src`, skipping unregistered windows
-/// and honoring `cap`.
 fn restoreMembers(list: anytype, src: []const u32, m: *const model.Model, cap: usize) void {
     list.clear();
     for (src) |w| {
@@ -327,8 +230,6 @@ fn restoreMembers(list: anytype, src: []const u32, m: *const model.Model, cap: u
     }
 }
 
-/// Enforces single membership at the file boundary: a window already seated on
-/// an earlier workspace keeps that seat; later duplicates are dropped.
 fn dropAlreadyListed(list: anytype, earlier: []const model.WsState) void {
     var i: usize = 0;
     while (i < list.len) {
@@ -340,35 +241,24 @@ fn dropAlreadyListed(list: anytype, earlier: []const model.WsState) void {
     }
 }
 
-/// Validates one restored params record against the live layout registry:
-/// unknown kinds fall back to the config default loudly; variant_idx clamps to
-/// the reported count.
 fn restoreLayoutParams(p: *model.LayoutParams) void {
     const restored = layout.status(p.kind);
     if (restored.active) {
         const vc = restored.variant_count;
         if (p.variant_idx >= vc) {
-            log.warn(
-                "handoff: clamping restored variant_idx {} to {} (layout '{}' exposes {} variant(s))",
-                .{ p.variant_idx, vc -| 1, p.kind, vc },
-            );
+            log.warn("handoff: clamping restored variant_idx {} to {} (layout '{}' exposes {} variant(s))", .{ p.variant_idx, vc -| 1, p.kind, vc });
             p.variant_idx = vc -| 1;
         }
         return;
     }
     if (layout.count > 0) {
         const fallback = resumableDefaultKind();
-        log.warn(
-            "handoff: restoring persisted layout kind {} which no longer resolves ({} registered); using default kind {}",
-            .{ p.kind, layout.count, fallback },
-        );
+        log.warn("handoff: restoring persisted layout kind {} which no longer resolves ({} registered); using default kind {}", .{ p.kind, layout.count, fallback });
         p.kind = fallback;
         p.variant_idx = 0;
     }
 }
 
-/// Restores model-level fields after the adoption phase registered surviving
-/// windows.
 pub fn applyModelLevel(m: *model.Model) void {
     const f = loaded() orelse return;
 

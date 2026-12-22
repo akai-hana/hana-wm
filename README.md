@@ -114,12 +114,16 @@ On comptime, `build.zig` connects every codefile, so that any one can import any
 
 Files in a system's `core/` and `modules/` are scoped to that system: `src/bar/core/config.zig` becomes `bar.config`, and `src/bar/modules/workspaces.zig` becomes `bar.workspaces`. The same natural filename can therefore repeat across systems (`window/modules/workspaces.zig` is `window.workspaces`), while a collision inside one system still stops the build. Files under `engine/` keep their bare names.
 
-So that systems can reach what they can't name, the build also generates:
+A module unit under `modules/` exports `pub const module` for a single contract entry (layouts, window features, segments). A package directory (`slider/`, `systatus/`, `title/`, `prompt/`) instead has a core file exporting `pub const Binding` and optional sibling addons exporting `pub const sub`. Multi-segment packages (`slider/`, `systatus/`) export `pub const segments` built from their bindings; single-segment packages (`title/`, `prompt/`) export `pub const module` and attach their addons through `Binding`.
 
-- `<system>_modules`, the sorted list of every file in that system's `modules/` that declares `pub const module`. Engines loop over it and never name a module.
-- `composed`, the config struct: the core config plus every config fragment (`bar.config`, `tiling.config`, and module fragments such as `window.workspaces_config`).
+One source walk also generates:
+
+- `<system>_modules` (and `<core>_subs`), the sorted registry of every declared module/sub; engines loop over it and never name a module file.
+- `composed`, the config struct: the core config plus every discovered config fragment (`bar.config`, `tiling.config`, module fragments such as `window.workspaces_config`).
 - `layout_provider`, the tiling adapter, or an inert one when `tiling/` is gone, which leaves hana floating-only.
-- `has_*` flags (`has_bar`, `has_tiling`, ...), which tell the code what exists. They come from the same walk, so they never disagree with the files.
+- `has_*` flags (`has_bar`, `has_tiling`, ...), derived from the same walk, so they never disagree with the files.
+
+Contracts are plain structs of optional hooks; there is no metadata catalog or hand-maintained family list. Pure layers (`model`, `config`, `tiling`, `layout_port`, `masks`, `pure/`) receive a restricted import set, and every other source module gets the flat production import graph.
 
 The only thing the build won't let you delete is the last windowing paradigm: at least one of `tiling/` or `window/modules/floating.zig` must stay.
 
@@ -363,7 +367,7 @@ Drop-in templates live in [`contrib/plugin-template/`](contrib/plugin-template/)
 
 Copy one into the matching `src/**/modules/` directory and edit the TODOs. Templates are reference examples; the build does not compile them.
 
-For notes on the bar's internals, see [`src/system-wide-analysis/`](src/system-wide-analysis/).
+For details on the bar's internals, see [`src/bar/README.md`](src/bar/README.md).
 
 ---
 

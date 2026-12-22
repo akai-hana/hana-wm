@@ -113,7 +113,7 @@ run_one() {
 		sleep 0.2
 	done
 
-	# P1-21 font pin: a PRIVATE fontconfig that exposes only the harness's
+	# Font pin: a PRIVATE fontconfig that exposes only the harness's
 	# own font (fonts/) with antialiasing and hinting OFF, so every glyph
 	# pixel is exact and identical on every machine the harness runs on --
 	# this is what makes the S25 bar golden-pixel dump comparable instead of
@@ -217,7 +217,7 @@ run_one() {
 	if [ "$COMPARE" = "1" ] || [ "$COMPARE_RAW" = "1" ]; then
 		gold="$HARNESS_ROOT/golden/$sc"
 		if [ ! -d "$gold" ]; then
-			# D4: under --compare a missing golden is a hard failure, never a
+			# Under --compare a missing golden is a hard failure, never a
 			# silent pass. (A plain run without --compare never enters this
 			# block, so it stays lenient by construction.)
 			echo "FAIL $sc (no golden dir ${gold#$HARNESS_ROOT/}; re-record with --golden)"
@@ -269,7 +269,7 @@ run_one() {
 					fi
 				fi
 
-				# P1-21 bar golden-pixel dump: the normalized cell-ink grid of
+				# Bar golden-pixel dump: the normalized cell-ink grid of
 			# the bar window. Presence is asserted from EITHER side, so a
 			# scenario that silently stopped capturing pixels cannot pass
 			# against a golden that has them (and vice versa).

@@ -12,10 +12,9 @@
 //! This file is INTENTIONALLY inert: its name ("template") is not in any
 //! config `[tiling] layouts` list, so the engine never activates it — the
 //! hooks are real, copy-pasteable code that builds and tests identically
-//! with or without the file. That is the contract's litmus test. `zig build
-//! check` additionally compiles every file here against the real modules
-//! (the `check-plugin-template` step in build.zig), so contract drift
-//! self-fails.
+//! with or without the file. That is the contract's litmus test. Copying it
+//! into the tree makes `zig build check` compile it through the generated
+//! `tiling_modules` registry, so contract drift fails there.
 //!
 //! The placement machinery (View/List/emit helpers) lives in the tiling
 //! engine — import it with `@import("tiling")`; the engine never imports

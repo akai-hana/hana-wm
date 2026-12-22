@@ -1,4 +1,4 @@
-//! P1-36: bounding tests for the child->toplevel walk on the dispatch path.
+//! Bounding tests for the child->toplevel walk on the dispatch path.
 //!
 //! `findManagedWindow` runs on every EnterNotify for Electron/Qt/GTK clients
 //! and pays one BLOCKING xcb_query_tree round trip per tree level (2-3 for

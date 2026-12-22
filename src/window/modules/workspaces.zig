@@ -1,5 +1,4 @@
-//! Workspace state transitions and commands: tag membership, moves, pin,
-//! all-view, and switching.
+//! Workspace state transitions and commands: tag membership, moves, pin, all-view toggling, and workspace switching.
 
 const std = @import("std");
 const core = @import("core");
@@ -202,27 +201,8 @@ pub fn switchWorkspace(ws_idx: u8) void {
     pipeline.reconcileGrabFocus(.{ .force_restack = true }, ft, .after, null);
     if (build_options.profile_key) {
         const t3 = core.monotonicNs();
-        log.info("[TIMING] switchTo ws={}: model={d}us rt_prep={d}us grab_body={d}us total={d}us", .{
-            ws_idx,
-            @as(u64, @intCast(t1 - t0)) / 1000,
-            @as(u64, @intCast(t2 - t1)) / 1000,
-            @as(u64, @intCast(t3 - t2)) / 1000,
-            @as(u64, @intCast(t3 - t0)) / 1000,
-        });
+        log.info("[TIMING] switchTo ws={}: model={d}us rt_prep={d}us grab_body={d}us total={d}us", .{ ws_idx, @as(u64, @intCast(t1 - t0)) / 1000, @as(u64, @intCast(t2 - t1)) / 1000, @as(u64, @intCast(t3 - t2)) / 1000, @as(u64, @intCast(t3 - t0)) / 1000 });
     }
 }
 
-pub const module: @import("window.contract").WindowModule = .{
-    .name = "workspaces",
-    .sendToWs = moveWindowToWs,
-    .addToWs = tagAdd,
-    .removeFromWs = tagRemove,
-    .togglePin = pinToggle,
-    .toggleAllView = allViewToggle,
-    .switchWorkspace = switchWorkspace,
-    .moveToWorkspace = moveToWorkspace,
-    .setDesktop = setDesktop,
-    .toggleTag = toggleTag,
-    .pinWindow = pinWindow,
-    .allWorkspaces = allWorkspaces,
-};
+pub const module: @import("window.contract").WindowModule = .{ .name = "workspaces", .sendToWs = moveWindowToWs, .addToWs = tagAdd, .removeFromWs = tagRemove, .togglePin = pinToggle, .toggleAllView = allViewToggle, .switchWorkspace = switchWorkspace, .moveToWorkspace = moveToWorkspace, .setDesktop = setDesktop, .toggleTag = toggleTag, .pinWindow = pinWindow, .allWorkspaces = allWorkspaces };

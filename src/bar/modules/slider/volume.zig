@@ -1,15 +1,4 @@
-//! Volume slider sub: shows and controls the default sink's level and mute
-//! state, bound to the slider core's `Sub` contract.
-//!
-//! Backends are an ordered ladder:
-//!   1. `pactl`  -- PulseAudio and PipeWire (`pipewire-pulse`).
-//!   2. `amixer` -- ALSA, when alsa-utils is installed.
-//!   3. `/dev/snd/controlC*` ioctls (`native_alsa.zig`) -- the ALSA floor.
-//! The first backend that answers a read is latched; reads, writes and mute
-//! toggles all route through it, and a failure drops the latch so every
-//! direction falls through. A total failure is negative-cached until the slow
-//! deadline or a Pulse socket reachability flip. `commit_cost` is per rung:
-//! ioctls are `.immediate`, spawned commands `.rate_limited`.
+//! Volume slider sub: shows and controls the default sink's level and mute state, preferring native ALSA and falling back to shell tools.
 
 const std = @import("std");
 const log = std.log.scoped(.volume);
@@ -31,38 +20,26 @@ pub const Reading = struct { pct: u8, muted: bool };
 const Ladder = slider.Ladder(Reading);
 pub const Backend = Ladder.Backend;
 
-/// A backend driven through shell commands. `mute_get` is the command whose
-/// output carries the mute state, or empty when `get` already reports it.
-fn shellRung(
-    comptime get: []const u8,
-    comptime mute_get: []const u8,
-    comptime muted_token: []const u8,
-    comptime set_fmt: []const u8,
-    comptime toggle: []const u8,
-) Backend {
-    return .{
-        .read = struct {
-            fn f() ?Reading {
-                var buf: [1024]u8 = undefined;
-                var out = shell.runOut(get, &buf);
-                const pct = parsePercent(out) orelse return null;
-                if (mute_get.len != 0) out = shell.runOut(mute_get, &buf);
-                return .{ .pct = pct, .muted = std.mem.indexOf(u8, out, muted_token) != null };
-            }
-        }.f,
-        .write = struct {
-            fn f(r: Reading) bool {
-                var buf: [64]u8 = undefined;
-                const cmd = std.fmt.bufPrint(&buf, set_fmt, .{r.pct}) catch return false;
-                return shell.runOk(cmd);
-            }
-        }.f,
-        .secondary = struct {
-            fn f(_: Reading) bool {
-                return shell.runOk(toggle);
-            }
-        }.f,
-    };
+fn shellRung(comptime get: []const u8, comptime mute_get: []const u8, comptime muted_token: []const u8, comptime set_fmt: []const u8, comptime toggle: []const u8) Backend {
+    return .{ .read = struct {
+        fn f() ?Reading {
+            var buf: [1024]u8 = undefined;
+            var out = shell.runOut(get, &buf);
+            const pct = parsePercent(out) orelse return null;
+            if (mute_get.len != 0) out = shell.runOut(mute_get, &buf);
+            return .{ .pct = pct, .muted = std.mem.indexOf(u8, out, muted_token) != null };
+        }
+    }.f, .write = struct {
+        fn f(r: Reading) bool {
+            var buf: [64]u8 = undefined;
+            const cmd = std.fmt.bufPrint(&buf, set_fmt, .{r.pct}) catch return false;
+            return shell.runOk(cmd);
+        }
+    }.f, .secondary = struct {
+        fn f(_: Reading) bool {
+            return shell.runOk(toggle);
+        }
+    }.f };
 }
 
 var alsa: ?native_alsa.Master = null;
@@ -124,33 +101,14 @@ fn alsaToggle(_: Reading) bool {
     return true;
 }
 
-const alsa_rung: Backend = .{
-    .read = alsaRead,
-    .write = alsaWrite,
-    .secondary = alsaToggle,
-    .immediate = true,
-};
+const alsa_rung: Backend = .{ .read = alsaRead, .write = alsaWrite, .secondary = alsaToggle, .immediate = true };
 
-const rungs = [_]Backend{
-    shellRung("pactl get-sink-volume @DEFAULT_SINK@", "pactl get-sink-mute @DEFAULT_SINK@", "Mute: yes", "pactl set-sink-volume @DEFAULT_SINK@ {d}%", "pactl set-sink-mute @DEFAULT_SINK@ toggle"),
-    shellRung("amixer get Master", "", "[off]", "amixer set Master {d}%", "amixer set Master toggle"),
-    alsa_rung,
-};
+const rungs = [_]Backend{ shellRung("pactl get-sink-volume @DEFAULT_SINK@", "pactl get-sink-mute @DEFAULT_SINK@", "Mute: yes", "pactl set-sink-volume @DEFAULT_SINK@ {d}%", "pactl set-sink-mute @DEFAULT_SINK@ toggle"), shellRung("amixer get Master", "", "[off]", "amixer set Master {d}%", "amixer set Master toggle"), alsa_rung };
 
-var g: struct {
-    pct: u8 = 0,
-    muted: bool = false,
-    has_value: bool = false,
-    warned: bool = false,
-    write_warned: bool = false,
-    recheck_at_ms: i64 = 0,
-    reachable: ?bool = null,
-} = .{};
+var g: struct { pct: u8 = 0, muted: bool = false, has_value: bool = false, warned: bool = false, write_warned: bool = false, recheck_at_ms: i64 = 0, reachable: ?bool = null } = .{};
 
 pub const Probe = struct { walk: bool };
 
-/// Pure re-probe policy: whether a failed ladder is walked again now, given
-/// the failure time, recheck window, and Pulse reachability observation.
 pub fn probeDecision(now: i64, failed_at_ms: ?i64, recheck_at_ms: i64, last_reachable: ?bool, reachable: bool) Probe {
     const failed_at = failed_at_ms orelse return .{ .walk = true };
     if (now -| failed_at >= reprobe_interval_ms) return .{ .walk = true };
@@ -170,10 +128,6 @@ fn pulseReachable() bool {
     return c.access(p, c.F_OK) == 0;
 }
 
-/// Checks a `PULSE_SERVER` list entry-by-entry. A `unix:` path (or a bare
-/// path) is probed for its socket node; abstract sockets and non-unix
-/// transports cannot be checked cheaply and count as reachable so a custom
-/// server still suppresses the raw-ALSA fallback.
 pub fn pulseServerReachable(server: []const u8) bool {
     var it = std.mem.tokenizeAny(u8, server, " \t\r\n");
     while (it.next()) |entry| {
@@ -192,9 +146,6 @@ pub fn pulseServerReachable(server: []const u8) bool {
     return false;
 }
 
-/// Early-walk hook for the ladder: re-ask reachability only inside the
-/// recheck window, and let the pure policy decide whether a flip grants a
-/// walk before the slow retry deadline.
 fn pulseEarly(now: i64, failed_at_ms: i64, _: i64) bool {
     if (g.reachable == null) {
         g.reachable = pulseReachable();
@@ -209,15 +160,8 @@ fn pulseEarly(now: i64, failed_at_ms: i64, _: i64) bool {
     return walk;
 }
 
-var chain: Ladder = .{
-    .backends = &rungs,
-    .retry_ms = reprobe_interval_ms,
-    .tolerance = 1,
-    .early = pulseEarly,
-};
+var chain: Ladder = .{ .backends = &rungs, .retry_ms = reprobe_interval_ms, .tolerance = 1, .early = pulseEarly };
 
-/// First `%` numeric token in `out`, clamped to 100. Accepts decimals by
-/// truncating the fractional part and saturates values above 100.
 pub fn parsePercent(out: []const u8) ?u8 {
     for (out, 0..) |ch, i| {
         if (ch != '%') continue;
@@ -233,7 +177,6 @@ pub fn parsePercent(out: []const u8) ?u8 {
     return null;
 }
 
-/// Stores a fresh reading; true when what the bar shows changed.
 fn accept(r: Reading) bool {
     const changed = !g.has_value or g.pct != r.pct or g.muted != r.muted;
     g.pct = r.pct;
@@ -245,10 +188,7 @@ fn accept(r: Reading) bool {
 
 fn readVolume() bool {
     const reading = chain.read(core.monotonicMs()) orelse {
-        if (!g.warned) log.warn(
-            "volume: no usable backend (pactl, amixer and /dev/snd/controlC* all failed); {s}",
-            .{if (g.has_value) "clearing the reading" else "showing MUTE"},
-        );
+        if (!g.warned) log.warn("volume: no usable backend (pactl, amixer and /dev/snd/controlC* all failed); {s}", .{if (g.has_value) "clearing the reading" else "showing MUTE"});
         g.warned = true;
         if (g.has_value and chain.retry_at_ms != 0) {
             g.has_value = false;
@@ -263,9 +203,6 @@ fn commitCost() slider.CommitCost {
     return if (chain.isImmediate()) .immediate else .rate_limited;
 }
 
-/// `.preview` moves only the display, `.commit` only the sink, `.apply` both.
-/// With no backend there is no sink to write, so nothing moves: the display
-/// must never show a level the sink did not accept.
 fn write(w: slider.Write, v: u8) void {
     const pct = slider.clampPct(v);
     if (w == .preview) {
@@ -322,8 +259,6 @@ pub fn clearValueForTest() void {
     g.has_value = false;
 }
 
-/// Test-only: swaps the rung table so write/toggle failure and fallback paths
-/// can run against scripted backends instead of spawning pactl/amixer.
 pub fn setRungsForTest(backends: []const Backend) void {
     chain.reset();
     chain.backends = backends;
@@ -335,8 +270,6 @@ pub fn restoreRungsForTest() void {
     g = .{};
 }
 
-/// Latches a backend that writes nothing, so `write`/`commit_cost` can be
-/// driven without a mixer; null unlatches.
 pub fn latchStubForTest(immediate: ?bool) void {
     const Stub = struct {
         fn stubRead() ?Reading {
@@ -351,11 +284,7 @@ pub fn latchStubForTest(immediate: ?bool) void {
         const imm: Backend = .{ .read = stubRead, .write = stubWrite, .secondary = stubSecondary, .immediate = true };
         const lazy: Backend = .{ .read = stubRead, .write = stubWrite, .secondary = stubSecondary };
     };
-    if (immediate) |i| {
-        chain.latch(if (i) &Stub.imm else &Stub.lazy);
-    } else {
-        chain.reset();
-    }
+    if (immediate) |i| chain.latch(if (i) &Stub.imm else &Stub.lazy) else chain.reset();
 }
 
 fn currentLevel() ?u8 {
@@ -370,16 +299,4 @@ fn readIntervalMsFromConfig() i64 {
     return core.getState().config.bar.volume_read_interval_ms;
 }
 
-pub const sub: slider.Sub = .{
-    .name = "volume",
-    .read_interval_ms = 5000,
-    .read_interval_ms_of = readIntervalMsFromConfig,
-    .level = currentLevel,
-    .writable = writable,
-    .read = readVolume,
-    .write = write,
-    .commit_cost = commitCost,
-    .label = label,
-    .secondary = toggleMute,
-    .probeNaturalWidth = 56,
-};
+pub const sub: slider.Sub = .{ .name = "volume", .read_interval_ms = 5000, .read_interval_ms_of = readIntervalMsFromConfig, .level = currentLevel, .writable = writable, .read = readVolume, .write = write, .commit_cost = commitCost, .label = label, .secondary = toggleMute, .probeNaturalWidth = 56 };

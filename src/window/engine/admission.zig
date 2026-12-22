@@ -1,5 +1,4 @@
-//! Window admission: rules map, spawn queue, cookie batching, placement, and
-//! shared registration for MapRequest and session adoption.
+//! Window admission: rules map, spawn queue, cookie batching, placement, and focus handoff for newly mapped windows.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -37,11 +36,7 @@ pub fn spawnQueueMatch(queue: []const SpawnEntry, win_pid: u32) ?SpawnMatch {
 
 const spawn_queue_capacity: usize = 64;
 
-const State = struct {
-    alloc: ?std.mem.Allocator = null,
-    spawn_queue: std.ArrayListUnmanaged(SpawnEntry) = .empty,
-    rules_map: std.StringHashMapUnmanaged(?u8) = .{},
-};
+const State = struct { alloc: ?std.mem.Allocator = null, spawn_queue: std.ArrayListUnmanaged(SpawnEntry) = .empty, rules_map: std.StringHashMapUnmanaged(?u8) = .{} };
 
 var state: ?State = null;
 
@@ -181,29 +176,14 @@ pub fn fireAdmissionCookies(conn: core.Connection, win: u32) AdmissionCookies {
     const protocols = icccm.fireWMProtocolsQuery(conn, win) orelse icccm.firePropQuery(conn, win, 0, xcb.XCB_ATOM_ATOM, icccm.property_max_length);
     const hints = icccm.firePropQuery(conn, win, xcb.XCB_ATOM_WM_HINTS, xcb.XCB_ATOM_WM_HINTS, icccm.wm_hints_long_length);
     const transient = icccm.firePropQuery(conn, win, xcb.XCB_ATOM_WM_TRANSIENT_FOR, xcb.XCB_ATOM_WINDOW, 1);
-    return .{
-        .workspace = .{ .wm_class = wm_class, .net_wm_pid = net_wm_pid },
-        .payload = .{
-            .normal_hints = normal_hints,
-            .protocols = protocols,
-            .hints = hints,
-            .transient = transient,
-            .title = title_cache.fireTitleCookies(conn, win),
-            .strut = struts.fireCookies(conn, win),
-        },
-    };
+    return .{ .workspace = .{ .wm_class = wm_class, .net_wm_pid = net_wm_pid }, .payload = .{ .normal_hints = normal_hints, .protocols = protocols, .hints = hints, .transient = transient, .title = title_cache.fireTitleCookies(conn, win), .strut = struts.fireCookies(conn, win) } };
 }
 
 fn claimManagedEventMask(conn: core.Connection, win: u32) void {
     _ = xcb.xcb_change_window_attributes(conn, win, xcb.XCB_CW_EVENT_MASK, &[_]u32{masks.EventMasks.managed_window});
 }
 
-pub const AdmissionDrain = struct {
-    size_hints: ?model_mod.SizeHints,
-    transient_for: ?u32,
-    is_dock: bool = false,
-    strut: ?struts.Insets = null,
-};
+pub const AdmissionDrain = struct { size_hints: ?model_mod.SizeHints, transient_for: ?u32, is_dock: bool = false, strut: ?struts.Insets = null };
 
 pub fn drainAdmissionCookies(conn: core.Connection, win: u32, cookies: PayloadCookies) AdmissionDrain {
     const size_hints = window.parseSizeHints(cookies.normal_hints);
@@ -320,12 +300,7 @@ pub fn applyRestoredRecord(m: *model_mod.Model, win: u32, record: *const session
     }
 }
 
-const AdoptionEntry = struct {
-    win: u32,
-    attr_cookie: xcb.xcb_get_window_attributes_cookie_t,
-    record: ?*const session.WindowRecord,
-    cookies: AdmissionCookies,
-};
+const AdoptionEntry = struct { win: u32, attr_cookie: xcb.xcb_get_window_attributes_cookie_t, record: ?*const session.WindowRecord, cookies: AdmissionCookies };
 
 fn adoptRootWindows() !usize {
     const alloc = allocator() orelse return 0;
@@ -343,12 +318,7 @@ fn adoptRootWindows() !usize {
         if (query.isManaged(win)) continue;
         if (usable_area_mod.surfaceWindow()) |bar_win| if (bar_win == win) continue;
         const record = if (loaded) |f| findWindowRecord(f.windows, win) else null;
-        entries.appendAssumeCapacity(.{
-            .win = win,
-            .attr_cookie = xcb.xcb_get_window_attributes(conn, win),
-            .record = record,
-            .cookies = fireAdmissionCookies(conn, win),
-        });
+        entries.appendAssumeCapacity(.{ .win = win, .attr_cookie = xcb.xcb_get_window_attributes(conn, win), .record = record, .cookies = fireAdmissionCookies(conn, win) });
     }
     var adopted: usize = 0;
     for (entries.items) |*entry| {

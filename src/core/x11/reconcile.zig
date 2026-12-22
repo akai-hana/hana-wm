@@ -1,12 +1,4 @@
-//! Reconciler: computes desired state per stored window and sends only deltas
-//! against the sent ledger (sink.zig dispatches, requests.zig holds raw XCB).
-//!
-//! Visible sends are ordered map -> pixel -> geometry, with stack mode and border
-//! width folded into one configure. Parked windows get one merged park request.
-//! Floats are re-asserted above tiled windows by replaying the ledger's float
-//! raise order (bottom first); pinned floats stay above fullscreen covers.
-//! `Opts.resize_parked` (bar visibility toggle) resizes off-workspace parked
-//! windows under the current workarea.
+//! Reconciler: computes desired state per stored window and sends only deltas through the sink.
 
 const std = @import("std");
 const model = @import("model");
@@ -16,15 +8,12 @@ const layout = @import("layout_provider").provider;
 const trace = @import("trace");
 const sink = @import("sink");
 
-/// What was last sent per window (diff base, not server truth). `bw`/`pixel`
-/// survive a park so unpark does not see a spuriously changed border.
 const SentEntry = struct {
     rect: model.Rect,
     has_rect: bool = false,
     parked: bool = false,
     bw: u16 = 0,
     pixel: u32 = 0,
-    /// Client moved itself while parked; forces a re-park instead of elision.
     parked_dirty: bool = false,
 
     fn blank() SentEntry {
@@ -32,12 +21,7 @@ const SentEntry = struct {
     }
 };
 
-const State = struct {
-    sent: model.Store(model.WindowId, SentEntry, model.store_capacity) = .{},
-    /// Float raise order: index 0 bottom-most, `float_len - 1` top-most.
-    float_order: [model.store_capacity]model.WindowId = undefined,
-    float_len: usize = 0,
-};
+const State = struct { sent: model.Store(model.WindowId, SentEntry, model.store_capacity) = .{}, float_order: [model.store_capacity]model.WindowId = undefined, float_len: usize = 0 };
 
 var st: State = .{};
 
@@ -54,13 +38,11 @@ pub fn sentGetOrPut(win: model.WindowId) ?*SentEntry {
     return st.sent.put(win, SentEntry.blank()) catch null;
 }
 
-/// Drop a window's ledger record and float slot (X ids recycle).
 pub fn forget(win: model.WindowId) void {
     _ = st.sent.remove(win);
     if (floatIndexOf(win)) |i| floatRemoveAt(i);
 }
 
-/// Marks a parked window dirty after a client self-move (managed windows only).
 pub fn markParkedDirty(win: model.WindowId) void {
     const e = st.sent.getPtr(win) orelse return;
     if (e.parked) e.parked_dirty = true;
@@ -71,8 +53,6 @@ pub fn markSentBorderWidth(win: model.WindowId, w: u16) void {
     gop.bw = w;
 }
 
-/// Records `pixel` and reports whether to send: dedup only after `has_rect`
-/// (a black border must still be sent once); ledger-full sends anyway.
 pub fn markSentBorderPixelIfChanged(win: model.WindowId, pixel: u32) bool {
     const gop = sentGetOrPut(win) orelse return true;
     if (gop.has_rect and gop.pixel == pixel) return false;
@@ -109,15 +89,10 @@ fn floatIndexOf(win: model.WindowId) ?usize {
 
 fn floatRemoveAt(i: usize) void {
     const tail = st.float_len - i - 1;
-    if (tail > 0) std.mem.copyForwards(
-        model.WindowId,
-        st.float_order[i .. i + tail],
-        st.float_order[i + 1 .. st.float_len],
-    );
+    if (tail > 0) std.mem.copyForwards(model.WindowId, st.float_order[i .. i + tail], st.float_order[i + 1 .. st.float_len]);
     st.float_len -= 1;
 }
 
-/// Moves `win` to the top of the float raise order; full table drops oldest.
 pub fn floatRaise(win: model.WindowId) void {
     if (floatIndexOf(win)) |i| floatRemoveAt(i);
     if (st.float_len == model.store_capacity) floatRemoveAt(0);
@@ -128,25 +103,10 @@ pub fn floatRaise(win: model.WindowId) void {
 const blank_sent: SentEntry = SentEntry.blank();
 var trace_buf: [96]u8 = undefined;
 
-pub const Ctx = struct {
-    sink: sink.Sink,
-    screen: model.Rect,
-    /// Screen minus bar (usable_area.workArea), used for tiled geometry.
-    workarea: model.Rect,
-    env: port.Env = .{},
-    color_of: *const fn (model.WindowId, *const model.Model) u32,
-    bar_win: ?model.WindowId = null,
-    layout_active: bool = true,
-};
+pub const Ctx = struct { sink: sink.Sink, screen: model.Rect, workarea: model.Rect, env: port.Env = .{}, color_of: *const fn (model.WindowId, *const model.Model) u32, bar_win: ?model.WindowId = null, layout_active: bool = true };
 
-pub const Opts = struct {
-    force_restack: bool = false,
-    /// Size-only resize of offscreen windows of other workspaces under the
-    /// current workarea; armed only by the bar visibility toggle.
-    resize_parked: bool = false,
-};
+pub const Opts = struct { force_restack: bool = false, resize_parked: bool = false };
 
-/// Drag-tick fast path: sends only geometry for the dragged floating window.
 pub fn reconcileDragTick(m: *const model.Model, snk: sink.Sink, win: model.WindowId) void {
     const e = m.store.get(win) orelse return;
     if (e.presence != .present) return;
@@ -161,12 +121,7 @@ pub fn reconcileDragTick(m: *const model.Model, snk: sink.Sink, win: model.Windo
     markSentVisible(gop, rect, gop.bw, gop.pixel);
 }
 
-const Plan = struct {
-    fs_win: ?model.WindowId = null,
-    placements: port.List = .{},
-    /// Store slot -> placement index, or null (O(1) lookup in the send loop).
-    pl_of_slot: [model.store_capacity]?usize = @splat(null),
-};
+const Plan = struct { fs_win: ?model.WindowId = null, placements: port.List = .{}, pl_of_slot: [model.store_capacity]?usize = @splat(null) };
 
 pub fn run(m: *const model.Model, ctx: *Ctx, opts: Opts) void {
     var plan: Plan = .{};
@@ -208,9 +163,6 @@ fn computeLayoutForWs(m: *const model.Model, ctx: *Ctx, plan: *Plan, ws: model.W
     layout.compute(params.kind, &req, &plan.placements);
 }
 
-/// Size-only resize of other workspaces' offscreen windows under the current
-/// workarea. Skips current ws, covered workspaces, visible windows, and
-/// ledger-matching sizes; updates ledger size in place without unparking.
 fn resizeParkedForWorkspaces(m: *const model.Model, ctx: *Ctx) void {
     var plan: Plan = .{};
     for (0..model.max_workspaces) |i| {
@@ -227,8 +179,7 @@ fn resizeParkedForWorkspaces(m: *const model.Model, ctx: *Ctx) void {
             if (model.visibleEntry(m, e, m.current)) continue;
             if (e.presence != .present) continue;
             const last = sentGet(pl.win) orelse continue;
-            if (last.has_rect and last.rect.width == pl.rect.width and
-                last.rect.height == pl.rect.height) continue;
+            if (last.has_rect and last.rect.width == pl.rect.width and last.rect.height == pl.rect.height) continue;
             ctx.sink.configure(pl.win, .{ .size = .{ .width = pl.rect.width, .height = pl.rect.height } });
             if (sentGetOrPut(pl.win)) |g| {
                 if (g.has_rect) {
@@ -324,11 +275,7 @@ fn sendAll(m: *const model.Model, ctx: *Ctx, opts: Opts, plan: *const Plan, winn
                         std.fmt.bufPrint(&trace_buf, "bw={d} stack={s}", .{ bw, stack }) catch "bw";
                     trace.outbound(win, "configure", text);
                 }
-                ctx.sink.configure(win, .{
-                    .rect = if (p.need_geom) rect else null,
-                    .bw = if (p.need_bw) bw else null,
-                    .stack = if (p.raise) .above else null,
-                });
+                ctx.sink.configure(win, .{ .rect = if (p.need_geom) rect else null, .bw = if (p.need_bw) bw else null, .stack = if (p.raise) .above else null });
             }
         }
 
@@ -341,34 +288,16 @@ fn sendAll(m: *const model.Model, ctx: *Ctx, opts: Opts, plan: *const Plan, winn
     return reassert and saw_visible_float;
 }
 
-const ShowPlan = struct {
-    first_send: bool,
-    unpark: bool,
-    raise: bool,
-    need_map: bool,
-    need_bw: bool,
-    need_pixel: bool,
-    need_geom: bool,
-};
+const ShowPlan = struct { first_send: bool, unpark: bool, raise: bool, need_map: bool, need_bw: bool, need_pixel: bool, need_geom: bool };
 
 fn planShow(last: *const SentEntry, rect: model.Rect, bw: u16, pixel: u32, is_winner: bool, force_restack: bool) ShowPlan {
     const first_send = !last.has_rect;
     const moved = first_send or !last.rect.eqlGeom(rect);
     const unpark = last.parked;
     const raise = is_winner and (moved or unpark or force_restack);
-    return .{
-        .first_send = first_send,
-        .unpark = unpark,
-        .raise = raise,
-        .need_map = first_send or unpark,
-        .need_bw = !last.has_rect or last.bw != bw,
-        .need_pixel = !last.has_rect or last.pixel != pixel,
-        .need_geom = moved or unpark or raise,
-    };
+    return .{ .first_send = first_send, .unpark = unpark, .raise = raise, .need_map = first_send or unpark, .need_bw = !last.has_rect or last.bw != bw, .need_pixel = !last.has_rect or last.pixel != pixel, .need_geom = moved or unpark or raise };
 }
 
-/// Replay float raise order bottom-first above tiled windows (under a fullscreen
-/// winner only pinned floats). Adopts unseen floats first.
 fn reassertFloats(m: *const model.Model, ctx: *Ctx, fs_win: ?model.WindowId) void {
     const count = m.store.count();
     for (0..count) |i| {
@@ -390,7 +319,6 @@ fn inFloatLayer(m: *const model.Model, e: *const model.Entry, win: model.WindowI
     return true;
 }
 
-/// Best known live geometry: floating rect, else last visible sent rect.
 pub fn truthRect(m: *const model.Model, win: model.WindowId) ?model.Rect {
     const e = m.store.get(win) orelse return null;
     if (e.presence == .present and e.anchor == .floating) return e.anchor.floating;
@@ -405,16 +333,7 @@ fn markParked(bw: *u16, pixel: *u32, parked: *bool) void {
     parked.* = true;
 }
 
-/// True when a `.present` entry stays non-parked on the current workspace:
-/// pinned floats above a cover; otherwise floating visibility or a visible
-/// tiled placement (or kept rect for multi-tag orphans).
-fn desireIsNonParked(
-    e: *const model.Entry,
-    fs_win: ?model.WindowId,
-    placement: ?port.Placement,
-    has_kept_rect: bool,
-    on_current: bool,
-) bool {
+fn desireIsNonParked(e: *const model.Entry, fs_win: ?model.WindowId, placement: ?port.Placement, has_kept_rect: bool, on_current: bool) bool {
     if (fs_win != null) return model.isPinnedFloat(e.*) and on_current;
     return switch (e.anchor) {
         .floating => on_current,
@@ -422,17 +341,7 @@ fn desireIsNonParked(
     };
 }
 
-fn computeDesire(
-    m: *const model.Model,
-    ctx: *Ctx,
-    e: *const model.Entry,
-    win: model.WindowId,
-    fs_win: ?model.WindowId,
-    placement: ?port.Placement,
-    winner: *?model.WindowId,
-    last: *const SentEntry,
-    on_current: bool,
-) Desire {
+fn computeDesire(m: *const model.Model, ctx: *Ctx, e: *const model.Entry, win: model.WindowId, fs_win: ?model.WindowId, placement: ?port.Placement, winner: *?model.WindowId, last: *const SentEntry, on_current: bool) Desire {
     var rect: model.Rect = port.parked_rect;
     var bw: u16 = ctx.env.margins.border;
     var pixel: u32 = ctx.color_of(win, m);
@@ -468,11 +377,7 @@ fn computeDesire(
     return .{ .rect = rect, .bw = bw, .pixel = pixel, .parked = parked };
 }
 
-fn placementOfSlot(
-    placements: *const port.List,
-    pl_of_slot: *const [model.store_capacity]?usize,
-    slot: usize,
-) ?port.Placement {
+fn placementOfSlot(placements: *const port.List, pl_of_slot: *const [model.store_capacity]?usize, slot: usize) ?port.Placement {
     const idx = pl_of_slot[slot] orelse return null;
     const slice = placements.constSlice();
     if (idx >= slice.len) return null;

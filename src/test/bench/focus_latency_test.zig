@@ -1,5 +1,3 @@
-// Declared here, next to the imports that make it necessary, rather than in a
-// build.zig table that had to be kept in agreement with them by hand.
 // build-gate: tiling
 
 // Timing/instrumentation for the focus-change hot path.

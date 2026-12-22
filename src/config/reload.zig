@@ -10,11 +10,7 @@ const admission = @import("admission");
 const seed = @import("model_config");
 const surfaces = @import("surfaces").Surfaces;
 
-pub const Decision = enum {
-    fail_keep_old,
-    reject_keep_old,
-    apply_new,
-};
+pub const Decision = enum { fail_keep_old, reject_keep_old, apply_new };
 
 pub fn decide(loaded: bool, source: config.DefaultSource) Decision {
     if (!loaded) return .fail_keep_old;
@@ -45,11 +41,8 @@ pub fn handleConfigReload() !void {
     switch (decide(true, source)) {
         .fail_keep_old => unreachable,
         .reject_keep_old => {
-            log.err(
-                "Config reload rejected: no user config file found. " ++
-                    "Keeping current config (the embedded fallback is boot-only)",
-                .{},
-            );
+            log.err("Config reload rejected: no user config file found. " ++
+                "Keeping current config (the embedded fallback is boot-only)", .{});
             return;
         },
         .apply_new => {},

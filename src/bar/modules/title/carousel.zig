@@ -1,46 +1,16 @@
-//! Threadless title marquee: overflowing focused titles scroll by elapsed
-//! time through pollDeadlineMs. All state is main-thread only.
+//! Threadless title marquee: overflowing focused titles scroll by elapsed time with a configured gap and wrap period.
 
 const std = @import("std");
 const title_mod = @import("title");
 
-pub const sub: title_mod.Scroller = .{
-    .offsetFor = offsetFor,
-    .pivot = pivot,
-    .pollDeadlineMs = pollDeadlineMs,
-    .retire = retire,
-};
+pub const sub: title_mod.Scroller = .{ .offsetFor = offsetFor, .pivot = pivot, .pollDeadlineMs = pollDeadlineMs, .retire = retire };
 
-/// Slot-growth hysteresis before a scrolling cell may stop: centered title
-/// width wobbles a few pixels when a neighbour's digits change.
 const scroll_exit_slack_px: u16 = 8;
 
-/// Motion clock plus identity; position is a pure function of frame time.
-/// `shown_off_px` is the last handed-out offset for pivot rebase.
-const CarouselState = struct {
-    anchor_ms: i64 = 0,
-    shown_off_px: f32 = 0,
-    last_drawn_ms: i64 = 0,
-    active_win: u32 = 0,
-    active_hash: u64 = 0,
-    scrolling: bool = false,
-    pivot_next_frame: bool = false,
-};
+const CarouselState = struct { anchor_ms: i64 = 0, shown_off_px: f32 = 0, last_drawn_ms: i64 = 0, active_win: u32 = 0, active_hash: u64 = 0, scrolling: bool = false, pivot_next_frame: bool = false };
 var g: CarouselState = .{};
 
-/// Returns the sub-pixel offset for this frame; `active` is true on the first
-/// overflowing frame too, so the renderer never paints an ellipsis frame.
-pub fn offsetFor(
-    win: u32,
-    title: []const u8,
-    text_w: u16,
-    avail_w: u16,
-    enabled: bool,
-    speed_px_s: u16,
-    /// Gap between repeating copies, in px (config `carousel_gap_px`).
-    gap_px: u16,
-    now_ms: i64,
-) title_mod.Scroll {
+pub fn offsetFor(win: u32, title: []const u8, text_w: u16, avail_w: u16, enabled: bool, speed_px_s: u16, gap_px: u16, now_ms: i64) title_mod.Scroll {
     g.last_drawn_ms = now_ms;
     const pivoting = g.pivot_next_frame;
     g.pivot_next_frame = false;
@@ -84,7 +54,6 @@ pub fn offsetFor(
     return .{ .off = off, .cycle = cycle, .active = true };
 }
 
-/// One display period at `hz`, rounded up; -1 when idle.
 pub fn pollDeadlineMs(now_ms: i64, hz: f64) i32 {
     if (!g.scrolling) return -1;
     const period_ms: i64 = @intFromFloat(@ceil(1000.0 / @max(hz, 1.0)));
@@ -92,7 +61,6 @@ pub fn pollDeadlineMs(now_ms: i64, hz: f64) i32 {
     return @intCast(@max(1, until_next));
 }
 
-/// Rebase the clock at the next `offsetFor` so hidden gaps do not teleport.
 pub fn pivot() void {
     g.pivot_next_frame = true;
 }

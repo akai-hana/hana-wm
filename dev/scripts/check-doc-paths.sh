@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 # check-doc-paths.sh - fail when a living doc references a path that doesn't
-# exist (P2-77). Pair of P2-76's documentation reconciliation: that task
-# fixed the stale references, this one keeps them from rotting again --
-# renaming a file without updating README/AGENTS/config docs fails CI.
+# exist. Renaming a file without updating README/config docs fails CI.
 #
 # Usage:
 #   dev/scripts/check-doc-paths.sh          # scan (exit 1 on any miss)
@@ -11,9 +9,8 @@
 #   - LIVING docs only: README.md, AGENTS.md, config/README.md. A doc that
 #     isn't in the checkout (AGENTS.md is local-only/gitignored) is skipped
 #     with a note rather than failed, so CI and local runs both work.
-#   - ARCHIVAL docs are excluded on purpose: REFACTOR-PLAN.md cites files as
-#     they were at the time a task ran, REVIEW.md/library/ are dated review
-#     snapshots -- historical path mentions are their content, not rot.
+#   - Other markdown docs are not scanned: historical notes cite files as
+#     they were when written, so their path mentions are content, not rot.
 #   - Tokens: tight backtick spans and markdown link targets that start with
 #     src/ dev/ config/ contrib/, plus bare src top-level directories
 #     (core/ window/ tiling/ bar/ test/ -- resolved under src/). Generic

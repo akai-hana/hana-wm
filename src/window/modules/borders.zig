@@ -14,7 +14,6 @@ fn coveredAt(occupants: []const ?model.WindowId, ws: model.WSId) bool {
     return ws.index < occupants.len and occupants[ws.index] != null;
 }
 
-/// True when `win` is hidden behind a covering occupant and must render borderless.
 pub fn isBehindCoveringWindowWith(m: *const model.Model, win: u32, current: model.WSId, comptime has_fullscreen: bool, occupants: []const ?model.WindowId) bool {
     const e = m.store.get(win) orelse return false;
     if (model.isPinnedFloat(e)) return false;
@@ -89,10 +88,4 @@ fn reloadBorders() void {
     }
 }
 
-pub const module: @import("window.contract").WindowModule = .{
-    .name = "borders",
-    .colorOf = colorOf,
-    .updateWorkspaceBorders = updateWorkspaceBorders,
-    .updateFloatingWindowBorders = updateFloatingWindowBorders,
-    .reloadBorders = reloadBorders,
-};
+pub const module: @import("window.contract").WindowModule = .{ .name = "borders", .colorOf = colorOf, .updateWorkspaceBorders = updateWorkspaceBorders, .updateFloatingWindowBorders = updateFloatingWindowBorders, .reloadBorders = reloadBorders };

@@ -5,10 +5,10 @@
 //!     cp contrib/plugin-template/control.zig src/bar/modules/slider/mycontrol.zig
 //!
 //! then edit the TODO markers. Nothing else needs to change:
-//! build.zig's sub-registry generation (`slider_subs`) picks the
-//! file up from FILE PRESENCE plus the `pub const sub` self-declaration,
-//! and the slider core turns every bound control into one standalone
-//! bar segment named `.name`, selectable in `[bar.layout.*]`.
+//! build.zig's sub-registry generation (`bar.slider_subs`) picks the
+//! file up from its `pub const sub` export, and the slider core turns
+//! every bound control into one standalone bar segment named `.name`,
+//! selectable in `[bar.layout.*]`.
 //!
 //! This file is INTENTIONALLY inert: its `.name` never appears in
 //! any shipped config, so the bar never renders it, and its hooks
@@ -24,8 +24,8 @@
 //! (native_alsa.zig beside the slider package is the shipped
 //! example: importable by stem, never bound).
 //!
-//! `check-plugin-template` compiles this file against the real
-//! slider module, so contract drift self-fails on `zig build check`.
+//! contrib/ and is not part of the build; copy it beside the slider core
+//! and `zig build check` type-checks it through `bar.slider_subs`.
 
 const types = @import("types");
 const bar_config = @import("bar.config");
@@ -108,7 +108,7 @@ fn label(config: *const bar_config.Config, buf: []u8) drawing.Label {
 /// (per-control poll cadence), `secondary` (right-click action —
 /// volume's mute toggle is the shipped example), `commit_window_ms`
 /// (share the core throttle window) and `probeNaturalWidth` (the
-/// idle-width natural reserve). Membership in `slider_subs` — and
+/// idle-width natural reserve). Membership in `bar.slider_subs` — and
 /// therefore a bar segment named after this control — comes from
 /// file presence alone, so dropping this file removes the segment
 /// with zero core edits.

@@ -1,33 +1,22 @@
-//! Process lifecycle: module-level atomics, the in-place exec coordinator, and
-//! the signal self-pipe (POSIX signals routed through a self-pipe so the event
-//! loop dispatches without handler reentrancy). Config reloads (SIGHUP) are
-//! separate from re-exec.
+//! Process lifecycle: module-level atomics, the in-place exec coordinator, and signal/backtrace plumbing.
 
 const std = @import("std");
 const log = std.log.scoped(.process);
 const builtin = @import("builtin");
 const spawn = @import("spawn");
 
-/// Set to false by SIGTERM/SIGINT to break the main event loop.
 pub var running = std.atomic.Value(bool).init(true);
 
-/// Set by SIGHUP or the `reload_config` keybinding; consumed by `consumeReload`.
 var should_reload = std.atomic.Value(bool).init(false);
 
-/// Write end of the signal self-pipe (owned by `setup`), registered so
-/// `reload()` can wake the event loop out of poll.
 var signal_write_fd: std.posix.fd_t = -1;
 
-/// Byte `reload()`/`wake()` write to poke the event loop; pure wake token, the
-/// drain dispatches from the real-signal bitmap so no value collides.
 const wake_byte: u8 = 0xff;
 
 pub fn setSignalWriteFd(fd: std.posix.fd_t) void {
     signal_write_fd = fd;
 }
 
-/// Writes the wake byte if the pipe is registered. Lossy by design: the event
-/// loop polls its flags every iteration, so a lost byte costs one poll timeout.
 fn writeWakeByte() void {
     if (signal_write_fd >= 0)
         _ = std.os.linux.write(signal_write_fd, &[_]u8{wake_byte}, 1);
@@ -37,7 +26,6 @@ pub fn quit() void {
     running.store(false, .release);
 }
 
-/// Signals the event loop to reload the user config. Safe from any thread.
 pub fn reload() void {
     if (!should_reload.swap(true, .acq_rel)) writeWakeByte();
 }
@@ -54,8 +42,6 @@ pub fn consumeReload() bool {
 // the absolute self path and inherit the environ carrying DISPLAY/HANA_RESTORE.
 const c = @import("c_libc");
 
-/// c_allocator-owned, NUL-terminated copy of `src`, or die: the X connection
-/// is already closed, so ending the session is all that is left.
 fn mustDupeZ(src: []const u8, what: []const u8) [:0]const u8 {
     return std.heap.c_allocator.dupeSentinel(u8, src, 0) catch {
         log.err("restart: out of memory copying {s}", .{what});
@@ -63,13 +49,10 @@ fn mustDupeZ(src: []const u8, what: []const u8) [:0]const u8 {
     };
 }
 
-/// Null-terminated `/proc/self/exe` path for re-exec; process-lifetime.
 var exec_path_z: ?[:0]const u8 = null;
 
 var should_reexec = std.atomic.Value(bool).init(false);
 
-/// Resolves the binary to exec on re-exec (readLink of `/proc/self/exe`),
-/// one-shot at startup before any request can arrive.
 pub fn init() void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = std.os.linux.readlinkat(std.os.linux.AT.FDCWD, "/proc/self/exe", &buf, buf.len);
@@ -83,51 +66,29 @@ pub fn init() void {
     }
 }
 
-/// Unconditional re-exec (`reload_hana` / SIGUSR1).
 pub fn requestReexec() void {
     should_reexec.store(true, .release);
     wake();
 }
 
-/// Atomic, mirrors consumeReload: true exactly once per request. Consumed by
-/// the event loop AFTER consumeReload.
 pub fn consumeReexec() bool {
     return should_reexec.swap(false, .acq_rel);
 }
 
-/// Env vars carrying the re-exec hand-off. Writer (`execNext`) and reader
-/// (boot, via `restorePathFromEnv`) must agree on these names exactly.
 pub const restore_env = "HANA_RESTORE";
 pub const config_dir_env = "HANA_CONFIG_DIR";
 
-/// The restore path a previous instance handed over, or null on cold boot.
-/// Borrowed from the environ -- do not free or retain past adoption.
 pub fn restorePathFromEnv() ?[*:0]const u8 {
     return std.c.getenv(restore_env);
 }
 
-/// The complete re-exec hand-off.
-pub const Handoff = struct {
-    self_path: [:0]const u8,
-    restore_path: []const u8,
-    /// Frozen last-good config dir, or null when no user config was ever loaded.
-    config_snapshot: ?[:0]const u8 = null,
-};
+pub const Handoff = struct { self_path: [:0]const u8, restore_path: []const u8, config_snapshot: ?[:0]const u8 = null };
 
 pub fn currentHandoff(restore_path: []const u8, config_snapshot: ?[:0]const u8) ?Handoff {
     const self_path = exec_path_z orelse return null;
-    return .{
-        .self_path = self_path,
-        .restore_path = restore_path,
-        .config_snapshot = config_snapshot,
-    };
+    return .{ .self_path = self_path, .restore_path = restore_path, .config_snapshot = config_snapshot };
 }
 
-/// Execs `self_path` IN PLACE, inheriting environ/DISPLAY. Never returns.
-/// MUST run only after the X connection is closed: a live inherited fd would
-/// keep the old client's root grab alive (BadAccess on reconnect).
-/// Deliberately NO fork: the pid/parent identity must survive so the startx
-/// session chain stays unbroken.
 pub fn execNext(handoff: Handoff) noreturn {
     const self_z = handoff.self_path;
     const restore_z = mustDupeZ(handoff.restore_path, "restore path");
@@ -168,8 +129,6 @@ fn signalHandler(signo: std.posix.SIG) callconv(.c) void {
 
 const wake_token: u8 = 1;
 
-/// Async-signal-safe, non-blocking write of the wake token. EAGAIN needs no
-/// recovery: a full pipe already holds an unconsumed token.
 fn writeWakeToken() void {
     const wfd = signal_pipe[pipe_write];
     const rc: isize = @bitCast(std.os.linux.write(wfd, &[_]u8{wake_token}, 1));
@@ -184,11 +143,7 @@ var backtrace_in_progress = std.atomic.Value(bool).init(false);
 //
 // ASYNC-SIGNAL-SAFETY: only raw write(2) on stack buffers plus a bounded walk of
 // the interrupted thread's own frame chain. No locks, allocator, or symbolization.
-fn handleBacktraceRequest(
-    sig: std.posix.SIG,
-    info: *const std.posix.siginfo_t,
-    ctx_ptr: ?*anyopaque,
-) callconv(.c) void {
+fn handleBacktraceRequest(sig: std.posix.SIG, info: *const std.posix.siginfo_t, ctx_ptr: ?*anyopaque) callconv(.c) void {
     _ = sig;
     _ = info;
     if (backtrace_in_progress.swap(true, .acq_rel)) return;
@@ -197,8 +152,7 @@ fn handleBacktraceRequest(
     const fd = std.posix.STDERR_FILENO;
     writeLiteral(fd, "hana: SIGUSR2 backtrace of interrupted main thread (raw addresses):\n");
 
-    const opt_ctx: ?std.debug.cpu_context.Native =
-        std.debug.cpu_context.fromPosixSignalContext(ctx_ptr);
+    const opt_ctx: ?std.debug.cpu_context.Native = std.debug.cpu_context.fromPosixSignalContext(ctx_ptr);
     if (opt_ctx) |*ctx| {
         writePcLine(fd, 0, ctx.getPc());
         if (builtin.cpu.arch == .x86_64) {
@@ -212,16 +166,10 @@ fn handleBacktraceRequest(
             const hi = lo +| span;
             var rbp = ctx.getFp();
             var depth: usize = 0;
-            while (rbp >= lo and
-                rbp +| frame_stride <= hi and
-                (rbp & (frame_alignment - 1)) == 0 and
-                depth < max_depth)
-            {
+            while (rbp >= lo and rbp +| frame_stride <= hi and (rbp & (frame_alignment - 1)) == 0 and depth < max_depth) {
                 const next: usize = @as(*align(8) const usize, @ptrFromInt(rbp)).*;
                 const ret: usize = @as(*align(8) const usize, @ptrFromInt(rbp +| 8)).*;
-                if (!(next > rbp and
-                    next +| frame_stride <= hi and
-                    (next & (frame_alignment - 1)) == 0)) break;
+                if (!(next > rbp and next +| frame_stride <= hi and (next & (frame_alignment - 1)) == 0)) break;
                 rbp = next;
                 depth += 1;
                 writePcLine(fd, depth, ret);
@@ -238,8 +186,6 @@ fn writeLiteral(fd: std.posix.fd_t, s: []const u8) void {
     _ = std.os.linux.write(fd, s.ptr, s.len);
 }
 
-/// Async-signal-safe frame line: "  #<depth> 0x<16 hex>\n" via stack-local
-/// formatting plus one raw write(2).
 fn writePcLine(fd: std.posix.fd_t, depth: usize, addr: usize) void {
     const hex = "0123456789abcdef";
     var buf: [8 + 16 + 1]u8 = undefined;
@@ -262,30 +208,13 @@ fn writePcLine(fd: std.posix.fd_t, depth: usize, addr: usize) void {
 }
 
 fn setupBacktraceHandler() void {
-    const sa: std.posix.Sigaction = .{
-        .handler = .{ .sigaction = handleBacktraceRequest },
-        .mask = std.posix.sigemptyset(),
-        .flags = std.posix.SA.SIGINFO | std.posix.SA.RESTART | std.posix.SA.ONSTACK,
-    };
+    const sa: std.posix.Sigaction = .{ .handler = .{ .sigaction = handleBacktraceRequest }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.SIGINFO | std.posix.SA.RESTART | std.posix.SA.ONSTACK };
     std.posix.sigaction(std.posix.SIG.USR2, &sa, null);
 }
 
-/// The signals that get the self-pipe handler. SIGCHLD is reaped in
-/// dispatchSignal; the rest control the event loop.
-const handled_signals = [_]std.posix.SIG{
-    std.posix.SIG.HUP,
-    std.posix.SIG.TERM,
-    std.posix.SIG.INT,
-    std.posix.SIG.CHLD,
-    std.posix.SIG.USR1,
-};
+const handled_signals = [_]std.posix.SIG{ std.posix.SIG.HUP, std.posix.SIG.TERM, std.posix.SIG.INT, std.posix.SIG.CHLD, std.posix.SIG.USR1 };
 
-/// What `setup` installs, as DATA with no side effects, so `plan` is pure and
-/// testable without installing real dispositions.
-pub const Plan = struct {
-    handled: []const std.posix.SIG,
-    ignored: std.posix.SIG,
-};
+pub const Plan = struct { handled: []const std.posix.SIG, ignored: std.posix.SIG };
 
 pub fn plan() Plan {
     return .{ .handled = &handled_signals, .ignored = std.posix.SIG.PIPE };
@@ -298,14 +227,8 @@ pub fn setup() !void {
     try install(plan());
 }
 
-/// Performs the side effects `p` describes: the only function here that mutates
-/// process-wide signal state.
 fn install(p: Plan) !void {
-    const sa: std.posix.Sigaction = .{
-        .handler = .{ .handler = signalHandler },
-        .mask = std.posix.sigemptyset(),
-        .flags = std.posix.SA.RESTART,
-    };
+    const sa: std.posix.Sigaction = .{ .handler = .{ .handler = signalHandler }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESTART };
     for (p.handled) |sig| std.posix.sigaction(sig, &sa, null);
 
     // SIGPIPE: ignore it. The spawn engine deliberately writes into an
@@ -351,9 +274,6 @@ fn dispatchSignal(pending_sig: u8) void {
     }
 }
 
-/// Drains the non-blocking signal pipe and dispatches each pending signal.
-/// Read-then-swap ordering: a signal arriving after the bitmap swap re-arms
-/// the pipe, so the next poll drains and consumes it.
 pub fn drainAndDispatch(fd: std.posix.fd_t) void {
     var buf: [drain_buf_size]u8 = undefined;
     while (true) {

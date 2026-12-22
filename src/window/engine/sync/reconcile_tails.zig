@@ -1,5 +1,4 @@
-//! Reconcile-ending transitions: shared fact bumps, retile modes, and layout
-//! parameter actions that end in a reconcile.
+//! Reconcile-ending transitions: shared fact bumps, retile modes, layout cycling, and viewport param syncing.
 
 const std = @import("std");
 const core = @import("core");
@@ -12,20 +11,10 @@ const usable_area = @import("usable_area");
 const surfaces = @import("surfaces").Surfaces;
 const layout = @import("layout_provider").provider;
 
-pub const RetileMode = enum {
-    plain,
-    restack,
-    focus,
-    focus_restack,
-};
+pub const RetileMode = enum { plain, restack, focus, focus_restack };
 
-pub const RetileOpts = struct {
-    mode: RetileMode = .plain,
-    full_redraw: bool = false,
-};
+pub const RetileOpts = struct { mode: RetileMode = .plain, full_redraw: bool = false };
 
-/// Fact-bump + reconcile entry. Plain/restack bump nothing here because
-/// `reconcileGrab` owns the window bump; focus variants bump it here.
 pub fn retile(opts: RetileOpts, ft: ?focus.FocusTransition) void {
     if (opts.full_redraw) core.layout.bump() else if (opts.mode == .focus or opts.mode == .focus_restack) core.window.bump();
     switch (opts.mode) {
@@ -40,7 +29,6 @@ pub fn currentOccupied(m: *const model_mod.Model) bool {
     return model_mod.coveringOccupantOn(m, m.current, .anchored_or_visible) != null;
 }
 
-/// Re-derive the bar's screen claim before a reconcile that reads usable area.
 pub fn syncBarCovering(m: *model_mod.Model, had_cover: bool) void {
     if (had_cover == currentOccupied(m)) return;
     surfaces.updateBarVisibilityForWorkspace(m.current.index);
@@ -106,7 +94,6 @@ pub fn adjustSecondaryBalance(delta: f32) void {
     pipeline.reconcileGrab(.{});
 }
 
-/// swap_master exchanges the focused window with the previously focused visible one.
 pub fn swapPrimaryAction(focus_swap: bool) void {
     const m = pipeline.mut();
     const focused = m.focused orelse return;
@@ -126,12 +113,7 @@ pub fn moveFocused(delta: i32) void {
     pipeline.reconcileGrab(.{});
 }
 
-const ViewportContext = struct {
-    active: bool,
-    tiled_count: usize,
-    slot_w: i32,
-    max_off: i32,
-};
+const ViewportContext = struct { active: bool, tiled_count: usize, slot_w: i32, max_off: i32 };
 
 const viewport_inactive: ViewportContext = .{ .active = false, .tiled_count = 0, .slot_w = 0, .max_off = 0 };
 

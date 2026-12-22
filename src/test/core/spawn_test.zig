@@ -50,7 +50,7 @@ test "the fixtures above use the real wire tag" {
     try testing.expectEqual(@as(u8, 1), spawn.tag_failed);
 }
 
-// P1-14: a wedged sync_exec (`sleep 60`) must not freeze the caller past
+// A wedged sync_exec (`sleep 60`) must not freeze the caller past
 // the deadline: killed + reaped, prompt return. Uses the timeout-injectable
 // seam so the suite doesn't pay the production 5s cap.
 test "sync_exec kills a wedged command at the deadline" {

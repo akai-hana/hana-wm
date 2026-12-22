@@ -3,30 +3,20 @@ const std = @import("std");
 const log = std.log.scoped(.parser);
 const types = @import("types");
 
-pub const ParseError = error{
-    InvalidSyntax,
-    InvalidSection,
-    InvalidValue,
-    InvalidColor,
-    OutOfMemory,
-};
+pub const ParseError = error{ InvalidSyntax, InvalidSection, InvalidValue, InvalidColor, OutOfMemory };
 
 pub const Value = union(enum) {
     integer: i64,
     boolean: bool,
     string: []const u8,
-    // `accumulated` marks duplicate-key arrays (later declaration wins for scalar reads);
-    // literal arrays are never scalars and stay intact for array/color-mix consumers.
+    // accumulated: duplicate-key arrays; later declaration wins for scalar reads.
     array: struct { list: std.ArrayList(Value), accumulated: bool = false },
     color: types.Color,
     scalable: types.ScalableValue,
 
     fn lastScalar(self: Value) ?Value {
         return switch (self) {
-            .array => |arr| if (arr.accumulated and arr.list.items.len > 0)
-                arr.list.items[arr.list.items.len - 1].lastScalar()
-            else
-                null,
+            .array => |arr| if (arr.accumulated and arr.list.items.len > 0) arr.list.items[arr.list.items.len - 1].lastScalar() else null,
             else => self,
         };
     }
@@ -34,28 +24,15 @@ pub const Value = union(enum) {
     pub fn asScalar(self: Value, comptime T: type) ?T {
         const scalar = self.lastScalar() orelse return null;
         return switch (T) {
-            i64 => switch (scalar) {
-                .integer => |i| i,
-                else => null,
-            },
-            bool => switch (scalar) {
-                .boolean => |b| b,
-                else => null,
-            },
-            // Bare numbers arrive as integer or scalable; both widen to f32.
+            i64 => if (scalar == .integer) scalar.integer else null,
+            bool => if (scalar == .boolean) scalar.boolean else null,
             f32 => switch (scalar) {
                 .integer => |i| @floatFromInt(i),
                 .scalable => |sc| sc.value,
                 else => null,
             },
-            []const u8 => switch (scalar) {
-                .string => |s| s,
-                else => null,
-            },
-            types.Color => switch (scalar) {
-                .color => |c| c,
-                else => null,
-            },
+            []const u8 => if (scalar == .string) scalar.string else null,
+            types.Color => if (scalar == .color) scalar.color else null,
             types.ScalableValue => switch (scalar) {
                 .scalable => |s| s,
                 .integer => |i| types.ScalableValue.absolute(@floatFromInt(i)),
@@ -66,10 +43,7 @@ pub const Value = union(enum) {
     }
 
     pub inline fn asArray(self: Value) ?[]const Value {
-        return switch (self) {
-            .array => |arr| arr.list.items,
-            else => null,
-        };
+        return if (self == .array) self.array.list.items else null;
     }
 };
 
@@ -79,20 +53,10 @@ pub const Section = struct {
     // (section, key) pairs where duplicate accumulation is intentional, so scalar reads do not warn.
     accumulate_exempt: []const types.SectionKey = &.{},
 
-    pub const Entry = struct {
-        key: []const u8,
-        value: Value,
-        line: usize = 0,
-        file: []const u8 = "",
-        consumed: bool = false,
-        duplicated: bool = false,
-        scalar_dup_warned: bool = false,
-    };
+    pub const Entry = struct { key: []const u8, value: Value, line: usize = 0, file: []const u8 = "", consumed: bool = false, duplicated: bool = false, scalar_dup_warned: bool = false };
 
     fn indexOf(self: *const Section, key: []const u8) ?usize {
-        for (self.entries.items, 0..) |e, i| {
-            if (std.mem.eql(u8, e.key, key)) return i;
-        }
+        for (self.entries.items, 0..) |e, i| if (std.mem.eql(u8, e.key, key)) return i;
         return null;
     }
 
@@ -110,13 +74,8 @@ pub const Section = struct {
     }
 
     pub fn warnUnconsumed(self: *const Section, section_name: []const u8) void {
-        for (self.entries.items) |e| {
-            if (e.consumed) continue;
-            log.warn(
-                "Unrecognized key '{s}' in section [{s}] ({s}:{d}); ignoring",
-                .{ e.key, section_name, fileLabel(e), e.line },
-            );
-        }
+        for (self.entries.items) |e| if (!e.consumed)
+            log.warn("Unrecognized key '{s}' in section [{s}] ({s}:{d}); ignoring", .{ e.key, section_name, fileLabel(e), e.line });
     }
 
     pub fn get(self: *Section, key: []const u8) ?Value {
@@ -128,46 +87,30 @@ pub const Section = struct {
 
     fn warnScalarDuplicate(self: *Section, i: usize) void {
         const e = &self.entries.items[i];
-        if (e.value != .array) return;
-        if (!e.duplicated or e.scalar_dup_warned) return;
+        if (e.value != .array or !e.duplicated or e.scalar_dup_warned) return;
         var exempt = self.name.len == 0 and std.mem.eql(u8, e.key, "include");
-        if (!exempt) {
-            for (self.accumulate_exempt) |sk| {
-                if (std.mem.eql(u8, sk.section, self.name) and
-                    (sk.key.len == 0 or std.mem.eql(u8, sk.key, e.key)))
-                {
-                    exempt = true;
-                    break;
-                }
+        if (!exempt) for (self.accumulate_exempt) |sk| {
+            if (std.mem.eql(u8, sk.section, self.name) and (sk.key.len == 0 or std.mem.eql(u8, sk.key, e.key))) {
+                exempt = true;
+                break;
             }
-        }
+        };
         if (exempt) return;
         e.scalar_dup_warned = true;
-        log.warn(
-            "Duplicate key '{s}' in section [{s}] accumulates into an array ({d} declarations, first at {s}:{d}); scalar reads use the last value",
-            .{ e.key, if (self.name.len == 0) "root" else self.name, e.value.array.list.items.len, fileLabel(e.*), e.line },
-        );
+        log.warn("Duplicate key '{s}' in section [{s}] accumulates into an array ({d} declarations, first at {s}:{d}); scalar reads use the last value", .{ e.key, if (self.name.len == 0) "root" else self.name, e.value.array.list.items.len, fileLabel(e.*), e.line });
     }
 
     pub fn getAs(self: *Section, comptime T: type, key: []const u8) ?T {
         const v = self.get(key) orelse return null;
-        return switch (T) {
-            []const Value => v.asArray(),
-            else => v.asScalar(T),
-        };
+        return if (T == []const Value) v.asArray() else v.asScalar(T);
     }
 
     pub fn getAsOrWarn(self: *Section, comptime T: type, key: []const u8) ?T {
         const out = self.getAs(T, key);
-        if (out == null) {
-            if (self.indexOf(key)) |i| {
-                const e = self.entries.items[i];
-                log.warn(
-                    "Key '{s}' in section [{s}] expects {s}, got {s} ({s}:{d}); ignoring (keeping default)",
-                    .{ key, self.name, typeLabel(T), valueTypeLabel(e.value), fileLabel(e), e.line },
-                );
-            }
-        }
+        if (out == null) if (self.indexOf(key)) |i| {
+            const e = self.entries.items[i];
+            log.warn("Key '{s}' in section [{s}] expects {s}, got {s} ({s}:{d}); ignoring (keeping default)", .{ key, self.name, typeLabel(T), valueTypeLabel(e.value), fileLabel(e), e.line });
+        };
         return out;
     }
 };
@@ -176,8 +119,7 @@ pub fn expectedForm(err: ParseError) []const u8 {
     return switch (err) {
         error.InvalidSyntax => "a bare key (letters, digits, '_', '-', '+', '/'; no dots — dotted names belong in section headers)",
         error.InvalidSection => "a section header of the form [name] (one level, no quotes needed)",
-        error.InvalidValue => "a value: a number, true/false, a quoted string, a [list], " ++
-            "a color (#RRGGBB / 0xRRGGBB), or a size (10 for px, 10% of base; no px suffix)",
+        error.InvalidValue => "a value: a number, true/false, a quoted string, a [list], a color (#RRGGBB / 0xRRGGBB), or a size (10 for px, 10% of base; no px suffix)",
         error.InvalidColor => "a color: #RRGGBB, #RRGGBBAA, 0xRRGGBB, 0xRRGGBBAA, or a 6/8-digit hex number",
         error.OutOfMemory => "enough memory to continue parsing",
     };
@@ -229,11 +171,9 @@ pub const Document = struct {
 
     pub fn init(allocator: std.mem.Allocator) Document {
         var sections = std.StringHashMap(Section).init(allocator);
-        sections.ensureTotalCapacity(document_sections_reserve) catch |err|
-            log.warn("Best-effort op failed (document section map reserve): {}", .{err});
+        sections.ensureTotalCapacity(8) catch |err| log.warn("Best-effort op failed (document section map reserve): {}", .{err});
         var palette = std.StringHashMap(types.Color).init(allocator);
-        palette.ensureTotalCapacity(palette_var_names.len) catch |err|
-            log.warn("Best-effort op failed (document palette reserve): {}", .{err});
+        palette.ensureTotalCapacity(palette_var_names.len) catch |err| log.warn("Best-effort op failed (document palette reserve): {}", .{err});
         return .{ .sections = sections, .root = .{}, .palette = palette };
     }
 
@@ -248,14 +188,7 @@ pub const Document = struct {
     }
 };
 
-pub const palette_var_names = [_][]const u8{
-    types.palette_primary_color,
-    types.palette_secondary_color,
-    types.palette_alternative_color,
-    types.palette_text_color,
-};
-
-const document_sections_reserve: usize = 8;
+pub const palette_var_names = [_][]const u8{ types.palette_primary_color, types.palette_secondary_color, types.palette_alternative_color, types.palette_text_color };
 
 pub fn ensureArray(allocator: std.mem.Allocator, old_val: *Value) !void {
     if (old_val.* == .array) {
@@ -267,59 +200,29 @@ pub fn ensureArray(allocator: std.mem.Allocator, old_val: *Value) !void {
     old_val.* = .{ .array = .{ .list = arr, .accumulated = true } };
 }
 
-pub fn accumulate(
-    allocator: std.mem.Allocator,
-    old_val: *Value,
-    incoming: Value,
-) !void {
+pub fn accumulate(allocator: std.mem.Allocator, old_val: *Value, incoming: Value) !void {
     try ensureArray(allocator, old_val);
-    if (incoming == .array) {
-        try old_val.array.list.appendSlice(allocator, incoming.array.list.items);
-    } else {
-        try old_val.array.list.append(allocator, incoming);
-    }
+    if (incoming == .array) try old_val.array.list.appendSlice(allocator, incoming.array.list.items) else try old_val.array.list.append(allocator, incoming);
 }
 
-pub fn insertOrAccumulate(
-    allocator: std.mem.Allocator,
-    section: *Section,
-    key: []const u8,
-    value: Value,
-    line: usize,
-    file: []const u8,
-) !void {
+pub fn insertOrAccumulate(allocator: std.mem.Allocator, section: *Section, key: []const u8, value: Value, line: usize, file: []const u8) !void {
     if (section.indexOf(key)) |i| {
         const e = &section.entries.items[i];
         try accumulate(allocator, &e.value, value);
         e.duplicated = true;
-    } else {
-        try section.entries.append(allocator, .{ .key = key, .value = value, .line = line, .file = file });
-    }
+    } else try section.entries.append(allocator, .{ .key = key, .value = value, .line = line, .file = file });
 }
 
-fn mergeSectionsInto(allocator: std.mem.Allocator, dst: *Section, src: *const Section) !void {
+pub fn mergeDocumentsInto(allocator: std.mem.Allocator, dst: *Document, src: *const Document) !void {
     // Raw entries, not orderedIterator: copying must not mark src keys consumed.
-    for (src.entries.items) |e| {
-        try insertOrAccumulate(allocator, dst, e.key, e.value, e.line, e.file);
-    }
-}
-
-pub fn mergeDocumentsInto(
-    allocator: std.mem.Allocator,
-    dst: *Document,
-    src: *const Document,
-) !void {
-    try mergeSectionsInto(allocator, &dst.root, &src.root);
+    for (src.root.entries.items) |e| try insertOrAccumulate(allocator, &dst.root, e.key, e.value, e.line, e.file);
     dst.had_errors = dst.had_errors or src.had_errors;
-
     var iter = src.sections.iterator();
     while (iter.next()) |entry| {
         const name = entry.key_ptr.*;
         if (dst.sections.getPtr(name)) |dst_sec| {
-            try mergeSectionsInto(allocator, dst_sec, entry.value_ptr);
-        } else {
-            try dst.sections.put(name, entry.value_ptr.*);
-        }
+            for (entry.value_ptr.entries.items) |e| try insertOrAccumulate(allocator, dst_sec, e.key, e.value, e.line, e.file);
+        } else try dst.sections.put(name, entry.value_ptr.*);
     }
 }
 
@@ -344,8 +247,7 @@ pub fn isWeightToken(raw: []const u8) bool {
 pub fn weightFromToken(raw: []const u8) ?u32 {
     const s = if (raw.len > 0 and raw[0] == '+') raw[1..] else raw;
     const p = parseWeightPrefix(s) orelse return null;
-    if (p.end != s.len) return null;
-    return p.weight;
+    return if (p.end == s.len) p.weight else null;
 }
 
 pub fn splitWeightPrefix(part: []const u8) struct { weight: ?u32, operand: []const u8 } {
@@ -356,23 +258,16 @@ pub fn splitWeightPrefix(part: []const u8) struct { weight: ?u32, operand: []con
 fn hexPrefixLen(value: []const u8) ?usize {
     if (value.len == 0) return null;
     if (value[0] == '#') return 1;
-    if (value.len > 2 and value[0] == '0' and (value[1] == 'x' or value[1] == 'X')) return 2;
-    return null;
+    return if (value.len > 2 and value[0] == '0' and (value[1] == 'x' or value[1] == 'X')) 2 else null;
 }
 
 pub fn parseColor(value: []const u8) !types.Color {
     if (value.len == 0) return error.InvalidColor;
-
-    const offset = hexPrefixLen(value) orelse 0;
-    const hex_part = value[offset..];
-
+    const hex_part = value[hexPrefixLen(value) orelse 0 ..];
     if (hex_part.len != 6 and hex_part.len != 8) return error.InvalidColor;
-
     const color = std.fmt.parseInt(u32, hex_part, 16) catch return error.InvalidColor;
     if (hex_part.len == 6) return .{ .argb = types.opaque_alpha | color };
-
-    const alpha = (color & 0xFF) << 24;
-    return .{ .argb = alpha | (color >> 8), .explicit_alpha = true };
+    return .{ .argb = ((color & 0xFF) << 24) | (color >> 8), .explicit_alpha = true };
 }
 
 const Parser = struct {
@@ -409,23 +304,19 @@ const Parser = struct {
         }
     }
 
-    inline fn skipInline(self: *Parser, comptime full: bool) void {
-        while (self.pos < self.content.len) {
-            switch (self.content[self.pos]) {
-                ' ', '\t', '\r' => self.advanceChar(),
-                '\n' => if (full) self.advanceChar() else break,
-                '#' => if (full) self.skipToNewline() else break,
-                else => break,
-            }
-        }
-    }
-
     inline fn skipWhitespace(self: *Parser) void {
-        self.skipInline(false);
+        while (self.pos < self.content.len) switch (self.content[self.pos]) {
+            ' ', '\t', '\r' => self.advanceChar(),
+            else => break,
+        };
     }
 
     inline fn skipWhitespaceAndNewlines(self: *Parser) void {
-        self.skipInline(true);
+        while (self.pos < self.content.len) switch (self.content[self.pos]) {
+            ' ', '\t', '\r', '\n' => self.advanceChar(),
+            '#' => self.skipToNewline(),
+            else => break,
+        };
     }
 
     fn skipToNewline(self: *Parser) void {
@@ -452,13 +343,11 @@ const Parser = struct {
     fn parseSection(self: *Parser) ParseError![]const u8 {
         _ = self.consume();
         self.skipWhitespace();
-
         const start = self.pos;
         const rest = self.content[start..];
         // Headers are one line: never scan past a newline for the closing ']'.
         const line_end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
         const close = std.mem.indexOfScalar(u8, rest[0..line_end], ']') orelse return ParseError.InvalidSection;
-
         const name = std.mem.trim(u8, rest[0..close], " \t\r");
         if (name.len == 0) return ParseError.InvalidSection;
         self.pos = start + close + 1;
@@ -471,17 +360,13 @@ const Parser = struct {
         // '\r' is a terminator so CRLF lines cannot leak into the key.
         self.pos = std.mem.indexOfAnyPos(u8, self.content, start, "= \t\n\r") orelse self.content.len;
         const key = self.content[start..self.pos];
-        if (key.len == 0) return ParseError.InvalidSyntax;
-        if (std.mem.indexOfScalar(u8, key, '.') != null) return ParseError.InvalidSyntax;
+        if (key.len == 0 or std.mem.indexOfScalar(u8, key, '.') != null) return ParseError.InvalidSyntax;
         return key;
     }
 
     fn parseString(self: *Parser) ParseError![]const u8 {
         const quote = self.consume().?;
-        var result = std.ArrayList(u8).initCapacity(
-            self.allocator,
-            32,
-        ) catch return ParseError.OutOfMemory;
+        var result = std.ArrayList(u8).initCapacity(self.allocator, 32) catch return ParseError.OutOfMemory;
         while (self.peek()) |c| {
             if (c == quote) {
                 _ = self.consume();
@@ -516,10 +401,8 @@ const Parser = struct {
             self.warnLine("Array nesting too deep (> {d}), treating as invalid", .{max_array_depth});
             return ParseError.InvalidValue;
         }
-
         _ = self.consume();
         var array = try std.ArrayList(Value).initCapacity(self.allocator, 8);
-
         while (true) {
             self.skipWhitespaceAndNewlines();
             if (self.peek() == ']') {
@@ -530,18 +413,15 @@ const Parser = struct {
             self.skipWhitespaceAndNewlines();
             if (self.peek() == ',') _ = self.consume();
         }
-
         return array;
     }
 
     fn isDateShaped(raw: []const u8) bool {
         if (raw.len != 10) return false;
-        for (raw, 0..) |c, i| {
-            switch (i) {
-                4, 7 => if (c != '-') return false,
-                else => if (!std.ascii.isDigit(c)) return false,
-            }
-        }
+        for (raw, 0..) |c, i| switch (i) {
+            4, 7 => if (c != '-') return false,
+            else => if (!std.ascii.isDigit(c)) return false,
+        };
         return true;
     }
 
@@ -552,13 +432,7 @@ const Parser = struct {
         var dot_count: usize = 0;
         var digit_count: usize = 0;
         for (raw[start..]) |c| {
-            if (c == '.') {
-                dot_count += 1;
-            } else if (std.ascii.isDigit(c)) {
-                digit_count += 1;
-            } else {
-                return false;
-            }
+            if (c == '.') dot_count += 1 else if (std.ascii.isDigit(c)) digit_count += 1 else return false;
         }
         return dot_count == 1 and digit_count > 0;
     }
@@ -577,35 +451,24 @@ const Parser = struct {
         if (std.mem.eql(u8, raw, "false")) return .{ .boolean = false };
         if (isWeightToken(raw)) return .{ .string = raw };
         if (isDateShaped(raw)) return ParseError.InvalidValue;
-
         if (raw.len > 1 and raw[raw.len - 1] == '%') {
-            const f = std.fmt.parseFloat(
-                f32,
-                raw[0 .. raw.len - 1],
-            ) catch return ParseError.InvalidValue;
-            if (!std.math.isFinite(f)) return ParseError.InvalidValue;
-            return .{ .scalable = types.ScalableValue.percentage(f) };
+            const f = std.fmt.parseFloat(f32, raw[0 .. raw.len - 1]) catch return ParseError.InvalidValue;
+            return if (std.math.isFinite(f)) .{ .scalable = types.ScalableValue.percentage(f) } else ParseError.InvalidValue;
         }
-
         if (looksLikeDecimal(raw)) {
             const f = std.fmt.parseFloat(f32, raw) catch return ParseError.InvalidValue;
             if (std.math.isFinite(f)) return .{ .scalable = types.ScalableValue.absolute(f) };
         }
-
         // Colors require '#' or '0x' so bare hex words like "cafe" stay strings.
         if (hexPrefixLen(raw) != null) {
             if (parseColor(raw)) |color| return .{ .color = color } else |_| {}
             if (raw[0] == '#') return ParseError.InvalidValue;
         }
-
-        if (std.fmt.parseInt(i64, raw, 10)) |int_val| return .{ .integer = int_val } else |_| {
-            return .{ .string = raw };
-        }
+        if (std.fmt.parseInt(i64, raw, 10)) |int_val| return .{ .integer = int_val } else |_| return .{ .string = raw };
     }
 
     fn parseBareValues(self: *Parser, in_array: bool) ParseError!Value {
         var items: std.ArrayList(Value) = .empty;
-
         while (true) {
             self.skipWhitespace();
             const nxt = self.peek() orelse break;
@@ -617,11 +480,8 @@ const Parser = struct {
             self.skipWhitespace();
             if (self.peek() == ',') _ = self.consume();
         }
-
         if (items.items.len == 0) return ParseError.InvalidValue;
-        if (items.items.len == 1) {
-            return items.swapRemove(0);
-        }
+        if (items.items.len == 1) return items.swapRemove(0);
         return .{ .array = .{ .list = items } };
     }
 
@@ -665,7 +525,6 @@ const Parser = struct {
                 return;
             };
         }
-
         try insertOrAccumulate(self.allocator, section, key, value, self.line, self.sourceLabel());
         self.skipWhitespace();
         self.advanceAfterPair(key);
@@ -676,30 +535,23 @@ const Parser = struct {
         if (next == ';') _ = self.consume();
         self.skipWhitespace();
         const trail = self.peek();
-        if (trail != '\n' and trail != '#' and trail != null) {
-            self.skipBadLine("unexpected character after pair (key '{s}')", .{key});
-            return;
-        }
+        if (trail != '\n' and trail != '#' and trail != null) return self.skipBadLine("unexpected character after pair (key '{s}')", .{key});
         self.skipLineEnd(trail);
     }
 };
 
 pub fn parse(allocator: std.mem.Allocator, content: []const u8, source_path: []const u8) !Document {
     var doc = Document.init(allocator);
-
     var p = Parser.init(allocator, content, &doc.had_errors);
     p.source_path = source_path;
     var current_section: *Section = &doc.root;
-
     while (p.pos < p.content.len) {
         p.skipWhitespace();
         const c = p.peek() orelse break;
-
         if (c == '\n' or c == '#') {
             p.skipLineEnd(c);
             continue;
         }
-
         if (c == '[') {
             if (p.pos + 1 < p.content.len and p.content[p.pos + 1] == '[') {
                 p.skipBadLine("array-of-tables header '[[...]]' unsupported", .{});
@@ -709,16 +561,13 @@ pub fn parse(allocator: std.mem.Allocator, content: []const u8, source_path: []c
                 p.skipBadLine("invalid section header: {s} (got {s})", .{ expectedForm(err), @errorName(err) });
                 continue;
             };
-
             // Duplicate headers keep filling the existing section so keys accumulate.
             const gop = try doc.sections.getOrPut(section_name);
             if (!gop.found_existing) gop.value_ptr.* = .{ .name = section_name };
             current_section = gop.value_ptr;
             continue;
         }
-
         try p.parsePairs(current_section);
     }
-
     return doc;
 }

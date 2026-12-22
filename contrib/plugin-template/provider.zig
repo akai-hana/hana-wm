@@ -17,9 +17,9 @@
 //! serializeWindow returns null (no blob), deserializeWindow claims nothing,
 //! and boot/tests are byte-identical with and without the file.
 //! Drop it into src/window/modules/ and `zig build test` stays green — that
-//! is the contract's litmus test. `zig build check` additionally compiles
-//! every file here against the real modules (the `check-plugin-template`
-//! step in build.zig), so contract drift self-fails.
+//! is the contract's litmus test. Copying it into the tree makes `zig build
+//! check` compile it through the generated `window_modules` registry, so
+//! contract drift fails there.
 //!
 //! Mirror the shipped modules (fullscreen.zig and minimize.zig are the two
 //! reference implementations) rather than this template alone: the template

@@ -103,7 +103,7 @@ test "releasing the claim restores the full screen" {
 }
 
 test "a foreign dock claim insets its edge, keyed per window" {
-    // F-80: a dock's _NET_WM_STRUT_PARTIAL publishes into the same ledger
+    // A dock's _NET_WM_STRUT_PARTIAL publishes into the same ledger
     // arithmetic, so a peer's placement avoids it exactly like it avoids the
     // bar. Keyed by window id: exactly the claimed edge moves.
     try testing.expect(usable_area.setDockClaim(0x500001, 0, 0, 40, 0));

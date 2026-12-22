@@ -3,7 +3,6 @@
 //! wall clock; deadlineFromMs, effectiveFormatFor, and cycledMode are the only
 //! pieces with input-independent behavior worth pinning down.
 
-// Declared here, next to the imports that make it necessary.
 // build-gate: seg_clock
 
 const std = @import("std");

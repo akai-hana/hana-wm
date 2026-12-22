@@ -1,4 +1,4 @@
-//! Coverage-skew gate (P1-28): the tracked allowlist in
+//! Coverage-skew gate: the tracked allowlist in
 //! `dev/test-coverage-allowlist.txt` names every production stem no test
 //! file directly `@import`s. This test recomputes both directions from the
 //! tree on disk and requires exact agreement, so the list cannot rot: a new
@@ -145,7 +145,7 @@ fn loadAllowlist(alloc: std.mem.Allocator) !std.StringHashMap(void) {
     return set;
 }
 
-test "coverage allowlist matches the tree exactly (P1-28)" {
+test "coverage allowlist matches the tree exactly" {
     const alloc = testing.allocator;
     var prod = try collectProductionStems(alloc);
     defer {
@@ -197,7 +197,7 @@ test "coverage allowlist matches the tree exactly (P1-28)" {
                 .{ missing.items.len, allowlist_path },
             );
             for (missing.items) |s| std.debug.print("  unlisted: {s}\n", .{s});
-            std.debug.print("  -> add a direct test, or list the stem with a rationale (P1-28)\n", .{});
+            std.debug.print("  -> add a direct test, or list the stem with a rationale\n", .{});
         }
         if (stale.items.len > 0) {
             std.debug.print(
@@ -205,7 +205,7 @@ test "coverage allowlist matches the tree exactly (P1-28)" {
                 .{ allowlist_path, stale.items.len },
             );
             for (stale.items) |s| std.debug.print("  stale: {s}\n", .{s});
-            std.debug.print("  -> drop the entries (P1-28)\n", .{});
+            std.debug.print("  -> drop the entries\n", .{});
         }
         return error.CoverageAllowlistMismatch;
     }

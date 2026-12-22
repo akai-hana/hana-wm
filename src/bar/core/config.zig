@@ -22,28 +22,14 @@ pub const IndicatorLocation = enum {
     down_left,
     down_right,
 
-    pub const string_map = std.StaticStringMap(IndicatorLocation).initComptime(.{
-        .{ "up", .up },                 .{ "down", .down },
-        .{ "left", .left },             .{ "right", .right },
-        .{ "up-left", .up_left },       .{ "up_left", .up_left },
-        .{ "left-up", .up_left },       .{ "left_up", .up_left },
-        .{ "up-right", .up_right },     .{ "up_right", .up_right },
-        .{ "right-up", .up_right },     .{ "right_up", .up_right },
-        .{ "down-left", .down_left },   .{ "down_left", .down_left },
-        .{ "left-down", .down_left },   .{ "left_down", .down_left },
-        .{ "down-right", .down_right }, .{ "down_right", .down_right },
-        .{ "right-down", .down_right }, .{ "right_down", .down_right },
-    });
+    pub const string_map = std.StaticStringMap(IndicatorLocation).initComptime(.{ .{ "up", .up }, .{ "down", .down }, .{ "left", .left }, .{ "right", .right }, .{ "up-left", .up_left }, .{ "up_left", .up_left }, .{ "left-up", .up_left }, .{ "left_up", .up_left }, .{ "up-right", .up_right }, .{ "up_right", .up_right }, .{ "right-up", .up_right }, .{ "right_up", .up_right }, .{ "down-left", .down_left }, .{ "down_left", .down_left }, .{ "left-down", .down_left }, .{ "left_down", .down_left }, .{ "down-right", .down_right }, .{ "down_right", .down_right }, .{ "right-down", .down_right }, .{ "right_down", .down_right } });
 };
 
 pub const BarScreenPosition = enum {
     top,
     bottom,
 
-    pub const string_map = std.StaticStringMap(BarScreenPosition).initComptime(.{
-        .{ "top", .top },
-        .{ "bottom", .bottom },
-    });
+    pub const string_map = std.StaticStringMap(BarScreenPosition).initComptime(.{ .{ "top", .top }, .{ "bottom", .bottom } });
 };
 
 pub const BarSegmentAnchor = enum { left, center, right };
@@ -73,8 +59,7 @@ pub const SegmentProps = struct {
         var out = self;
         const info = @typeInfo(SegmentProps).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
-            if (T != bool) continue;
-            @field(out, name) = @field(out, name) or @field(overlay, name);
+            if (T == bool) @field(out, name) = @field(out, name) or @field(overlay, name);
         }
         return out;
     }
@@ -82,8 +67,7 @@ pub const SegmentProps = struct {
     pub fn setFlag(self: *SegmentProps, name: []const u8, value: bool) bool {
         const info = @typeInfo(SegmentProps).@"struct";
         inline for (info.field_names, info.field_types) |field_name, T| {
-            if (T != bool) continue;
-            if (std.mem.eql(u8, name, field_name)) {
+            if (T == bool and std.mem.eql(u8, name, field_name)) {
                 @field(self, field_name) = value;
                 return true;
             }
@@ -96,9 +80,10 @@ pub const SegmentProps = struct {
         var shift: u8 = 0;
         const info = @typeInfo(SegmentProps).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
-            if (T != bool) continue;
-            if (@field(self, name)) bits |= @as(u8, 1) << @intCast(shift);
-            shift += 1;
+            if (T == bool) {
+                if (@field(self, name)) bits |= @as(u8, 1) << @intCast(shift);
+                shift += 1;
+            }
         }
         return bits;
     }
@@ -107,11 +92,7 @@ pub const SegmentProps = struct {
 pub const seg_workspaces = "workspaces";
 pub const seg_workspaces_selected = "workspaces_selected";
 
-pub inline fn freeBarLayouts(
-    list: *std.ArrayList(BarLayout),
-    allocator: std.mem.Allocator,
-    retain_capacity: bool,
-) void {
+pub inline fn freeBarLayouts(list: *std.ArrayList(BarLayout), allocator: std.mem.Allocator, retain_capacity: bool) void {
     for (list.items) |*item| item.deinit(allocator);
     if (retain_capacity) list.clearRetainingCapacity() else list.deinit(allocator);
 }
@@ -132,9 +113,8 @@ fn freeSegmentMaps(cfg: *Config, allocator: std.mem.Allocator) void {
 
 inline fn freeOwnedStrings(self: *Config, allocator: std.mem.Allocator) void {
     const info = @typeInfo(Config).@"struct";
-    inline for (info.field_names, info.field_types) |field_name, T| {
-        if (T != ?[]const u8) continue;
-        if (@field(self, field_name)) |s| allocator.free(s);
+    inline for (info.field_names, info.field_types) |name, T| {
+        if (T == ?[]const u8) if (@field(self, name)) |s| allocator.free(s);
     }
 }
 
@@ -172,7 +152,6 @@ pub const Config = struct {
     selected_indicator_color: ?types.Color = null,
 
     clock_format: ?[]const u8 = null,
-
     volume_format: ?[]const u8 = null,
     volume_muted_format: ?[]const u8 = null,
     brightness_format: ?[]const u8 = null,
@@ -215,23 +194,19 @@ pub const Config = struct {
     pub inline fn runPromptColor(self: *const Config) types.Color {
         return self.run_prompt_color orelse self.primary_color;
     }
-
     pub inline fn segmentFg(self: *const Config, name: []const u8) types.Color {
         return self.segment_fg.get(name) orelse self.fg;
     }
-
     pub inline fn segmentValueFg(self: *const Config, name: []const u8) types.Color {
         return self.segment_value_fg.get(name) orelse self.segmentFg(name);
     }
-
     pub inline fn segmentProps(self: *const Config, name: []const u8) SegmentProps {
         return self.segment_props.get(name) orelse .{};
     }
 
     pub inline fn workspaceIndicatorColor(self: *const Config, is_current: bool) types.Color {
         if (is_current) if (self.selected_indicator_color) |c| return c;
-        if (self.indicator_color) |c| return c;
-        return self.workspaceTextFg(is_current);
+        return self.indicator_color orelse self.workspaceTextFg(is_current);
     }
 
     pub inline fn workspaceTextFg(self: *const Config, is_current: bool) types.Color {
@@ -242,8 +217,7 @@ pub const Config = struct {
 
     pub inline fn workspaceIconProps(self: *const Config, is_current: bool) SegmentProps {
         const props = self.segmentProps(seg_workspaces);
-        if (!is_current) return props;
-        return props.mergedFlags(self.segmentProps(seg_workspaces_selected));
+        return if (is_current) props.mergedFlags(self.segmentProps(seg_workspaces_selected)) else props;
     }
 
     pub inline fn scaledSegmentPadding(self: *const Config, bar_height: u16) u16 {
@@ -254,7 +228,6 @@ pub const Config = struct {
     inline fn scaleValue(sv: types.ScalableValue, bar_height: u16, factor: f32) f32 {
         return scaling.scaleToPixels(sv, @as(f32, @floatFromInt(bar_height)) * factor);
     }
-
     inline fn scaleToU16(val: f32) u16 {
         return scaling.roundToU16(val, 0.0);
     }
@@ -263,7 +236,6 @@ pub const Config = struct {
     pub inline fn scaledSpacing(self: *const Config, bar_height: u16) u16 {
         return scaleToU16(scaleValue(self.spacing, bar_height, spacing_scale_factor));
     }
-
     inline fn scaledUnit(sv: types.ScalableValue, bar_height: u16) u16 {
         return @max(1, scaleToU16(scaleValue(sv, bar_height, 1.0)));
     }
@@ -277,137 +249,75 @@ pub const Config = struct {
     pub inline fn getAlpha16(self: *const Config) u16 {
         return @intFromFloat(@round(std.math.clamp(self.transparency, 0.0, 1.0) * 0xFFFF));
     }
-
     pub inline fn bgAlpha(self: *const Config) u8 {
         return types.alphaOf(self.bg);
     }
 
     pub inline fn needsArgb(self: *const Config) bool {
-        if (self.getAlpha16() < 0xFFFF) return true;
-        if (self.bgAlpha() < 0xFF) return true;
-        inline for (.{
-            self.selected_bg,
-            self.title_accent_color,
-            self.title_unfocused_accent,
-            self.title_minimized_accent,
-        }) |fill| {
+        if (self.getAlpha16() < 0xFFFF or self.bgAlpha() < 0xFF) return true;
+        inline for (.{ self.selected_bg, self.title_accent_color, self.title_unfocused_accent, self.title_minimized_accent }) |fill| {
             if (types.alphaOf(fill) < 0xFF) return true;
         }
-        if (self.run_bg) |fill| {
-            if (types.alphaOf(fill) < 0xFF) return true;
-        }
-        return false;
+        return if (self.run_bg) |fill| types.alphaOf(fill) < 0xFF else false;
     }
 };
 
 fn barKnob(key: []const u8, target: []const u8, kind: knob.Kind) knob.Knob {
     return knob.knob(&.{knob.place(types.section_bar, key)}, target, kind);
 }
-
 fn barBool(key: []const u8) knob.Knob {
     return barKnob(key, key, .b);
 }
-
 fn barScalable(key: []const u8, target: []const u8) knob.Knob {
     return barKnob(key, target, .{ .scalable = 0.0 });
 }
-
 fn barPlainColor(key: []const u8) knob.Knob {
     return barKnob(key, key, .color);
 }
-
 fn barColor(key: []const u8, target: []const u8, sibling: []const u8, copy_when_absent: bool) knob.Knob {
-    return .{
-        .places = &.{knob.place(types.section_bar_properties, key)},
-        .target = target,
-        .kind = .{ .color_from = sibling },
-        .requires = types.section_bar,
-        .copy_when_absent = copy_when_absent,
-        .needs = &.{sibling},
-    };
+    return .{ .places = &.{knob.place(types.section_bar_properties, key)}, .target = target, .kind = .{ .color_from = sibling }, .requires = types.section_bar, .copy_when_absent = copy_when_absent, .needs = &.{sibling} };
 }
-
 fn barColorOpt(key: []const u8, target: []const u8, sibling: []const u8) knob.Knob {
-    return .{
-        .places = &.{knob.place(types.section_bar, key)},
-        .target = target,
-        .kind = .{ .color_opt = sibling },
-        .needs = &.{sibling},
-    };
+    return .{ .places = &.{knob.place(types.section_bar, key)}, .target = target, .kind = .{ .color_opt = sibling }, .needs = &.{sibling} };
 }
 
 pub const knobs = [_]knob.Knob{
-    barBool("enabled"),
-    barBool("carousel_enabled"),
-    barScalable("font_size", "font_size"),
-    barScalable("per_segment_padding", "spacing"),
-    barScalable("indicator_size", "indicator_size"),
-    barScalable("workspace_tag_width", "workspace_tag_width"),
-    barKnob("height", "height", .auto_scalable),
-    barKnob("position", "bar_position", .{ .enum_read = .{ .T = BarScreenPosition, .ci = true, .warn = true, .default_label = "top" } }),
-    barKnob("carousel_speed_px_s", "carousel_speed_px_s", .{ .int = .{ .T = u16, .min = 1, .max = 1000 } }),
-    barKnob("carousel_gap_px", "carousel_gap_px", .{ .int = .{ .T = u16, .min = 0, .max = 1000 } }),
-    barKnob("systatus_interval_ms", "systatus_interval_ms", .{ .int = .{ .T = i64, .min = 250, .max = 3_600_000 } }),
-    barKnob("volume_read_interval_ms", "volume_read_interval_ms", .{ .int = .{ .T = i64, .min = 250, .max = 3_600_000 } }),
+    barBool("enabled"),                                                                                               barBool("carousel_enabled"),
+    barScalable("font_size", "font_size"),                                                                            barScalable("per_segment_padding", "spacing"),
+    barScalable("indicator_size", "indicator_size"),                                                                  barScalable("workspace_tag_width", "workspace_tag_width"),
+    barKnob("height", "height", .auto_scalable),                                                                      barKnob("position", "bar_position", .{ .enum_read = .{ .T = BarScreenPosition, .ci = true, .warn = true, .default_label = "top" } }),
+    barKnob("carousel_speed_px_s", "carousel_speed_px_s", .{ .int = .{ .T = u16, .min = 1, .max = 1000 } }),          barKnob("carousel_gap_px", "carousel_gap_px", .{ .int = .{ .T = u16, .min = 0, .max = 1000 } }),
+    barKnob("systatus_interval_ms", "systatus_interval_ms", .{ .int = .{ .T = i64, .min = 250, .max = 3_600_000 } }), barKnob("volume_read_interval_ms", "volume_read_interval_ms", .{ .int = .{ .T = i64, .min = 250, .max = 3_600_000 } }),
     barKnob("max_batched_redraws", "max_batched_redraws", .{ .int = .{ .T = u8, .min = 1, .max = 64 } }),
 
     // Palette base must precede color_from consumers.
-    barPlainColor("bg"),
-    barPlainColor("fg"),
-    barPlainColor("selected_bg"),
-    barPlainColor("selected_fg"),
-    barPlainColor(types.palette_primary_color),
-    barPlainColor(types.palette_secondary_color),
-    barPlainColor(types.palette_alternative_color),
-    barPlainColor(types.palette_text_color),
+                barPlainColor("bg"),
+    barPlainColor("fg"),                                                                                              barPlainColor("selected_bg"),
+    barPlainColor("selected_fg"),                                                                                     barPlainColor(types.palette_primary_color),
+    barPlainColor(types.palette_secondary_color),                                                                     barPlainColor(types.palette_alternative_color),
+    barPlainColor(types.palette_text_color),                                                                          barKnob("clock_format", "clock_format", .str),
+    barKnob("run_prompt", "run_prompt", .str),                                                                        barKnob("volume_format", "volume_format", .str),
+    barKnob("volume_muted_format", "volume_muted_format", .str),                                                      barKnob("brightness_format", "brightness_format", .str),
+    barKnob("brightness_device", "brightness_device", .str),                                                          barKnob("indicator_location", "indicator_location", .{ .enum_read = .{ .T = IndicatorLocation, .ci = true, .warn = true, .default_label = "up-left" } }),
+    barKnob("indicator_padding", "indicator_padding", .ratio),                                                        barKnob("transparency", "transparency", .ratio_strict),
+    barColorOpt("indicator_color", "indicator_color", "fg"),                                                          barColorOpt("selected_indicator_color", "selected_indicator_color", "fg"),
 
-    barKnob("clock_format", "clock_format", .str),
-    barKnob("run_prompt", "run_prompt", .str),
-    barKnob("volume_format", "volume_format", .str),
-    barKnob("volume_muted_format", "volume_muted_format", .str),
-    barKnob("brightness_format", "brightness_format", .str),
-    barKnob("brightness_device", "brightness_device", .str),
-    barKnob("indicator_location", "indicator_location", .{ .enum_read = .{ .T = IndicatorLocation, .ci = true, .warn = true, .default_label = "up-left" } }),
-    barKnob("indicator_padding", "indicator_padding", .ratio),
-    barKnob("transparency", "transparency", .ratio_strict),
-    barColorOpt("indicator_color", "indicator_color", "fg"),
-    barColorOpt("selected_indicator_color", "selected_indicator_color", "fg"),
-
-    barColor("title", "title_accent_color", types.palette_primary_color, true),
-    barColor("title_unfocused", "title_unfocused_accent", types.palette_secondary_color, true),
-    barColor("title_minimized", "title_minimized_accent", types.palette_alternative_color, true),
-    barColor("run_bg", "run_bg", "bg", false),
-    barColor("run_fg", "run_fg", "fg", false),
-    barColor("run_prompt_color", "run_prompt_color", types.palette_primary_color, false),
+    barColor("title", "title_accent_color", types.palette_primary_color, true),                                       barColor("title_unfocused", "title_unfocused_accent", types.palette_secondary_color, true),
+    barColor("title_minimized", "title_minimized_accent", types.palette_alternative_color, true),                     barColor("run_bg", "run_bg", "bg", false),
+    barColor("run_fg", "run_fg", "fg", false),                                                                        barColor("run_prompt_color", "run_prompt_color", types.palette_primary_color, false),
 
     // Legacy drun_* aliases for the run segment.
-    barKnob("drun_prompt", "run_prompt", .str),
-    barColor("drun_bg", "run_bg", "bg", false),
-    barColor("drun_fg", "run_fg", "fg", false),
-    barColor("drun_prompt_color", "run_prompt_color", types.palette_primary_color, false),
+    barKnob("drun_prompt", "run_prompt", .str),                                                                       barColor("drun_bg", "run_bg", "bg", false),
+    barColor("drun_fg", "run_fg", "fg", false),                                                                       barColor("drun_prompt_color", "run_prompt_color", types.palette_primary_color, false),
 };
 
 const bespoke_fields = [_][]const u8{ "indicator_focused", "indicator_unfocused" };
-
 comptime {
     knob.validateTable(Config, &knobs, &bespoke_fields);
 }
 
-pub const sections = &[_][]const u8{
-    types.section_bar,
-    types.section_bar_properties,
-    types.section_prefix_bar_layout ++ "left",
-    types.section_prefix_bar_layout ++ "center",
-    types.section_prefix_bar_layout ++ "right",
-    types.section_bar_modules_workspaces,
-};
-
-pub const fallback_sections = &[_][]const u8{"bar"};
-
-pub const inert_families = &[_]types.InertFamily{
-    .{ .parent = types.section_bar, .child_exact = types.section_bar_properties },
-    .{ .parent = types.section_bar, .child_prefix = types.section_prefix_bar_layout },
-};
+pub const sections = &[_][]const u8{ types.section_bar, types.section_bar_properties, types.section_prefix_bar_layout ++ "left", types.section_prefix_bar_layout ++ "center", types.section_prefix_bar_layout ++ "right", types.section_bar_modules_workspaces };
+pub const inert_families = &[_]types.InertFamily{ .{ .parent = types.section_bar, .child_exact = types.section_bar_properties }, .{ .parent = types.section_bar, .child_prefix = types.section_prefix_bar_layout } };
 
 pub fn parse(allocator: std.mem.Allocator, doc: *parser.Document) !Config {
     var cfg: Config = .{};
@@ -416,27 +326,18 @@ pub fn parse(allocator: std.mem.Allocator, doc: *parser.Document) !Config {
     if (doc.getSection(types.section_bar) == null) {
         try padWorkspaceIcons(allocator, doc, &cfg);
         try initDefaultBarLayout(allocator, &cfg);
-    } else {
-        try parseBar(allocator, doc, &cfg);
-    }
+    } else try parseBar(allocator, doc, &cfg);
     try applyBarProperties(allocator, doc, &cfg);
     return cfg;
 }
 
 pub fn validate(cfg: *const Config) !void {
     if (cfg.font_size.is_percentage) {
-        if (scaling.asRatio(cfg.font_size) == 0.0)
-            log.warn("bar.font_size is 0%; the bar will have no readable text", .{});
-    } else if (cfg.font_size.value == 0.0) {
-        log.warn("bar.font_size is {d}px; the bar will have no readable text", .{cfg.font_size.value});
-    }
+        if (scaling.asRatio(cfg.font_size) == 0.0) log.warn("bar.font_size is 0%; the bar will have no readable text", .{});
+    } else if (cfg.font_size.value == 0.0) log.warn("bar.font_size is {d}px; the bar will have no readable text", .{cfg.font_size.value});
 }
 
-pub fn applyBarProperties(
-    allocator: std.mem.Allocator,
-    doc: *parser.Document,
-    cfg: *Config,
-) !void {
+pub fn applyBarProperties(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *Config) !void {
     freeSegmentMaps(cfg, allocator);
     if (doc.getSection(types.section_bar) == null) return;
     const sec = doc.getSection(types.section_bar_properties) orelse return;
@@ -450,12 +351,9 @@ pub fn applyBarProperties(
 }
 
 fn isBarPropertiesKnobKey(key: []const u8) bool {
-    inline for (knobs) |k| {
-        for (k.places) |pl| {
-            if (std.mem.eql(u8, pl.section, types.section_bar_properties) and
-                std.mem.eql(u8, pl.key, key)) return true;
-        }
-    }
+    inline for (knobs) |k| for (k.places) |pl| {
+        if (std.mem.eql(u8, pl.section, types.section_bar_properties) and std.mem.eql(u8, pl.key, key)) return true;
+    };
     return false;
 }
 
@@ -463,10 +361,8 @@ fn boolFromEqualsToken(token: []const u8) ?struct { name: []const u8, value: boo
     const eq = std.mem.indexOfScalar(u8, token, '=') orelse return null;
     const name = token[0..eq];
     const raw = token[eq + 1 ..];
-    if (std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "1"))
-        return .{ .name = name, .value = true };
-    if (std.mem.eql(u8, raw, "false") or std.mem.eql(u8, raw, "0"))
-        return .{ .name = name, .value = false };
+    if (std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "1")) return .{ .name = name, .value = true };
+    if (std.mem.eql(u8, raw, "false") or std.mem.eql(u8, raw, "0")) return .{ .name = name, .value = false };
     return null;
 }
 
@@ -482,46 +378,31 @@ fn applyStyleToken(props: *SegmentProps, token: []const u8, next: ?parser.Value)
             }
         }
     }
-    if (boolFromEqualsToken(token)) |eq| {
-        return .{ .applied = props.setFlag(eq.name, eq.value) };
-    }
+    if (boolFromEqualsToken(token)) |eq| return .{ .applied = props.setFlag(eq.name, eq.value) };
     var value = true;
     var consumed_next = false;
     if (next) |n| {
         if (n.asScalar(bool)) |b| {
             value = b;
             consumed_next = true;
-        } else if (n.asScalar(i64)) |iv| {
-            if (iv == 0 or iv == 1) {
-                value = iv == 1;
-                consumed_next = true;
-            }
-        }
+        } else if (n.asScalar(i64)) |iv| if (iv == 0 or iv == 1) {
+            value = iv == 1;
+            consumed_next = true;
+        };
     }
     const applied = props.setFlag(token, value);
     return .{ .applied = applied, .consumed_next = applied and consumed_next };
 }
 
-fn firstColorInItems(
-    items: []const parser.Value,
-    palette: *const std.StringHashMap(types.Color),
-) ?struct { color: types.Color, consumed: usize } {
+fn firstColorInItems(items: []const parser.Value, palette: *const std.StringHashMap(types.Color)) ?struct { color: types.Color, consumed: usize } {
     for (items, 0..) |item, i| {
         if (color.colorFromValue(item)) |c| return .{ .color = c, .consumed = i };
-        if (item.asScalar([]const u8)) |s| {
-            if (palette.get(s)) |c| return .{ .color = c, .consumed = i };
-        }
+        if (item.asScalar([]const u8)) |s| if (palette.get(s)) |c| return .{ .color = c, .consumed = i };
     }
     return null;
 }
 
-fn putSegmentEntry(
-    comptime V: type,
-    allocator: std.mem.Allocator,
-    map: *std.StringHashMapUnmanaged(V),
-    seg_key: []const u8,
-    item: V,
-) !void {
+fn putSegmentEntry(comptime V: type, allocator: std.mem.Allocator, map: *std.StringHashMapUnmanaged(V), seg_key: []const u8, item: V) !void {
     if (map.getPtr(seg_key)) |slot| {
         slot.* = item;
         return;
@@ -535,39 +416,23 @@ inline fn segmentColorMap(cfg: *Config, is_value: bool) *std.StringHashMapUnmana
     return if (is_value) &cfg.segment_value_fg else &cfg.segment_fg;
 }
 
-fn applySegmentEntry(
-    allocator: std.mem.Allocator,
-    cfg: *Config,
-    key: []const u8,
-    seg_key: []const u8,
-    is_value: bool,
-    raw: parser.Value,
-    palette: *const std.StringHashMap(types.Color),
-) !void {
+fn applySegmentEntry(allocator: std.mem.Allocator, cfg: *Config, key: []const u8, seg_key: []const u8, is_value: bool, raw: parser.Value, palette: *const std.StringHashMap(types.Color)) !void {
+    const cmap = segmentColorMap(cfg, is_value);
     if (raw != .array) {
         if (raw == .string) {
             const s = raw.asScalar([]const u8).?;
             var props = SegmentProps{};
             if (!is_value and applyStyleToken(&props, s, null).applied) {
-                if (!props.isDefault()) {
-                    try putSegmentEntry(SegmentProps, allocator, &cfg.segment_props, seg_key, props);
-                }
+                if (!props.isDefault()) try putSegmentEntry(SegmentProps, allocator, &cfg.segment_props, seg_key, props);
                 return;
             }
         }
-        const map = segmentColorMap(cfg, is_value);
-        const c = color.getColorFromValue(key, raw, cfg.fg, palette);
-        try putSegmentEntry(types.Color, allocator, map, seg_key, c);
-        return;
+        return putSegmentEntry(types.Color, allocator, cmap, seg_key, color.getColorFromValue(key, raw, cfg.fg, palette));
     }
 
     const items = raw.asArray().?;
-    const cmap = segmentColorMap(cfg, is_value);
     // A whole-array color-mix resolves as a unit before per-item token scanning.
-    if (color.resolveColorExpr(raw, palette)) |mix| {
-        try putSegmentEntry(types.Color, allocator, cmap, seg_key, mix);
-        return;
-    }
+    if (color.resolveColorExpr(raw, palette)) |mix| return putSegmentEntry(types.Color, allocator, cmap, seg_key, mix);
 
     var props = SegmentProps{};
     const found = firstColorInItems(items, palette);
@@ -587,9 +452,7 @@ fn applySegmentEntry(
             const applied = applyStyleToken(&props, token, next);
             if (applied.applied) {
                 if (applied.consumed_next) i += 1;
-            } else {
-                log.warn("Invalid style for '{s}': '{s}' is not underline/bold/italic, skipping", .{ key, token });
-            }
+            } else log.warn("Invalid style for '{s}': '{s}' is not underline/bold/italic, skipping", .{ key, token });
             i += 1;
         }
     }
@@ -597,26 +460,13 @@ fn applySegmentEntry(
     if (found) |f| {
         try putSegmentEntry(types.Color, allocator, cmap, seg_key, f.color);
     } else if (is_value) {
-        const c = color.getColorFromValue(key, raw, cfg.fg, palette);
-        try putSegmentEntry(types.Color, allocator, cmap, seg_key, c);
+        try putSegmentEntry(types.Color, allocator, cmap, seg_key, color.getColorFromValue(key, raw, cfg.fg, palette));
     }
-
-    if (!is_value and !props.isDefault()) {
-        try putSegmentEntry(SegmentProps, allocator, &cfg.segment_props, seg_key, props);
-    }
+    if (!is_value and !props.isDefault()) try putSegmentEntry(SegmentProps, allocator, &cfg.segment_props, seg_key, props);
 }
 
-const BarAnchorInfo = struct {
-    name: []const u8,
-    position: BarSegmentAnchor,
-    default_seg: []const u8,
-};
-
-const bar_anchors = [_]BarAnchorInfo{
-    .{ .name = "left", .position = .left, .default_seg = "workspaces" },
-    .{ .name = "center", .position = .center, .default_seg = "title" },
-    .{ .name = "right", .position = .right, .default_seg = "clock" },
-};
+const BarAnchorInfo = struct { name: []const u8, position: BarSegmentAnchor, default_seg: []const u8 };
+const bar_anchors = [_]BarAnchorInfo{ .{ .name = "left", .position = .left, .default_seg = "workspaces" }, .{ .name = "center", .position = .center, .default_seg = "title" }, .{ .name = "right", .position = .right, .default_seg = "clock" } };
 
 pub fn initDefaultBarLayout(allocator: std.mem.Allocator, cfg: *Config) !void {
     for (bar_anchors) |a| {
@@ -627,48 +477,30 @@ pub fn initDefaultBarLayout(allocator: std.mem.Allocator, cfg: *Config) !void {
     }
 }
 
-fn appendOwnedString(
-    allocator: std.mem.Allocator,
-    dst: *std.ArrayList([]const u8),
-    owned: []u8,
-) !void {
+fn appendOwnedString(allocator: std.mem.Allocator, dst: *std.ArrayList([]const u8), owned: []u8) !void {
     dst.append(allocator, owned) catch |err| {
         allocator.free(owned);
         return err;
     };
 }
-
-fn appendDupedString(
-    allocator: std.mem.Allocator,
-    dst: *std.ArrayList([]const u8),
-    text: []const u8,
-) !void {
+fn appendDupedString(allocator: std.mem.Allocator, dst: *std.ArrayList([]const u8), text: []const u8) !void {
     try appendOwnedString(allocator, dst, try allocator.dupe(u8, text));
 }
 
-fn appendDupedStrings(
-    comptime warn: bool,
-    comptime ints_as_numbers: bool,
-    allocator: std.mem.Allocator,
-    items: []const parser.Value,
-    dst: *std.ArrayList([]const u8),
-) !void {
+fn appendDupedStrings(comptime warn: bool, comptime ints_as_numbers: bool, allocator: std.mem.Allocator, items: []const parser.Value, dst: *std.ArrayList([]const u8)) !void {
     var skipped = false;
     for (items) |item| {
         if (item.asScalar([]const u8)) |s| {
             try appendDupedString(allocator, dst, s);
             continue;
         }
-        if (comptime ints_as_numbers) {
-            if (item.asScalar(i64)) |n| {
-                try appendOwnedString(allocator, dst, try dupeNum(allocator, n));
-                continue;
-            }
-        }
+        if (comptime ints_as_numbers) if (item.asScalar(i64)) |n| {
+            try appendOwnedString(allocator, dst, try dupeNum(allocator, n));
+            continue;
+        };
         skipped = true;
     }
-    if (warn and skipped)
-        log.warn("Non-string entry in bar segment list, skipping", .{});
+    if (warn and skipped) log.warn("Non-string entry in bar segment list, skipping", .{});
 }
 
 pub fn parseBar(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *Config) !void {
@@ -681,39 +513,30 @@ pub fn parseBar(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *Confi
     // If only one indicator glyph is set, the other mirrors it.
     const raw_focused = section.getAs([]const u8, "indicator_focused");
     const raw_unfocused = section.getAs([]const u8, "indicator_unfocused");
-    const focused_val = raw_focused orelse raw_unfocused;
-    const unfocused_val = raw_unfocused orelse raw_focused;
-    if (focused_val) |v| try knob.assignStr(allocator, &cfg.indicator_focused, v);
-    if (unfocused_val) |v| try knob.assignStr(allocator, &cfg.indicator_unfocused, v);
+    if (raw_focused orelse raw_unfocused) |v| try knob.assignStr(allocator, &cfg.indicator_focused, v);
+    if (raw_unfocused orelse raw_focused) |v| try knob.assignStr(allocator, &cfg.indicator_unfocused, v);
 
     types.freeStrings(&cfg.workspace_icons, allocator, types.keep_capacity);
     if (section.getAs([]const parser.Value, "icons")) |arr| {
         try appendDupedStrings(false, true, allocator, arr, &cfg.workspace_icons);
-    } else if (section.getAsOrWarn([]const u8, "icons")) |str| {
-        for (str) |ch| {
-            try appendDupedString(allocator, &cfg.workspace_icons, &[_]u8{ch});
-        }
-    }
+    } else if (section.getAsOrWarn([]const u8, "icons")) |str| for (str) |ch| try appendDupedString(allocator, &cfg.workspace_icons, &[_]u8{ch});
     try padWorkspaceIcons(allocator, doc, cfg);
     try parseBarLayout(allocator, doc, cfg);
 }
 
 fn workspaceCountFromDoc(doc: *parser.Document) u8 {
     inline for (.{ types.section_bar_modules_workspaces, types.section_workspaces }) |sec_name| {
-        if (doc.getSection(sec_name)) |sec| {
-            if (sec.getAs(i64, "count")) |n| {
-                if (n >= 1 and n <= model.max_workspaces) return @intCast(n);
-            }
-        }
+        if (doc.getSection(sec_name)) |sec| if (sec.getAs(i64, "count")) |n| {
+            if (n >= 1 and n <= model.max_workspaces) return @intCast(n);
+        };
     }
     return types.default_workspace_count;
 }
 
 pub fn padWorkspaceIcons(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *Config) !void {
     const count = workspaceCountFromDoc(doc);
-    while (cfg.workspace_icons.items.len < count) {
+    while (cfg.workspace_icons.items.len < count)
         try appendOwnedString(allocator, &cfg.workspace_icons, try dupeNum(allocator, cfg.workspace_icons.items.len + 1));
-    }
 }
 
 fn dupeNum(allocator: std.mem.Allocator, n: anytype) ![]u8 {
@@ -739,23 +562,16 @@ fn parseBarLayout(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *Con
         if (bar_layout.segments.items.len > 0) try cfg.layout.append(allocator, bar_layout) else bar_layout.deinit(allocator);
     }
     rejectDuplicateSegments(allocator, cfg);
-
     if (cfg.layout.items.len == 0) try initDefaultBarLayout(allocator, cfg);
 }
 
 fn segmentsSource(section: *parser.Section) struct { file: []const u8, line: usize } {
-    for (section.entries.items) |e| {
-        if (std.mem.eql(u8, e.key, "segments"))
-            return .{ .file = if (e.file.len == 0) "<input>" else e.file, .line = e.line };
-    }
+    for (section.entries.items) |e| if (std.mem.eql(u8, e.key, "segments"))
+        return .{ .file = if (e.file.len == 0) "<input>" else e.file, .line = e.line };
     return .{ .file = "<input>", .line = 0 };
 }
 
-fn rejectUnknownSegments(
-    section: *parser.Section,
-    anchor: []const u8,
-    seg_arr: []const parser.Value,
-) error{InvalidConfig}!void {
+fn rejectUnknownSegments(section: *parser.Section, anchor: []const u8, seg_arr: []const parser.Value) error{InvalidConfig}!void {
     if (comptime !build_options.has_bar) return;
     if (comptime !segmod.hasRegisteredSegments()) return;
     const src = segmentsSource(section);
@@ -765,18 +581,12 @@ fn rejectUnknownSegments(
     for (seg_arr) |v| {
         const name = v.asScalar([]const u8) orelse continue;
         const id = segmod.segId(name) orelse {
-            log.err(
-                "Bar: segment '{s}' in [bar.layout.{s}] is not registered in this build ({s}:{d}); rejecting the config (check the spelling, or whether this build includes the segment's module)",
-                .{ name, anchor, src.file, src.line },
-            );
+            log.err("Bar: segment '{s}' in [bar.layout.{s}] is not registered in this build ({s}:{d}); rejecting the config (check the spelling, or whether this build includes the segment's module)", .{ name, anchor, src.file, src.line });
             bad = true;
             continue;
         };
         if (segmod.segmentAt(id).overlay != null) {
-            log.err(
-                "Bar: segment '{s}' in [bar.layout.{s}] is an overlay-only provider and has no measurable layout slot ({s}:{d}); rejecting the config (it activates as a runtime overlay on its host segment)",
-                .{ name, anchor, src.file, src.line },
-            );
+            log.err("Bar: segment '{s}' in [bar.layout.{s}] is an overlay-only provider and has no measurable layout slot ({s}:{d}); rejecting the config (it activates as a runtime overlay on its host segment)", .{ name, anchor, src.file, src.line });
             bad = true;
         }
     }
@@ -788,27 +598,18 @@ fn rejectDuplicateSegments(allocator: std.mem.Allocator, cfg: *Config) void {
         var keep: usize = 0;
         for (lay.segments.items) |name| {
             var dup = false;
-            rows: for (cfg.layout.items[0..ri]) |prior_row| {
-                for (prior_row.segments.items) |prior| {
-                    if (std.mem.eql(u8, prior, name)) {
-                        dup = true;
-                        break :rows;
-                    }
+            rows: for (cfg.layout.items[0..ri]) |prior_row| for (prior_row.segments.items) |prior| {
+                if (std.mem.eql(u8, prior, name)) {
+                    dup = true;
+                    break :rows;
                 }
-            }
-            if (!dup) {
-                for (lay.segments.items[0..keep]) |prior| {
-                    if (std.mem.eql(u8, prior, name)) {
-                        dup = true;
-                        break;
-                    }
-                }
-            }
+            };
+            if (!dup) for (lay.segments.items[0..keep]) |prior| if (std.mem.eql(u8, prior, name)) {
+                dup = true;
+                break;
+            };
             if (dup) {
-                log.warn(
-                    "Bar: segment '{s}' is listed more than once; keeping only its first occurrence",
-                    .{name},
-                );
+                log.warn("Bar: segment '{s}' is listed more than once; keeping only its first occurrence", .{name});
                 allocator.free(name);
                 continue;
             }

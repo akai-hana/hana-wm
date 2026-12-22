@@ -1,15 +1,4 @@
-//! Refresh-rate detection via RandR: both the VALUE (`detectedHz`) and the
-//! discovery probe (the RandR query, mode cache, and notify handling). One
-//! file, one purpose.
-//!
-//! A display feature, not a bar one. The rate is read by bar segment pacing
-//! (title/carousel poll deadlines) AND by the floating module's drag throttle,
-//! so detection is compiled into every tree and armed once at boot (main.zig);
-//! the event loop forwards RandR extension events to the probe directly. The
-//! value starts at the 60 Hz default and is replaced by the first sane reading.
-//!
-//! Main thread only: the sole writer is the probe; a plain f64, not an
-//! atomic, is the honest type.
+//! Refresh-rate detection via RandR: both the VALUE (`detectedHz`) and the pending-redetect/notify subscription that keeps it fresh.
 
 const std = @import("std");
 
@@ -17,23 +6,15 @@ const core = @import("core");
 const xcb = core.xcb;
 const log = std.log.scoped(.hz);
 
-/// Fallback used when RandR is unavailable or returns an invalid value.
 const default_hz: f64 = 60.0;
 
-/// Pacing uses 1e9/rate: a value outside this band would either spin the wake
-/// loop (huge rates) or starve the refresh cadence (tiny rates), so such
-/// readings are rejected rather than fed into the interval math.
 const min_sane_hz: f64 = 10.0;
 const max_sane_hz: f64 = 1000.0;
 
-/// Latest detected monitor refresh rate in Hz.
 pub fn detectedHz() f64 {
     return state.rate_hz;
 }
 
-/// Publish a probed rate. The sanity band is the VALUE's own invariant -- a
-/// reading outside it is not a usable pacing rate for any consumer -- so it is
-/// enforced here, once, rather than re-derived at each call site.
 fn publishDetectedRate(rate: f64) void {
     if (std.math.isFinite(rate) and rate >= min_sane_hz and rate <= max_sane_hz) {
         state.rate_hz = rate;
@@ -43,26 +24,11 @@ fn publishDetectedRate(rate: f64) void {
     }
 }
 
-/// A single mode switch emits a burst of RandR notify events (screen + CRTC +
-/// output change) all describing one configuration; the debounce collapses the
-/// burst into one query.
 const min_redetect_interval_ns: u64 = 100 * std.time.ns_per_ms;
 
-/// Bounds for the pipeline scratch arrays: far above anything a single screen
-/// can expose, keeping detection fully stack-allocated (no allocator in the
-/// boot path).
 const max_outputs = 64;
 const max_cached_modes = 256;
 
-/// Perform one-time refresh-rate detection and subscribe to RandR notify
-/// events so later monitor re-configurations re-detect. Idempotent; safe to
-/// call from the main thread on every event; the actual setup runs once.
-///
-/// The one-shot is unconditional: re-querying the extension on every event
-/// would put an X round-trip in the event path. A machine where the query
-/// itself fails (no RandR at all) is detected once, never retried. A failed
-/// *detection* after a successful query is different: the subscription is in
-/// place, so RandR events keep arriving and drive `runPendingRedetect`.
 pub fn ensureRefreshRateDetected(conn: core.Connection) void {
     if (state.initialized) return;
     state.initialized = true;
@@ -70,21 +36,10 @@ pub fn ensureRefreshRateDetected(conn: core.Connection) void {
     if (setupRandr(conn, root)) detectRefreshRate(conn, root);
 }
 
-/// Lets the event dispatcher recognise RandR extension events (above the
-/// fixed core-event table) before the table lookup.
 pub fn randrFirstEvent() u8 {
     return state.randr_first_event;
 }
 
-/// Called by the event loop on any RandR extension event (screen, CRTC, or
-/// output change). Main thread only.
-///
-/// Fast path: an RRNotify event carrying a CRTC change puts the newly-active
-/// mode id directly in the payload. When that mode is in the cached mode
-/// table, the rate is resolved with zero additional XCB requests.
-///
-/// Fallback: any event without an in-cache mode is rate-limited and flags a
-/// deferred re-detection which refreshes the table.
 pub fn handleRandrNotifyEvent(event: *anyopaque) void {
     if (rateFromNotifyEvent(event)) |rate| {
         // Once the mode is resolved from the payload, drop any full
@@ -101,10 +56,6 @@ pub fn handleRandrNotifyEvent(event: *anyopaque) void {
     state.redetect_pending = true;
 }
 
-/// Runs the deferred re-detection, if one is pending. Called once per event
-/// loop batch from run(), after all events in the batch are dispatched, so the
-/// synchronous RandR round-trips can't stall the other events the same batch
-/// carried. Main thread only.
 pub fn runPendingRedetect(conn: core.Connection) void {
     if (!state.redetect_pending) return;
     state.redetect_pending = false;
@@ -126,73 +77,34 @@ fn setupRandr(conn: core.Connection, root: xcb.xcb_window_t) bool {
 // (id -> refresh rate), cached at every detection so the CRTC-change event
 // path can resolve a mode id from an event payload with zero XCB requests.
 
-const CachedMode = struct {
-    id: xcb.xcb_randr_mode_t,
-    hz: f64,
-};
+const CachedMode = struct { id: xcb.xcb_randr_mode_t, hz: f64 };
 
-/// The file's entire mutable state, declared once (the module doc above owns
-/// the main-thread / no-atomic argument).
 var state: State = .{};
 
-const State = struct {
-    /// Latest detected refresh rate; `default_hz` until a sane reading.
-    rate_hz: f64 = default_hz,
-    /// RandR extension event base (`first_event`), 0 until detection has run.
-    /// Extension event types are server-assigned, so the dispatcher can only
-    /// recognise them once the extension has been queried.
-    randr_first_event: u8 = 0,
-    /// One-shot guard for ensureRefreshRateDetected.
-    initialized: bool = false,
-    /// Monotonic timestamp of the most recent full re-detection.
-    last_redetect_ns: u64 = 0,
-    /// Deferred re-detection flag: set by handleRandrNotifyEvent, consumed by
-    /// runPendingRedetect. Detection makes several synchronous XCB round-trips,
-    /// so it is never run from inside event dispatch.
-    redetect_pending: bool = false,
-    /// Cached mode table (mode id -> refresh rate) from the last detection, so
-    /// the CRTC-change fast path can resolve an event's mode id with zero XCB
-    /// requests. `cached_mode_count` is the live prefix of it.
-    cached_modes: [max_cached_modes]CachedMode = undefined,
-    cached_mode_count: usize = 0,
-};
+const State = struct { rate_hz: f64 = default_hz, randr_first_event: u8 = 0, initialized: bool = false, last_redetect_ns: u64 = 0, redetect_pending: bool = false, cached_modes: [max_cached_modes]CachedMode = undefined, cached_mode_count: usize = 0 };
 
-/// Precomputes the refresh rate for every mode in the resources reply and
-/// stores it in the cache (capped at max_cached_modes).
 fn cacheModes(modes: []xcb.xcb_randr_mode_info_t) void {
     if (modes.len > max_cached_modes) {
         // Overflowed modes always fall back to a full re-detect when they
         // become active (RandR has no targeted per-mode rate request).
-        log.warn(
-            "refresh: {} modes exceed the {}-mode cache; extra modes fall back to full re-detection",
-            .{ modes.len, max_cached_modes },
-        );
+        log.warn("refresh: {} modes exceed the {}-mode cache; extra modes fall back to full re-detection", .{ modes.len, max_cached_modes });
     }
     state.cached_mode_count = @min(modes.len, max_cached_modes);
     for (modes[0..state.cached_mode_count], 0..) |mode, i| {
-        state.cached_modes[i] = .{
-            .id = mode.id,
-            .hz = if (mode.htotal == 0 or mode.vtotal == 0)
-                0.0
-            else
-                @as(f64, @floatFromInt(mode.dot_clock)) /
-                    (@as(f64, @floatFromInt(mode.htotal)) * @as(f64, @floatFromInt(mode.vtotal))),
-        };
+        state.cached_modes[i] = .{ .id = mode.id, .hz = if (mode.htotal == 0 or mode.vtotal == 0)
+            0.0
+        else
+            @as(f64, @floatFromInt(mode.dot_clock)) /
+                (@as(f64, @floatFromInt(mode.htotal)) * @as(f64, @floatFromInt(mode.vtotal))) };
     }
 }
 
-/// Looks up the refresh rate for a mode id in the cached table. Null when the
-/// id is absent or the mode yields no valid rate.
 fn rateForModeId(mode_id: xcb.xcb_randr_mode_t) ?f64 {
     for (state.cached_modes[0..state.cached_mode_count]) |m|
         if (m.id == mode_id and m.hz > 0.0) return m.hz;
     return null;
 }
 
-/// Extracts the refresh rate from a RandR event payload when possible: an
-/// RRNotify event (extension base + 1) whose CRTC-change member carries the
-/// newly-active mode id, resolved from the cached mode table. Null for every
-/// other event.
 fn rateFromNotifyEvent(event: *anyopaque) ?f64 {
     // Only the RRNotify event (base + 1) carries a subCode and notify-data
     // union. The screen-change event (base) has a rotation byte at the same
@@ -224,10 +136,7 @@ fn detectRefreshRate(conn: core.Connection, root: xcb.xcb_window_t) void {
         // that no longer exists, and the CRTC fast path would answer from it
         // without asking the server. Drop it so every event falls back.
         if (state.cached_mode_count != 0) {
-            log.warn(
-                "refresh: re-detect could not read the screen; dropping {} cached modes so the fast path cannot answer from a stale table",
-                .{state.cached_mode_count},
-            );
+            log.warn("refresh: re-detect could not read the screen; dropping {} cached modes so the fast path cannot answer from a stale table", .{state.cached_mode_count});
             state.cached_mode_count = 0;
         }
         return;
@@ -242,31 +151,15 @@ fn detectRefreshRate(conn: core.Connection, root: xcb.xcb_window_t) void {
 
     // Cache the mode table while it is in hand; the event path reuses it.
     const modes = xcb.xcb_randr_get_screen_resources_current_modes(res);
-    const mode_count: usize = @intCast(
-        xcb.xcb_randr_get_screen_resources_current_modes_length(res),
-    );
+    const mode_count: usize = @intCast(xcb.xcb_randr_get_screen_resources_current_modes_length(res));
     cacheModes(modes[0..mode_count]);
 
     if (pipelinedRefreshRateFromOutputs(conn, res, primary)) |rate| publishDetectedRate(rate);
 }
 
-/// Returns the refresh rate of the mode active on the screen's primary output,
-/// falling back to other outputs when the primary has no active mode. All
-/// output-info requests are fired before any reply is collected, and the same
-/// for crtc-info, so the whole probe takes ~3 blocking waits. One candidate
-/// output is carried across the three probe phases.
-const OutputProbe = struct {
-    out: xcb.xcb_randr_output_t,
-    out_cookie: xcb.xcb_randr_get_output_info_cookie_t = undefined,
-    info: ?*xcb.xcb_randr_get_output_info_reply_t = null,
-    crtc_cookie: xcb.xcb_randr_get_crtc_info_cookie_t = undefined,
-};
+const OutputProbe = struct { out: xcb.xcb_randr_output_t, out_cookie: xcb.xcb_randr_get_output_info_cookie_t = undefined, info: ?*xcb.xcb_randr_get_output_info_reply_t = null, crtc_cookie: xcb.xcb_randr_get_crtc_info_cookie_t = undefined };
 
-fn pipelinedRefreshRateFromOutputs(
-    conn: core.Connection,
-    res: *xcb.xcb_randr_get_screen_resources_current_reply_t,
-    primary: xcb.xcb_randr_output_t,
-) ?f64 {
+fn pipelinedRefreshRateFromOutputs(conn: core.Connection, res: *xcb.xcb_randr_get_screen_resources_current_reply_t, primary: xcb.xcb_randr_output_t) ?f64 {
     const outputs = xcb.xcb_randr_get_screen_resources_current_outputs(res);
     const output_count: i32 = xcb.xcb_randr_get_screen_resources_current_outputs_length(res);
     if (output_count <= 0) return null;
@@ -322,12 +215,6 @@ fn pipelinedRefreshRateFromOutputs(
 }
 
 fn subscribeRandrNotify(conn: core.Connection, root: xcb.xcb_window_t) void {
-    _ = xcb.xcb_randr_select_input(
-        conn,
-        root,
-        @intCast(xcb.XCB_RANDR_NOTIFY_MASK_SCREEN_CHANGE |
-            xcb.XCB_RANDR_NOTIFY_MASK_CRTC_CHANGE |
-            xcb.XCB_RANDR_NOTIFY_MASK_OUTPUT_CHANGE),
-    );
+    _ = xcb.xcb_randr_select_input(conn, root, @intCast(xcb.XCB_RANDR_NOTIFY_MASK_SCREEN_CHANGE | xcb.XCB_RANDR_NOTIFY_MASK_CRTC_CHANGE | xcb.XCB_RANDR_NOTIFY_MASK_OUTPUT_CHANGE));
     _ = xcb.xcb_flush(conn);
 }

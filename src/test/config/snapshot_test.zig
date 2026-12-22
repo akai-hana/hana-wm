@@ -402,7 +402,7 @@ test "a single-file config source still snapshots as config.toml" {
     try testing.expectEqualStrings("config.toml", got[0]);
 }
 
-test "P2-66: an unwritable runtime dir logs the failed refresh" {
+test "an unwritable runtime dir logs the failed refresh" {
     const diagnostics = @import("diagnostics");
     const alloc = testing.allocator;
     var box = try Sandbox.init(alloc, "unwritable");

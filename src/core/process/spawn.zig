@@ -1,5 +1,4 @@
-//! Detached command spawning for `exec` actions: fork+setsid, WM as subreaper,
-//! O_CLOEXEC pipe for outcome reporting; PIDs tracked and reaped in event loop.
+//! Detached command spawning for `exec` actions: fork+setsid, WM as subreaper, pending-spawn deadlines, and reaping.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -10,9 +9,6 @@ const query = @import("query");
 const admission = @import("admission");
 const bounded = @import("bounded");
 
-/// Installs hana as a child subreaper (PR_SET_CHILD_SUBREAPER), once, before
-/// anything forks. Orphans then re-parent to hana and its waitpid(-1) sweep
-/// collects them. Idempotent.
 fn ensureSubreaper() void {
     if (builtin.os.tag != .linux or subreaper_installed) return;
     if (c.prctl(c.PR_SET_CHILD_SUBREAPER, @as(c_ulong, 1), @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0)) != 0) {
@@ -25,7 +21,6 @@ fn ensureSubreaper() void {
 
 var subreaper_installed: bool = false;
 
-/// The spawn pipe's only message; tests assert against it.
 pub const tag_failed: u8 = 1;
 
 fn failWithTag(pipe_write: c_int) noreturn {
@@ -35,8 +30,6 @@ fn failWithTag(pipe_write: c_int) noreturn {
     std.process.exit(1);
 }
 
-/// Creates a pipe with O_NONBLOCK | O_CLOEXEC on both ends via pipe2(2).
-/// Shared with the signal self-pipe (process.zig).
 pub fn makePipe() ![2]std.posix.fd_t {
     var fds: [2]std.posix.fd_t = undefined;
     const flags = std.os.linux.O{ .CLOEXEC = true, .NONBLOCK = true };
@@ -53,8 +46,6 @@ fn execShell(cmd_z: [*:0]const u8) void {
     _ = c.execvp("/bin/sh", @ptrCast(&[_:null]?[*:0]const u8{ "/bin/sh", "-c", cmd_z, null }));
 }
 
-/// Child of the WM: detaches and execs the command. On execvp failure it
-/// writes tag_failed to pipe_write; on success O_CLOEXEC closes that end.
 fn execDetached(pipe_write: c_int, cmd_z: [*:0]const u8) noreturn {
     // setsid() makes the child a session leader so a terminal emulator can
     // acquire a controlling terminal.
@@ -66,8 +57,6 @@ fn execDetached(pipe_write: c_int, cmd_z: [*:0]const u8) noreturn {
 const max_pending_spawns: usize = 16;
 const stack_cmd_capacity: usize = 256;
 
-/// Nul-terminated command copied into `buf` when it fits; otherwise a heap
-/// allocation owned by `alloc`.
 fn resolveCmdZ(alloc: std.mem.Allocator, cmd: []const u8, buf: *[stack_cmd_capacity]u8) ![:0]const u8 {
     if (cmd.len < buf.len) {
         @memcpy(buf[0..cmd.len], cmd);
@@ -102,8 +91,6 @@ const PendingSpawn = struct {
 
 var g_pending: bounded.BoundedList(PendingSpawn, max_pending_spawns) = .{};
 
-/// Spawns `cmd` as a detached child, returning immediately; lifecycle is
-/// tracked in g_pending and resolved without blocking the event loop.
 pub fn executeShellCommand(cmd: []const u8) !void {
     // Snapshot the workspace now; correct for sequence actions like
     // [exec, switch_workspace] where a later action mutates g_current.
@@ -138,12 +125,7 @@ pub fn executeShellCommand(cmd: []const u8) !void {
     }
     _ = c.close(pipe_fds[1]);
 
-    var entry = PendingSpawn{
-        .pid = pid,
-        .spawn_fd = pipe_fds[0],
-        .spawn_ws = spawn_ws,
-        .started_ms = core.monotonicMs(),
-    };
+    var entry = PendingSpawn{ .pid = pid, .spawn_fd = pipe_fds[0], .spawn_ws = spawn_ws, .started_ms = core.monotonicMs() };
     const keep = @min(cmd.len, cmd_report_max);
     @memcpy(entry.cmd[0..keep], cmd[0..keep]);
     entry.cmd_len = @intCast(keep);
@@ -152,8 +134,6 @@ pub fn executeShellCommand(cmd: []const u8) !void {
 
 pub const max_read_fds: usize = max_pending_spawns;
 
-/// Copies the read end of every pending spawn pipe into `buf`; closed entries
-/// are skipped. Polling these fds keeps spawn hand-off free of unbounded latency.
 pub fn readFds(buf: []std.posix.fd_t) []std.posix.fd_t {
     var n: usize = 0;
     for (g_pending.slice()) |*entry| {
@@ -165,7 +145,6 @@ pub fn readFds(buf: []std.posix.fd_t) []std.posix.fd_t {
     return buf[0..n];
 }
 
-/// Nearest stuck-entry deadline across g_pending, in ms from now, or null.
 pub fn nextDeadlineMs() ?i32 {
     if (g_pending.len == 0) return null;
     const now = core.monotonicMs();
@@ -182,7 +161,6 @@ pub fn nextDeadlineMs() ?i32 {
     return @intCast(ms);
 }
 
-/// Drains pending spawn entries non-blockingly until EOF or a full buffer.
 pub fn drainPendingSpawns() void {
     if (g_pending.len == 0) return;
     // One clock read for the whole sweep so every timeout check shares an instant.
@@ -207,9 +185,7 @@ pub fn drainPendingSpawns() void {
         }
         // Only a pipe STILL OPEN past spawn_timeout_ms is stuck; dropping it
         // closes the fd and attempts one last reap.
-        if (entry.spawn_fd != null and entry.started_ms != 0 and
-            now_ms - entry.started_ms > spawn_timeout_ms)
-        {
+        if (entry.spawn_fd != null and entry.started_ms != 0 and now_ms - entry.started_ms > spawn_timeout_ms) {
             log.warn("spawn stuck for {d}ms, dropping: '{s}'", .{ spawn_timeout_ms, entry.command() });
             _ = c.close(entry.spawn_fd.?);
             entry.spawn_fd = null;
@@ -234,8 +210,6 @@ pub fn drainPendingSpawns() void {
     }
 }
 
-/// Pure failure rule: BYTES MEAN FAILURE, NO BYTES MEAN SUCCESS (a successful
-/// exec closes the O_CLOEXEC write end, so the parent sees clean EOF).
 pub fn conversationFailed(data: []const u8) bool {
     return data.len != 0;
 }
@@ -245,13 +219,9 @@ fn finishSpawn(entry: *PendingSpawn, pid: i32) void {
         log.warn("spawn failed: '{s}' (exec did not succeed)", .{entry.command()});
         return;
     }
-    if (entry.spawn_ws) |ws| {
-        admission.registerSpawn(core.WorkspaceId.fromIndex(ws), @intCast(pid));
-    }
+    if (entry.spawn_ws) |ws| admission.registerSpawn(core.WorkspaceId.fromIndex(ws), @intCast(pid));
 }
 
-/// Reaps zombie children without blocking. One reaper path: waitpid(-1, WNOHANG)
-/// sweeps every child hana owns, including re-parented subreaper orphans.
 pub fn reapPendingChildren() void {
     while (c.waitpid(-1, null, c.WNOHANG) > 0) {}
 }
@@ -262,8 +232,6 @@ pub fn execSynchronous(alloc: std.mem.Allocator, cmd: []const u8) void {
     execSynchronousBounded(alloc, cmd, sync_exec_timeout_ms);
 }
 
-/// The timeout-injectable wait behind execSynchronous (test seam). Blocks the
-/// WM event loop until the command exits, capped at `timeout_ms` (SIGKILL + warn).
 pub fn execSynchronousBounded(alloc: std.mem.Allocator, cmd: []const u8, timeout_ms: i64) void {
     var cmd_buf: [stack_cmd_capacity]u8 = undefined;
     const cmd_z = resolveCmdZ(alloc, cmd, &cmd_buf) catch return;

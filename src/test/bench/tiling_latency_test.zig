@@ -11,8 +11,6 @@
 //! but the COMPUTE is O(total windows), so a retile's CPU cost grows with
 //! total window count even though few windows actually move.
 
-// Declared here, next to the imports that make it necessary, rather than in a
-// build.zig table that had to be kept in agreement with them by hand.
 // build-gate: tiling
 
 const std = @import("std");
@@ -147,7 +145,7 @@ test "tiling: reconcile cost with windows spread across 10 workspaces" {
     }
 }
 
-// P2-69: the resize_parked phase (Opts.resize_parked -- the bar-visibility
+// The resize_parked phase (Opts.resize_parked -- the bar-visibility
 // toggle's opt-in) re-runs the layout COMPUTE for every other workspace's
 // parked windows, O(workspaces) on top of the normal reconcile; its wire
 // delta dedups to zero in steady state (pinned by reconcile_test). This case

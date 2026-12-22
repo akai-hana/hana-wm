@@ -68,12 +68,7 @@ pub inline fn shrinkCapped(dim: u16, margin: u16) u16 {
 }
 
 pub inline fn insetRect(x: i32, y: i32, w: u16, h: u16, margin: u16, min_dim: u16) model.Rect {
-    return .{
-        .x = model.satI16(x),
-        .y = model.satI16(y),
-        .width = shrinkClamped(w, margin, min_dim),
-        .height = shrinkClamped(h, margin, min_dim),
-    };
+    return .{ .x = model.satI16(x), .y = model.satI16(y), .width = shrinkClamped(w, margin, min_dim), .height = shrinkClamped(h, margin, min_dim) };
 }
 
 pub inline fn insetFits(w: u16, h: u16, margin: u16) bool {
@@ -83,12 +78,7 @@ pub inline fn insetFits(w: u16, h: u16, margin: u16) bool {
 pub const Region = struct { x: i32, y: i32, w: u16, h: u16 };
 
 pub inline fn outerArea(wa: model.Rect, gap: u16) Region {
-    return .{
-        .x = waX(wa) +| @as(i32, gap),
-        .y = waY(wa) +| @as(i32, gap),
-        .w = waWidth(wa) -| gap *| 2,
-        .h = waHeight(wa) -| gap *| 2,
-    };
+    return .{ .x = waX(wa) +| @as(i32, gap), .y = waY(wa) +| @as(i32, gap), .w = waWidth(wa) -| gap *| 2, .h = waHeight(wa) -| gap *| 2 };
 }
 
 pub inline fn bisectRegion(dim: u16, gap: u16) struct { first: u16, second: u16 } {
@@ -209,11 +199,7 @@ fn variantParse(comptime variants: []const Variant) fn ([]const u8) ?u8 {
     }.parse;
 }
 
-pub const Variant = struct {
-    name: []const u8,
-    indicator: []const u8,
-    fifo: bool = false,
-};
+pub const Variant = struct { name: []const u8, indicator: []const u8, fifo: bool = false };
 
 fn variantIndicators(comptime variants: []const Variant) []const []const u8 {
     const arr = comptime blk: {
@@ -234,13 +220,7 @@ pub fn variantIndex(comptime variants: []const Variant, comptime vname: []const 
     @compileError("no variant named '" ++ vname ++ "' in this module's variant table");
 }
 
-pub fn layoutModule(
-    comptime name: []const u8,
-    comptime icon: []const u8,
-    comptime f: anytype,
-    comptime variants: []const Variant,
-    comptime extra: contract.Layout,
-) contract.Layout {
+pub fn layoutModule(comptime name: []const u8, comptime icon: []const u8, comptime f: anytype, comptime variants: []const Variant, comptime extra: contract.Layout) contract.Layout {
     comptime {
         if (variants.len > std.math.maxInt(u8))
             @compileError("layout '" ++ name ++ "' has more than 255 variants");
@@ -310,35 +290,11 @@ pub fn adjustPrimaryWidth(m: *model.Model, delta: f32) void {
     p.primary_width = std.math.clamp(p.primary_width + delta, model.min_master_width, model.max_master_width);
 }
 
-pub const provider: port.Provider = .{
-    .count = tiling_mods.len,
-    .compute = compute,
-    .status = statusOf,
-    .indexByName = layoutByName,
-    .nameFor = moduleName,
-    .variantCount = variantCount,
-    .hasVariantParse = hasVariantParseOf,
-    .variantParse = variantParseOf,
-    .cycleKind = cycleKind,
-    .preReconcile = preReconcileOf,
-    .viewport = viewportOf,
-    .spawnHeadSlot = spawnHeadSlotOf,
-    .splitPlan = splitPlanOf,
-    .reorderTiled = reorderTiled,
-    .stepTiled = stepTiled,
-    .swapFocusedWithPrevious = swapFocusedWithPrevious,
-    .adjustPrimaryWidth = adjustPrimaryWidth,
-};
+pub const provider: port.Provider = .{ .count = tiling_mods.len, .compute = compute, .status = statusOf, .indexByName = layoutByName, .nameFor = moduleName, .variantCount = variantCount, .hasVariantParse = hasVariantParseOf, .variantParse = variantParseOf, .cycleKind = cycleKind, .preReconcile = preReconcileOf, .viewport = viewportOf, .spawnHeadSlot = spawnHeadSlotOf, .splitPlan = splitPlanOf, .reorderTiled = reorderTiled, .stepTiled = stepTiled, .swapFocusedWithPrevious = swapFocusedWithPrevious, .adjustPrimaryWidth = adjustPrimaryWidth };
 
 fn statusOf(kind: u8) port.Status {
     const md = contract.moduleOf(kind) orelse return .{};
-    return .{
-        .active = true,
-        .name = md.name,
-        .icon = md.icon,
-        .variant_count = md.variant_count,
-        .variant_indicators = md.indicators,
-    };
+    return .{ .active = true, .name = md.name, .icon = md.icon, .variant_count = md.variant_count, .variant_indicators = md.indicators };
 }
 
 fn variantParseOf(kind: u8, value: []const u8) ?u8 {
@@ -374,15 +330,7 @@ fn spawnHeadSlotOf(m: *const model.Model, home: model.WSId) ?usize {
     return 0;
 }
 
-fn splitPlanOf(
-    m: *const model.Model,
-    win: model.WindowId,
-    edge: port.SplitEdge,
-    rect: model.Rect,
-    wa: model.Rect,
-    primary_on_right: bool,
-    kind: u8,
-) ?port.SplitPlan {
+fn splitPlanOf(m: *const model.Model, win: model.WindowId, edge: port.SplitEdge, rect: model.Rect, wa: model.Rect, primary_on_right: bool, kind: u8) ?port.SplitPlan {
     const md = contract.moduleOf(kind) orelse return null;
     const f = md.splitPlan orelse return null;
     return f(m, win, edge, rect, wa, primary_on_right);

@@ -1,17 +1,4 @@
-//! Slider interaction shell: click hit-test, exclusive press-hold drag, wheel
-//! steps, one-shot applies, the poll loop, the commit scheduler (`Throttle`),
-//! per-segment lifecycle through the shared `engine/polled_segment.zig`
-//! helper, and the deadline-bounded `/bin/sh` runner used by spawned control
-//! commands.
-//!
-//! The package core (`slider.zig`) owns the contract and the segment binding;
-//! this file reaches controls through the generated registry. Wheel steps snap
-//! to the 2.5 % detent grid and display whole percent; left press / press-hold
-//! drag sets the level from the horizontal position, right press runs the
-//! secondary action (volume mute). Native commits land immediately; subprocess
-//! spawns are rate-limited to `throttle_ms` and coalesced onto the newest
-//! value. Display follows the optimistic `preview`; backend truth arrives on
-//! the next read.
+//! Slider interaction shell: click hit-test, exclusive press-hold drag, wheel and scroll input, commit throttling, and drag preview.
 
 const std = @import("std");
 const core = @import("core");
@@ -24,8 +11,6 @@ const contract = @import("bar.contract");
 const c = @import("c_libc");
 const log = std.log.scoped(.bar);
 
-/// The generated registry, imported directly: the shell only needs the
-/// controls, not the core's segment table.
 const subs = @import("bar.slider_subs").subs;
 
 const Sub = slider.Sub;
@@ -34,49 +19,30 @@ const pctFromSlot = slider.pctFromSlot;
 pub const Write = slider.Write;
 pub const CommitCost = slider.CommitCost;
 
-/// Longest cadence in the registry; a poll deadline closer than this wins
-/// anyway, so this only bounds how far ahead a single wake can be scheduled.
 const max_cadence_ms: i64 = 5000;
 
-/// The control's effective poll cadence: its runtime hook when it has one,
-/// else the static field.
 fn readIntervalMs(s: Sub) i64 {
     return if (s.read_interval_ms_of) |f| f() else s.read_interval_ms;
 }
 
-/// Spawn-commit window DEFAULT. A fork+exec+pipe+waitpid blocks the WM's event
-/// loop for ~1-5 ms, so a per-event spawn throttles the whole WM under a fast
-/// drag; coalescing keeps a sweep to one window (`immediate` ignores it).
 const throttle_ms: i64 = 80;
 
-/// Default clock: monotonic milliseconds. Injected so tests can drive the
-/// window without sleeping or depending on the wall clock.
 fn monotonicNow() i64 {
     return core.monotonicMs();
 }
 
-/// Commit scheduler for scroll/drag events, shared by every slider control.
 pub const Throttle = struct {
     interval_ms: i64,
-    /// Where a landed commit goes. Per control, so it belongs here rather
-    /// than threaded through `apply`/`flushOwed`/`finish`.
     write: *const fn (Write, u8) void,
-    /// Time source; defaults to monotonic milliseconds.
     clock: *const fn () i64 = monotonicNow,
     last_ms: i64 = 0,
-    /// The newest value waiting for the window to open, or null when nothing
-    /// is owed. Storing the value (not just a flag) keeps a read between
-    /// preview and flush from replacing the target with stale backend truth.
     pending_pct: ?u8 = null,
-    /// Count of landed commits, used by the shell to attribute the next
-    /// backend read to our own write rather than an external change.
     lands: u32 = 0,
 
     fn now(self: *const Throttle) i64 {
         return self.clock();
     }
 
-    /// Commits `pct` through `write`, restarts the clock, clears any owed.
     fn land(self: *Throttle, pct: u8) void {
         self.write(.commit, pct);
         self.last_ms = self.now();
@@ -84,63 +50,26 @@ pub const Throttle = struct {
         self.lands +%= 1;
     }
 
-    /// Decides one event: an in-process write lands every time; a spawn
-    /// waits for its window.
     pub fn apply(self: *Throttle, cost: CommitCost, pct: u8) void {
-        if (cost == .immediate or self.now() -| self.last_ms >= self.interval_ms) {
-            self.land(pct);
-        } else {
-            self.pending_pct = pct;
-        }
+        if (cost == .immediate or self.now() -| self.last_ms >= self.interval_ms) self.land(pct) else self.pending_pct = pct;
     }
 
-    /// Restarts the clock and clears any owed value, for an immediate
-    /// one-shot (the press entering drag mode) so first motion doesn't
-    /// double-send.
     pub fn reset(self: *Throttle) void {
         self.last_ms = self.now();
         self.pending_pct = null;
     }
 
-    /// Poll-loop sweep: flushes an owed commit whose window has elapsed.
     pub fn flushOwed(self: *Throttle) void {
         const pct = self.pending_pct orelse return;
-        if (self.now() -| self.last_ms >= self.interval_ms) {
-            self.land(pct);
-        }
+        if (self.now() -| self.last_ms >= self.interval_ms) self.land(pct);
     }
 
-    /// Drag end: force-lands the final owed value, regardless of the window.
     pub fn finish(self: *Throttle) void {
         if (self.pending_pct) |pct| self.land(pct);
     }
 };
 
-/// One control's mutable state, indexed by registry position (segment i ==
-/// subs[i]). Public so interaction tests can drive the same state machine
-/// with a fake Sub instead of a real backend.
-pub const SubState = struct {
-    /// Shared arm/poll/redraw lifecycle.
-    core: polled.CoreState = .{},
-    /// Whether this control is currently scrubbed by a press-hold.
-    drag: bool = false,
-    /// Wheel cursor in half-percent units, so steps land on the 2.5 % grid
-    /// even though the sub contract (and the label) speak whole percent.
-    scroll_half: u16 = 0,
-    /// True when the cursor must be re-seeded from the live level before the
-    /// next step: initially, after a drag/click set the level, or after a
-    /// backend read changed it externally. A read-back quantized from our
-    /// own commit (or a read while a commit is still owed) leaves the cursor
-    /// alone, so odd-span backends cannot pin the wheel at one value.
-    scroll_stale: bool = true,
-    /// `Throttle.lands` observed at the last read attributed to our own write.
-    scroll_seen_lands: u32 = 0,
-    /// The control's commit scheduler, pointing at its own write hook.
-    throttle: Throttle,
-    /// Sub-scoped label scratch, so each control's label stays valid until
-    /// its own next draw.
-    scratch: [128]u8 = undefined,
-};
+pub const SubState = struct { core: polled.CoreState = .{}, drag: bool = false, scroll_half: u16 = 0, scroll_stale: bool = true, scroll_seen_lands: u32 = 0, throttle: Throttle, scratch: [128]u8 = undefined };
 
 var g_state: [subs.len]SubState = blk: {
     var states: [subs.len]SubState = undefined;
@@ -148,15 +77,10 @@ var g_state: [subs.len]SubState = blk: {
     break :blk states;
 };
 
-/// Applies control `idx`'s declared commit window to its scheduler, once the
-/// control is known. Called at arm time.
 fn applyCommitWindow(idx: usize) void {
     if (subs[idx].commit_window_ms) |w| g_state[idx].throttle.interval_ms = w;
 }
 
-/// The lifecycle policy for sliders: per-control cadence, an owed commit as a
-/// second deadline, and a width probe that keeps the row stable until the
-/// first paint.
 const Policy = struct {
     pub const State = SubState;
     pub const width_redraw_on_consume = false;
@@ -198,7 +122,6 @@ const Policy = struct {
 };
 const Lifecycle = polled.Lifecycle(Policy);
 
-/// The shared `segmod.widthState` singleton for this control's name.
 fn widthStateFor(comptime idx: usize) type {
     return Lifecycle.widthStateFor(idx);
 }
@@ -213,33 +136,21 @@ fn reservedWidth(idx: usize) u16 {
     unreachable;
 }
 
-/// The slider denominator for control `idx` at pointer `offset`.
 fn pctAt(idx: usize, offset: u16) u8 {
     return pctFromSlot(0, reservedWidth(idx), offset);
 }
 
-/// Attribute one backend read result: a commit that landed since the last
-/// observed read means this read reflects our own write (possibly quantized
-/// by a coarse backend range, so the wheel cursor must survive it). A read
-/// while a rate-limited commit is still owed likewise ran before our write
-/// reached the backend. Any other changed read moved the level externally
-/// (or via a drag, which already marks the cursor stale): re-seed next wheel.
 pub fn noteReadResult(st: *SubState, changed: bool) void {
     const th = &st.throttle;
     if (th.lands != st.scroll_seen_lands) {
         st.scroll_seen_lands = th.lands;
         return;
     }
-    if (changed and th.pending_pct == null) {
-        st.scroll_stale = true;
-    }
+    if (changed and th.pending_pct == null) st.scroll_stale = true;
 }
 
 pub const ScrollStep = enum { changed, unchanged };
 
-/// One wheel step's state transition. Re-seeds the detent cursor from the
-/// live level only when it is stale; otherwise continues the 2.5 % grid from
-/// the previous step even if a read-back quantized the displayed value.
 pub fn scrollStep(sub: Sub, st: *SubState, dir: i8) ScrollStep {
     const current = slider.subLevelOrZero(sub);
     var half = st.scroll_half;
@@ -262,18 +173,12 @@ pub fn scrollStep(sub: Sub, st: *SubState, dir: i8) ScrollStep {
     return .changed;
 }
 
-/// Preview the value optimistically and run it through the control's own
-/// commit scheduler (native un-throttled, spawn rate-limited).
 fn commitPreview(idx: usize, pct: u8) void {
     const sub = subs[idx];
     sub.write(.preview, pct);
     g_state[idx].throttle.apply(sub.commit_cost(), pct);
 }
 
-/// Drag-mode loading bar for one control: track, fill, centered percentage.
-/// Returns the slot's far edge; `finishDraw` reports that painted span through
-/// `onPainted`, so the scrub stores the same reserved width the drag
-/// denominator used.
 fn drawDragBar(dc: *segmod.DrawCtx, x: u16, slot: u16, pct: u8) u16 {
     const height = dc.height;
     // Half the padding so the fill sits one padding inside the slot; at
@@ -305,9 +210,7 @@ pub fn drawFor(comptime idx: usize, ctx: *contract.DrawCtx, x: u16) !contract.Pa
     // While scrubbed the control is a loading bar; the label resumes on the
     // drag-end redraw. The scrub fills the reserved slot, so the label width
     // must survive the scrub and not be overwritten by the painted span.
-    if (st.drag) {
-        return contract.Painted.span(x, drawDragBar(dc, x, reservedWidth(idx), slider.subLevelOrZero(subs[idx])));
-    }
+    if (st.drag) return contract.Painted.span(x, drawDragBar(dc, x, reservedWidth(idx), slider.subLevelOrZero(subs[idx])));
     const label = sub.label(dc.config, &st.scratch);
     const end_x = try drawing.drawPaddedSegmentValue(dc.dc, dc.config, dc.height, x, sub.name, label.text, label.value_start, label.value_len, dc.config.segmentProps(sub.name));
     // Report the ACTUAL painted width, not the row reservation: the module's
@@ -316,9 +219,6 @@ pub fn drawFor(comptime idx: usize, ctx: *contract.DrawCtx, x: u16) !contract.Pa
     return contract.Painted.span(x, end_x);
 }
 
-/// Left press: enter drag mode and set the level at that position; right
-/// press: the control's secondary action (mute toggle), reserved for controls
-/// without one.
 pub fn onClickFor(idx: usize, ctx: *const contract.ClickCtx) bool {
     const sub = subs[idx];
     const st = &g_state[idx];
@@ -356,14 +256,6 @@ pub fn onScrollFor(idx: usize, dir: i8, redraw: *const fn () void) bool {
     return true;
 }
 
-/// Press-hold scrub: updates the display immediately and schedules the commit
-/// per motion -- native commits apply on every event, subprocess spawns at
-/// most every `throttle_ms`. A value owed inside the window is coalesced and
-/// flushed on release, or by the poll loop.
-///
-/// Deliberately does NOT raise `pending_redraw`: bar.zig's post-batch
-/// `updateIfDirty` folds that flag into a FULL-bar redraw, defeating the
-/// scoped `redraw` callback every motion.
 pub fn onDragMotionFor(idx: usize, offset: u16, redraw: *const fn () void) bool {
     if (!g_state[idx].drag) return false;
     if (!subs[idx].writable()) return false;
@@ -373,8 +265,6 @@ pub fn onDragMotionFor(idx: usize, offset: u16, redraw: *const fn () void) bool 
     return true;
 }
 
-/// Scrub end (button-1 release): force-land any owed commit, re-read so the
-/// label shows the truth, and repaint back to text mode.
 pub fn onDragEndFor(idx: usize, redraw: *const fn () void) void {
     const st = &g_state[idx];
     st.throttle.finish();
@@ -386,20 +276,12 @@ pub fn onDragEndFor(idx: usize, redraw: *const fn () void) void {
     }
 }
 
-/// Bar (re)creation / config reload: drop the cached painted width so the
-/// next layout reserves the control's probe until it repaints at the new
-/// font/format, mark the wheel cursor stale, and disarm the poll lifecycle so
-/// a control removed from the layout stops waking the loop until redrawn.
 fn invalidateFor(comptime idx: usize) void {
     Lifecycle.invalidateWidthFor(idx);
     Lifecycle.disarmFor(idx);
     g_state[idx].scroll_stale = true;
 }
 
-/// The bar-module binding for control `idx` (comptime so each instantiation
-/// is a distinct segment with its own hooks into `subs[idx]`'s state): the
-/// shared lifecycle supplies poll/redraw/reservation, and the interaction
-/// hooks stay package-owned.
 pub fn segmentFor(comptime idx: usize) contract.Segment {
     const Hooks = struct {
         fn draw(ctx: *contract.DrawCtx, x: u16) anyerror!contract.Painted {
@@ -421,15 +303,7 @@ pub fn segmentFor(comptime idx: usize) contract.Segment {
             invalidateFor(idx);
         }
     };
-    return Lifecycle.segmentFor(idx, .{
-        .name = subs[idx].name,
-        .clickable = true,
-        .draw = Hooks.draw,
-        .onClick = Hooks.onClick,
-        .onScroll = Hooks.onScroll,
-        .onDragMotion = Hooks.onDragMotion,
-        .onDragEnd = Hooks.onDragEnd,
-    }, Hooks.invalidate);
+    return Lifecycle.segmentFor(idx, .{ .name = subs[idx].name, .clickable = true, .draw = Hooks.draw, .onClick = Hooks.onClick, .onScroll = Hooks.onScroll, .onDragMotion = Hooks.onDragMotion, .onDragEnd = Hooks.onDragEnd }, Hooks.invalidate);
 }
 
 // ---------------------------------------------------------------------------
@@ -441,22 +315,14 @@ pub fn segmentFor(comptime idx: usize) contract.Segment {
 // such bound: a helper wedged on a locked device froze the WM's event loop. A
 // timed-out run reports total failure, never truncated output.
 
-/// Hard cap on one captured command (read loop AND post-EOF wait). Control
-/// commands answer in single-digit ms; 3 s is the "something is wedged" line.
 pub const timeout_ms: i64 = 3_000;
 
-/// How long a SIGKILLed child gets to become reapable. A zombie left behind
-/// is collected by the WM's `waitpid(-1)` sweep on the next SIGCHLD, so only
-/// the exit STATUS is lost.
 const kill_grace_ms: i64 = 200;
 
 fn nowMs() i64 {
     return core.monotonicMs();
 }
 
-/// Polls `waitpid` until `pid` is reaped or `deadline` passes. True when it
-/// exited 0, null on timeout. ECHILD (another reap path got there first) is
-/// "ran, status unknown" -- NOT ok, the verdict `pclose == -1` produced.
 fn reap(pid: c_int, deadline: i64) ?bool {
     var status: c_int = 0;
     while (true) {
@@ -471,10 +337,6 @@ fn reap(pid: c_int, deadline: i64) ?bool {
     }
 }
 
-/// Runs `cmd` via /bin/sh, drains its stdout into `sink` (the remainder goes
-/// to scratch so the child always reaches EOF), and reports the bytes
-/// captured plus whether the child exited 0. Null on any failure: command
-/// longer than the fixed 256-byte buffer, fork/pipe denied, or deadline hit.
 fn spawnCapture(cmd: []const u8, sink: []u8, budget_ms: i64) ?struct { bytes: usize, exit_ok: bool } {
     if (cmd.len + 1 > 256) return null;
     var cmd_buf: [256]u8 = undefined;
@@ -533,8 +395,6 @@ fn spawnCapture(cmd: []const u8, sink: []u8, budget_ms: i64) ?struct { bytes: us
     return null;
 }
 
-/// Runs `cmd` and returns its stdout trimmed of trailing whitespace, or an
-/// empty slice on any failure.
 pub fn runOutFor(cmd: []const u8, buf: []u8, budget_ms: i64) []const u8 {
     const cap = spawnCapture(cmd, buf, budget_ms) orelse return "";
     return std.mem.trimEnd(u8, buf[0..cap.bytes], " \n\r");
@@ -544,7 +404,6 @@ pub fn runOut(cmd: []const u8, buf: []u8) []const u8 {
     return runOutFor(cmd, buf, timeout_ms);
 }
 
-/// Runs `cmd`, discarding its output; true when it exited 0.
 pub fn runOk(cmd: []const u8) bool {
     var sink: [64]u8 = undefined;
     const cap = spawnCapture(cmd, &sink, timeout_ms) orelse return false;

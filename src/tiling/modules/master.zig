@@ -63,15 +63,7 @@ fn compute(v: *const tiling.View, out: *tiling.List) void {
     tileStack(ctx, stack_windows, stack_origin, y, stack_w, screen_h, row_fit, StackBoost.fromBalance(v.params.secondary_balance));
 }
 
-fn tileColumn(
-    ctx: tiling.LayoutCtx,
-    windows: []const model.WindowId,
-    x: u16,
-    y_offset: u16,
-    h: u16,
-    inner_w: u16,
-    boost: StackBoost,
-) void {
+fn tileColumn(ctx: tiling.LayoutCtx, windows: []const model.WindowId, x: u16, y_offset: u16, h: u16, inner_w: u16, boost: StackBoost) void {
     const count: u16 = @intCast(windows.len);
     const avail = calcAvailableHeight(h, count, ctx.m);
     // Sized by the store, not per-workspace cap: all-view lays out every workspace.
@@ -92,10 +84,7 @@ fn tileColumn(
     }
 }
 
-const FillSlot = struct {
-    max_h: u16 = 0,
-    capped: bool = false,
-};
+const FillSlot = struct { max_h: u16 = 0, capped: bool = false };
 
 fn fillHeights(ctx: tiling.LayoutCtx, windows: []const model.WindowId, avail: u16, boost: StackBoost, out: []u16) u32 {
     const n: u16 = @intCast(windows.len);
@@ -174,16 +163,7 @@ fn minStackWidth(ctx: tiling.LayoutCtx, windows: []const model.WindowId) u16 {
     return widest_bounded +| stackSeamMargin(ctx.m);
 }
 
-fn tileStack(
-    ctx: tiling.LayoutCtx,
-    windows: []const model.WindowId,
-    x: u16,
-    y_offset: u16,
-    w: u16,
-    h: u16,
-    row_fit: u16,
-    boost: StackBoost,
-) void {
+fn tileStack(ctx: tiling.LayoutCtx, windows: []const model.WindowId, x: u16, y_offset: u16, w: u16, h: u16, row_fit: u16, boost: StackBoost) void {
     if (w <= stackSeamMargin(ctx.m)) {
         tiling.emitAllHidden(ctx.out, windows);
         return;
@@ -197,15 +177,7 @@ fn tileStack(
     tileStackExtra(ctx, windows, x, y_offset, w, h, row_fit);
 }
 
-fn tileStackExtra(
-    ctx: tiling.LayoutCtx,
-    windows: []const model.WindowId,
-    x: u16,
-    y_offset: u16,
-    w: u16,
-    h: u16,
-    max_fit: u16,
-) void {
+fn tileStackExtra(ctx: tiling.LayoutCtx, windows: []const model.WindowId, x: u16, y_offset: u16, w: u16, h: u16, max_fit: u16) void {
     const stack_n: u16 = @intCast(windows.len);
     const row_avail = calcAvailableHeight(h, max_fit, ctx.m);
     if (row_avail < @max(max_fit, max_fit *| ctx.min_dim)) {
@@ -262,21 +234,9 @@ inline fn windowHeight(i: u16, count: u16, available: u16, min_dim: u16) u16 {
     return @max(min_dim, @as(u16, @intCast(hi - lo)));
 }
 
-fn splitPlan(
-    m: *const model.Model,
-    win: model.WindowId,
-    edge: tiling.SplitEdge,
-    rect: model.Rect,
-    wa: model.Rect,
-    primary_on_right: bool,
-) ?tiling.SplitPlan {
+fn splitPlan(m: *const model.Model, win: model.WindowId, edge: tiling.SplitEdge, rect: model.Rect, wa: model.Rect, primary_on_right: bool) ?tiling.SplitPlan {
     const p = m.viewParamsConst().*;
-    const base: tiling.SplitPlan = .{
-        .sign = if (primary_on_right) -1 else 1,
-        .start = 0,
-        .wa_w = @floatFromInt(wa.width),
-        .wa_h = @floatFromInt(wa.height),
-    };
+    const base: tiling.SplitPlan = .{ .sign = if (primary_on_right) -1 else 1, .start = 0, .wa_w = @floatFromInt(wa.width), .wa_h = @floatFromInt(wa.height) };
     switch (edge) {
         .left, .right => {
             var s = base;
@@ -303,9 +263,6 @@ fn splitPlan(
     }
 }
 
-const variants = [_]tiling.Variant{
-    .{ .name = "lifo", .indicator = "[N]" },
-    .{ .name = "fifo", .indicator = "=N=", .fifo = true },
-};
+const variants = [_]tiling.Variant{ .{ .name = "lifo", .indicator = "[N]" }, .{ .name = "fifo", .indicator = "=N=", .fifo = true } };
 
 pub const module = tiling.layoutModule("master", "[]=", compute, &variants, .{ .splitPlan = splitPlan });

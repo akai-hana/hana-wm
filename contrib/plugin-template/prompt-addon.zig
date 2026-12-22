@@ -5,9 +5,8 @@
 //!     cp contrib/plugin-template/prompt-addon.zig src/bar/modules/prompt/myaddon.zig
 //!
 //! then edit the TODO markers. Nothing else needs to change:
-//! build.zig's sub-registry generation (`prompt_subs`) picks the
-//! file up from FILE PRESENCE plus the `pub const sub`
-//! self-declaration.
+//! build.zig's sub-registry generation (`bar.prompt_subs`) picks the
+//! file up from its `pub const sub` export.
 //!
 //! The prompt is the bar's chrome-surface overlay: an interactive
 //! command line embedded in the title segment. An addon extends the
@@ -24,9 +23,8 @@
 //! open: the CLOSED CORE (`prompt.zig`) owns activation, key
 //! routing, rendering and the editor contract it re-exports; the
 //! OPEN MODULES are the siblings binding `pub const sub:
-//! prompt.Addon`. Siblings WITHOUT the binding (completion,
-//! editor, render) are private implementation files — importable
-//! by stem, never bound.
+//! prompt.Addon`. Siblings WITHOUT the binding (completion.zig) are
+//! private implementation files — importable by stem, never bound.
 //!
 //! For the OTHER chrome-surface shape — a bar segment that binds
 //! the prompt's keypress/redraw extras (`handleKeypress`,
@@ -34,8 +32,8 @@
 //! the chrome-surface input provider — see segment.zig, which
 //! documents those bindings as commented-out lines.
 //!
-//! `check-plugin-template` compiles this file against the real
-//! prompt module, so contract drift self-fails on `zig build check`.
+//! contrib/ and is not part of the build; copy it beside the prompt core
+//! and `zig build check` type-checks it through `bar.prompt_subs`.
 
 const std = @import("std");
 const prompt = @import("bar.prompt");
@@ -69,7 +67,7 @@ pub fn register() void {
 }
 
 /// This module's prompt-addon binding. Membership in
-/// `prompt_subs.subs` comes from file presence alone (build.zig's
+/// `bar.prompt_subs.subs` comes from file presence alone (build.zig's
 /// sub-registry generation), so dropping this file reverts the
 /// prompt to its basic editor with zero core edits.
 pub const sub: prompt.Addon = .{

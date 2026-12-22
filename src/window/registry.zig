@@ -5,7 +5,6 @@ const model = @import("model");
 const contract = @import("window.contract");
 const window_mods = @import("window_modules").modules;
 
-/// Test seam counting `onWindowGone` fan-outs.
 pub var onWindowGone_fires: usize = 0;
 
 fn first(comptime field: std.meta.FieldEnum(contract.WindowModule)) ?*const contract.WindowModule {
@@ -41,7 +40,6 @@ fn tryDeserialize(mod: contract.WindowModule, win: u32, payload: []const u8, m: 
     return if (mod.deserializeWindow) |f| f(win, payload, m) else false;
 }
 
-/// Replays a per-window ext blob: claimed module name, legacy ordinal, then magic scan.
 pub fn deserializeWindowExt(claimed_name: ?[]const u8, legacy_ordinal: ?usize, win: u32, payload: []const u8, m: *model.Model) bool {
     if (claimed_name) |name| {
         for (window_mods) |mod| if (std.mem.eql(u8, mod.name, name)) {

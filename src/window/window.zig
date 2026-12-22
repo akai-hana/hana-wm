@@ -1,5 +1,4 @@
-//! X11 window protocol facade: lifecycle, property dispatch, child-to-toplevel
-//! resolution, size-hint parsing, and protocol/registry re-exports.
+//! X11 window protocol facade: lifecycle, property dispatch, child-to-toplevel resolution, border/reconcile tails, and module hook fan-out.
 
 const std = @import("std");
 const core = @import("core");

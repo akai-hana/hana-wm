@@ -1,6 +1,4 @@
-//! X11 focus protocol: apply/clear/track input focus, button grabs, and
-//! EnterNotify suppression. Focus truth is `model.focused`; `last_applied` is
-//! only a cache of what was pushed to X.
+//! X11 focus protocol: apply/clear/track input focus, button grabs, and EnterNotify suppression decisions.
 
 const std = @import("std");
 const core = @import("core");
@@ -19,14 +17,7 @@ const reconcile = @import("reconcile");
 
 const SpawnCursor = struct { x: i16 = 0, y: i16 = 0 };
 
-const State = struct {
-    last_applied: ?u32 = null,
-    suppress_reason: core.FocusSuppressReason = .none,
-    net_active_window: xcb.xcb_atom_t = xcb.XCB_ATOM_NONE,
-    tiling_op_cookie: ?xcb.xcb_get_input_focus_cookie_t = null,
-    spawn_cursor: SpawnCursor = .{},
-    warned_focus_steal: bool = false,
-};
+const State = struct { last_applied: ?u32 = null, suppress_reason: core.FocusSuppressReason = .none, net_active_window: xcb.xcb_atom_t = xcb.XCB_ATOM_NONE, tiling_op_cookie: ?xcb.xcb_get_input_focus_cookie_t = null, spawn_cursor: SpawnCursor = .{}, warned_focus_steal: bool = false };
 
 var state: State = .{};
 
@@ -85,28 +76,13 @@ pub fn initWindowGrabs(win: u32) void {
 
 pub const Reason = enum { mouse_click, mouse_enter, user_command, tiling_operation, window_spawn, workspace_switch };
 
-const CommitFlags = struct {
-    set_input_focus: bool,
-    raise: bool,
-    take_focus_known: bool,
-    new_suppress: core.FocusSuppressReason,
-};
+const CommitFlags = struct { set_input_focus: bool, raise: bool, take_focus_known: bool, new_suppress: core.FocusSuppressReason };
 
-pub const SetFocusIntent = struct {
-    win: u32,
-    old: ?u32,
-    flags: CommitFlags,
-};
+pub const SetFocusIntent = struct { win: u32, old: ?u32, flags: CommitFlags };
 
 pub const ClearFocusIntent = struct { old: ?u32 };
 
-pub const FocusTransition = union(enum) {
-    set: SetFocusIntent,
-    clear: ClearFocusIntent,
-    /// Target is no_input: focus must not move (distinct from `.none` dedup).
-    no_input: void,
-    none: void,
-};
+pub const FocusTransition = union(enum) { set: SetFocusIntent, clear: ClearFocusIntent, no_input: void, none: void };
 
 pub inline fn yieldsModelFocus(t: FocusTransition) bool {
     return switch (t) {
@@ -167,7 +143,6 @@ fn resolveFocusTarget(win: u32, reason: Reason) bool {
     return true;
 }
 
-/// Phase 1: resolve input model from cache and return the focus transition.
 pub fn prepareFocus(win: u32, reason: Reason) FocusTransition {
     if (!resolveFocusTarget(win, reason)) return .none;
     const resolved = icccm.peekInputModelResolved(win) orelse icccm.provisionalResolution();
@@ -177,16 +152,7 @@ pub fn prepareFocus(win: u32, reason: Reason) FocusTransition {
     const same_applied = state.last_applied == win;
     if (same_applied and !raise) return .none;
     const old: ?u32 = if (same_applied) null else state.last_applied;
-    return .{ .set = .{
-        .win = win,
-        .old = old,
-        .flags = .{
-            .set_input_focus = et.force_set_input_focus or resolved.model != .globally_active,
-            .raise = raise,
-            .take_focus_known = resolved.take_focus,
-            .new_suppress = et.suppress orelse state.suppress_reason,
-        },
-    } };
+    return .{ .set = .{ .win = win, .old = old, .flags = .{ .set_input_focus = et.force_set_input_focus or resolved.model != .globally_active, .raise = raise, .take_focus_known = resolved.take_focus, .new_suppress = et.suppress orelse state.suppress_reason } } };
 }
 
 pub fn prepareClearFocus() FocusTransition {
@@ -197,7 +163,6 @@ pub fn prepareClearFocus() FocusTransition {
     return .{ .clear = .{ .old = applied } };
 }
 
-/// Fallback order: focus_mru -> reversed tiled_order -> floating.
 pub fn focusFallback(m: *model_mod.Model, reason: Reason) FocusTransition {
     var excluded: ?model_mod.WindowId = null;
     while (fallbackFocusCandidate(m, m.current, excluded)) |winner| {
@@ -229,7 +194,6 @@ fn clearTail() void {
     advertiseActiveWindow(xcb.XCB_WINDOW_NONE);
 }
 
-/// Phase 2: fire-and-forget XCB apply, safe inside a server grab.
 pub fn applyPendingFocus(t: FocusTransition) void {
     switch (t) {
         .set => |intent| {
@@ -255,7 +219,6 @@ pub fn applyPendingFocus(t: FocusTransition) void {
     }
 }
 
-/// Pushes model focus back after a client self-focuses (never adopts steals).
 pub fn handleFocusIn(event: *const xcb.xcb_focus_in_event_t) void {
     if (event.mode != xcb.XCB_NOTIFY_MODE_NORMAL) return;
     const win = event.event;
@@ -278,11 +241,7 @@ fn reassertFocus(m: *const model_mod.Model) void {
             return;
         }
         const resolved = icccm.peekInputModelResolved(target) orelse icccm.provisionalResolution();
-        applyPendingFocus(.{ .set = .{
-            .win = target,
-            .old = null,
-            .flags = .{ .set_input_focus = true, .raise = false, .take_focus_known = resolved.take_focus, .new_suppress = state.suppress_reason },
-        } });
+        applyPendingFocus(.{ .set = .{ .win = target, .old = null, .flags = .{ .set_input_focus = true, .raise = false, .take_focus_known = resolved.take_focus, .new_suppress = state.suppress_reason } } });
     } else clearTail();
 }
 
@@ -298,7 +257,6 @@ fn advertiseActiveWindow(win: u32) void {
     _ = xcb.xcb_change_property(cs.conn, xcb.XCB_PROP_MODE_REPLACE, cs.root, state.net_active_window, xcb.XCB_ATOM_WINDOW, 32, 1, &win);
 }
 
-/// Fires async "server caught up" round trip for crossing settle.
 pub fn beginTilingOpSettle() void {
     icccm.discardCookie(core.getState().conn, state.tiling_op_cookie);
     state.tiling_op_cookie = xcb.xcb_get_input_focus(core.getState().conn);

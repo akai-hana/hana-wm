@@ -11,7 +11,6 @@
 //! behavior: a token after a space is found, and the reported offset points at
 //! the token's first byte.
 
-// Declared here, next to the imports that make it necessary.
 // build-gate: vim, seg_prompt
 
 const std = @import("std");

@@ -1,8 +1,4 @@
-//! Action dispatch: `executeAction` + `grafted`, the single router every configured
-//! action ends in -- the one module both the key path (keys.zig) and the mouse path
-//! (mouse.zig) must reach, so a home of its own keeps those two from importing each
-//! other. No wire traffic of its own: the close action delegates to the shared ICCCM
-//! path in icccm.zig, everything else routes through model/hooks.
+//! Action dispatch: `executeAction` + `grafted`, the single router every configured bind and internal command funnels through.
 const std = @import("std");
 const build_options = @import("build_options");
 
@@ -10,9 +6,7 @@ const core = @import("core");
 const types = @import("types");
 const log = std.log.scoped(.dispatch);
 const focus = @import("focus");
-/// Primary-column width step per primary-width adjustment press.
 const master_width_step: f32 = 0.025;
-/// Secondary-column balance step per grow_stack press.
 const stack_balance_step: f32 = 0.5;
 const action_mod = @import("action");
 const pipeline = @import("pipeline");
@@ -23,12 +17,6 @@ const surfaces = @import("surfaces").Surfaces;
 const spawn = @import("spawn");
 const process = @import("process");
 
-/// The toggle-bar-position action: re-anchor the bar, then reconcile.
-///
-/// The reconcile lives here rather than in the bar's renderer because it takes the X
-/// grab and re-derives every placement from the new usable area -- a layout decision
-/// about the whole session. The ORDER matters: the bar publishes its new screen claim
-/// while it moves, and core must see it before the reconcile recomputes placements.
 fn toggleBarPosition() void {
     if (comptime !build_options.has_bar) return;
     surfaces.toggleBarSegmentAnchor();
@@ -54,23 +42,14 @@ fn toggleBarPosition() void {
     log.info("Bar position toggled to: {s}", .{@tagName(core.getState().config.bar.bar_position)});
 }
 
-/// Closes a window via the shared ICCCM close path (icccm.closeViaProtocol:
-/// WM_DELETE_WINDOW, destroy fallback). Kept as the action's named handler so the
-/// close_window arm reads as its own intent.
 fn closeWindow(win: u32) void {
     window.closeViaProtocol(win);
 }
 
-/// Directional actions carry a `Dir`; map it to the signed step used by the tiling ops
-/// (`.forward` = +1, `.reverse` = -1). One generic serves both the integer step and the
-/// scaled f32 rate, so the two can never disagree about which direction is positive.
 inline fn dirSign(comptime T: type, dir: types.Dir) T {
     return if (dir == .forward) 1 else -1;
 }
 
-/// Top-level action dispatcher: each action tag routes to its handler inline (single
-/// switch, no per-class delegates); errors are handled internally. `pub` for
-/// mouse.zig, whose config mouse binds dispatch through it, and for keys.zig.
 pub fn executeAction(action: *const types.Action) void {
     switch (action.*) {
         // A `,`-sequence runs steps in strict order: each step fully finishes
@@ -96,7 +75,6 @@ pub fn executeAction(action: *const types.Action) void {
         .toggle_fullscreen => {
             if (pipeline.state().focused) |win| window.callHook(.toggleFullscreenWindow, .{win});
         },
-
         .toggle_floating_window => if (focus.getFocused()) |win|
             grafted(.toggle_floating_window, toggleFloatingWindow, win),
         .cycle_layout => |dir| grafted(.cycle_layout, window.cycleLayoutKind, dirSign(i32, dir)),
@@ -140,23 +118,12 @@ pub fn executeAction(action: *const types.Action) void {
     }
 }
 
-/// `toggle_floating_window` as a VALUE: `grafted` takes a function pointer, so registry
-/// dispatch needs a named entry point rather than an inline `callHook`. `pub` for
-/// mouse.zig, whose mouse bind grafts through this too.
 pub fn toggleFloatingWindow(win: u32) void {
     window.callHook(.toggleFloatingWindow, .{win});
 }
 
-/// The one way to run a scaffolded tiling op. `tag` is the action it runs, and the
-/// `comptime` check makes `action_mod.needsTilingFocusScaffold` a GATE rather than
-/// documentation: grafting a tag the type says does not need it (or renaming an arm so
-/// the graft covers a different tag) is a build error, not a runtime surprise. The error
-/// sits in the `else` branch because Zig prunes the untaken branch of a comptime-known
-/// `if` without analyzing it. `pub` for mouse.zig.
 pub inline fn grafted(comptime tag: std.meta.Tag(types.Action), comptime op: anytype, arg: anytype) void {
-    comptime if (action_mod.needsTilingFocusScaffold(tag)) {} else @compileError(
-        "dispatch.grafted used for an action action_mod.needsTilingFocusScaffold does not declare",
-    );
+    comptime if (action_mod.needsTilingFocusScaffold(tag)) {} else @compileError("dispatch.grafted used for an action action_mod.needsTilingFocusScaffold does not declare");
     focus.setSuppressReason(.tiling_operation);
     op(arg);
     focus.beginTilingOpSettle();

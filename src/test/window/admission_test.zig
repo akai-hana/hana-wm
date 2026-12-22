@@ -66,7 +66,7 @@ test "admission matchRule: class before instance, per-key outcome, no match is n
     try testing.expect(admission.matchRule(&map, "x", "y") == null);
 }
 
-// P1-16: pin the primary-fifo/lifo spawn placement (the decision behind
+// Pin the primary-fifo/lifo spawn placement (the decision behind
 // admission.mapRequest's reorder call) through the generic layout provider.
 // fifo = the new window takes the head slot (index 0); lifo = append at the
 // tail (no reorder). Both variants and the empty/single-window guards are
@@ -134,7 +134,7 @@ test "admission spawn placement: all-view fifo counts every visible window" {
     try testing.expectEqual(@as(?usize, 0), layout.spawnHeadSlot(&m, home));
 }
 
-// ---- P1-19: the admission spine ----
+// ---- The admission spine ----
 
 const build_options = @import("build_options");
 const helpers = @import("helpers");
@@ -406,7 +406,7 @@ test "admission applyRestoredRecord: an unregistered window is a no-op" {
     try testing.expect(!m.store.has(777));
 }
 
-// P1-40: deinit is idempotent — a second call, or one before the first init,
+// deinit is idempotent — a second call, or one before the first init,
 // is a no-op, not a null-unwrap panic (`state.?` used to run past the first
 // call's `state = null`). The warm admission cycle is also leak-checked: the
 // spawn queue and rules map allocate against testing.allocator in init and

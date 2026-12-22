@@ -22,8 +22,8 @@ const std = @import("std");
 const testing = std.testing;
 
 // The tests deliberately exercise warn-and-revert / layouts-cap
-// diagnostics; src/core/debug/log.zig silences all std.log diagnostics in
-// test binaries, so this stays quiet on success.
+// diagnostics; the test runner captures std.log output in the diagnostics
+// bag without printing it, so this stays quiet on success.
 const config = @import("config");
 const diagnostics = @import("diagnostics");
 const knob = @import("knob");
@@ -615,7 +615,7 @@ test "warn-and-revert: out-of-range scalars revert to defaults" {
     try testing.expectEqual(@as(?f32, null), cfg.core.dpi);
 }
 
-test "P2-64: bar cadence, batch-cap and title-gap knobs read" {
+test "bar cadence, batch-cap and title-gap knobs read" {
     var cfg = try loadToml(testing.allocator, "bar-cadences",
         \\[bar]
         \\systatus_interval_ms = 5000
@@ -1017,7 +1017,7 @@ test "canonical run_* and legacy drun_* are the same field, not two" {
     try testing.expectEqual(types.argb(0xFF_010203), canonical.bar.runPromptColor());
 }
 
-// P1-44: `hana --dump-config-schema`.
+// `hana --dump-config-schema`: the generated schema JSON covers every knob.
 
 /// The schema row whose `places` accept `place`, or null when no knob does.
 fn schemaRow(rows: []const std.json.Value, place: []const u8) ?*const std.json.Value {
@@ -1089,7 +1089,7 @@ test "composed knob schema: the --dump-config-schema inventory is complete and v
     try testing.expectEqualStrings("50%", master_width.object.get("default").?.string);
 }
 
-test "P2-66: an i32 range knob compiles, reads, and reverts out of range" {
+test "an i32 range knob compiles, reads, and reverts out of range" {
     const parser = @import("parser");
     const Mini = struct { latency_ms: i32 = -7 };
     const table = [_]knob.Knob{

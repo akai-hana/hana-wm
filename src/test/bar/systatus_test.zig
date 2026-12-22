@@ -6,7 +6,6 @@
 //! one would make the suite fail the moment a readout file is added or removed
 //! -- precisely the open-module churn this surface is designed to absorb.
 
-// Declared here, next to the imports that make it necessary.
 // build-gate: seg_systatus
 
 const std = @import("std");

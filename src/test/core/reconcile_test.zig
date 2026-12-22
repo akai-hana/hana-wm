@@ -1,8 +1,6 @@
 //! Golden-sequence tests for the sync layer: a recording sink captures every
 //! queued request; each scenario asserts the exact op sequence.
 
-// Declared here, next to the imports that make it necessary, rather than in a
-// build.zig table that had to be kept in agreement with them by hand.
 // build-gate: tiling, minimize, fullscreen
 
 const std = @import("std");
@@ -631,7 +629,7 @@ test "park: offscreen-X constant, ONE merged request per parked window per pass"
     try fx.rec.expectPark(0, 901);
 }
 
-// Per-concern send sequences (P2-47): the fused loop's helpers each own one
+// Per-concern send sequences: the fused loop's helpers each own one
 // wire concern — visibility (park), borders (pixel / width), geometry — and
 // these tests pin the sequence each concern emits in isolation.
 

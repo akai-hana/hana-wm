@@ -10,10 +10,7 @@ pub const max_file_bytes = 1024 * 1024;
 pub const max_config_files = 128;
 const max_total_config_bytes = 8 * 1024 * 1024;
 
-pub const ReadSet = struct {
-    paths: std.ArrayList([]const u8) = .empty,
-    bytes: usize = 0,
-};
+pub const ReadSet = struct { paths: std.ArrayList([]const u8) = .empty, bytes: usize = 0 };
 
 const read_growth_initial_bytes = 64 * 1024;
 
@@ -58,15 +55,7 @@ pub fn parseTomlFile(allocator: std.mem.Allocator, path: []const u8) !?ParsedTom
 
 pub const ParsedToml = struct { doc: parser.Document, bytes: usize };
 
-pub fn mergeAndRecord(
-    allocator: std.mem.Allocator,
-    dst: *parser.Document,
-    read: *ReadSet,
-    doc: *const parser.Document,
-    bytes: usize,
-    path: []const u8,
-    comptime msg: []const u8,
-) !void {
+pub fn mergeAndRecord(allocator: std.mem.Allocator, dst: *parser.Document, read: *ReadSet, doc: *const parser.Document, bytes: usize, path: []const u8, comptime msg: []const u8) !void {
     if (read.bytes + bytes > max_total_config_bytes) {
         log.err("Config load exceeds {d}KB across all files (at '{s}'); refusing to continue. " ++
             "Split the config, or raise max_total_config_bytes.", .{ max_total_config_bytes / 1024, path });
@@ -78,13 +67,7 @@ pub fn mergeAndRecord(
     try read.paths.append(allocator, path);
 }
 
-fn parseAndMerge(
-    allocator: std.mem.Allocator,
-    dst: *parser.Document,
-    read: *ReadSet,
-    path: []const u8,
-    comptime msg: []const u8,
-) !?parser.Document {
+fn parseAndMerge(allocator: std.mem.Allocator, dst: *parser.Document, read: *ReadSet, path: []const u8, comptime msg: []const u8) !?parser.Document {
     if (read.paths.items.len >= max_config_files) {
         log.err("Config load reads more than {d} files (at '{s}'); refusing to continue. " ++
             "A config dir or include list that large is almost certainly not a config.", .{ max_config_files, path });
@@ -104,13 +87,7 @@ fn parseAndMerge(
     return owned.doc;
 }
 
-pub fn mergeIncludes(
-    allocator: std.mem.Allocator,
-    dst: *parser.Document,
-    src_doc: *parser.Document,
-    read: *ReadSet,
-    dir_path: []const u8,
-) !void {
+pub fn mergeIncludes(allocator: std.mem.Allocator, dst: *parser.Document, src_doc: *parser.Document, read: *ReadSet, dir_path: []const u8) !void {
     dst.root.markConsumed("include");
     const inc_val = src_doc.root.get("include") orelse return;
     const includes = inc_val.asArray() orelse {
@@ -214,12 +191,7 @@ pub fn isFatalLoadError(err: anyerror) bool {
     };
 }
 
-pub fn tryLoadOrWarn(
-    loader: LoadFn,
-    allocator: std.mem.Allocator,
-    path: []const u8,
-    comptime err_msg: []const u8,
-) !?composed.Config {
+pub fn tryLoadOrWarn(loader: LoadFn, allocator: std.mem.Allocator, path: []const u8, comptime err_msg: []const u8) !?composed.Config {
     return loader(allocator, path) catch |err| {
         if (isFatalLoadError(err)) return err;
         for (silent_missing) |e| if (err == e) return null;
@@ -244,12 +216,7 @@ pub const SearchPaths = struct {
 
 pub const LoadFn = *const fn (std.mem.Allocator, []const u8) anyerror!composed.Config;
 
-pub const search_order = [_]SearchLoc{
-    .xdg_dir,
-    .local_dir,
-    .xdg_file,
-    .local_file,
-};
+pub const search_order = [_]SearchLoc{ .xdg_dir, .local_dir, .xdg_file, .local_file };
 
 pub const SearchLoc = enum { xdg_dir, local_dir, xdg_file, local_file };
 
@@ -289,10 +256,5 @@ pub fn searchPaths(allocator: std.mem.Allocator) !SearchPaths {
     const xdg_file = try std.fs.path.join(allocator, &.{ xdg_dir, entry_file });
     errdefer allocator.free(xdg_file);
     const local_file = try std.fs.path.join(allocator, &.{ cwd, entry_file });
-    return .{
-        .xdg_dir = xdg_dir,
-        .local_dir = local_dir,
-        .xdg_file = xdg_file,
-        .local_file = local_file,
-    };
+    return .{ .xdg_dir = xdg_dir, .local_dir = local_dir, .xdg_file = xdg_file, .local_file = local_file };
 }

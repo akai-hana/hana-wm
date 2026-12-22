@@ -1,7 +1,7 @@
-//! Inbound strut handling (F-80): foreign docks claim screen edges.
+//! Inbound strut handling: foreign docks claim screen edges.
 //!
 //! Two halves in one file: the PURE parse (a `_NET_WM_STRUT_PARTIAL` payload
-//! is 12 CARDINALs, only the first four matter under D27) runs headlessly;
+//! is 12 CARDINALs, only the first four matter) runs headlessly;
 //! the admission/property-notify/unmanage lifecycle needs the display fixture.
 //!
 //! WHAT IS PINNED
@@ -27,8 +27,8 @@ const fixture = @import("fixture");
 
 test "struts: parse reads the four edge widths and ignores the partial ranges" {
     // EWMH layout: left, right, top, bottom, then the eight per-monitor range
-    // bounds (start/end along each edge) -- the ranges are a D27-exempt
-    // refinement, so the payload's tail must not leak into the insets.
+    // bounds (start/end along each edge) for multi-monitor refinements; the
+    // payload's tail must not leak into the insets.
     const data = [_]u32{
         10, 20, 30, 40, // edges
         1, 2, 3, 4, 5, 6, 7, 8, // ranges: ignored

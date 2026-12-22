@@ -20,24 +20,10 @@ const workspace_labels: [model.max_workspaces][]const u8 = blk: {
     break :blk labels;
 };
 
-/// Reserve used before the first paint; zero when the workspaces module is
-/// absent entirely.
 const fallback_width: u16 = 270;
 
-/// All-view collapses every tag into one "花" cell. The current/all-active
-/// pair keys the cache because the selected tag may measure bold.
 const all_view_label = "花";
-const TagsState = struct {
-    label_widths: [workspace_labels.len]u16 = @splat(0),
-    ws_width: u16 = 0,
-    cache_valid: bool = false,
-    cache_ws_current: u8 = 0,
-    cache_ws_all_active: bool = false,
-    all_view_label_width: u16 = 0,
-    all_view_cell_width: u16 = 0,
-    cached_ind_x_off: u16 = 0,
-    cached_ind_y: u16 = 0,
-};
+const TagsState = struct { label_widths: [workspace_labels.len]u16 = @splat(0), ws_width: u16 = 0, cache_valid: bool = false, cache_ws_current: u8 = 0, cache_ws_all_active: bool = false, all_view_label_width: u16 = 0, all_view_cell_width: u16 = 0, cached_ind_x_off: u16 = 0, cached_ind_y: u16 = 0 };
 var g: TagsState = .{};
 
 inline fn getLabel(i: usize, config: *const bar_config.Config) []const u8 {
@@ -50,13 +36,7 @@ fn invalidate() void {
     g.cache_valid = false;
 }
 
-fn ensureCache(
-    dc: *drawing.DrawContext,
-    config: *const bar_config.Config,
-    height: u16,
-    ws_current: u8,
-    ws_all_active: bool,
-) void {
+fn ensureCache(dc: *drawing.DrawContext, config: *const bar_config.Config, height: u16, ws_current: u8, ws_all_active: bool) void {
     if (g.cache_valid and g.cache_ws_current == ws_current and g.cache_ws_all_active == ws_all_active) return;
     const count = @min(query.getWorkspaceCount(), g.label_widths.len);
     // Each label uses its per-state styling; selected may be bold.
@@ -72,26 +52,12 @@ fn ensureCache(
     g.cache_ws_all_active = ws_all_active;
 
     const ind_size = config.scaledIndicatorSize(height);
-    const pos = indicatorPos(
-        g.ws_width,
-        height,
-        ind_size,
-        ind_size,
-        config.indicator_location,
-        config.indicator_padding,
-    );
+    const pos = indicatorPos(g.ws_width, height, ind_size, ind_size, config.indicator_location, config.indicator_padding);
     g.cached_ind_x_off = pos.x;
     g.cached_ind_y = pos.y;
 }
 
-fn indicatorPos(
-    cell_w: u16,
-    bar_height: u16,
-    item_w: u16,
-    item_h: u16,
-    location: bar_config.IndicatorLocation,
-    padding: f32,
-) struct { x: u16, y: u16 } {
+fn indicatorPos(cell_w: u16, bar_height: u16, item_w: u16, item_h: u16, location: bar_config.IndicatorLocation, padding: f32) struct { x: u16, y: u16 } {
     const cw: f32 = @floatFromInt(cell_w);
     const bh: f32 = @floatFromInt(bar_height);
 
@@ -116,18 +82,7 @@ fn indicatorPos(
     return .{ .x = ix, .y = iy };
 }
 
-/// Draws one tag cell: background, centered label, optional indicator glyph.
-fn drawCell(
-    dc: *drawing.DrawContext,
-    config: *const bar_config.Config,
-    height: u16,
-    x: u16,
-    cell_w: u16,
-    label: []const u8,
-    label_w: u16,
-    has_windows: bool,
-    is_current: bool,
-) !void {
+fn drawCell(dc: *drawing.DrawContext, config: *const bar_config.Config, height: u16, x: u16, cell_w: u16, label: []const u8, label_w: u16, has_windows: bool, is_current: bool) !void {
     const bg = if (is_current) config.selected_bg else config.bg;
     const fg = config.workspaceTextFg(is_current);
 
@@ -151,32 +106,13 @@ fn anyWorkspaceHasWindows(ws_has_windows: []const bool) bool {
     return false;
 }
 
-/// Draws tags; all-view collapses them into one current "花" cell.
-fn drawFrame(
-    dc: *drawing.DrawContext,
-    config: *const bar_config.Config,
-    height: u16,
-    start_x: u16,
-    ws_current: u8,
-    ws_has_windows: []const bool,
-    ws_all_active: bool,
-) !contract.Painted {
+fn drawFrame(dc: *drawing.DrawContext, config: *const bar_config.Config, height: u16, start_x: u16, ws_current: u8, ws_has_windows: []const bool, ws_all_active: bool) !contract.Painted {
     if (ws_has_windows.len == 0) return contract.Painted.nothing(start_x);
     ensureCache(dc, config, height, ws_current, ws_all_active);
     var x = start_x;
 
     if (ws_all_active) {
-        try drawCell(
-            dc,
-            config,
-            height,
-            x,
-            g.all_view_cell_width,
-            all_view_label,
-            g.all_view_label_width,
-            anyWorkspaceHasWindows(ws_has_windows),
-            true,
-        );
+        try drawCell(dc, config, height, x, g.all_view_cell_width, all_view_label, g.all_view_label_width, anyWorkspaceHasWindows(ws_has_windows), true);
         x += g.all_view_cell_width;
         return contract.Painted.span(start_x, x);
     }
@@ -190,15 +126,7 @@ fn drawFrame(
 
 fn draw(ctx: *segmod.DrawCtx, start_x: u16) !contract.Painted {
     const f = ctx.frame;
-    return drawFrame(
-        ctx.dc,
-        ctx.config,
-        ctx.height,
-        start_x,
-        f.current_workspace,
-        f.workspace_has_windows,
-        f.is_all_view_active,
-    );
+    return drawFrame(ctx.dc, ctx.config, ctx.height, start_x, f.current_workspace, f.workspace_has_windows, f.is_all_view_active);
 }
 
 fn cellWidth() u16 {
@@ -243,11 +171,4 @@ fn onClickHook(ctx: *const contract.ClickCtx) bool {
     return true;
 }
 
-pub const module = segmod.module("workspaces", draw, null, .{
-    .mode = .self_measured,
-    .dirty_sources = .{ .frame = true },
-    .invalidate = invalidate,
-    .invalidateReloadCaches = invalidate,
-    .natural_width = naturalWidthHook,
-    .on_click = onClickHook,
-});
+pub const module = segmod.module("workspaces", draw, null, .{ .mode = .self_measured, .dirty_sources = .{ .frame = true }, .invalidate = invalidate, .invalidateReloadCaches = invalidate, .natural_width = naturalWidthHook, .on_click = onClickHook });

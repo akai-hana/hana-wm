@@ -1,15 +1,15 @@
-//! TOML-subset parser tests: the deterministic in-memory Document layer that
-//! config.zig/schema.zig consume. These exercise the raw parser (parse,
-//! mergeDocumentsInto, parseColor) without touching config loading, keeping
-//! them hermetic and fast. Every parse lives in a per-test arena, matching
-//! the load-scoped arena the real config pipeline uses.
+//! TOML-subset parser tests: the deterministic in-memory Document layer the
+//! config loader and knob engine consume. These exercise the raw parser
+//! (parse, mergeDocumentsInto, parseColor) without touching config loading,
+//! keeping them hermetic and fast. Every parse lives in a per-test arena,
+//! matching the load-scoped arena the real config pipeline uses.
 
 const std = @import("std");
 const testing = std.testing;
 
 // The tests deliberately feed the parser invalid input, which emits
-// warn-level diagnostics; src/core/debug/log.zig silences all std.log
-// diagnostics in test binaries, so this stays quiet on success.
+// warn-level diagnostics; the test runner captures std.log output in the
+// diagnostics bag without printing it, so this stays quiet on success.
 const parser = @import("parser");
 const color = @import("color");
 const types = @import("types");
@@ -415,7 +415,7 @@ test "color-mix: literal arrays parse with accumulated=false, mixing stays intac
     try testing.expect(!x6.array.accumulated);
 }
 
-// P1-17: the three header-contract rejection guards (D9). Each construct
+// The three header-contract rejection guards. Each construct
 // must flag had_errors, drop its line, and report file:line:col through the
 // diagnostics bag (the runner's logFn captures warn lines there).
 test "rejects inline tables, dotted keys, and date-shaped bare tokens" {
@@ -464,7 +464,7 @@ test "rejects inline tables, dotted keys, and date-shaped bare tokens" {
     }
 }
 
-// P1-43: section-level entry diagnostics name the entry's FILE, not just its
+// Section-level entry diagnostics name the entry's FILE, not just its
 // line, so a key an include/theme file contributed names THAT file. parse
 // labels entries with the parser's source label; the cross-file merge passes
 // the origin entry's label through; all three entry diagnostics (wrong type,

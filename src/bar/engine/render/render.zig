@@ -1,6 +1,4 @@
-//! Draw submission, paint pass, and scoped repaints: full/blocking draws,
-//! dirty tracking, clock tick, redraw-request fold, row solve/paint, center-row
-//! layout math, and live frame collection. Reads state through state.zig.
+//! Draw submission, paint pass, and scoped repaints: full/blocking draws, center-row layout, damage tracking, and click-bound recording.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -27,30 +25,17 @@ const max_click_bounds = state.max_click_bounds;
 
 // Center-row layout math
 
-/// Even split of `remaining` among `count` slots; leading `remaining % count`
-/// slots carry one extra pixel so shares sum exactly to `remaining`.
 pub fn centerShare(remaining: u16, count: u16, idx: u16) u16 {
     const base = @divFloor(remaining, count);
     const extra: u16 = @intCast(@rem(remaining, count));
     return if (idx < extra) base + 1 else base;
 }
 
-/// Reserves a center layout's non-center segments out of `avail`, returning
-/// what remains for center slots and how many share it.
-pub fn centerRowBudget(
-    lay: bar_config.BarLayout,
-    avail: u16,
-    scaled_spacing: u16,
-    frame: *const segmod.Frame,
-    clock_width: u16,
-) struct { remaining: u16, center_count: u16 } {
+pub fn centerRowBudget(lay: bar_config.BarLayout, avail: u16, scaled_spacing: u16, frame: *const segmod.Frame, clock_width: u16) struct { remaining: u16, center_count: u16 } {
     var remaining: u16 = 0;
     var center_count: u16 = 0;
     if (lay.position != .center) return .{ .remaining = remaining, .center_count = center_count };
-    const clamped = @min(
-        @max(segmod.title_min_width, avail -| scaled_spacing),
-        avail,
-    );
+    const clamped = @min(@max(segmod.title_min_width, avail -| scaled_spacing), avail);
     var claim: u16 = 0;
     for (lay.segments.items) |s| {
         const id = segmod.segId(s);
@@ -65,14 +50,7 @@ pub fn centerRowBudget(
     return .{ .remaining = remaining, .center_count = center_count };
 }
 
-/// Max across self-ticking segments of styled width plus double padding; the
-/// shared "clock budget" fallback handed to every naturalWidth hook.
-pub fn mergedClockWidth(
-    ctx: anytype,
-    config: *const bar_config.Config,
-    height: u16,
-    measure: *const fn (@TypeOf(ctx), []const u8, bar_config.SegmentProps) u16,
-) u16 {
+pub fn mergedClockWidth(ctx: anytype, config: *const bar_config.Config, height: u16, measure: *const fn (@TypeOf(ctx), []const u8, bar_config.SegmentProps) u16) u16 {
     var width: u16 = 0;
     if (comptime self_ticking_ids.len == 0) return width;
     for (self_ticking_ids) |cid| {
@@ -85,10 +63,8 @@ pub fn mergedClockWidth(
 
 // Live-state collection into frame scratch.
 
-/// Hide-family provider resolved once at file scope.
 const collect_hidden_set = window.providerOf(.collectHiddenSet);
 
-/// Fills the per-frame DrawCtx shared by segment draw hooks.
 pub fn fillDrawCtx(s: *State, ctx: *segmod.DrawCtx) void {
     ctx.frame = s.frame.frame;
     ctx.frame.workspace_has_windows = s.frame.ws_has_windows[0..s.frame.frame.workspace_count];
@@ -106,7 +82,6 @@ pub fn fillDrawCtx(s: *State, ctx: *segmod.DrawCtx) void {
     ctx.minimized_set = &s.title_data.minimized;
 }
 
-/// Reads workspace/window state into frame fields (pure model reads).
 pub fn scanLiveFrame(s: *State) void {
     const m = pipeline.state();
     if (build_options.has_minimize) {
@@ -130,34 +105,21 @@ pub fn scanLiveFrame(s: *State) void {
             combined_mask |= entry.mask;
             const on_current = cur_bit != 0 and model.maskedOn(entry.mask, cur_ws);
             const all_view_shown = m.all_view_active and entry.presence != .parked;
-            if ((on_current or all_view_shown) and
-                s.frame.entries_len < state.max_frame_windows)
-            {
-                s.frame.entries[s.frame.entries_len] = .{
-                    .window = entry.win,
-                    .title = "",
-                    .geom = segmod.offscreen_rect,
-                };
+            if ((on_current or all_view_shown) and s.frame.entries_len < state.max_frame_windows) {
+                s.frame.entries[s.frame.entries_len] = .{ .window = entry.win, .title = "", .geom = segmod.offscreen_rect };
                 s.frame.entries_len += 1;
             }
         }
-        for (0..s.frame.frame.workspace_count) |i| {
-            s.frame.ws_has_windows[i] = model.maskedOn(combined_mask, model.WSId.fromIndex(i));
-        }
+        for (0..s.frame.frame.workspace_count) |i| s.frame.ws_has_windows[i] = model.maskedOn(combined_mask, model.WSId.fromIndex(i));
     }
 }
 
-/// Title-slot geometry: offscreen while minimized or unplaced, else truth rect.
 fn titleGeom(win: u32, minimized: bool) model.Rect {
     if (minimized) return segmod.offscreen_rect;
     return reconcile.truthRect(pipeline.state(), win) orelse segmod.offscreen_rect;
 }
 
-fn minimizedCollect(
-    m: *const anyopaque,
-    set: *std.AutoHashMapUnmanaged(u32, void),
-    allocator: std.mem.Allocator,
-) void {
+fn minimizedCollect(m: *const anyopaque, set: *std.AutoHashMapUnmanaged(u32, void), allocator: std.mem.Allocator) void {
     const mm: *const model.Model = @ptrCast(@alignCast(m));
     if (collect_hidden_set) |mod|
         mod.collectHiddenSet.?(mm, set, allocator);
@@ -175,7 +137,6 @@ fn selfTickerIndex(id: ?usize) ?usize {
     return segmod.roleIndexOf(id, self_ticking_ids);
 }
 
-/// Flags a full redraw (dirty flag + every segment).
 pub fn markDirty(self: *State) void {
     self.dirty.flag = true;
     @memset(&self.dirty.segments, true);
@@ -187,7 +148,6 @@ pub fn clearSegmentDirty(self: *State, id: ?usize) void {
     self.dirty.segments[i] = false;
 }
 
-/// Extends the dirty span to cover [x, x + w).
 pub inline fn extendDirtySpan(self: *State, x: u16, w: u16) void {
     if (w == 0) return;
     const x32: u32 = x;
@@ -205,7 +165,6 @@ pub inline fn extendDirtySpan(self: *State, x: u16, w: u16) void {
     }
 }
 
-/// Clears a horizontal region to background and extends the dirty span.
 pub fn clearRegion(self: *State, x: u16, w: u16) void {
     self.render.dc.fillRect(x, 0, w, self.render.height, state.renderBar().bg);
     extendDirtySpan(self, x, w);
@@ -221,7 +180,6 @@ fn queueDirtyBlit(s: *State) void {
         s.render.dc.queueBlit(s.dirty.span_x, s.dirty.span_w);
 }
 
-/// Marks segments whose dirty_sources carry `source`, and flags bar dirty.
 pub fn markDirtySource(self: *State, source: segmod.DirtySourcesSource) void {
     self.dirty.flag = true;
     for (segmod.all(), 0..) |m, i| {
@@ -229,7 +187,6 @@ pub fn markDirtySource(self: *State, source: segmod.DirtySourcesSource) void {
     }
 }
 
-/// True when the segment is dirty or its needsRepaint hook is active.
 pub fn isSegmentRepaintable(self: *const State, id: ?usize) bool {
     const i = id orelse return false;
     if (segDirty(self, id)) return true;
@@ -237,7 +194,6 @@ pub fn isSegmentRepaintable(self: *const State, id: ?usize) bool {
     return false;
 }
 
-/// True when every registry slot is dirty (full background clear trigger).
 pub fn isFullDirty(self: *const State) bool {
     for (self.dirty.segments) |d| {
         if (!d) return false;
@@ -266,7 +222,6 @@ pub fn hasLayoutSegmentDirty(self: *const State) bool {
     return anyLayoutSegment(self, segDirty);
 }
 
-/// Records on-screen bounds for click hit-testing.
 pub fn recordClickBound(self: *State, id: ?usize, x: u16, w: u16) void {
     const i = id orelse return;
     if (!segmod.segmentAt(i).clickable) return;
@@ -292,20 +247,13 @@ pub fn measureSegmentWidth(self: *State, frame: *const segmod.Frame, id: ?usize)
     return segmod.naturalWidthOf(id, frame, self.clock.width);
 }
 
-/// Records a self-ticker's layout bound for scoped clock repaints.
 pub fn recordSelfTickerScope(self: *State, id: ?usize, x: u16, w: u16) void {
     if (comptime self_ticking_ids.len == 0) return;
     if (selfTickerIndex(id)) |i| {
-        self.clock.segs[i] = .{
-            .x = x,
-            .width = w,
-            .valid = true,
-            .gen = self.layout_gen,
-        };
+        self.clock.segs[i] = .{ .x = x, .width = w, .valid = true, .gen = self.layout_gen };
     }
 }
 
-/// Re-derives merged clock width; returns whether it changed.
 pub fn adoptFreshClockWidth(self: *State) bool {
     const fresh = mergedClockWidth(self.render.dc, state.renderBar(), self.render.height, drawing.DrawContext.measureTextWidthStyled);
     if (fresh == self.clock.width) return false;
@@ -313,7 +261,6 @@ pub fn adoptFreshClockWidth(self: *State) bool {
     return true;
 }
 
-/// Region-scope repaints every valid self-ticking segment.
 pub fn drawClockOnly(s: *State) void {
     if (comptime self_ticking_ids.len == 0) return;
     for (self_ticking_ids, 0..) |cid, i| {
@@ -327,23 +274,13 @@ pub fn drawClockOnly(s: *State) void {
 // Draw submission
 
 fn frameCtx(s: *State) segmod.DrawCtx {
-    return .{
-        .dc = s.render.dc,
-        .config = state.renderBar(),
-        .height = s.render.height,
-        .conn = s.win.conn,
-        .allocator = s.render.allocator,
-        .frame = .{},
-    };
+    return .{ .dc = s.render.dc, .config = state.renderBar(), .height = s.render.height, .conn = s.win.conn, .allocator = s.render.allocator, .frame = .{} };
 }
 
-/// Re-probes for a compositor started after map; marks dirty when it appears.
 pub fn refreshCompositorIfDue(s: *State) void {
     if (s.render.dc.maybeRefreshCompositor()) markDirty(s);
 }
 
-/// Collects live state, paints into the off-screen pixmap, and queues one blit.
-/// No flush here; caller flushes at batch end or ungrabAndFlush.
 pub fn performDraw() void {
     const s = state.gBar.state orelse return;
     if (!s.vis.shown) return;
@@ -351,9 +288,7 @@ pub fn performDraw() void {
     if (!s.dirty.flag) _ = foldModuleRedraw(s);
     if (!s.dirty.flag and !hasPendingRepaintWork(s)) return;
     // Animated-only wake: frame facts unchanged, reuse last_ctx.
-    if (!s.dirty.flag and s.frame.ctx_valid and
-        !hasLayoutSegmentDirty(s))
-    {
+    if (!s.dirty.flag and s.frame.ctx_valid and !hasLayoutSegmentDirty(s)) {
         drawAllInner(s, &s.frame.last_ctx);
         queueDirtyBlit(s);
         return;
@@ -376,7 +311,6 @@ pub fn submitDrawBlockingFull() void {
     performDraw();
 }
 
-/// Restores the whole window from the off-screen pixmap (Expose handling).
 pub fn blitWindow() void {
     const s = state.gBar.state orelse return;
     if (!s.vis.shown) return;
@@ -387,9 +321,6 @@ pub fn requestFullRedraw() void {
     if (state.gBar.state) |s| markDirty(s);
 }
 
-/// Folds queued module redraw requests into dirty state; true if any fired.
-/// Unchanged-width requests mark just that segment; width changes or missing
-/// bounds escalate to a full repaint.
 const RedrawFold = struct {
     s: *State,
     width_changed: bool = false,
@@ -420,7 +351,6 @@ pub fn foldModuleRedraw(s: *State) bool {
     return true;
 }
 
-/// Synchronous bar update safe inside xcb_grab_server.
 pub fn redrawInsideGrab() void {
     const s = state.gBar.state orelse return;
     if (!s.vis.shown) return;
@@ -436,7 +366,6 @@ fn redrawSegmentScoped(s: *State, id: usize) void {
     redrawSlotScoped(s, id, tb.x, tb.w, tb.w, false);
 }
 
-/// Clears and repaints one slot, blitting max(reserved width, painted width).
 fn redrawSlotScoped(s: *State, id: usize, x: u16, bound_w: u16, pinned_w: ?u16, flush_blit: bool) void {
     if (segmod.segmentAt(id).draw == null) return;
     clearRegion(s, x, bound_w);
@@ -447,14 +376,9 @@ fn redrawSlotScoped(s: *State, id: usize, x: u16, bound_w: u16, pinned_w: ?u16, 
     clearSegmentDirty(s, id);
     if (!drawn.drew) return;
     const blit_w = @max(bound_w, drawn.painted.width);
-    if (flush_blit) {
-        s.render.dc.blitRegion(x, blit_w);
-    } else {
-        s.render.dc.queueBlit(x, blit_w);
-    }
+    if (flush_blit) s.render.dc.blitRegion(x, blit_w) else s.render.dc.queueBlit(x, blit_w);
 }
 
-/// Repaints the active scroll target, else drag target.
 pub fn redrawScopedSegment() void {
     const s = state.gBar.state orelse return;
     const id = s.scroll_segment orelse s.drag_segment orelse return;
@@ -466,26 +390,9 @@ pub fn redrawScopedSegment() void {
 const max_right_segments: usize = 16;
 const max_row_slots: usize = 64;
 
-const RightCluster = struct {
-    widths: [max_right_segments]u16 = undefined,
-    count: usize = 0,
-    ridx: usize = 0,
-    total_raw: u32 = 0,
-    scaled_spacing: u16 = 0,
-    right_x: u16 = 0,
-};
+const RightCluster = struct { widths: [max_right_segments]u16 = undefined, count: usize = 0, ridx: usize = 0, total_raw: u32 = 0, scaled_spacing: u16 = 0, right_x: u16 = 0 };
 
-pub const RowSlot = struct {
-    id: ?usize = null,
-    w: u16,
-    x: u16 = 0,
-    omit_gap: bool = false,
-    center_idx: u16 = 0,
-    repaintable: bool = false,
-    self_ticking: bool = false,
-    is_right: bool = false,
-    right_layout_start: bool = false,
-};
+pub const RowSlot = struct { id: ?usize = null, w: u16, x: u16 = 0, omit_gap: bool = false, center_idx: u16 = 0, repaintable: bool = false, self_ticking: bool = false, is_right: bool = false, right_layout_start: bool = false };
 
 pub const RowPlan = struct {
     slots: [max_row_slots]RowSlot = undefined,
@@ -509,11 +416,7 @@ pub const RowPlan = struct {
     }
 };
 
-const Drawn = struct {
-    painted: contract.Painted,
-    drew: bool,
-    ok: bool,
-};
+const Drawn = struct { painted: contract.Painted, drew: bool, ok: bool };
 
 inline fn reportDrewNothing(x: u16, s: *State, id: ?usize) contract.Painted {
     if (s.drawFailLogDue(id, core.realtimeMs()))
@@ -532,24 +435,12 @@ fn drawSegment(s: *State, ctx: *segmod.DrawCtx, id: ?usize, x: u16, width: ?u16)
             log.warn("Best-effort op failed (bar drawSegment): {}", .{e});
         return .{ .painted = contract.Painted.nothing(x), .drew = false, .ok = false };
     };
-    return .{
-        .painted = painted,
-        .drew = segmod.finishDraw(seg, painted),
-        .ok = true,
-    };
+    return .{ .painted = painted, .drew = segmod.finishDraw(seg, painted), .ok = true };
 }
 
 const RowAdvance = struct { end_x: u16, drawn: Drawn };
 
-fn drawRowSegment(
-    s: *State,
-    ctx: *segmod.DrawCtx,
-    id: ?usize,
-    x: u16,
-    w: u16,
-    omit_gap: bool,
-    scaled_spacing: u16,
-) RowAdvance {
+fn drawRowSegment(s: *State, ctx: *segmod.DrawCtx, id: ?usize, x: u16, w: u16, omit_gap: bool, scaled_spacing: u16) RowAdvance {
     const drawn = drawSegment(s, ctx, id, x, w);
     const end_x = if (drawn.drew) drawn.painted.end_x else x + w;
     if (omit_gap) return .{ .end_x = end_x, .drawn = drawn };
@@ -557,15 +448,12 @@ fn drawRowSegment(
     return .{ .end_x = end_x + scaled_spacing, .drawn = drawn };
 }
 
-/// Solves row geometry then paints it; solve never draws, paint never measures.
 fn drawAllInner(s: *State, ctx: *segmod.DrawCtx) void {
     const r = &s.render;
     var is_full_redraw = isFullDirty(s);
     resetDirtySpan(s);
 
-    if (is_full_redraw) {
-        clearRegion(s, 0, r.width);
-    }
+    if (is_full_redraw) clearRegion(s, 0, r.width);
 
     var plan: RowPlan = .{ .right_x = r.width };
     solveRowPlan(s, ctx, &plan);
@@ -594,9 +482,7 @@ pub fn solveRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *RowPlan) void {
         if (lay.position != .right) continue;
         for (lay.segments.items) |seg| {
             const w = measureSegmentWidth(s, fr, segmod.segId(seg));
-            if (plan.cluster.count < max_right_segments) {
-                plan.cluster.widths[plan.cluster.count] = w;
-            }
+            if (plan.cluster.count < max_right_segments) plan.cluster.widths[plan.cluster.count] = w;
             plan.cluster.count += 1;
             // u32: widths + gaps can exceed u16 on a very wide desktop.
             plan.cluster.total_raw += @as(u32, w) + scaled_spacing;
@@ -624,14 +510,7 @@ pub fn solveRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *RowPlan) void {
                         measureSegmentWidth(s, fr, id);
                     if (widthChanged(s, id, w)) plan.reflow = true;
                     claimed = claimed +% w +% (if (is_center) 0 else scaled_spacing);
-                    plan.push(.{
-                        .id = id,
-                        .w = w,
-                        .omit_gap = is_center,
-                        .center_idx = center_idx,
-                        .repaintable = isSegmentRepaintable(s, id),
-                        .self_ticking = segmod.isRole(id, self_ticking_ids),
-                    });
+                    plan.push(.{ .id = id, .w = w, .omit_gap = is_center, .center_idx = center_idx, .repaintable = isSegmentRepaintable(s, id), .self_ticking = segmod.isRole(id, self_ticking_ids) });
                     if (is_center) center_idx += 1;
                 }
             },
@@ -653,15 +532,7 @@ pub fn solveRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *RowPlan) void {
                     if (widthChanged(s, id, seg_w)) plan.reflow = true;
                     cur_x = cur_x -| seg_w;
                     if (pending_gap) cur_x = cur_x -| scaled_spacing;
-                    plan.push(.{
-                        .id = id,
-                        .w = seg_w,
-                        .x = cur_x,
-                        .repaintable = isSegmentRepaintable(s, id),
-                        .self_ticking = segmod.isRole(id, self_ticking_ids),
-                        .is_right = true,
-                        .right_layout_start = i == n - 1,
-                    });
+                    plan.push(.{ .id = id, .w = seg_w, .x = cur_x, .repaintable = isSegmentRepaintable(s, id), .self_ticking = segmod.isRole(id, self_ticking_ids), .is_right = true, .right_layout_start = i == n - 1 });
                     pending_gap = true;
                 }
                 plan.cluster.right_x = cur_x;
@@ -670,7 +541,6 @@ pub fn solveRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *RowPlan) void {
     }
 }
 
-/// Paints the solved plan in order (right-cluster positions already baked in).
 pub fn paintRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *const RowPlan, is_full_redraw: bool) void {
     const scaled_spacing = plan.cluster.scaled_spacing;
     var x: u16 = 0;

@@ -1,4 +1,4 @@
-//! Reload decision tests (P1-25): the pure accept/reject table behind
+//! Reload decision tests: the pure accept/reject table behind
 //! `reload.handleConfigReload`, extracted so it is testable without
 //! `core.getState()` or an X connection. The ordering half of the reload
 //! contract (detectChanges pre-swap, buildKeybinds/regrab post-swap so the

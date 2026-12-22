@@ -4,8 +4,6 @@
 //! modules' formulas (modules/*.zig), so any drift fails loudly. Fixture:
 //! windows registered on workspace 0 via model.register.
 
-// Declared here, next to the imports that make it necessary, rather than in a
-// build.zig table that had to be kept in agreement with them by hand.
 // build-gate: tiling
 
 const std = @import("std");
@@ -794,7 +792,7 @@ test "Every layout satisfies the placement invariants at every size" {
         .{ .x = 7, .y = 9, .width = 16, .height = 16 },
         // Negative origin: the waX/waY floors keep placements non-negative,
         // and waWidth/waHeight must shrink to match or the far edge
-        // overshoots (found by the P1-24 fuzzer, monocle at wa.y=-2).
+        // overshoots (found by the fuzzer, monocle at wa.y=-2).
         .{ .x = -5, .y = -5, .width = 800, .height = 600 },
     };
     // The environments the layout modules have to survive: the standard
@@ -884,7 +882,7 @@ test "Every layout satisfies the placement invariants at every size" {
     try testing.expect(kinds >= 6); // the six layouts the tree ships
 }
 
-// P1-22: the tuning axes that split/weight the panes rather than the frame --
+// The tuning axes that split/weight the panes rather than the frame --
 // Env.primary_on_right and params.{primary_width, secondary_balance} -- swept
 // as their own cross product over a reduced n/area set. The main sweep pins
 // them at their defaults, which is exactly where a bug in the 0.05/0.95 split

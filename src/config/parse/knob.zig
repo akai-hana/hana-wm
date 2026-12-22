@@ -7,10 +7,7 @@ const types = @import("types");
 const scaling = @import("scaling");
 const color = @import("color");
 
-pub const Placement = struct {
-    section: []const u8,
-    key: []const u8,
-};
+pub const Placement = struct { section: []const u8, key: []const u8 };
 
 pub fn place(section: []const u8, key: []const u8) Placement {
     return .{ .section = section, .key = key };
@@ -24,37 +21,11 @@ pub fn knobGated(places: []const Placement, target: []const u8, kind: Kind, requ
     return .{ .places = places, .target = target, .kind = kind, .requires = requires };
 }
 
-pub const EnumRead = struct {
-    T: type,
-    ci: bool = false,
-    warn: bool = false,
-    default_label: []const u8 = "",
-};
+pub const EnumRead = struct { T: type, ci: bool = false, warn: bool = false, default_label: []const u8 = "" };
 
-pub const Kind = union(enum) {
-    b,
-    int: struct { T: type, min: ?comptime_int = null, max: ?comptime_int = null },
-    scalable: f32,
-    scalable_free,
-    auto_scalable,
-    color,
-    color_from: []const u8,
-    color_opt: []const u8,
-    ratio,
-    ratio_strict,
-    str,
-    opt_float: struct { min: f32, max: f32 },
-    enum_read: EnumRead,
-};
+pub const Kind = union(enum) { b, int: struct { T: type, min: ?comptime_int = null, max: ?comptime_int = null }, scalable: f32, scalable_free, auto_scalable, color, color_from: []const u8, color_opt: []const u8, ratio, ratio_strict, str, opt_float: struct { min: f32, max: f32 }, enum_read: EnumRead };
 
-pub const Knob = struct {
-    places: []const Placement,
-    target: []const u8,
-    kind: Kind,
-    requires: []const u8 = "",
-    copy_when_absent: bool = false,
-    needs: []const []const u8 = &.{},
-};
+pub const Knob = struct { places: []const Placement, target: []const u8, kind: Kind, requires: []const u8 = "", copy_when_absent: bool = false, needs: []const []const u8 = &.{} };
 
 fn fieldTypeAt(comptime root: type, comptime path: []const u8) ?type {
     comptime {
@@ -75,9 +46,7 @@ fn fieldTypeAt(comptime root: type, comptime path: []const u8) ?type {
 pub fn FieldType(comptime T: type, comptime path: []const u8) type {
     comptime {
         @setEvalBranchQuota(50_000);
-        return fieldTypeAt(T, path) orelse @compileError(
-            "knob: '" ++ path ++ "' does not name a field of " ++ @typeName(T),
-        );
+        return fieldTypeAt(T, path) orelse @compileError("knob: '" ++ path ++ "' does not name a field of " ++ @typeName(T));
     }
 }
 
@@ -105,6 +74,10 @@ pub fn value(comptime CfgT: type, cfg: *const CfgT, comptime path: []const u8) F
     return walkVal(CfgT, cfg, path);
 }
 
+fn set(p: anytype, v: @TypeOf(p.*)) void {
+    p.* = v;
+}
+
 fn isScalarLeaf(comptime t: type) bool {
     if (t == types.ScalableValue or t == types.Color) return true;
     return switch (@typeInfo(t)) {
@@ -115,19 +88,11 @@ fn isScalarLeaf(comptime t: type) bool {
     };
 }
 
-/// Comptime contract: targets exist, scalar leaves are covered or bespoke,
-/// bespoke names exist, and `needs` precede their consumers.
-pub fn validateTable(
-    comptime CfgT: type,
-    comptime knobs: []const Knob,
-    comptime bespoke: []const []const u8,
-) void {
+pub fn validateTable(comptime CfgT: type, comptime knobs: []const Knob, comptime bespoke: []const []const u8) void {
     comptime {
         @setEvalBranchQuota(400_000);
         for (knobs) |k| {
-            if (fieldTypeAt(CfgT, k.target) == null) @compileError(
-                "knob table: target '" ++ k.target ++ "' does not name a field of " ++ @typeName(CfgT),
-            );
+            if (fieldTypeAt(CfgT, k.target) == null) @compileError("knob table: target '" ++ k.target ++ "' does not name a field of " ++ @typeName(CfgT));
         }
         // Plain comptime string accumulation: calling append on a local ArrayList
         // in container-scope comptime resolves to the unbound method.
@@ -148,16 +113,11 @@ pub fn validateTable(
                 unclaimed_n += 1;
             }
         }
-        if (unclaimed_n != 0) @compileError(
-            "knob table for " ++ @typeName(CfgT) ++ ": " ++
-                std.fmt.comptimePrint("{d}", .{unclaimed_n}) ++
-                " config fields are neither a knob target nor listed bespoke, " ++
-                "so no code path would ever write them (they would be dead): " ++ unclaimed,
-        );
+        if (unclaimed_n != 0) @compileError("knob table for " ++ @typeName(CfgT) ++ ": " ++
+            std.fmt.comptimePrint("{d}", .{unclaimed_n}) ++
+            " config fields are neither a knob target nor listed bespoke, " ++ "so no code path would ever write them (they would be dead): " ++ unclaimed);
         for (bespoke) |b| {
-            if (fieldTypeAt(CfgT, b) == null) @compileError(
-                "knob table bespoke entry: '" ++ b ++ "' does not name a field of " ++ @typeName(CfgT),
-            );
+            if (fieldTypeAt(CfgT, b) == null) @compileError("knob table bespoke entry: '" ++ b ++ "' does not name a field of " ++ @typeName(CfgT));
         }
         for (knobs, 0..) |k, i| {
             for (k.needs) |needed| {
@@ -165,44 +125,21 @@ pub fn validateTable(
                 for (knobs, 0..) |producer, j| {
                     if (j < i and std.mem.eql(u8, producer.target, needed)) found = true;
                 }
-                if (!found) @compileError(
-                    "knob table: knob '" ++ k.target ++ "' reads '" ++ needed ++
-                        "', which no EARLIER knob supplies; move that knob above it " ++
-                        "(or fix the sibling name)",
-                );
+                if (!found) @compileError("knob table: knob '" ++ k.target ++ "' reads '" ++ needed ++ "', which no EARLIER knob supplies; move that knob above it " ++ "(or fix the sibling name)");
             }
         }
     }
 }
 
-fn reject(
-    comptime T: type,
-    key: []const u8,
-    value_: T,
-    comptime verb: []const u8,
-    bound: T,
-    default: anytype,
-) @TypeOf(default) {
-    log.warn(
-        "Value for '{s}' ({any}) " ++ verb ++ " ({any}), using default",
-        .{ key, value_, bound },
-    );
+fn reject(comptime T: type, key: []const u8, value_: T, comptime verb: []const u8, bound: T, default: anytype) @TypeOf(default) {
+    log.warn("Value for '{s}' ({any}) " ++ verb ++ " ({any}), using default", .{ key, value_, bound });
     return default;
 }
 
-fn getInRange(
-    comptime T: type,
-    section: *parser.Section,
-    key: []const u8,
-    default: T,
-    comptime min: ?comptime_int,
-    comptime max: ?comptime_int,
-) T {
+fn getInRange(comptime T: type, section: *parser.Section, key: []const u8, default: T, comptime min: ?comptime_int, comptime max: ?comptime_int) T {
     comptime {
         switch (@typeInfo(T)) {
-            .int => |i| if (i.bits > 64) @compileError(
-                "int knob wider than 64 bits: " ++ @typeName(T),
-            ),
+            .int => |i| if (i.bits > 64) @compileError("int knob wider than 64 bits: " ++ @typeName(T)),
             else => @compileError("Unsupported type: " ++ @typeName(T)),
         }
     }
@@ -218,19 +155,10 @@ fn getInRange(
     return val;
 }
 
-fn getScalableInRange(
-    section: *parser.Section,
-    key: []const u8,
-    default: ?types.ScalableValue,
-    min: f32,
-    comptime fallback_label: []const u8,
-) ?types.ScalableValue {
+fn getScalableInRange(section: *parser.Section, key: []const u8, default: ?types.ScalableValue, min: f32, comptime fallback_label: []const u8) ?types.ScalableValue {
     const val = section.getAsOrWarn(types.ScalableValue, key) orelse return default;
     if (val.value < min) {
-        log.warn(
-            "Value for '{s}' ({d}) below minimum ({d}), using {s}",
-            .{ key, val.value, min, fallback_label },
-        );
+        log.warn("Value for '{s}' ({d}) below minimum ({d}), using {s}", .{ key, val.value, min, fallback_label });
         return default;
     }
     return val;
@@ -245,39 +173,26 @@ fn getRatio(comptime ints_are_percent: bool, section: *parser.Section, key: []co
                 return default;
             }
             if (i == 1) {
-                log.warn("{s} value 1 is ambiguous (1% or 1.0 ratio?); " ++
-                    "treating as 1%. Use '1.0' or '100%' for 100%.", .{key});
+                log.warn("{s} value 1 is ambiguous (1% or 1.0 ratio?); treating as 1%. Use '1.0' or '100%' for 100%.", .{key});
                 return 0.01;
             }
             return @as(f32, @floatFromInt(i)) / 100.0;
         }
-        log.warn(
-            "{s} value {d} is a bare integer; write a ratio (0.0-1.0) or a percentage (0-100%), using default",
-            .{ key, i },
-        );
+        log.warn("{s} value {d} is a bare integer; write a ratio (0.0-1.0) or a percentage (0-100%), using default", .{ key, i });
         return default;
     }
     if (val.asScalar(types.ScalableValue)) |s| {
         const f = scaling.asRatio(s);
         if (f < 0.0 or f > 1.0) {
-            log.warn(
-                "Invalid {s} value {d} (must be 0.0-1.0 or 0-100%), using default",
-                .{ key, f },
-            );
+            log.warn("Invalid {s} value {d} (must be 0.0-1.0 or 0-100%), using default", .{ key, f });
             return default;
         }
         return f;
     }
     if (val.asScalar([]const u8)) |str|
-        log.warn(
-            "{s} value '{s}' is quoted; write it unquoted (e.g. {s} = 0.5), using default",
-            .{ key, str, key },
-        )
+        log.warn("{s} value '{s}' is quoted; write it unquoted (e.g. {s} = 0.5), using default", .{ key, str, key })
     else if (val != .array)
-        log.warn(
-            "{s} expects a number or ratio, got an unreadable value; using default",
-            .{key},
-        );
+        log.warn("{s} expects a number or ratio, got an unreadable value; using default", .{key});
     return default;
 }
 
@@ -287,13 +202,7 @@ pub fn assignStr(allocator: std.mem.Allocator, view: *?[]const u8, val: []const 
     view.* = copy;
 }
 
-pub fn applyAll(
-    comptime CfgT: type,
-    doc: *parser.Document,
-    allocator: std.mem.Allocator,
-    cfg: *CfgT,
-    comptime knobs: []const Knob,
-) !void {
+pub fn applyAll(comptime CfgT: type, doc: *parser.Document, allocator: std.mem.Allocator, cfg: *CfgT, comptime knobs: []const Knob) !void {
     const palette: *const std.StringHashMap(types.Color) = &doc.palette;
     inline for (knobs) |k| knob: {
         if (comptime k.requires.len > 0) {
@@ -307,93 +216,38 @@ pub fn applyAll(
         };
         const p = walkPtr(CfgT, cfg, k.target);
         switch (k.kind) {
-            .b => if (hit) |h| {
-                if (h.sec.getAsOrWarn(bool, h.key)) |v| p.* = v;
-            },
-            .int => |spec| if (hit) |h| {
-                p.* = getInRange(spec.T, h.sec, h.key, p.*, spec.min, spec.max);
-            },
-            .scalable => |min| if (hit) |h| {
-                if (getScalableInRange(h.sec, h.key, p.*, min, "default")) |v| p.* = v;
-            },
-            .scalable_free => if (hit) |h| {
-                if (h.sec.getAsOrWarn(types.ScalableValue, h.key)) |v| p.* = v;
-            },
-            .auto_scalable => if (hit) |h| {
-                p.* = getScalableInRange(h.sec, h.key, null, 0, "auto");
-            },
-            .color => if (hit) |h| {
-                if (h.sec.get(h.key)) |val|
-                    p.* = color.getColorFromValue(h.key, val, p.*, palette);
-            },
+            .b => if (hit) |h| set(p, h.sec.getAsOrWarn(bool, h.key) orelse p.*),
+            .int => |spec| if (hit) |h| set(p, getInRange(spec.T, h.sec, h.key, p.*, spec.min, spec.max)),
+            .scalable => |min| if (hit) |h| set(p, getScalableInRange(h.sec, h.key, p.*, min, "default") orelse p.*),
+            .scalable_free => if (hit) |h| set(p, h.sec.getAsOrWarn(types.ScalableValue, h.key) orelse p.*),
+            .auto_scalable => if (hit) |h| set(p, getScalableInRange(h.sec, h.key, null, 0, "auto")),
+            .color => if (hit) |h| if (h.sec.get(h.key)) |val| set(p, color.getColorFromValue(h.key, val, p.*, palette)),
             .color_from => |sibling| {
                 const fallback = walkVal(CfgT, cfg, sibling);
-                if (hit) |h| {
-                    p.* = if (h.sec.get(h.key)) |val|
-                        color.getColorFromValue(h.key, val, fallback, palette)
-                    else
-                        fallback;
-                } else if (comptime k.copy_when_absent) {
-                    p.* = fallback;
-                }
+                if (hit) |h| set(p, if (h.sec.get(h.key)) |val| color.getColorFromValue(h.key, val, fallback, palette) else fallback) else if (comptime k.copy_when_absent) set(p, fallback);
             },
-            .color_opt => |sibling| if (hit) |h| {
-                if (h.sec.get(h.key)) |val|
-                    p.* = color.getColorFromValue(h.key, val, walkVal(CfgT, cfg, sibling), palette);
-            },
-            .ratio => if (hit) |h| {
-                p.* = getRatio(true, h.sec, h.key, p.*);
-            },
-            .ratio_strict => if (hit) |h| {
-                p.* = getRatio(false, h.sec, h.key, p.*);
-            },
-            .str => if (hit) |h| {
-                if (h.sec.getAsOrWarn([]const u8, h.key)) |val| try assignStr(allocator, p, val);
-            },
+            .color_opt => |sibling| if (hit) |h| if (h.sec.get(h.key)) |val| set(p, color.getColorFromValue(h.key, val, walkVal(CfgT, cfg, sibling), palette)),
+            .ratio => if (hit) |h| set(p, getRatio(true, h.sec, h.key, p.*)),
+            .ratio_strict => if (hit) |h| set(p, getRatio(false, h.sec, h.key, p.*)),
+            .str => if (hit) |h| if (h.sec.getAsOrWarn([]const u8, h.key)) |val| try assignStr(allocator, p, val),
             .opt_float => |spec| if (hit) |h| {
                 if (h.sec.getAsOrWarn(f32, h.key)) |v| {
-                    if (v < spec.min or v > spec.max) {
-                        log.warn(
-                            "{s}.{s} = {d} is outside {d}..{d}; ignoring and detecting instead",
-                            .{ h.sec.name, h.key, v, spec.min, spec.max },
-                        );
-                    } else p.* = v;
+                    if (v < spec.min or v > spec.max) log.warn("{s}.{s} = {d} is outside {d}..{d}; ignoring and detecting instead", .{ h.sec.name, h.key, v, spec.min, spec.max }) else set(p, v);
                 }
             },
             .enum_read => |er| if (hit) |h| {
                 if (h.sec.getAsOrWarn([]const u8, h.key)) |s| {
-                    const parsed = if (er.ci)
-                        types.enumFromString(er.T, s)
-                    else
-                        std.meta.stringToEnum(er.T, s);
-                    if (parsed) |v| {
-                        p.* = v;
-                    } else if (er.warn) {
-                        log.warn(
-                            "Unknown {s} '{s}', using default '{s}'",
-                            .{ h.key, s, er.default_label },
-                        );
-                    }
+                    const parsed = if (er.ci) types.enumFromString(er.T, s) else std.meta.stringToEnum(er.T, s);
+                    if (parsed) |v| set(p, v) else if (er.warn) log.warn("Unknown {s} '{s}', using default '{s}'", .{ h.key, s, er.default_label });
                 }
             },
         }
     }
 }
 
-pub const SchemaEntry = struct {
-    places: []const []const u8,
-    target: []const u8,
-    type_label: []const u8,
-    default: []const u8,
-    range: []const u8,
-    values: []const []const u8,
-    requires: []const u8,
-};
+pub const SchemaEntry = struct { places: []const []const u8, target: []const u8, type_label: []const u8, default: []const u8, range: []const u8, values: []const []const u8, requires: []const u8 };
 
-pub const SchemaTable = struct {
-    root: type,
-    knobs: []const Knob,
-};
+pub const SchemaTable = struct { root: type, knobs: []const Knob };
 
 pub fn collectSchema(comptime tables: []const SchemaTable) []const SchemaEntry {
     comptime {
@@ -418,11 +272,7 @@ pub fn schemaJson(comptime entries: []const SchemaEntry) []const u8 {
                 if (pi != 0) s = s ++ ",";
                 s = s ++ jsonString(p);
             }
-            s = s ++ "],\"target\":" ++ jsonString(e.target) ++
-                ",\"type\":" ++ jsonString(e.type_label) ++
-                ",\"default\":" ++ e.default ++
-                ",\"range\":" ++ jsonString(e.range) ++
-                ",\"values\":[";
+            s = s ++ "],\"target\":" ++ jsonString(e.target) ++ ",\"type\":" ++ jsonString(e.type_label) ++ ",\"default\":" ++ e.default ++ ",\"range\":" ++ jsonString(e.range) ++ ",\"values\":[";
             for (e.values, 0..) |v, vi| {
                 if (vi != 0) s = s ++ ",";
                 s = s ++ jsonString(v);
@@ -439,21 +289,11 @@ fn schemaEntry(comptime root: type, comptime k: Knob) SchemaEntry {
     comptime {
         var places: []const []const u8 = &.{};
         for (k.places) |p| {
-            places = places ++ &[_][]const u8{
-                if (p.section.len == 0) p.key else p.section ++ "." ++ p.key,
-            };
+            places = places ++ &[_][]const u8{if (p.section.len == 0) p.key else p.section ++ "." ++ p.key};
         }
         var proto: root = .{};
         const v = value(root, &proto, k.target);
-        return .{
-            .places = places,
-            .target = k.target,
-            .type_label = typeLabel(k.kind),
-            .default = fmtDefault(k.kind, @TypeOf(v), v),
-            .range = rangeOf(k.kind),
-            .values = valueLabels(k.kind),
-            .requires = k.requires,
-        };
+        return .{ .places = places, .target = k.target, .type_label = typeLabel(k.kind), .default = fmtDefault(k.kind, @TypeOf(v), v), .range = rangeOf(k.kind), .values = valueLabels(k.kind), .requires = k.requires };
     }
 }
 

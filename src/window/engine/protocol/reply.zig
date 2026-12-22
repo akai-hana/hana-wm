@@ -6,7 +6,6 @@ const scaling = @import("scaling");
 
 pub const WmClass = struct { instance: []const u8, class: []const u8 };
 
-/// Splits "instance\x00class\x00"; trailing nulls trimmed per component.
 pub fn parseWmClass(data: []const u8) ?WmClass {
     const sep = std.mem.indexOfScalar(u8, data, 0) orelse return null;
     const class_raw = if (sep + 1 < data.len) data[sep + 1 ..] else "";
@@ -28,9 +27,6 @@ fn extractFieldPair(fields: [*]const u32, field_count: u32, want: bool, comptime
     return .{ .width = 0, .height = 0 };
 }
 
-/// Parses WM_NORMAL_HINTS into SizeHints; null when unconstrained. PMin/PBase
-/// both raise the floor; PBase stays separate for tiling increment origin.
-/// PAspect uses dwm's y/x min, x/y max convention.
 pub fn parse(fields: [*]const u32, field_count: u32) ?model.SizeHints {
     if (field_count == 0) return null;
     const flags = fields[0];
@@ -47,16 +43,5 @@ pub fn parse(fields: [*]const u32, field_count: u32) ?model.SizeHints {
     const asp_ok = want_asp and field_count >= 15;
     const min_aspect = if (asp_ok and fields[11] > 0) @as(f32, @floatFromInt(fields[12])) / @as(f32, @floatFromInt(fields[11])) else 0.0;
     const max_aspect = if (asp_ok and fields[14] > 0) @as(f32, @floatFromInt(fields[13])) / @as(f32, @floatFromInt(fields[14])) else 0.0;
-    return .{
-        .min_width = @max(min_pair.width, base_pair.width),
-        .min_height = @max(min_pair.height, base_pair.height),
-        .base_width = base_pair.width,
-        .base_height = base_pair.height,
-        .max_width = max_pair.width,
-        .max_height = max_pair.height,
-        .inc_width = inc_pair.width,
-        .inc_height = inc_pair.height,
-        .min_aspect = min_aspect,
-        .max_aspect = max_aspect,
-    };
+    return .{ .min_width = @max(min_pair.width, base_pair.width), .min_height = @max(min_pair.height, base_pair.height), .base_width = base_pair.width, .base_height = base_pair.height, .max_width = max_pair.width, .max_height = max_pair.height, .inc_width = inc_pair.width, .inc_height = inc_pair.height, .min_aspect = min_aspect, .max_aspect = max_aspect };
 }

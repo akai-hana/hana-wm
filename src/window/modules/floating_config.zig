@@ -11,16 +11,13 @@ pub const Config = struct {
     pub fn deinit(_: *Config, _: std.mem.Allocator) void {}
 };
 
-pub const knobs = [_]knob.Knob{
-    knob.knob(&.{knob.place(types.section_drag, "snap_distance")}, "snap_distance", .{ .scalable = 0.0 }),
-};
+pub const knobs = [_]knob.Knob{knob.knob(&.{knob.place(types.section_drag, "snap_distance")}, "snap_distance", .{ .scalable = 0.0 })};
 
 comptime {
     knob.validateTable(Config, &knobs, &.{});
 }
 
 pub const sections = &[_][]const u8{types.section_drag};
-pub const fallback_sections = &[_][]const u8{"drag"};
 
 pub fn parse(allocator: std.mem.Allocator, doc: *parser.Document) !Config {
     var cfg: Config = .{};

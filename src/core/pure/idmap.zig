@@ -1,19 +1,7 @@
 //! Fixed-capacity, allocation-free open-addressed map keyed by u32 window ID.
-//! O(1) expected lookup/insert under fixed capacity; uses tombstones with
-//! in-place rehash on fill. XCB-free.
-//!
-//! Pointer stability: `getPtr` and iterator values point into the slot array.
-//! They stay valid across `get` and overwrites of an existing key, but `remove`
-//! invalidates the removed entry and a new-key `put` that triggers `rehash`
-//! relocates every live entry. A caller holding a pointer or slice across a
-//! possible new-key `put` must re-fetch it.
 
 const std = @import("std");
 
-/// Upper bound on live cache entries (focus-property cache in focus.zig,
-/// border/hints/title cache in title_cache.zig). Beyond the ceiling windows
-/// still work, they fall through to the live X11 path. Lives here because both
-/// caches are `IdMap` instantiations.
 pub const max_window_cache: usize = 512;
 
 pub fn IdMap(comptime V: type, comptime capacity: usize) type {
@@ -23,15 +11,10 @@ pub fn IdMap(comptime V: type, comptime capacity: usize) type {
     return struct {
         const Self = @This();
 
-        /// Slot count is a power of two > capacity so the load factor stays
-        /// below 1 and probing always finds an empty slot.
         const slots = std.math.ceilPowerOfTwo(usize, capacity + 1) catch unreachable;
         const slot_mask = slots - 1;
 
-        /// Window IDs are never 0, so it is the "never used" sentinel.
         const empty: u32 = 0;
-        /// Marks a deleted slot that probing must step over. Both sentinels
-        /// lie outside the 29-bit XID space.
         const tomb: u32 = std.math.maxInt(u32);
 
         keys: [slots]u32 = @splat(empty),
@@ -45,9 +28,6 @@ pub fn IdMap(comptime V: type, comptime capacity: usize) type {
             return @as(usize, @intCast(h >> 32)) & slot_mask;
         }
 
-        /// Slot holding `id`, or null when absent. Stops at the first empty
-        /// slot (tombstones are stepped over). Bounded by `slots` probes so it
-        /// total-returns even if the always-one-empty-slot invariant is lost.
         fn find(self: *const Self, id: u32) ?usize {
             std.debug.assert(id != empty and id != tomb);
             var i = home(id);
@@ -66,25 +46,15 @@ pub fn IdMap(comptime V: type, comptime capacity: usize) type {
             return self.vals[i];
         }
 
-        /// Pointer form of `get`: a pointer to `id`'s stored value, or null.
-        /// Writers update in place through it and readers borrow slices out of
-        /// it (the title-cache contract), so a lookup never copies the value.
         pub fn getPtr(self: *Self, id: u32) ?*V {
             const i = self.find(id) orelse return null;
             return &self.vals[i];
         }
 
-        /// Test seam: `true` when `id` has a live entry.
         pub fn contains(self: *const Self, id: u32) bool {
             return self.find(id) != null;
         }
 
-        /// Inserts or overwrites. Returns false (table untouched) when
-        /// `capacity` live entries are already held.
-        ///
-        /// Overwriting an existing key keeps its slot. Inserting a new key may
-        /// trigger `rehash`, which relocates every live entry (see the
-        /// pointer-stability note at the top of the file).
         pub fn put(self: *Self, id: u32, value: V) bool {
             std.debug.assert(id != empty and id != tomb);
             // One probe pass handles both overwrite and insertion: remember
@@ -131,23 +101,12 @@ pub fn IdMap(comptime V: type, comptime capacity: usize) type {
             return true;
         }
 
-        /// Test seam: number of live entries.
         pub fn count(self: *const Self) usize {
             return self.len;
         }
 
-        /// Same shape as Store.Item, so one loop shape covers both maps.
         pub const Item = struct { key: u32, val: *const V };
 
-        /// Forward iterator over live entries, mirroring Store.Iterator so
-        /// callers can range an IdMap and a Store with the same shape.
-        ///
-        /// Walks the SLOT ARRAY and skips empty and tombstone slots, bounded by
-        /// a live-count countdown. It cannot scan `keys[0..len]`: `put` places
-        /// each entry at a Fibonacci-hashed slot with linear probing, so live
-        /// entries are scattered and a dense prefix scan would return whatever
-        /// unoccupied slots it hit (reading the `empty` sentinel as a live key
-        /// of 0).
         pub const Iterator = struct {
             map: *const Self,
             pos: usize = 0,
@@ -180,8 +139,6 @@ pub fn IdMap(comptime V: type, comptime capacity: usize) type {
             self.tombstones = 0;
         }
 
-        /// Drops tombstones in place by re-inserting the live entries.
-        /// Relocates every live entry, invalidating outstanding pointers.
         fn rehash(self: *Self) void {
             const old_keys = self.keys;
             const old_vals = self.vals;

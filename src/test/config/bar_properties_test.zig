@@ -135,7 +135,7 @@ test "palette references resolve after collectPalette" {
     try testing.expectEqual(types.argb(0xFF_AA0000), cfg.segment_fg.get("cpu").?);
 }
 
-test "P2-64: size=N pins a segment's absolute text size" {
+test "size=N pins a segment's absolute text size" {
     // Style-only single token: props with a size, and no color entry at all
     // (the same early return a bare `underline` takes).
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

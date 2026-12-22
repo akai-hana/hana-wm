@@ -1,19 +1,12 @@
-//! Opt-in per-window X11 event tracing: logs event order for watched windows
-//! (interleaved with WM requests) to diagnose client/WM protocol issues.
-//! Enabled via `HANA_XTRACE=...` or `HANA_XTRACE=*`; zero cost when disabled.
+//! Opt-in per-window X11 event tracing: logs event order and filters inbound/outbound traffic for watched windows.
 
 const std = @import("std");
 const masks = @import("masks");
 const log = std.log.scoped(.trace);
 
-/// Arming state: null = not yet resolved from the environment. Resolving it
-/// lazily keeps getenv off the hot path for the common (disabled) case.
 var watch: ?[]const u32 = null;
 var armed: bool = false;
 
-/// Reads `HANA_XTRACE` once. `*` arms every window (recorded as an empty watch
-/// list, which `watches` reports as always-true); a comma-separated list of
-/// decimal or 0x-prefixed ids arms exactly those.
 fn resolve() void {
     if (armed) return;
     armed = true;
@@ -59,14 +52,11 @@ fn resolve() void {
 
 const gpa = std.heap.c_allocator;
 
-/// True when tracing is armed at all. The hot-path guard: call sites check
-/// this before touching anything else, so the disabled cost is one compare.
 pub fn enabled() bool {
     if (watch == null) resolve();
     return watch != null;
 }
 
-/// True when `win` should be traced. An empty watch list means "all".
 pub fn watches(win: u32) bool {
     if (watch == null) resolve();
     const w = watch orelse return false;
@@ -75,35 +65,17 @@ pub fn watches(win: u32) bool {
     return false;
 }
 
-/// Event name for the raw response type byte, so the log is readable without
-/// keeping an xev session open. Bit 7 (XCB's SendEvent flag) is stripped first:
-/// an EWMH _NET_WM_STATE request arrives as 33 | 0x80, and naming the raw byte
-/// printed "Other" for every one of them -- a trace aimed at browser fullscreen
-/// requests appeared to see no ClientMessage at all.
-const event_names = [_][]const u8{
-    "Other",            "Other",           "KeyPress",         "KeyRelease",       "ButtonPress",
-    "ButtonRelease",    "MotionNotify",    "EnterNotify",      "LeaveNotify",      "FocusIn",
-    "FocusOut",         "KeymapNotify",    "Expose",           "GraphicsExposure", "NoExposure",
-    "VisibilityNotify", "CreateNotify",    "DestroyNotify",    "UnmapNotify",      "MapNotify",
-    "MapRequest",       "ReparentNotify",  "ConfigureNotify",  "ConfigureRequest", "GravityNotify",
-    "ResizeRequest",    "CirculateNotify", "CirculateRequest", "PropertyNotify",   "SelectionClear",
-    "SelectionRequest", "SelectionNotify", "ColormapNotify",   "ClientMessage",    "MappingNotify",
-};
+const event_names = [_][]const u8{ "Other", "Other", "KeyPress", "KeyRelease", "ButtonPress", "ButtonRelease", "MotionNotify", "EnterNotify", "LeaveNotify", "FocusIn", "FocusOut", "KeymapNotify", "Expose", "GraphicsExposure", "NoExposure", "VisibilityNotify", "CreateNotify", "DestroyNotify", "UnmapNotify", "MapNotify", "MapRequest", "ReparentNotify", "ConfigureNotify", "ConfigureRequest", "GravityNotify", "ResizeRequest", "CirculateNotify", "CirculateRequest", "PropertyNotify", "SelectionClear", "SelectionRequest", "SelectionNotify", "ColormapNotify", "ClientMessage", "MappingNotify" };
 
 fn name(t: u8) []const u8 {
     const code = masks.coreEventType(t);
     return if (code < event_names.len) event_names[code] else "Other";
 }
 
-/// Logs one inbound event for `win`. The caller has already decided the event
-/// belongs to a watched window, so this does no filtering itself.
 pub fn inbound(t: u8, win: u32) void {
     log.info("[xtrace] {s} win=0x{x}", .{ name(t), win });
 }
 
-/// Logs a request hana is about to send. `what` names the operation and `arg`
-/// carries whatever the caller already has formatted. Recorded BEFORE the
-/// request so the log order matches the order the server sees.
 pub fn outbound(win: u32, what: []const u8, arg: []const u8) void {
     log.info("[xtrace] -> {s} win=0x{x} {s}", .{ what, win, arg });
 }

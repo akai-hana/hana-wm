@@ -1,11 +1,5 @@
-//! The center-row layout math (bar/render.zig), lifted out of
-//! bar.zig so the budget/share derivation is unit-testable without a
-//! live bar, a DrawContext, or Pango -- the metrics.zig pattern: pure
-//! policy over injected inputs.
-
-// Declared here, next to the imports that make it necessary,
-// rather than in a build.zig table that had to be kept in agreement
-// with them by hand.
+//! Center-row layout math, kept pure so share derivation is unit-testable
+//! without a live bar, DrawContext, or Pango.
 // build-gate: bar
 
 const std = @import("std");

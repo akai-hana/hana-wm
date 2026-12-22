@@ -18,7 +18,7 @@
 //!   must not consume an unmanaged window's request in a way that leaves the
 //!   once-per-process warning latched against later legitimate requests.
 //!   The `_NET_CLOSE_WINDOW` / `_NET_CURRENT_DESKTOP` / `_NET_WM_DESKTOP`
-//!   pager messages (P1-08: advertised, so they must actually work) must
+//!   pager messages (advertised, so they must actually work) must
 //!   reach the shared ICCCM close path, the switchWorkspace hook, and the
 //!   setDesktop hook respectively, with their guards: no close of an
 //!   unmanaged window, no workspace index hana doesn't have.

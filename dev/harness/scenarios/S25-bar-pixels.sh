@@ -1,4 +1,4 @@
-# S25 - bar-pixels: P1-21 golden-pixel capture of the bar window.
+# S25 - bar-pixels: golden-pixel capture of the bar window.
 #
 # No clients and no dynamic readouts (see S25-bar-pixels.config.toml): the
 # bar reaches a fixed picture on its first frame. Two captures spaced 400ms

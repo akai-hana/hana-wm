@@ -10,29 +10,11 @@ const action_names = @import("action_names");
 
 const max_modifier_key_bytes = 16;
 const max_key_name_bytes = 64;
-const mod_map = std.StaticStringMap(u16).initComptime(.{
-    .{ "super", masks.mod_super },
-    .{ "mod4", masks.mod_super },
-    .{ "alt", masks.mod_alt },
-    .{ "mod1", masks.mod_alt },
-    .{ "control", masks.mod_control },
-    .{ "ctrl", masks.mod_control },
-    .{ "shift", masks.mod_shift },
-});
+const mod_map = std.StaticStringMap(u16).initComptime(.{ .{ "super", masks.mod_super }, .{ "mod4", masks.mod_super }, .{ "alt", masks.mod_alt }, .{ "mod1", masks.mod_alt }, .{ "control", masks.mod_control }, .{ "ctrl", masks.mod_control }, .{ "shift", masks.mod_shift } });
 
-const mouse_button_map = std.StaticStringMap(u8).initComptime(.{
-    .{ "button1", 1 }, .{ "left_click", 1 },   .{ "leftclick", 1 },
-    .{ "button2", 2 }, .{ "middle_click", 2 }, .{ "middleclick", 2 },
-    .{ "button3", 3 }, .{ "right_click", 3 },  .{ "rightclick", 3 },
-    .{ "button4", 4 }, .{ "scroll_up", 4 },    .{ "scrollup", 4 },
-    .{ "button5", 5 }, .{ "scroll_down", 5 },  .{ "scrolldown", 5 },
-});
+const mouse_button_map = std.StaticStringMap(u8).initComptime(.{ .{ "button1", 1 }, .{ "left_click", 1 }, .{ "leftclick", 1 }, .{ "button2", 2 }, .{ "middle_click", 2 }, .{ "middleclick", 2 }, .{ "button3", 3 }, .{ "right_click", 3 }, .{ "rightclick", 3 }, .{ "button4", 4 }, .{ "scroll_up", 4 }, .{ "scrollup", 4 }, .{ "button5", 5 }, .{ "scroll_down", 5 }, .{ "scrolldown", 5 } });
 
-const GlobEntry = struct {
-    key: []const u8,
-    ws_idx: u16,
-    owned: bool,
-};
+const GlobEntry = struct { key: []const u8, ws_idx: u16, owned: bool };
 const max_glob_expansion: usize = 256;
 
 fn singleGlobEntry(allocator: std.mem.Allocator, key: []const u8) ![]GlobEntry {
@@ -41,13 +23,7 @@ fn singleGlobEntry(allocator: std.mem.Allocator, key: []const u8) ![]GlobEntry {
     return e;
 }
 
-fn appendExpandedEntry(
-    allocator: std.mem.Allocator,
-    entries: *std.ArrayList(GlobEntry),
-    prefix: []const u8,
-    suffix: []const u8,
-    token: []const u8,
-) !void {
+fn appendExpandedEntry(allocator: std.mem.Allocator, entries: *std.ArrayList(GlobEntry), prefix: []const u8, suffix: []const u8, token: []const u8) !void {
     if (entries.items.len >= max_glob_expansion) return;
     const k = try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ prefix, token, suffix });
     entries.append(allocator, .{ .key = k, .ws_idx = @intCast(entries.items.len + 1), .owned = true }) catch |err| {
@@ -56,14 +32,7 @@ fn appendExpandedEntry(
     };
 }
 
-fn expandRangeToken(
-    allocator: std.mem.Allocator,
-    entries: *std.ArrayList(GlobEntry),
-    key_pattern: []const u8,
-    prefix: []const u8,
-    suffix: []const u8,
-    t: []const u8,
-) !void {
+fn expandRangeToken(allocator: std.mem.Allocator, entries: *std.ArrayList(GlobEntry), key_pattern: []const u8, prefix: []const u8, suffix: []const u8, t: []const u8) !void {
     // Count in u16 so endpoint 0xFF cannot overflow the loop counter.
     const start: u16 = t[0];
     const end: u16 = t[2];
@@ -108,12 +77,7 @@ fn expandGlobKeys(allocator: std.mem.Allocator, key_pattern: []const u8) ![]Glob
     return try entries.toOwnedSlice(allocator);
 }
 
-fn resolveAndParseAction(
-    allocator: std.mem.Allocator,
-    cmd: []const u8,
-    ws_idx: u16,
-    kill_placeholder: ?[]const u8,
-) !types.Action {
+fn resolveAndParseAction(allocator: std.mem.Allocator, cmd: []const u8, ws_idx: u16, kill_placeholder: ?[]const u8) !types.Action {
     const effective: []const u8 = if (kill_placeholder) |kp| blk: {
         if (std.mem.indexOf(u8, cmd, "{kill}") != null)
             break :blk try std.mem.replaceOwned(u8, allocator, cmd, "{kill}", kp);
@@ -128,12 +92,7 @@ fn resolveAndParseAction(
     return action_names.parseAction(allocator, effective);
 }
 
-fn actionFromValue(
-    allocator: std.mem.Allocator,
-    value: parser.Value,
-    ws_idx: u16,
-    kill: ?[]const u8,
-) !?types.Action {
+fn actionFromValue(allocator: std.mem.Allocator, value: parser.Value, ws_idx: u16, kill: ?[]const u8) !?types.Action {
     return switch (value) {
         .array => |arr| {
             const items = arr.list.items;
@@ -207,12 +166,7 @@ fn splitParallel(allocator: std.mem.Allocator, cmd: []const u8, out: *std.ArrayL
     return n_sep;
 }
 
-fn resolveElement(
-    allocator: std.mem.Allocator,
-    cmd: []const u8,
-    ws_idx: u16,
-    kill: ?[]const u8,
-) !types.Action {
+fn resolveElement(allocator: std.mem.Allocator, cmd: []const u8, ws_idx: u16, kill: ?[]const u8) !types.Action {
     var frags: std.ArrayList([]const u8) = .empty;
     defer frags.deinit(allocator);
     const n_sep = try splitParallel(allocator, cmd, &frags);
@@ -235,11 +189,7 @@ fn resolveElement(
     return .{ .parallel = try group.toOwnedSlice(allocator) };
 }
 
-fn resolveModPlaceholder(
-    allocator: std.mem.Allocator,
-    key: []const u8,
-    mod_placeholder: ?[]const u8,
-) ![]const u8 {
+fn resolveModPlaceholder(allocator: std.mem.Allocator, key: []const u8, mod_placeholder: ?[]const u8) ![]const u8 {
     if (mod_placeholder) |mod|
         if (std.ascii.startsWithIgnoreCase(key, "mod+"))
             return try std.fmt.allocPrint(allocator, "{s}+{s}", .{ mod, key["mod+".len..] });
@@ -291,10 +241,7 @@ pub fn parseKeybindings(allocator: std.mem.Allocator, doc: *parser.Document, cfg
     }
 }
 
-const BindResult = union(enum) {
-    keyboard: struct { modifiers: u16, keysym: u32 },
-    mouse: struct { modifiers: u16, button: u8 },
-};
+const BindResult = union(enum) { keyboard: struct { modifiers: u16, keysym: u32 }, mouse: struct { modifiers: u16, button: u8 } };
 
 fn parseBindString(str: []const u8) !BindResult {
     var modifiers: u16 = 0;

@@ -8,8 +8,6 @@
 //! prevent. `foldProbes` reports each consumed probe's index so the production
 //! caller classifies width-stable vs width-changing requests in the same pass.
 
-// Declared here, next to the import that makes it necessary, rather than in
-// a build.zig table that had to be kept in agreement with them by hand.
 // build-gate: bar
 
 const std = @import("std");

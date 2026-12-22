@@ -16,9 +16,9 @@
 //! config, so the bar never asks it for width or a draw; its hooks are real,
 //! copy-pasteable code that neither claims a slot nor paints anything. Drop
 //! it into `src/bar/modules/` and `zig build test` stays identical — that is
-//! the contract's litmus test. `zig build check` additionally compiles every
-//! file here against the real modules (the `check-plugin-template` step in
-//! build.zig), so contract drift self-fails.
+//! the contract's litmus test. Copying it into the tree also makes
+//! `zig build check` compile it through the generated `bar_modules` registry,
+//! so contract drift fails there.
 //!
 //! The shared bar vocabulary (Frame, Env, DrawCtx, BarHandlers, title
 //! snapshot types) lives in src/bar/engine/segment.zig — import it with
@@ -151,8 +151,7 @@ pub fn onClick(ctx: *const contract.ClickCtx) bool {
 /// when the scroll was consumed. Declared but deliberately NOT bound in
 /// `module` below: the bar routes a wheel event to the FIRST scroll-binding
 /// segment at those bounds and stops, so an inert stub would shadow a real
-/// one. Bind `.onScroll = onScroll` when your segment actually scrolls —
-/// `zig build check-plugin-template` checks this signature either way.
+/// one. Bind `.onScroll = onScroll` when your segment actually scrolls.
 pub fn onScroll(dir: i8, redraw: *const fn () void) bool {
     _ = dir;
     _ = redraw;
@@ -162,7 +161,6 @@ pub fn onScroll(dir: i8, redraw: *const fn () void) bool {
 /// Width-report sink: the bar tells you the width it actually painted after
 /// every draw, so your reservation follows your content. Only bind it if you
 /// remember a painted width — the bar records it for you when you don't.
-/// Checked by the template gate either way.
 pub fn onPainted(width: u16) void {
     _ = width;
 }
@@ -203,17 +201,11 @@ pub const module: @import("bar.contract").Segment = .{
     .onPollWakeup = onPollWakeup,
     .secondsElapsed = secondsElapsed,
     .invalidate = invalidate,
-    // Configured-segment hooks. Bound here (not left commented) because
-    // `zig build check-plugin-template` compiles this file and the generated
-    // wrapper only reaches the fields a `module` value actually BINDS: a
-    // hook left commented has its signature never checked, so it can silently
-    // drift from `bar_contract` — which is what left `draw` returning an
-    // advanced x for years while the contract wanted `anyerror!Painted`, and
-    // `onClick` positional while every caller passed one `*const ClickCtx`.
-    // Binding them makes that class of drift a configure error. A real
-    // segment is config-selectable only when its `.name` appears in
-    // `[bar] segments`, so binding here changes no shipped behaviour; drop a
-    // field you do not want and you are back to the unchecked state.
+    // Configured-segment hooks. Bound here (not left commented) so the
+    // template stays wired to the real hook signatures; a real segment is
+    // config-selectable only when its `.name` appears in `[bar] segments`,
+    // so binding here changes no shipped behaviour. Drop a field you do not
+    // want and it is simply never dispatched.
     .measureString = measureString, // (clock convention) reserved width
     .naturalWidth = naturalWidth,
     .draw = draw,

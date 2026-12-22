@@ -1,5 +1,4 @@
-//! X event dispatch and main poll loop: X11 events, OS signals, config reload,
-//! and timer sources.
+//! X event dispatch and main poll loop: X11 events, OS signals, config reload, timers, spawns, and reexec handoff.
 
 const std = @import("std");
 
@@ -38,11 +37,7 @@ const EventHandler = *const fn (event: *anyopaque) void;
 // Single event table: handler and window-field offset are generated at comptime,
 // so dispatch and trace tables cannot drift. A null handler is trace-only; a null
 // offset means the event has no window (MappingNotify).
-const EventSpec = struct {
-    code: u8,
-    handler: ?EventHandler,
-    window_offset: ?u8,
-};
+const EventSpec = struct { code: u8, handler: ?EventHandler, window_offset: ?u8 };
 
 const event_specs = [_]EventSpec{
     .{ .code = xcb.XCB_ENTER_NOTIFY, .handler = asHandler(window.handleEnterNotify), .window_offset = 12 },
@@ -71,7 +66,6 @@ const event_specs = [_]EventSpec{
     .{ .code = xcb.XCB_CIRCULATE_NOTIFY, .handler = null, .window_offset = 8 },
 };
 
-/// Dispatch table size covering every core event code up to MappingNotify (34).
 const dispatch_table_len = 36;
 
 comptime {
@@ -96,7 +90,6 @@ const window_offset_table = blk: {
     break :blk table;
 };
 
-/// Casts a `fn(*T) void` handler to `EventHandler` after a comptime shape check.
 inline fn asHandler(comptime f: anytype) EventHandler {
     const info = @typeInfo(@TypeOf(f)).@"fn";
     if (info.param_types.len != 1)
@@ -123,7 +116,6 @@ fn handleConfigureNotify(event: *anyopaque) void {
     window.dispatchAll(.notifyConfigureIfPending, .{ e.window, e.width, e.height });
 }
 
-/// `pub` for the destroy test.
 pub fn handleDestroyNotify(event: *anyopaque) void {
     window.handleDestroyNotify(core.eventCast(*xcb.xcb_destroy_notify_event_t, event));
 }
@@ -134,19 +126,13 @@ fn handleMappingNotify(event: *anyopaque) void {
         keybinds.grabKeybindings(keybinds.resolvedKeybinds());
 }
 
-/// True for the RandR extension event window (base and base+1). `code` must
-/// already have the SendEvent bit stripped.
 fn isRandrEvent(code: u8) bool {
     const r = hz.randrFirstEvent();
     return r != 0 and code >= r and code <= r + 1;
 }
 
-/// Pure routing decision, testable without an X connection. `.unknown` is past
-/// the core table; `.ignore` is a known code with no handler.
 pub const Route = enum { core, randr, ignore, unknown };
 
-/// Routes a raw event byte. Bit 7 is the SendEvent flag and is stripped first:
-/// EWMH clients send events like _NET_WM_STATE via XSendEvent (33 | 0x80).
 pub fn routeFor(event_type: u8) Route {
     const code = masks.coreEventType(event_type);
     if (isRandrEvent(code)) return .randr;
@@ -184,7 +170,6 @@ fn dispatchOwned(event: *anyopaque) void {
     dispatch(t, event);
 }
 
-/// Window id for trace filtering, read via the generated offset table.
 pub fn eventWindowFor(t: u8, event: *anyopaque) u32 {
     const raw: [*]const u8 = @ptrCast(event);
     const code = masks.coreEventType(t);
@@ -192,8 +177,7 @@ pub fn eventWindowFor(t: u8, event: *anyopaque) u32 {
         window_offset_table[code] orelse return no_window
     else
         return no_window;
-    return @as(u32, raw[base]) | (@as(u32, raw[base + 1]) << 8) |
-        (@as(u32, raw[base + 2]) << 16) | (@as(u32, raw[base + 3]) << 24);
+    return @as(u32, raw[base]) | (@as(u32, raw[base + 1]) << 8) | (@as(u32, raw[base + 2]) << 16) | (@as(u32, raw[base + 3]) << 24);
 }
 
 pub const no_window: u32 = 0;
@@ -225,15 +209,7 @@ fn execReexecSession(path: []const u8) !void {
     process.execNext(exec_handoff);
 }
 
-/// Shared drain for the batch poll and queued-event loops. Motion runs collapse
-/// to their newest member; the terminating non-motion is charged and dispatched
-/// immediately after it to preserve order.
-fn drainEvents(
-    conn: core.Connection,
-    budget: *usize,
-    comptime cap: usize,
-    comptime pull: anytype,
-) void {
+fn drainEvents(conn: core.Connection, budget: *usize, comptime cap: usize, comptime pull: anytype) void {
     while (budget.* < cap) {
         const event = pull(conn) orelse break;
         budget.* += 1;
@@ -259,16 +235,7 @@ fn isMotion(e: *xcb.xcb_generic_event_t) bool {
     return code == xcb.XCB_MOTION_NOTIFY;
 }
 
-/// Collapses a motion run: adopts newer motions into `newest` and charges
-/// budget; returns the first non-motion undelivered/unclaimed in `pause`.
-pub fn collapseMotionRun(
-    newest: anytype,
-    pause: *?*xcb.xcb_generic_event_t,
-    conn: core.Connection,
-    budget: *usize,
-    comptime cap: usize,
-    comptime pull: anytype,
-) void {
+pub fn collapseMotionRun(newest: anytype, pause: *?*xcb.xcb_generic_event_t, conn: core.Connection, budget: *usize, comptime cap: usize, comptime pull: anytype) void {
     while (budget.* < cap) {
         const next = pull(conn) orelse break;
         if (!isMotion(next)) {
@@ -308,11 +275,9 @@ fn handleXcbEvents() void {
     _ = xcb.xcb_flush(conn);
 }
 
-/// Latch for once-per-burst poll-error logging; every failure still backs off.
 pub const PollBackoff = struct {
     latched: bool = false,
 
-    /// Returns true once per failure burst (caller logs only on the leading edge).
     pub fn note(self: *PollBackoff, failed: bool) bool {
         if (!failed) {
             self.latched = false;
@@ -330,12 +295,9 @@ fn pollBackoffSleep() void {
 
 const poll_error_backoff_ms = 75;
 
-/// Whether a poll wake must drain X events this iteration: X readable, or a
-/// signal/spawn/timeout wake during which X events could have arrived.
 pub fn shouldDrainX(xcb_revents: i16, signal_revents: i16, spawn_ready: bool, ready: usize) bool {
     const poll_in = std.posix.POLL.IN;
-    return (xcb_revents & poll_in) != 0 or
-        (signal_revents & poll_in) != 0 or spawn_ready or ready == 0;
+    return (xcb_revents & poll_in) != 0 or (signal_revents & poll_in) != 0 or spawn_ready or ready == 0;
 }
 
 pub fn run() void {
@@ -382,10 +344,7 @@ pub fn run() void {
             .INTR => continue,
             else => |err| {
                 if (poll_backoff.note(true)) {
-                    log.err("poll error: {s}; backing off {d}ms per failed iteration", .{
-                        @errorName(std.posix.unexpectedErrno(err)),
-                        poll_error_backoff_ms,
-                    });
+                    log.err("poll error: {s}; backing off {d}ms per failed iteration", .{ @errorName(std.posix.unexpectedErrno(err)), poll_error_backoff_ms });
                 }
                 pollBackoffSleep();
                 continue;
@@ -442,11 +401,8 @@ pub fn run() void {
     }
 }
 
-/// One timer source: null means no wakeup wanted, otherwise milliseconds.
 pub const Source = *const fn () ?i32;
 
-/// Registered timer sources, reduced on demand (multiple sources may narrow
-/// the deadline, so all are consulted).
 pub const Timers = struct {
     sources: []const Source,
 

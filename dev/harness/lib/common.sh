@@ -87,7 +87,7 @@ settle() {
 	sleep "$(awk "BEGIN{print ${1:-$HW_SETTLE_MS}/1000}")"
 }
 
-# D22/P2-75: condition polling with deadlines, replacing fixed sleeps.
+# Condition polling with deadlines, replacing fixed sleeps.
 # Every helper polls up to ${2:-5} seconds and fails loudly with the
 # OBSERVED state against what was expected -- a hang and a silent early
 # pass both lose the diagnosis.
@@ -210,7 +210,7 @@ check_borders() {
 	[ "$_fail" = "0" ] || return 1
 }
 
-# P1-11 server-truth gate: the named dialog's client rect must equal the
+# Server-truth gate: the named dialog's client rect must equal the
 # dialog centered over the named parent's client rect -- the
 # WM_TRANSIENT_FOR placement (the centering math itself is pinned
 # headlessly by model_test's centerRectIn test). Fail-loud like check_borders.
@@ -267,7 +267,7 @@ focused_from_dump() {
 }
 
 # Assert the focus captured by the most recent state_dump against a named
-# harness client (or the literal `null`). P1-42: the golden compare checks
+# harness client (or the literal `null`). The golden compare checks
 # only the LAST occurrence per field (tail -1), so an intermediate focus
 # flip goes unasserted there -- these helpers pin it at the point of use.
 # focused_mid: an in-scenario (mid-run) expectation; focused_final: an
@@ -328,7 +328,7 @@ client_geom() {
 	fi
 }
 
-# P1-21 golden-pixel gate: capture the bar window as a normalized cell-ink
+# Golden-pixel gate: capture the bar window as a normalized cell-ink
 # grid -> $HW_OUT/bar.norm (compared against golden/<sc>/bar.norm by
 # run-scenario.sh's semantic diff, same as the borders assertion).
 #

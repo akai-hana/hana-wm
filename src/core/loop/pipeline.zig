@@ -1,6 +1,4 @@
-//! Model-pipeline glue: owns the global Model, builds reconcile.Ctx per tick,
-//! exposes slot entry points and reconcile hooks. The X-free half lives in
-//! core/model.zig and tiling/.
+//! Model-pipeline glue: owns the global Model, builds reconcile.Ctx per tick, runs sync/reconcile/grab phases, and exposes layout queries.
 
 const std = @import("std");
 const model_mod = @import("model");
@@ -31,22 +29,16 @@ pub fn init() void {
     reconcile.init();
 }
 
-/// Clear every workspace's focus MRU. Boot zeroing already clears it; this is
-/// for the window layer's deinit/init reset discipline, which cycles without a
-/// pipeline re-init. Gated so pre-model callers no-op.
 pub fn clearFocusMru() void {
     if (!core.isModelReady()) return;
     for (&instance.ws) |*s| s.focus_mru.clear();
 }
 
-/// READ-ONLY access to the WM model: the compiler is the mutation tripwire.
 pub inline fn state() *const model_mod.Model {
     if (!core.isModelReady()) @panic("pipeline.state() called before init()");
     return &instance;
 }
 
-/// MUTABLE access to the WM model. Deliberately bumps NO fact revision; the
-/// bump policy lives with the model-owner role.
 pub inline fn mut() *model_mod.Model {
     if (!core.isModelReady()) @panic("pipeline.mut() called before init()");
     return &instance;
@@ -62,8 +54,6 @@ pub inline fn getCurrentVariantIdx() usize {
     return @intCast(state().viewParamsConst().variant_idx);
 }
 
-/// Resolves a config layout name to a registry index, collapsing to
-/// `port.default_kind` when the name does not resolve (loudly).
 pub fn defaultIndexForLayoutName(name: []const u8) u8 {
     if (comptime !build_options.has_tiling) return port.default_kind;
     return port.kindFallingBack(&layout, name, port.default_kind);
@@ -71,14 +61,12 @@ pub fn defaultIndexForLayoutName(name: []const u8) u8 {
 
 var g_sink: xcb_sink.XcbSink = undefined;
 
-/// The shared XCB sink for grab-free wire-write paths.
 pub inline fn syncSink() sink.Sink {
     return (&g_sink).sink();
 }
 
 var g_ctx: reconcile.Ctx = undefined;
 
-/// Builds the per-retile Ctx from live state. Only valid after init().
 fn ctx() *reconcile.Ctx {
     // Inside a server grab the ctx belongs to the operation that took the grab:
     // rebuilding it would recompute workarea/bar_win under a committed body and
@@ -87,18 +75,7 @@ fn ctx() *reconcile.Ctx {
     const cs = core.getState();
     const m = state();
     const screen_h = cs.screen.height_in_pixels;
-    const env: port.Env = if (comptime !build_options.has_tiling) .{
-        .margins = .{ .gap = 0, .border = 0 },
-        .min_dim = types.default_min_window_dim,
-        .primary_on_right = false,
-    } else .{
-        .margins = .{
-            .gap = scaling.scaleBorderWidth(cs.config.tiling.gap_width, screen_h),
-            .border = core.borderWidth(),
-        },
-        .min_dim = cs.config.tiling.min_window_dim,
-        .primary_on_right = cs.config.tiling.master_side == .right,
-    };
+    const env: port.Env = if (comptime !build_options.has_tiling) .{ .margins = .{ .gap = 0, .border = 0 }, .min_dim = types.default_min_window_dim, .primary_on_right = false } else .{ .margins = .{ .gap = scaling.scaleBorderWidth(cs.config.tiling.gap_width, screen_h), .border = core.borderWidth() }, .min_dim = cs.config.tiling.min_window_dim, .primary_on_right = cs.config.tiling.master_side == .right };
     g_ctx = .{
         .sink = syncSink(),
         .screen = .{ .x = 0, .y = 0, .width = cs.screen.width_in_pixels, .height = screen_h },
@@ -112,8 +89,6 @@ fn ctx() *reconcile.Ctx {
     return &g_ctx;
 }
 
-/// Scroll viewport duties applied at the single reconcile choke point via the
-/// active provider's preReconcile hook.
 fn preReconcileDuties() void {
     if (layout.count == 0) return;
     // Internal choke point: writes through window_state_ops.applyViewParamsDelta.
@@ -125,16 +100,11 @@ fn preReconcileDuties() void {
     window_state_ops.applyViewParamsDelta(&instance, next);
 }
 
-/// The ctx of the grab currently in flight, for a hook that must queue writes
-/// into somebody else's atomic bracket. Asserts a grab IS held and deliberately
-/// does NOT run pre-reconcile duties.
 pub fn currentCtx() *reconcile.Ctx {
     assertGrab(grab_depth > 0);
     return &g_ctx;
 }
 
-/// Nesting depth of the server grab. `XGrabServer` is NOT reentrant: a nested
-/// grab followed by an ungrab would release the OUTER grab too.
 var grab_depth: u32 = 0;
 
 inline fn assertGrab(cond: bool) void {
@@ -143,24 +113,18 @@ inline fn assertGrab(cond: bool) void {
     }
 }
 
-/// Server-grab ownership as a token: taking it grabs, dropping it ungrabs AND
-/// flushes. The ctx is built when the grab is taken, so every wire write and
-/// reconcile inside the bracket is computed against one ctx.
 pub const ScopedGrab = struct {
     c: ?*reconcile.Ctx,
     s: sink.Sink,
 
-    /// Releases the grab and flushes. Panics on double release.
     pub fn deinit(self: ScopedGrab) void {
         if (grab_depth == 0) @panic("ScopedGrab.deinit: grab already released");
         grab_depth -= 1;
         self.s.ungrabAndFlush();
     }
 
-    /// Flushless reconcile inside this bracket, against this token's ctx.
     pub fn reconcileNow(self: ScopedGrab, o: reconcile.Opts) void {
-        const c = self.c orelse
-            @panic("ScopedGrab.reconcileNow: token has no reconcile ctx (use grabScoped)");
+        const c = self.c orelse @panic("ScopedGrab.reconcileNow: token has no reconcile ctx (use grabScoped)");
         // Refresh screen-derived fields from live state immediately before geometry
         // is emitted: a surface can change what it claims while the grab is held.
         c.workarea = usable_area.workArea(core.getState().screen);
@@ -170,7 +134,6 @@ pub const ScopedGrab = struct {
     }
 };
 
-/// Takes the server grab, building the reconcile ctx first.
 pub fn grabScoped() ScopedGrab {
     assertGrab(grab_depth == 0);
     preReconcileDuties();
@@ -181,8 +144,6 @@ pub fn grabScoped() ScopedGrab {
     return .{ .c = c, .s = s };
 }
 
-/// Takes the server grab WITHOUT a reconcile ctx, for atomic wire writes with
-/// no geometry pass (the bar config reload).
 pub fn grabOnly() ScopedGrab {
     assertGrab(grab_depth == 0);
     const s = syncSink();
@@ -191,14 +152,8 @@ pub fn grabOnly() ScopedGrab {
     return .{ .c = null, .s = s };
 }
 
-const retile_prof = profile.WindowedProfiler(
-    build_options.profile_key,
-    "[RETILE_PROF] last {} grab-retiles: avg={d:.0}ns min={d}ns max={d}ns",
-    std.log.info,
-);
+const retile_prof = profile.WindowedProfiler(build_options.profile_key, "[RETILE_PROF] last {} grab-retiles: avg={d:.0}ns min={d}ns max={d}ns", std.log.info);
 
-/// The default reconcile entry: bump the WINDOW fact first, then reconcile
-/// under a fresh server grab with the given opts.
 pub inline fn reconcileGrab(o: reconcile.Opts) void {
     core.window.bump();
     const t0: i128 = if (retile_prof.enabled) core.monotonicNs() else 0;
@@ -210,15 +165,7 @@ pub inline fn reconcileGrab(o: reconcile.Opts) void {
 
 pub const FocusOrder = enum { before, after };
 
-/// Grab server, run the focus transition, reconcile, then ungrabAndFlush.
-/// `duty` runs inside the grab after focus and before reconcile on `.before`.
-/// Deliberately does NOT bump the window fact.
-pub inline fn reconcileGrabFocus(
-    o: reconcile.Opts,
-    t: focus.FocusTransition,
-    order: FocusOrder,
-    duty: ?*const fn () void,
-) void {
+pub inline fn reconcileGrabFocus(o: reconcile.Opts, t: focus.FocusTransition, order: FocusOrder, duty: ?*const fn () void) void {
     if (order == .after and duty != null)
         @panic("reconcileGrabFocus: duty is only supported with FocusOrder.before");
     const g = grabScoped();

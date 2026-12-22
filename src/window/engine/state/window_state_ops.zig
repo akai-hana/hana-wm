@@ -23,8 +23,6 @@ pub fn unregister(m: *model.Model, win: model.WindowId) void {
     if (m.focused == win) m.focused = null;
 }
 
-/// Applies a pre-reconcile delta to the shown view's params (all-view copy when
-/// active, else current workspace).
 pub fn applyViewParamsDelta(m: *model.Model, delta: model.LayoutParams) void {
     m.viewParams().* = delta;
 }

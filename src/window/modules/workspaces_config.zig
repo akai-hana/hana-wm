@@ -18,37 +18,19 @@ pub const Config = struct {
     }
 };
 
-pub const knobs = [_]knob.Knob{
-    knob.knob(&.{ knob.place(types.section_bar_modules_workspaces, "count"), knob.place(types.section_workspaces, "count") }, "count", .{ .int = .{ .T = u8, .min = 1, .max = model.max_workspaces } }),
-    knob.knob(&.{knob.place(types.section_workspaces, "pinning")}, "pinning", .b),
-};
+pub const knobs = [_]knob.Knob{ knob.knob(&.{ knob.place(types.section_bar_modules_workspaces, "count"), knob.place(types.section_workspaces, "count") }, "count", .{ .int = .{ .T = u8, .min = 1, .max = model.max_workspaces } }), knob.knob(&.{knob.place(types.section_workspaces, "pinning")}, "pinning", .b) };
 
 comptime {
     knob.validateTable(Config, &knobs, &.{});
 }
 
-pub const sections = &[_][]const u8{
-    types.section_workspaces,
-    types.section_workspace_rules,
-    types.section_rules,
-};
+pub const sections = &[_][]const u8{ types.section_workspaces, types.section_workspace_rules, types.section_rules };
 
-pub const section_prefixes = &[_][]const u8{
-    types.section_prefix_workspace_rules,
-    types.section_prefix_rules,
-};
+pub const section_prefixes = &[_][]const u8{ types.section_prefix_workspace_rules, types.section_prefix_rules };
 
-pub const inert_families = &[_]types.InertFamily{
-    .{ .parent = types.section_rules, .child_prefix = types.section_prefix_rules },
-    .{ .parent = types.section_workspace_rules, .child_prefix = types.section_prefix_workspace_rules },
-};
+pub const inert_families = &[_]types.InertFamily{ .{ .parent = types.section_rules, .child_prefix = types.section_prefix_rules }, .{ .parent = types.section_workspace_rules, .child_prefix = types.section_prefix_workspace_rules } };
 
-pub const accumulate_exempt = &[_]types.SectionKey{
-    .{ .section = types.section_workspace_rules },
-    .{ .section = types.section_rules },
-};
-
-pub const fallback_sections = &[_][]const u8{ "workspaces", "workspace", "rules" };
+pub const accumulate_exempt = &[_]types.SectionKey{ .{ .section = types.section_workspace_rules }, .{ .section = types.section_rules } };
 
 pub fn parse(allocator: std.mem.Allocator, doc: *parser.Document) !Config {
     var cfg: Config = .{};
@@ -71,11 +53,7 @@ fn checkWorkspaceBound(ws_1based: usize, context: []const u8, max: usize) bool {
 fn addRule(allocator: std.mem.Allocator, cfg: *Config, class_name: []const u8, ws_1based: ?usize) !void {
     const copy = try allocator.dupe(u8, class_name);
     errdefer allocator.free(copy);
-    try cfg.rules.append(allocator, .{
-        .class_name = copy,
-        .workspace = if (ws_1based) |w| @intCast(w - 1) else 0,
-        .float = (ws_1based == null),
-    });
+    try cfg.rules.append(allocator, .{ .class_name = copy, .workspace = if (ws_1based) |w| @intCast(w - 1) else 0, .float = (ws_1based == null) });
 }
 
 pub fn parseRules(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *Config) !void {

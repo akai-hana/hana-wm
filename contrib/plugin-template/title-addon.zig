@@ -6,8 +6,8 @@
 //!     cp contrib/plugin-template/title-addon.zig src/bar/modules/title/myscroller.zig
 //!
 //! then edit the TODO markers. Nothing else needs to change:
-//! build.zig's sub-registry generation (`title_subs`) picks the file
-//! up from FILE PRESENCE plus the `pub const sub` self-declaration.
+//! build.zig's sub-registry generation (`bar.title_subs`) picks the file
+//! up from its `pub const sub` export.
 //!
 //! AT MOST ONE scroller addon may exist: the title core guards
 //! `title_subs.subs.len <= 1` at comptime (a second `Scroller`
@@ -33,8 +33,8 @@
 //! does not restart when its slot jitters. Titles that fit their slot
 //! are drawn statically and the scroller stays inert (`active = false`).
 //!
-//! `check-plugin-template` compiles this file against the real title
-//! module, so contract drift self-fails on `zig build check`.
+//! contrib/ and is not part of the build; copy it beside the title core
+//! and `zig build check` type-checks it through `bar.title_subs`.
 
 const title = @import("bar.title");
 
@@ -98,7 +98,7 @@ fn pollDeadlineMs(now_ms: i64, hz: f64) i32 {
 }
 
 /// This module's title-scroller addon binding. Membership in
-/// `title_subs.subs` comes from file presence alone (build.zig's
+/// `bar.title_subs.subs` comes from file presence alone (build.zig's
 /// sub-registry generation), so dropping this file degrades the
 /// title to its built-in static (ellipsis) rendering with zero
 /// core edits — and, per the singleton guard above, at most one

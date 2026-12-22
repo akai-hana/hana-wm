@@ -1,4 +1,4 @@
-# S26 - tiled edge-drag (D26): a Super+Button1 press on the master's right
+# S26 - tiled edge-drag: a Super+Button1 press on the master's right
 # boundary adjusts primary_width in place -- both windows stay tiled --
 # while a CENTER press with the same button still detaches to floating.
 # Geometry at 1280x800 minus the 20px bottom bar: A=master 620x756+8+8,

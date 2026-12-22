@@ -1,5 +1,4 @@
-//! Title bar segment: focused window title on the status bar, with a split
-//! view when minimized windows are present.
+//! Title bar segment: focused window title on the status bar, with split-cell rendering, ellipsis, and an open scroller addon seam.
 
 const hz = @import("hz");
 
@@ -12,30 +11,9 @@ const vocab = @import("vocab");
 const contract = @import("bar.contract");
 const core = @import("core");
 
-/// The whole scroll decoration for one frame.
-pub const Scroll = struct {
-    /// Sub-pixel x offset for the title head (0 = resting).
-    off: f32,
-    /// Period in px: the offset wraps at this, and the scrolled run is
-    /// [x0, x0 + cycle).
-    cycle: f32,
-    /// True when this frame renders through the scroller, including the
-    /// first overflowing frame at offset 0.
-    active: bool,
-};
+pub const Scroll = struct { off: f32, cycle: f32, active: bool };
 
-pub const Scroller = struct {
-    /// `enabled` is the config enable bit; the scroller owns overflow and
-    /// hysteresis.
-    offsetFor: *const fn (win: u32, title: []const u8, text_w: u16, avail_w: u16, enabled: bool, speed_px_s: u16, gap_px: u16, now_ms: i64) Scroll,
-    /// Rebase the motion clock at the next `offsetFor` so a hidden gap does
-    /// not teleport the marquee.
-    pivot: *const fn () void,
-    /// Next frame deadline in ms at refresh rate `hz`, or -1 when idle.
-    pollDeadlineMs: *const fn (now_ms: i64, hz: f64) i32,
-    /// Stop motion immediately until a draw re-activates it.
-    retire: *const fn () void,
-};
+pub const Scroller = struct { offsetFor: *const fn (win: u32, title: []const u8, text_w: u16, avail_w: u16, enabled: bool, speed_px_s: u16, gap_px: u16, now_ms: i64) Scroll, pivot: *const fn () void, pollDeadlineMs: *const fn (now_ms: i64, hz: f64) i32, retire: *const fn () void };
 
 pub const Binding = Scroller;
 const subs = @import("bar.title_subs").subs;
@@ -70,21 +48,11 @@ fn overlayActive() bool {
     return if (overlay) |o| o.is_active() else false;
 }
 
-const SegmentGeometry = struct {
-    seg_x: u16,
-    seg_w: u16,
-    text_x: u16,
-    avail_w: u16,
-};
+const SegmentGeometry = struct { seg_x: u16, seg_w: u16, text_x: u16, avail_w: u16 };
 
 const title_lead_px: u16 = 4;
 
-pub const TitleCell = struct {
-    window: u32,
-    title: []const u8,
-    minimized: bool,
-    focused: bool,
-};
+pub const TitleCell = struct { window: u32, title: []const u8, minimized: bool, focused: bool };
 
 fn isFocused(focused: ?u32, win: u32) bool {
     return focused != null and focused.? == win;
@@ -93,19 +61,10 @@ fn isFocused(focused: ?u32, win: u32) bool {
 pub fn singleCell(snapshot: vocab.TitleSnapshot) ?TitleCell {
     if (snapshot.entries.len == 0) return null;
     const entry = snapshot.entries[0];
-    return .{
-        .window = entry.window,
-        .title = entry.title,
-        .minimized = snapshot.minimized_set.contains(entry.window),
-        .focused = isFocused(snapshot.focused_window, entry.window),
-    };
+    return .{ .window = entry.window, .title = entry.title, .minimized = snapshot.minimized_set.contains(entry.window), .focused = isFocused(snapshot.focused_window, entry.window) };
 }
 
-/// Shared body of all title draw entry points.
-fn drawInner(
-    ctx: vocab.TitleRenderContext,
-    snapshot: vocab.TitleSnapshot,
-) u16 {
+fn drawInner(ctx: vocab.TitleRenderContext, snapshot: vocab.TitleSnapshot) u16 {
     const end_x = ctx.start_x + ctx.width;
     if (ctx.width == 0 or snapshot.entries.len == 0) {
         retireScroller();
@@ -121,12 +80,7 @@ fn drawInner(
     return end_x;
 }
 
-fn drawSingleWindow(
-    ctx: vocab.TitleRenderContext,
-    snapshot: vocab.TitleSnapshot,
-    padding: u16,
-    baseline_y: u16,
-) void {
+fn drawSingleWindow(ctx: vocab.TitleRenderContext, snapshot: vocab.TitleSnapshot, padding: u16, baseline_y: u16) void {
     const cell = singleCell(snapshot) orelse {
         retireScroller();
         return;
@@ -135,16 +89,7 @@ fn drawSingleWindow(
         retireScroller();
 }
 
-/// Paints one cell's background and title text; minimized cells never scroll.
-/// Returns whether this cell is focused.
-fn drawTitleCell(
-    ctx: vocab.TitleRenderContext,
-    baseline_y: u16,
-    padding: u16,
-    seg_x: u16,
-    seg_w: u16,
-    cell: TitleCell,
-) bool {
+fn drawTitleCell(ctx: vocab.TitleRenderContext, baseline_y: u16, padding: u16, seg_x: u16, seg_w: u16, cell: TitleCell) bool {
     const accent = accentFor(ctx.config, cell.focused, cell.minimized, ctx.config.title_unfocused_accent);
     if (seg_w > 0)
         ctx.dc.paintSegmentBg(ctx.config, seg_x, 0, seg_w, ctx.height, accent);
@@ -162,44 +107,18 @@ fn drawTitleCell(
     return cell.focused;
 }
 
-/// Draws the focused title: marquee if enabled, ellipsis if overflowing, plain
-/// text if it fits.
-fn drawFittedTitle(
-    ctx: vocab.TitleRenderContext,
-    baseline_y: u16,
-    sg: SegmentGeometry,
-    window: u32,
-    title: []const u8,
-    text_fg: types.Color,
-    scroll_enabled: bool,
-) void {
+fn drawFittedTitle(ctx: vocab.TitleRenderContext, baseline_y: u16, sg: SegmentGeometry, window: u32, title: []const u8, text_fg: types.Color, scroll_enabled: bool) void {
     const text_w = ctx.dc.measureTextWidth(title);
     const now = core.monotonicMs();
 
     // The scroller tracks one cell per frame and owns overflow hysteresis.
     if (scroll_enabled) {
         if (scroller) |s| {
-            const scroll = s.offsetFor(
-                window,
-                title,
-                text_w,
-                sg.avail_w,
-                ctx.config.carousel_enabled,
-                ctx.config.carousel_speed_px_s,
-                ctx.config.carousel_gap_px,
-                now,
-            );
+            const scroll = s.offsetFor(window, title, text_w, sg.avail_w, ctx.config.carousel_enabled, ctx.config.carousel_speed_px_s, ctx.config.carousel_gap_px, now);
             g.scroll_active = scroll.active;
             if (scroll.active) {
                 const x0: f64 = @as(f64, @floatFromInt(sg.text_x)) - scroll.off;
-                ctx.dc.drawTextScrolled(
-                    sg.seg_x,
-                    sg.seg_w,
-                    baseline_y,
-                    .{ x0, x0 + scroll.cycle },
-                    title,
-                    text_fg,
-                );
+                ctx.dc.drawTextScrolled(sg.seg_x, sg.seg_w, baseline_y, .{ x0, x0 + scroll.cycle }, title, text_fg);
                 return;
             }
         } else {
@@ -213,12 +132,7 @@ fn drawFittedTitle(
         ctx.dc.drawTextEllipsis(sg.text_x, baseline_y, title, sg.avail_w, text_fg);
 }
 
-inline fn accentFor(
-    config: *const bar_config.Config,
-    is_focused: bool,
-    is_minimized: bool,
-    unfocused_fallback: types.Color,
-) types.Color {
+inline fn accentFor(config: *const bar_config.Config, is_focused: bool, is_minimized: bool, unfocused_fallback: types.Color) types.Color {
     return if (is_focused)
         config.title_accent_color
     else if (is_minimized)
@@ -228,20 +142,10 @@ inline fn accentFor(
 }
 
 fn titleTextGeom(padding: u16, seg_x: u16, seg_w: u16) SegmentGeometry {
-    return .{
-        .seg_x = seg_x,
-        .seg_w = seg_w,
-        .text_x = seg_x +| padding +| title_lead_px,
-        .avail_w = seg_w -| padding *| 2 -| title_lead_px,
-    };
+    return .{ .seg_x = seg_x, .seg_w = seg_w, .text_x = seg_x +| padding +| title_lead_px, .avail_w = seg_w -| padding *| 2 -| title_lead_px };
 }
 
-fn drawSegmentedTitles(
-    ctx: vocab.TitleRenderContext,
-    snapshot: vocab.TitleSnapshot,
-    padding: u16,
-    baseline_y: u16,
-) void {
+fn drawSegmentedTitles(ctx: vocab.TitleRenderContext, snapshot: vocab.TitleSnapshot, padding: u16, baseline_y: u16) void {
     var scratch: geom.GatherScratch = .{};
     const sorted = scratch.gather(snapshot) orelse {
         retireScroller();
@@ -253,12 +157,7 @@ fn drawSegmentedTitles(
     for (sorted, 0..) |info, i| {
         const bounds = geom.segmentBounds(ctx.width, i, window_count);
         if (bounds.w == 0) continue;
-        const cell: TitleCell = .{
-            .window = info.window,
-            .title = info.title,
-            .minimized = info.minimized,
-            .focused = isFocused(snapshot.focused_window, info.window),
-        };
+        const cell: TitleCell = .{ .window = info.window, .title = info.title, .minimized = info.minimized, .focused = isFocused(snapshot.focused_window, info.window) };
         if (drawTitleCell(ctx, baseline_y, padding, ctx.start_x + bounds.x, bounds.w, cell))
             focused_handled = true;
     }
@@ -267,17 +166,7 @@ fn drawSegmentedTitles(
 
 // Segment hooks
 
-/// Owner state for the title segment: `overlay_was_active` latches
-/// the last draw handing the slot to the prompt overlay so its close can be
-/// noticed (resuming without a pivot would teleport the marquee).
-/// `scroll_active` is the last drawn frame's scroll-active bit, gated on a
-/// draw having observed an active marquee; needsRepaint and pollTimeout both
-/// require it, and lifecycle resets clear it so a removed/zero-width title
-/// cannot leave a refresh-rate wake loop.
-const TitleState = struct {
-    overlay_was_active: bool = false,
-    scroll_active: bool = false,
-};
+const TitleState = struct { overlay_was_active: bool = false, scroll_active: bool = false };
 var g: TitleState = .{};
 
 fn drawHook(ctx: *contract.DrawCtx, x: u16) !contract.Painted {
@@ -330,36 +219,24 @@ fn pollTimeoutMsHook() i32 {
     return -1;
 }
 
-/// Repaint query for the bar's uniform frame loop. While the carousel is
-/// actively scrolling, motion only advances while the title draw runs, so
-/// the bar must repaint this segment on every submission even when change
-/// detection marks nothing dirty. While the prompt overlay covers the slot,
-/// the marquee is hidden and the overlay's pending repaints are forwarded
-/// instead: the bar repaints just this slot, not a whole-bar redraw.
 fn needsRepaintHook() bool {
     if (overlay) |o| if (o.is_active()) return o.needsRepaint();
     return g.scroll_active;
 }
 
-/// This module's bar-segment contribution (registry binding).
-pub const module = segmod.module(
-    "title",
-    drawHook,
-    null,
-    .{
-        .mode = .self_measured,
-        .center_slot = true,
-        .dirty_sources = .{ .focus = true, .frame = true },
-        .needsRepaint = needsRepaintHook,
-        .pollTimeoutMs = pollTimeoutMsHook,
-        .natural_width = naturalWidthHook,
-        .on_click = onClickHook,
-        // On show: a marquee scrolling when the bar hid resumes from its
-        // last shown offset rather than catching the hidden gap in one frame.
-        .onBarShown = pivot,
-        // Creation/reload retires the scroller and clears the draw-observed
-        // gate so a removed title cannot leave a poll wake loop running.
-        .invalidate = resetLifecycle,
-        .invalidateReloadCaches = resetLifecycle,
-    },
-);
+pub const module = segmod.module("title", drawHook, null, .{
+    .mode = .self_measured,
+    .center_slot = true,
+    .dirty_sources = .{ .focus = true, .frame = true },
+    .needsRepaint = needsRepaintHook,
+    .pollTimeoutMs = pollTimeoutMsHook,
+    .natural_width = naturalWidthHook,
+    .on_click = onClickHook,
+    // On show: a marquee scrolling when the bar hid resumes from its
+    // last shown offset rather than catching the hidden gap in one frame.
+    .onBarShown = pivot,
+    // Creation/reload retires the scroller and clears the draw-observed
+    // gate so a removed title cannot leave a poll wake loop running.
+    .invalidate = resetLifecycle,
+    .invalidateReloadCaches = resetLifecycle,
+});

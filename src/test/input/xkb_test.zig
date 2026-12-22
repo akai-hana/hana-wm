@@ -1,4 +1,4 @@
-//! Headless tests for `core/input/xkb`'s pure surface (P1-28): the
+//! Headless tests for `core/input/xkb`'s pure surface: the
 //! keycode<->keysym lookups over a table built here rather than from a live
 //! server, and the rebuild guards that must hold before any X traffic
 //! exists. The live-server half (initXkb's retry ladder, the extension

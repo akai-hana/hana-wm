@@ -1,6 +1,4 @@
 //! Unit tests for the model layer.
-// Declared here, next to the imports that make it necessary, rather than in a
-// build.zig table that had to be kept in agreement with them by hand.
 // build-gate: minimize, fullscreen, floating, workspaces, tiling
 
 const std = @import("std");
@@ -106,10 +104,10 @@ fn eqModel(a: *const Model, b: *const Model) bool {
     return true;
 }
 
-/// Single-membership invariant (P1-31). The ported copy used to live here;
-/// it now delegates to `model.checkInvariants`, the same pure fn the
-/// Debug-only `model.debugCheckInvariants` boundary hook panics on, so a
-/// test and the live reconcile boundary assert one source of truth.
+/// Single-membership invariant. Delegates to `model.checkInvariants`, the
+/// same pure fn the Debug-only `model.debugCheckInvariants` boundary hook
+/// panics on, so a test and the live reconcile boundary assert one source of
+/// truth.
 fn assertSingleMembership(m: *const Model) !void {
     try model.checkInvariants(m);
 }
@@ -1188,7 +1186,7 @@ test "fixture: makeBareModel deliberately leaves module stores alone" {
     try testing.expect(!floating.isDragging());
 }
 
-// P1-11: the dialog-over-parent placement arithmetic (WM_TRANSIENT_FOR
+// The dialog-over-parent placement arithmetic (WM_TRANSIENT_FOR
 // centering), pinned headlessly so the X-gated dialog test only has to prove
 // the admission plumbing reaches it.
 test "centerRectIn: centers a box over its parent, clamped to the bounds" {

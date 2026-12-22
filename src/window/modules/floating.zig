@@ -37,12 +37,7 @@ pub fn grabEdge(x: i16, y: i16, rect: model.Rect) ?GrabEdge {
     const y1: i32 = rect.y + @as(i32, rect.height);
     var best_dist: i32 = edge_band + 1;
     var best: ?GrabEdge = null;
-    const cand = [_]struct { GrabEdge, i32 }{
-        .{ .left, @intCast(@abs(px - x0)) },
-        .{ .right, @intCast(@abs(px - x1)) },
-        .{ .top, @intCast(@abs(py - y0)) },
-        .{ .bottom, @intCast(@abs(py - y1)) },
-    };
+    const cand = [_]struct { GrabEdge, i32 }{ .{ .left, @intCast(@abs(px - x0)) }, .{ .right, @intCast(@abs(px - x1)) }, .{ .top, @intCast(@abs(py - y0)) }, .{ .bottom, @intCast(@abs(py - y1)) } };
     for (cand) |c| {
         if (c[1] <= edge_band and c[1] < best_dist) {
             best_dist = c[1];
@@ -61,24 +56,7 @@ pub fn mappedSplitDelta(split: TiledSplit, dx: i32, dy: i32) f32 {
 
 pub const WaEdges = struct { left: i32, right: i32, top: i32, bottom: i32 };
 
-pub const DragState = struct {
-    active: bool = false,
-    window: core.WindowId = 0,
-    mode: DragMode = .move,
-    split: TiledSplit = .{},
-    resize_corner: ResizeCorner = .bottom_right,
-    start_x: i16 = 0,
-    start_y: i16 = 0,
-    start_win_x: i16 = 0,
-    start_win_y: i16 = 0,
-    start_win_width: u16 = 0,
-    start_win_height: u16 = 0,
-    snap_px: i32 = 0,
-    workarea: WaEdges = .{ .left = 0, .right = 0, .top = 0, .bottom = 0 },
-    last_commit_ns: u64 = 0,
-    pending_rect: ?model.Rect = null,
-    last_committed: ?model.Rect = null,
-};
+pub const DragState = struct { active: bool = false, window: core.WindowId = 0, mode: DragMode = .move, split: TiledSplit = .{}, resize_corner: ResizeCorner = .bottom_right, start_x: i16 = 0, start_y: i16 = 0, start_win_x: i16 = 0, start_win_y: i16 = 0, start_win_width: u16 = 0, start_win_height: u16 = 0, snap_px: i32 = 0, workarea: WaEdges = .{ .left = 0, .right = 0, .top = 0, .bottom = 0 }, last_commit_ns: u64 = 0, pending_rect: ?model.Rect = null, last_committed: ?model.Rect = null };
 
 const max_resize_commit_hz: f64 = 60.0;
 
@@ -94,12 +72,7 @@ fn workarea() WaEdges {
     const cs = core.getState();
     const bw2: i32 = @as(i32, core.borderWidth()) * 2;
     const work = usable_area.workArea(cs.screen);
-    return .{
-        .left = work.x,
-        .right = work.x + @as(i32, work.width) - bw2,
-        .top = work.y,
-        .bottom = work.y + @as(i32, work.height) - bw2,
-    };
+    return .{ .left = work.x, .right = work.x + @as(i32, work.width) - bw2, .top = work.y, .bottom = work.y + @as(i32, work.height) - bw2 };
 }
 
 inline fn snapAxis(pos: i32, dim: i32, near: i32, far: i32, snap: i32) i32 {
@@ -153,24 +126,7 @@ pub fn startDrag(win: u32, button: u8, x: i16, y: i16) void {
     const snap_px = snapDistance();
     const mode: DragMode = if (split_plan != null) .tiled_split else if (button == 1) .move else .resize;
     const wa: WaEdges = if (snap_px > 0) workarea() else .{ .left = 0, .right = 0, .top = 0, .bottom = 0 };
-    g_state = .{
-        .drag = .{
-            .active = true,
-            .window = win,
-            .mode = mode,
-            .split = split_plan orelse .{},
-            .resize_corner = resize_corner,
-            .start_x = x,
-            .start_y = y,
-            .start_win_x = cur.x,
-            .start_win_y = cur.y,
-            .start_win_width = cur.width,
-            .start_win_height = cur.height,
-            .snap_px = snap_px,
-            .workarea = wa,
-        },
-        .pending_float = split_plan == null and query.isTiledMode(win),
-    };
+    g_state = .{ .drag = .{ .active = true, .window = win, .mode = mode, .split = split_plan orelse .{}, .resize_corner = resize_corner, .start_x = x, .start_y = y, .start_win_x = cur.x, .start_win_y = cur.y, .start_win_width = cur.width, .start_win_height = cur.height, .snap_px = snap_px, .workarea = wa }, .pending_float = split_plan == null and query.isTiledMode(win) };
     focus.grabFocus(win, .user_command);
     if (split_plan == null) {
         const s = pipeline.syncSink();
@@ -200,13 +156,7 @@ pub const HintLimits = struct { min_w: i32, min_h: i32, max_w: i32, max_h: i32, 
 
 fn sizeEnvelope(hints: model.SizeHints, bw2: i32, min_dim: i32) HintLimits {
     const unbounded: i32 = @as(i32, std.math.maxInt(u16));
-    return .{
-        .min_w = @max(min_dim, if (hints.min_width == 0) 0 else @as(i32, hints.min_width) + bw2),
-        .min_h = @max(min_dim, if (hints.min_height == 0) 0 else @as(i32, hints.min_height) + bw2),
-        .max_w = if (hints.max_width == 0) unbounded else @as(i32, hints.max_width) + bw2,
-        .max_h = if (hints.max_height == 0) unbounded else @as(i32, hints.max_height) + bw2,
-        .hints = hints,
-    };
+    return .{ .min_w = @max(min_dim, if (hints.min_width == 0) 0 else @as(i32, hints.min_width) + bw2), .min_h = @max(min_dim, if (hints.min_height == 0) 0 else @as(i32, hints.min_height) + bw2), .max_w = if (hints.max_width == 0) unbounded else @as(i32, hints.max_width) + bw2, .max_h = if (hints.max_height == 0) unbounded else @as(i32, hints.max_height) + bw2, .hints = hints };
 }
 
 fn clampOuter(v: u16, min: i32, max: i32) u16 {
@@ -415,17 +365,4 @@ fn repairStrandedHome(m: *model.Model, e: *model.Entry, win: model.WindowId) boo
     return m.ws[dest.index].tiled_order.append(win);
 }
 
-pub const module: @import("window.contract").WindowModule = .{
-    .name = "floating",
-    .init = init,
-    .deinit = deinit,
-    .startDrag = startDrag,
-    .stopDrag = stopDrag,
-    .updateDrag = updateDrag,
-    .isDragging = isDragging,
-    .isResizingWindow = isResizingWindow,
-    .cancelDragForWindow = cancelDragForWindow,
-    .setFloatingRect = setFloatingRect,
-    .honorConfigureRequest = honorConfigureRequest,
-    .toggleFloatingWindow = toggleFloating,
-};
+pub const module: @import("window.contract").WindowModule = .{ .name = "floating", .init = init, .deinit = deinit, .startDrag = startDrag, .stopDrag = stopDrag, .updateDrag = updateDrag, .isDragging = isDragging, .isResizingWindow = isResizingWindow, .cancelDragForWindow = cancelDragForWindow, .setFloatingRect = setFloatingRect, .honorConfigureRequest = honorConfigureRequest, .toggleFloatingWindow = toggleFloating };

@@ -1,4 +1,4 @@
-//! Fuzz entry points (P1-24), manual only -- no CI job.
+//! Fuzz entry points, manual only -- no CI job.
 //!
 //! Each test hands one production target to `std.testing.fuzz` with a seed
 //! corpus. In a normal (non-fuzz) build the runner replays the corpus plus the
@@ -62,7 +62,7 @@ fn fuzzConfigParse(_: void, smith: *Smith) !void {
 }
 
 test "fuzz config parse" {
-    // Seed corpus (committed here, per P1-24): rejected constructs, deep
+    // Seed corpus (committed here): rejected constructs, deep
     // arrays, the 1 MiB boundary, CRLF, BOM, NULs, [[x]], cyclic palette
     // refs, plus one valid document so the success path replays too.
     // The deep array and the 1 MiB slice are built per run; everything else

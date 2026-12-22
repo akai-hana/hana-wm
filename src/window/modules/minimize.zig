@@ -1,5 +1,4 @@
 //! Minimize: bounded static record table and model `.parked` presence.
-//! Persisted as a 9-byte blob: magic + slot-or-maxInt + seq.
 
 const std = @import("std");
 const model = @import("model");
@@ -32,11 +31,7 @@ const Rec = struct { win: model.WindowId, slot: ?usize, seq: u32, origin: ?model
 
 const min_magic: u8 = 0x5A;
 
-const PackedMinimize = extern struct {
-    magic: u8 align(1),
-    slot: u32 align(1),
-    seq: u32 align(1),
-};
+const PackedMinimize = extern struct { magic: u8 align(1), slot: u32 align(1), seq: u32 align(1) };
 
 var g_recs: bounded.BoundedList(Rec, max_minimized) = .{};
 var g_seq: u32 = 0;
@@ -159,11 +154,7 @@ pub fn serializeWindow(m: *const model.Model, win: u32, alloc: std.mem.Allocator
     if (e.presence != .parked) return null;
     const rec = g_recs.slice()[idx];
     const held = alloc.alloc(u8, @sizeOf(PackedMinimize)) catch return null;
-    const blob: PackedMinimize = .{
-        .magic = min_magic,
-        .slot = @intCast(rec.slot orelse std.math.maxInt(u32)),
-        .seq = rec.seq,
-    };
+    const blob: PackedMinimize = .{ .magic = min_magic, .slot = @intCast(rec.slot orelse std.math.maxInt(u32)), .seq = rec.seq };
     @memcpy(held, std.mem.asBytes(&blob));
     return held;
 }
@@ -237,22 +228,4 @@ fn restoreAndFocus(m: *model.Model, win: model.WindowId) void {
     pipeline.reconcileGrabFocus(.{ .force_restack = true }, prep, .before, null);
 }
 
-pub const module: @import("window.contract").WindowModule = .{
-    .name = "minimize",
-    .init = init,
-    .deinit = deinit,
-    .onWindowGone = onWindowGone,
-    .serializeWindow = serializeWindow,
-    .deserializeWindow = deserializeWindow,
-    .hideWindow = minimize,
-    .restoreWindow = restore,
-    .restoreCandidateOn = restoreCandidate,
-    .restoreOnWs = restoreAllOnWs,
-    .latestHiddenOnWs = latestMinimizedBase,
-    .isWindowHidden = isMinimized,
-    .collectHiddenSet = collectHiddenSet,
-    .minimizeWindow = minimizeWindow,
-    .unminimize = unminimize,
-    .unminimizeOrdered = unminimizeOrdered,
-    .unminimizeAll = unminimizeAll,
-};
+pub const module: @import("window.contract").WindowModule = .{ .name = "minimize", .init = init, .deinit = deinit, .onWindowGone = onWindowGone, .serializeWindow = serializeWindow, .deserializeWindow = deserializeWindow, .hideWindow = minimize, .restoreWindow = restore, .restoreCandidateOn = restoreCandidate, .restoreOnWs = restoreAllOnWs, .latestHiddenOnWs = latestMinimizedBase, .isWindowHidden = isMinimized, .collectHiddenSet = collectHiddenSet, .minimizeWindow = minimizeWindow, .unminimize = unminimize, .unminimizeOrdered = unminimizeOrdered, .unminimizeAll = unminimizeAll };

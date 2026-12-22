@@ -1,4 +1,4 @@
-# S15 config override: master + monocle everywhere (P1-15 needs >= 2 layouts
+# S15 config override: master + monocle everywhere (needs >= 2 layouts
 # so a real cycle exists), gapless monocle variant.
 [tiling]
 border_width = 4
