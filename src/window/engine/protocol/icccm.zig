@@ -20,24 +20,28 @@ pub const InputModelResolution = struct { model: InputModel, take_focus: bool };
 pub const CachedProps = struct { accepts_input: bool, wm_delete: bool, take_focus: bool };
 
 const max_window_cache: usize = idmap.max_window_cache;
-var cache_slots: idmap.IdMap(CachedProps, max_window_cache) = .{};
-var last_event_time: u32 = 0;
+
+const State = struct {
+    cache_slots: idmap.IdMap(CachedProps, max_window_cache) = .{},
+    last_event_time: u32 = 0,
+};
+var g: State = .{};
 
 pub fn reset() void {
-    cache_slots.clear();
-    last_event_time = 0;
+    g.cache_slots.clear();
+    g.last_event_time = 0;
 }
 
 pub fn evict(win: u32) void {
-    _ = cache_slots.remove(win);
+    _ = g.cache_slots.remove(win);
 }
 
 pub fn put(win: u32, p: CachedProps) void {
-    _ = cache_slots.put(win, p);
+    _ = g.cache_slots.put(win, p);
 }
 
 pub fn peek(win: u32) ?CachedProps {
-    return cache_slots.get(win);
+    return g.cache_slots.get(win);
 }
 
 fn inputModelFrom(supports_take_focus: bool, accepts_input: bool) InputModel {
@@ -89,11 +93,11 @@ pub fn refreshCachedPropHalf(conn: core.Connection, win: u32, atom: u32) void {
 }
 
 pub inline fn getLastEventTime() u32 {
-    return last_event_time;
+    return g.last_event_time;
 }
 
 pub inline fn setLastEventTime(t: u32) void {
-    last_event_time = t;
+    g.last_event_time = t;
 }
 
 pub fn populateFocusCacheFromCookies(conn: core.Connection, win: u32, protocols_cookie: xcb.xcb_get_property_cookie_t, hints_cookie: xcb.xcb_get_property_cookie_t) void {

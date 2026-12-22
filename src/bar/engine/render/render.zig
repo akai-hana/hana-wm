@@ -129,7 +129,7 @@ fn minimizedCollect(m: *const anyopaque, set: *std.AutoHashMapUnmanaged(u32, voi
 
 inline fn segDirty(self: *const State, id: ?usize) bool {
     const i = id orelse return false;
-    if (comptime !segmod.hasRegisteredSegments()) unreachable;
+    if (comptime !segmod.hasRegisteredSegments()) return false;
     return self.dirty.segments[i];
 }
 
@@ -144,7 +144,7 @@ pub fn markDirty(self: *State) void {
 
 pub fn clearSegmentDirty(self: *State, id: ?usize) void {
     const i = id orelse return;
-    if (comptime !segmod.hasRegisteredSegments()) unreachable;
+    if (comptime !segmod.hasRegisteredSegments()) return;
     self.dirty.segments[i] = false;
 }
 

@@ -214,6 +214,8 @@ pub const SearchPaths = struct {
     }
 };
 
+// Loader callbacks are an open seam over config sources; failures surface
+// through tryLoadOrWarn, which only suppresses a small fatal/missing set.
 pub const LoadFn = *const fn (std.mem.Allocator, []const u8) anyerror!composed.Config;
 
 pub const search_order = [_]SearchLoc{ .xdg_dir, .local_dir, .xdg_file, .local_file };

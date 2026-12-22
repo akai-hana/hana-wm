@@ -11,7 +11,9 @@ pub fn IdMap(comptime V: type, comptime capacity: usize) type {
     return struct {
         const Self = @This();
 
-        const slots = std.math.ceilPowerOfTwo(usize, capacity + 1) catch unreachable;
+        // capacity is comptime-fixed; reject values whose slot table cannot
+        // fit in usize rather than deferring a runtime impossibility.
+        const slots = std.math.ceilPowerOfTwo(usize, capacity + 1) catch @compileError("IdMap capacity too large");
         const slot_mask = slots - 1;
 
         const empty: u32 = 0;

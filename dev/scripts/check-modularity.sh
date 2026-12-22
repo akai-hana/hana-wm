@@ -64,7 +64,8 @@ for i in "${!NAMES[@]}"; do
     if [ -n "$PATTERN" ] && [[ "$name" != *"$PATTERN"* ]]; then skip=$((skip + 1)); continue; fi
     dest="$TMP/$name"
     mkdir -p "$dest"
-    rsync -a --delete --exclude='.git/' --exclude='.zig-cache/' --exclude='zig-out/' --exclude='.opencode/' ./ "$dest/"
+    # Clear excluded destination build caches too so newly added source files are rediscovered.
+    rsync -a --delete --delete-excluded --exclude='.git/' --exclude='.zig-cache/' --exclude='zig-out/' --exclude='.opencode/' ./ "$dest/"
     for p in ${PATHS[$i]}; do
         if [ ! -e "$dest/$p" ]; then echo "stale scenario path: $p ($name)" >&2; fail=$((fail + 1)); continue 2; fi
         rm -rf "$dest/$p"

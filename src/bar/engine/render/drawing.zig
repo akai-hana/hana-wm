@@ -9,6 +9,9 @@ const types = @import("types");
 const bar_config = @import("bar.config");
 const fonts = @import("fonts");
 const bindings = @import("bindings");
+const text_format = @import("text_format");
+const pixel = @import("pixel");
+const compositor_probe = @import("compositor_probe");
 
 pub fn clockFormat(config: *const bar_config.Config) []const u8 {
     return config.clock_format orelse types.default_clock_format;
@@ -30,57 +33,10 @@ inline fn clipStrip(ctx: *bindings.cairo_t, x: u16, w: u16, height: u16) void {
     bindings.cairo_clip(ctx);
 }
 
-const ValueRange = struct { start: usize, len: usize };
-
-pub fn valueRange(text: []const u8, start: usize, len: usize) ?ValueRange {
-    // Empty span collapses to single-colour; a whole-string span is legal.
-    if (len == 0) return null;
-    // Each bound guards the addition against wrapping in ReleaseFast.
-    if (len > text.len) return null;
-    if (start >= text.len) return null;
-    if (start + len > text.len) return null;
-    return .{ .start = start, .len = len };
-}
-
-pub const Label = struct { text: []const u8, value_start: usize = 0, value_len: usize = 0 };
-
-pub fn renderLineValue(format: []const u8, pct: u8, state: ?[]const u8, buf: []u8) Label {
-    var n: usize = 0;
-    var i: usize = 0;
-    var value_start: usize = 0;
-    var value_len: usize = 0;
-    while (i < format.len and n < buf.len) {
-        if (format[i] == '{') {
-            if (state != null and std.mem.startsWith(u8, format[i..], "{state}")) {
-                const s = state.?;
-                if (n + s.len > buf.len) break;
-                @memcpy(buf[n..][0..s.len], s);
-                n += s.len;
-                i += 7;
-                continue;
-            }
-            if (std.mem.startsWith(u8, format[i..], "{pct}")) {
-                var b: [16]u8 = undefined;
-                const ps = std.fmt.bufPrint(&b, "{d}", .{pct}) catch break;
-                if (n + ps.len > buf.len) break;
-                @memcpy(buf[n..][0..ps.len], ps);
-                const ok_percent = i + 5 < format.len and format[i + 5] == '%';
-                const span = ps.len + @intFromBool(ok_percent and n + ps.len < buf.len);
-                if (value_len == 0) {
-                    value_start = n;
-                    value_len = span;
-                }
-                n += ps.len;
-                i += 5;
-                continue;
-            }
-        }
-        buf[n] = format[i];
-        n += 1;
-        i += 1;
-    }
-    return .{ .text = buf[0..n], .value_start = value_start, .value_len = value_len };
-}
+pub const ValueRange = text_format.ValueRange;
+pub const valueRange = text_format.valueRange;
+pub const Label = text_format.Label;
+pub const renderLineValue = text_format.renderLineValue;
 
 fn foregroundAttr(list: *bindings.PangoAttrList, start: usize, len: usize, rgb: u32) void {
     const scale8to16 = struct {
@@ -109,69 +65,10 @@ pub fn findVisualByDepth(screen: core.Screen, depth: u8) ?u32 {
     return vt.visual_id;
 }
 
-fn compositorActive(conn: core.Connection) bool {
-    const atom = atoms.getAtomCached("_NET_WM_CM_S0") orelse return false;
-    const owner_cookie = core.xcb.xcb_get_selection_owner(conn, atom);
-    const owner_reply = core.xcb.xcb_get_selection_owner_reply(conn, owner_cookie, null) orelse return false;
-    defer std.c.free(owner_reply);
-    return owner_reply.*.owner != 0;
-}
-
-pub const compositor_probe_initial_ms: i32 = 100;
-pub const compositor_probe_max_ms: i32 = 1000;
-
-pub fn nextCompositorProbeMs(current: i32) i32 {
-    return @min(current *| 2, compositor_probe_max_ms);
-}
-
-const CompositorProbe = struct {
-    conn: core.Connection,
-    composited: bool = false,
-    probe_at_ms: i64 = 0,
-    interval_ms: i32 = compositor_probe_initial_ms,
-
-    fn init(conn: core.Connection) CompositorProbe {
-        var probe: CompositorProbe = .{ .conn = conn };
-        probe.composited = compositorActive(conn);
-        if (!probe.composited) probe.schedule(core.monotonicMs());
-        return probe;
-    }
-
-    fn schedule(self: *CompositorProbe, now_ms: i64) void {
-        self.probe_at_ms = now_ms + self.interval_ms;
-    }
-
-    fn refresh(self: *CompositorProbe) bool {
-        const now = compositorActive(self.conn);
-        if (now == self.composited) return false;
-        self.composited = now;
-        if (!now) {
-            // A stopped compositor can start again: restart the short cadence.
-            self.interval_ms = compositor_probe_initial_ms;
-            self.schedule(core.monotonicMs());
-        }
-        return true;
-    }
-
-    fn timeoutMs(self: *const CompositorProbe) ?i32 {
-        if (self.composited) return null;
-        const remaining = self.probe_at_ms - core.monotonicMs();
-        return @intCast(std.math.clamp(remaining, 0, std.math.maxInt(i32)));
-    }
-
-    fn maybeRefresh(self: *CompositorProbe) bool {
-        if (self.composited) return false;
-        const now = core.monotonicMs();
-        if (now < self.probe_at_ms) return false;
-        if (compositorActive(self.conn)) {
-            self.composited = true;
-            return true;
-        }
-        self.interval_ms = nextCompositorProbeMs(self.interval_ms);
-        self.schedule(now);
-        return false;
-    }
-};
+pub const compositor_probe_initial_ms = compositor_probe.compositor_probe_initial_ms;
+pub const compositor_probe_max_ms = compositor_probe.compositor_probe_max_ms;
+pub const nextCompositorProbeMs = compositor_probe.nextCompositorProbeMs;
+const CompositorProbe = compositor_probe.CompositorProbe;
 
 const XTarget = struct {
     conn: core.Connection,
@@ -458,24 +355,8 @@ pub const DrawContext = struct {
     }
 };
 
-pub inline fn packFill(color: types.Color, global_alpha: u8, is_argb: bool, composited: bool) u32 {
-    const argb = color.raw();
-    if (!is_argb) return argb & 0x00FF_FFFF;
-    if (!composited) return 0xFF00_0000 | (argb & 0x00FF_FFFF);
-    if (color.explicit_alpha) {
-        const alpha = types.alphaOf(color);
-        return premultiply(argb, alpha);
-    }
-    return (@as(u32, global_alpha) << 24) | (argb & 0x00FF_FFFF);
-}
-
-pub inline fn premultiply(color: u32, alpha: u8) u32 {
-    const a: u32 = alpha;
-    const r = (((color >> 16) & 0xFF) * a + 127) / 255;
-    const g = (((color >> 8) & 0xFF) * a + 127) / 255;
-    const b = ((color & 0xFF) * a + 127) / 255;
-    return (a << 24) | (r << 16) | (g << 8) | b;
-}
+pub const packFill = pixel.packFill;
+pub const premultiply = pixel.premultiply;
 
 inline fn setCairoColor(ctx: *bindings.cairo_t, color: u32) void {
     const a = @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0;

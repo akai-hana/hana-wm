@@ -46,7 +46,7 @@ pub const Mode = enum(u2) {
     normal = 1,
 
     pub fn label(self: Mode) []const u8 {
-        return handlers.mode_label(self);
+        return g.handlers.mode_label(self);
     }
 
     pub fn hintWidth(self: Mode, dc: *drawing.DrawContext, cache: *?u16) u16 {
@@ -201,8 +201,6 @@ pub fn insertChar(es: *EditorState, sym: xcb.xcb_keysym_t) Action {
     return .none;
 }
 
-pub var addon_active: bool = false;
-
 pub const Handlers = struct { handle_insert: *const fn (*EditorState, xcb.xcb_keysym_t) Action = handleInsertBasic, handle_normal: *const fn (*EditorState, xcb.xcb_keysym_t) Action = struct {
     fn f(_: *EditorState, _: xcb.xcb_keysym_t) Action {
         return .none;
@@ -213,11 +211,9 @@ pub const Handlers = struct { handle_insert: *const fn (*EditorState, xcb.xcb_ke
     }
 }.f };
 
-pub var handlers: Handlers = .{};
-
 pub fn registerHandlers(h: Handlers) void {
-    handlers = h;
-    addon_active = true;
+    g.handlers = h;
+    g.addon_active = true;
 }
 
 fn measureCached(cache: *?u16, dc: *drawing.DrawContext, text: []const u8) u16 {
@@ -270,10 +266,8 @@ const View = struct {
     layout_dirty: bool = true,
 };
 
-var view: View = .{};
-
 fn invalidateReloadCaches() void {
-    view = .{};
+    g.view = .{};
 }
 
 const WidthRel = enum { ge, gt };
@@ -361,26 +355,26 @@ inline fn drawBlockCursor(dc: *drawing.DrawContext, px: *i32, style: CursorStyle
 }
 
 fn ensureCaretGeom(dc: *drawing.DrawContext, height: u16) void {
-    if (view.cached_caret_top == null) {
+    if (g.view.cached_caret_top == null) {
         const asc, const desc = dc.metrics();
         const font_h: u16 = @intCast(@max(0, @as(i32, asc) + @as(i32, desc)));
         const asc_u: u16 = @intCast(@max(0, @as(i32, asc)));
-        view.cached_caret_top = dc.baselineY(height) -| asc_u;
-        view.cached_caret_h = @min(font_h, height);
+        g.view.cached_caret_top = dc.baselineY(height) -| asc_u;
+        g.view.cached_caret_h = @min(font_h, height);
     }
 }
 
 fn promptWidth(dc: *drawing.DrawContext, prompt: []const u8) u16 {
-    return measureCached(&view.cached_prompt_w, dc, prompt);
+    return measureCached(&g.view.cached_prompt_w, dc, prompt);
 }
 
 fn refreshLayoutCache(dc: *drawing.DrawContext, height: u16, prompt: []const u8, prompt_w: u16, vim_state: *const EditorState, pre_cur_text: []const u8, max_scroll_px: u16) void {
-    if (!view.layout_dirty and height == view.cached_height) return;
+    if (!g.view.layout_dirty and height == g.view.cached_height) return;
 
-    if (view.layout_dirty) view.cached_pre_w = dc.measureTextWidth(pre_cur_text);
+    if (g.view.layout_dirty) g.view.cached_pre_w = dc.measureTextWidth(pre_cur_text);
     // When only the height changed, text and cursor are unchanged: cached_pre_w
     // stays valid.
-    view.cached_caret_w = if (vim_state.mode == .insert)
+    g.view.cached_caret_w = if (vim_state.mode == .insert)
         cursor_width
     else blk: {
         const content = vim_state.buf[0..vim_state.len];
@@ -392,7 +386,7 @@ fn refreshLayoutCache(dc: *drawing.DrawContext, height: u16, prompt: []const u8,
     };
 
     var scroll_x: u16 = 0;
-    const cursor_right = prompt_w +| view.cached_pre_w +| view.cached_caret_w;
+    const cursor_right = prompt_w +| g.view.cached_pre_w +| g.view.cached_caret_w;
     if (cursor_right > max_scroll_px) {
         const min_scroll: u16 = cursor_right -| max_scroll_px;
         // Snap the scroll offset to a character boundary: otherwise a character
@@ -406,9 +400,9 @@ fn refreshLayoutCache(dc: *drawing.DrawContext, height: u16, prompt: []const u8,
             scroll_x = prompt_w + dc.measureTextWidth(pre_cur_text[0..idx]);
         }
     }
-    view.cached_scroll_x = scroll_x;
-    view.cached_height = height;
-    view.layout_dirty = false;
+    g.view.cached_scroll_x = scroll_x;
+    g.view.cached_height = height;
+    g.view.layout_dirty = false;
 }
 
 fn drawPill(dc: *drawing.DrawContext, height: u16, baseline: u16, text_left_x: u16, text_end_x: u16, vim_state: *const EditorState, accent: types.Color) ?u16 {
@@ -416,11 +410,11 @@ fn drawPill(dc: *drawing.DrawContext, height: u16, baseline: u16, text_left_x: u
     const white = types.Color.rgba(0xFFFFFFFF);
 
     const mode_idx: usize = @backingInt(vim_state.mode);
-    const mode_w: u16 = if (addon_active)
-        vim_state.mode.hintWidth(dc, &view.cached_mode_w[mode_idx])
+    const mode_w: u16 = if (g.addon_active)
+        vim_state.mode.hintWidth(dc, &g.view.cached_mode_w[mode_idx])
     else
         0;
-    const mode_label = if (addon_active) vim_state.mode.label() else "";
+    const mode_label = if (g.addon_active) vim_state.mode.label() else "";
 
     const show_pill = mode_w > 0;
     const pill_w: u16 = mode_w +| pill_h_pad *| 2;
@@ -446,9 +440,9 @@ fn drawPill(dc: *drawing.DrawContext, height: u16, baseline: u16, text_left_x: u
 }
 
 fn drawInsertMode(dc: *drawing.DrawContext, baseline: u16, text_left_x: u16, scroll_end_x: u16, post_clip_end_x: u16, px: *i32, vim_state: *const EditorState, accent: types.Color) !void {
-    const caret_top = view.cached_caret_top.?;
-    const caret_h = view.cached_caret_h.?;
-    if (view.is_blink_visible and px.* >= @as(i32, text_left_x) and px.* < @as(i32, scroll_end_x)) dc.fillRect(@intCast(px.*), caret_top, cursor_width, caret_h, accent);
+    const caret_top = g.view.cached_caret_top.?;
+    const caret_h = g.view.cached_caret_h.?;
+    if (g.view.is_blink_visible and px.* >= @as(i32, text_left_x) and px.* < @as(i32, scroll_end_x)) dc.fillRect(@intCast(px.*), caret_top, cursor_width, caret_h, accent);
 
     const ghost = completion.ghost();
     if (ghost.len > 0 and vim_state.cursor == vim_state.len)
@@ -462,7 +456,7 @@ fn drawNormalMode(dc: *drawing.DrawContext, height: u16, baseline: u16, text_lef
     const hi = codepointEnd(content, lo);
 
     const style: CursorStyle = .{ .text_left_x = text_left_x, .scroll_end_x = scroll_end_x, .baseline = baseline, .height = height, .accent = accent, .bg = bg };
-    drawBlockCursor(dc, px, style, vim_state.buf, lo, hi, view.cached_caret_w);
+    drawBlockCursor(dc, px, style, vim_state.buf, lo, hi, g.view.cached_caret_w);
 }
 
 fn drawActive(
@@ -505,12 +499,12 @@ fn drawActive(
     const pre_cur_text = content[0..pre_end];
     refreshLayoutCache(dc, height, prompt, prompt_w, vim_state, pre_cur_text, max_scroll_px);
 
-    var px: i32 = @as(i32, text_left_x) - @as(i32, view.cached_scroll_x);
+    var px: i32 = @as(i32, text_left_x) - @as(i32, g.view.cached_scroll_x);
     try drawScrollSpan(false, dc, &px, text_left_x, scroll_end_x, baseline, prompt, prompt_w, accent);
 
     // Pre-cursor span is identical in both modes; only the caret differs.
     if (pre_cur_text.len > 0)
-        try drawScrollSpan(false, dc, &px, text_left_x, scroll_end_x, baseline, pre_cur_text, view.cached_pre_w, fg);
+        try drawScrollSpan(false, dc, &px, text_left_x, scroll_end_x, baseline, pre_cur_text, g.view.cached_pre_w, fg);
 
     switch (vim_state.mode) {
         .insert => try drawInsertMode(dc, baseline, text_left_x, scroll_end_x, post_clip_end_x, &px, vim_state, accent),
@@ -535,9 +529,18 @@ fn drawActive(
 
 const cursor_blink_ms: u64 = 300;
 
-const PromptState = struct { is_active: bool = false, vim_state: EditorState = .{}, allocator: std.mem.Allocator = undefined, handlers: ?*const segmod.BarHandlers = null, redraw_pending: bool = false };
+const State = struct {
+    is_active: bool = false,
+    vim_state: EditorState = .{},
+    allocator: std.mem.Allocator = undefined,
+    bar_handlers: ?*const segmod.BarHandlers = null,
+    redraw_pending: bool = false,
+    view: View = .{},
+    addon_active: bool = false,
+    handlers: Handlers = .{},
+};
 
-var g: PromptState = .{};
+var g: State = .{};
 
 fn isActive() bool {
     return g.is_active;
@@ -550,12 +553,12 @@ fn blinkPollTimeoutMs() i32 {
 
 fn blinkTick() void {
     if (!g.is_active or g.vim_state.mode != .insert) return;
-    view.is_blink_visible = !view.is_blink_visible;
-    view.blink_repaint = true;
+    g.view.is_blink_visible = !g.view.is_blink_visible;
+    g.view.blink_repaint = true;
 }
 
 fn overlayNeedsRepaint() bool {
-    return view.blink_repaint;
+    return g.view.blink_repaint;
 }
 
 fn consumeRedrawRequest() bool {
@@ -570,7 +573,7 @@ fn init(allocator: std.mem.Allocator, conn: *const contract.Connection, bar_hand
     if (g.vim_state.buf.len != 0) return; // already initialised
     // A disabled->enabled cycle never runs applyReload's cache invalidation.
     invalidateReloadCaches();
-    g.handlers = bar_handlers;
+    g.bar_handlers = bar_handlers;
     g.allocator = allocator;
     g.vim_state = try EditorState.init(allocator, default_max_input);
     // A failed addon init must leave no half-built prompt behind, or the
@@ -605,7 +608,7 @@ fn closeWindowOrPromptUnderCursor() bool {
 
     const child: u32 = if (ptr_reply) |r| r.*.child else 0;
 
-    if (g.handlers) |h| if (h.isBarWindow(child)) {
+    if (g.bar_handlers) |h| if (h.isBarWindow(child)) {
         deactivate();
         return true;
     };
@@ -640,7 +643,7 @@ fn handleKeyPress(event: *const contract.KeyPress) bool {
     // Caps Lock to letter keysyms, so fold them back to lowercase.
     if (ctrl_held) {
         const ctrl_sym: xcb.xcb_keysym_t = if (sym >= 'A' and sym <= 'Z') sym + ('a' - 'A') else sym;
-        const action = handlers.handle_ctrl(&g.vim_state, ctrl_sym);
+        const action = g.handlers.handle_ctrl(&g.vim_state, ctrl_sym);
         return finishKeyPress(action, false);
     }
 
@@ -649,11 +652,11 @@ fn handleKeyPress(event: *const contract.KeyPress) bool {
 
     // No installed handler means no modal engine: insert mode falls back to the
     // basic editor.
-    const action = if (!addon_active and g.vim_state.mode == .insert)
+    const action = if (!g.addon_active and g.vim_state.mode == .insert)
         handleInsertBasic(&g.vim_state, sym)
     else switch (g.vim_state.mode) {
-        .insert => handlers.handle_insert(&g.vim_state, sym),
-        .normal => handlers.handle_normal(&g.vim_state, sym),
+        .insert => g.handlers.handle_insert(&g.vim_state, sym),
+        .normal => g.handlers.handle_normal(&g.vim_state, sym),
     };
     return finishKeyPress(action, true);
 }
@@ -661,8 +664,8 @@ fn handleKeyPress(event: *const contract.KeyPress) bool {
 fn finishKeyPress(action: Action, refresh_blink: bool) bool {
     handleAction(action);
     completion.updateGhost(g.vim_state.mode == .insert, g.vim_state.buf[0..g.vim_state.len], g.vim_state.cursor);
-    if (refresh_blink) view.is_blink_visible = true;
-    view.layout_dirty = true;
+    if (refresh_blink) g.view.is_blink_visible = true;
+    g.view.layout_dirty = true;
     g.redraw_pending = true;
     return true;
 }
@@ -681,7 +684,7 @@ fn acceptGhost() bool {
 fn draw(ctx: *segmod.DrawCtx, x: u16) !u16 {
     // Clearing before the draw means a draw error still consumes the request,
     // so a failing overlay can't re-request forever.
-    view.blink_repaint = false;
+    g.view.blink_repaint = false;
     return drawActive(ctx.dc, ctx.config, ctx.height, x, ctx.width, &g.vim_state);
 }
 
@@ -705,10 +708,10 @@ fn handleAction(action: Action) void {
 fn activate() void {
     g.vim_state.reset();
     completion.clearGhost();
-    view.layout_dirty = true;
+    g.view.layout_dirty = true;
     if (!completion.isCompletionsLoaded()) completion.loadCompletions();
     if (!completion.isHistLoaded()) completion.loadHistory(g.allocator);
-    view.is_blink_visible = true;
+    g.view.is_blink_visible = true;
 
     const cs = core.getState();
     const cookie = xcb.xcb_grab_keyboard(cs.conn, 0, cs.root, xcb.XCB_CURRENT_TIME, xcb.XCB_GRAB_MODE_ASYNC, xcb.XCB_GRAB_MODE_ASYNC);
@@ -723,10 +726,10 @@ fn activate() void {
         return;
     }
     g.is_active = true;
-    view.layout_dirty = true;
+    g.view.layout_dirty = true;
     g.redraw_pending = true;
     // Force the bar to the top for the prompt's duration; reversed in deactivate.
-    if (g.handlers) |h| h.presentForPrompt();
+    if (g.bar_handlers) |h| h.presentForPrompt();
     // No xcb_flush: the grab reply already drained the output buffer and
     // presentForPrompt flushes its own requests.
 }
@@ -734,13 +737,13 @@ fn activate() void {
 fn deactivate() void {
     g.is_active = false;
     // Mirror exactly the situations dispatch routed input through the handlers.
-    if (addon_active) handlers.on_deactivate(&g.vim_state);
+    if (g.addon_active) g.handlers.on_deactivate(&g.vim_state);
     const conn = core.getState().conn;
     _ = xcb.xcb_ungrab_keyboard(conn, xcb.XCB_CURRENT_TIME);
     _ = xcb.xcb_flush(conn);
     g.redraw_pending = true;
     // Return the bar to its pre-prompt state (e.g. re-hide under a fullscreen).
-    if (g.handlers) |h| h.dismissAfterPrompt();
+    if (g.bar_handlers) |h| h.dismissAfterPrompt();
 }
 
 fn drawHook(ctx: *contract.DrawCtx, x: u16) !contract.Painted {

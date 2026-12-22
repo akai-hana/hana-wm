@@ -42,12 +42,10 @@ fn shellRung(comptime get: []const u8, comptime mute_get: []const u8, comptime m
     }.f };
 }
 
-var alsa: ?native_alsa.Master = null;
-
 fn closeAlsa() void {
-    if (alsa) |m| {
+    if (g.alsa) |m| {
         m.close();
-        alsa = null;
+        g.alsa = null;
     }
 }
 
@@ -56,8 +54,8 @@ fn alsaRead() ?Reading {
         closeAlsa();
         return null;
     }
-    if (alsa == null) alsa = native_alsa.openMaster();
-    const m = alsa orelse return null;
+    if (g.alsa == null) g.alsa = native_alsa.openMaster();
+    const m = g.alsa orelse return null;
     const pct = m.readVolumePct() orelse {
         closeAlsa();
         return null;
@@ -75,7 +73,7 @@ fn alsaWrite(r: Reading) bool {
         closeAlsa();
         return false;
     }
-    const m = alsa orelse return false;
+    const m = g.alsa orelse return false;
     if (!m.setVolumePct(r.pct)) {
         closeAlsa();
         return false;
@@ -88,7 +86,7 @@ fn alsaToggle(_: Reading) bool {
         closeAlsa();
         return false;
     }
-    const m = alsa orelse return false;
+    const m = g.alsa orelse return false;
     if (m.switch_numid == 0 or m.switch_count == 0) return false;
     const muted = m.readMuted() orelse {
         closeAlsa();
@@ -105,7 +103,18 @@ const alsa_rung: Backend = .{ .read = alsaRead, .write = alsaWrite, .secondary =
 
 const rungs = [_]Backend{ shellRung("pactl get-sink-volume @DEFAULT_SINK@", "pactl get-sink-mute @DEFAULT_SINK@", "Mute: yes", "pactl set-sink-volume @DEFAULT_SINK@ {d}%", "pactl set-sink-mute @DEFAULT_SINK@ toggle"), shellRung("amixer get Master", "", "[off]", "amixer set Master {d}%", "amixer set Master toggle"), alsa_rung };
 
-var g: struct { pct: u8 = 0, muted: bool = false, has_value: bool = false, warned: bool = false, write_warned: bool = false, recheck_at_ms: i64 = 0, reachable: ?bool = null } = .{};
+const State = struct {
+    alsa: ?native_alsa.Master = null,
+    pct: u8 = 0,
+    muted: bool = false,
+    has_value: bool = false,
+    warned: bool = false,
+    write_warned: bool = false,
+    recheck_at_ms: i64 = 0,
+    reachable: ?bool = null,
+    chain: Ladder = .{ .backends = &rungs, .retry_ms = reprobe_interval_ms, .tolerance = 1, .early = pulseEarly },
+};
+var g: State = .{};
 
 pub const Probe = struct { walk: bool };
 
@@ -160,8 +169,6 @@ fn pulseEarly(now: i64, failed_at_ms: i64, _: i64) bool {
     return walk;
 }
 
-var chain: Ladder = .{ .backends = &rungs, .retry_ms = reprobe_interval_ms, .tolerance = 1, .early = pulseEarly };
-
 pub fn parsePercent(out: []const u8) ?u8 {
     for (out, 0..) |ch, i| {
         if (ch != '%') continue;
@@ -187,10 +194,10 @@ fn accept(r: Reading) bool {
 }
 
 fn readVolume() bool {
-    const reading = chain.read(core.monotonicMs()) orelse {
+    const reading = g.chain.read(core.monotonicMs()) orelse {
         if (!g.warned) log.warn("volume: no usable backend (pactl, amixer and /dev/snd/controlC* all failed); {s}", .{if (g.has_value) "clearing the reading" else "showing MUTE"});
         g.warned = true;
-        if (g.has_value and chain.retry_at_ms != 0) {
+        if (g.has_value and g.chain.retry_at_ms != 0) {
             g.has_value = false;
             return true;
         }
@@ -200,17 +207,17 @@ fn readVolume() bool {
 }
 
 fn commitCost() slider.CommitCost {
-    return if (chain.isImmediate()) .immediate else .rate_limited;
+    return if (g.chain.isImmediate()) .immediate else .rate_limited;
 }
 
 fn write(w: slider.Write, v: u8) void {
     const pct = slider.clampPct(v);
     if (w == .preview) {
-        if (chain.writable()) g.pct = pct;
+        if (g.chain.writable()) g.pct = pct;
         return;
     }
-    const had_active = chain.active != null;
-    const ok = chain.write(.{ .pct = pct, .muted = g.muted });
+    const had_active = g.chain.active != null;
+    const ok = g.chain.write(.{ .pct = pct, .muted = g.muted });
     if (ok) {
         g.write_warned = false;
         if (w == .apply) g.pct = pct;
@@ -223,12 +230,12 @@ fn write(w: slider.Write, v: u8) void {
     }
     // A failed write never accepted the optimistic value: re-read the real
     // sink, or clear presence when the ladder cannot answer.
-    if (!readVolume() and chain.active == null and g.has_value) g.has_value = false;
+    if (!readVolume() and g.chain.active == null and g.has_value) g.has_value = false;
 }
 
 fn toggleMute() void {
-    if (chain.active == null) return;
-    const ok = chain.secondary(.{ .pct = g.pct, .muted = g.muted });
+    if (g.chain.active == null) return;
+    const ok = g.chain.secondary(.{ .pct = g.pct, .muted = g.muted });
     if (ok) {
         g.write_warned = false;
     } else if (!g.write_warned) {
@@ -260,13 +267,12 @@ pub fn clearValueForTest() void {
 }
 
 pub fn setRungsForTest(backends: []const Backend) void {
-    chain.reset();
-    chain.backends = backends;
+    g.chain.reset();
+    g.chain.backends = backends;
 }
 
 pub fn restoreRungsForTest() void {
-    chain.reset();
-    chain.backends = &rungs;
+    closeAlsa();
     g = .{};
 }
 
@@ -284,7 +290,7 @@ pub fn latchStubForTest(immediate: ?bool) void {
         const imm: Backend = .{ .read = stubRead, .write = stubWrite, .secondary = stubSecondary, .immediate = true };
         const lazy: Backend = .{ .read = stubRead, .write = stubWrite, .secondary = stubSecondary };
     };
-    if (immediate) |i| chain.latch(if (i) &Stub.imm else &Stub.lazy) else chain.reset();
+    if (immediate) |i| g.chain.latch(if (i) &Stub.imm else &Stub.lazy) else g.chain.reset();
 }
 
 fn currentLevel() ?u8 {
@@ -292,7 +298,7 @@ fn currentLevel() ?u8 {
 }
 
 fn writable() bool {
-    return chain.writable();
+    return g.chain.writable();
 }
 
 fn readIntervalMsFromConfig() i64 {

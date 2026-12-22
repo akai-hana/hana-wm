@@ -283,7 +283,7 @@ fn findWindowRecord(windows: []const session.WindowRecord, win: u32) ?*const ses
 }
 
 fn restoredOrCurrent(record: ?*const session.WindowRecord) u8 {
-    if (record) |r| if (r.mask != 0) return @intCast((model_mod.lowestBit(r.mask) orelse unreachable).index);
+    if (record) |r| if (model_mod.lowestBit(r.mask)) |ws| return @intCast(ws.index);
     return query.getCurrentWorkspace() orelse 0;
 }
 

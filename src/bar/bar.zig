@@ -79,7 +79,7 @@ pub fn chromeToggleOverlay() void {
     }
 }
 
-var g_bar_handlers: segmod.BarHandlers = undefined;
+const bar_handlers: segmod.BarHandlers = .{ .presentForPrompt = presentForPrompt, .dismissAfterPrompt = dismissAfterPrompt, .isBarWindow = isBarWindow };
 
 const BarSetup = struct { setup: barwin.BarWindowSetup, state: *State };
 
@@ -113,8 +113,7 @@ pub fn init() !void {
     // Fold first-paint width reflows into the same initial frame.
     if (render.foldModuleRedraw(bar.state)) render.performDraw();
     _ = xcb.xcb_flush(cs.conn);
-    g_bar_handlers = .{ .presentForPrompt = presentForPrompt, .dismissAfterPrompt = dismissAfterPrompt, .isBarWindow = isBarWindow };
-    for (segmod.all()) |seg| if (seg.init) |f| try f(cs.alloc, @ptrCast(cs.conn), &g_bar_handlers);
+    for (segmod.all()) |seg| if (seg.init) |f| try f(cs.alloc, @ptrCast(cs.conn), &bar_handlers);
     syncScreenClaim();
 }
 

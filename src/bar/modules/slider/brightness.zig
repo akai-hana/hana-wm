@@ -21,12 +21,22 @@ const absent_reprobe_ms: i64 = 30_000;
 const Ladder = slider.Ladder(u8);
 const Backend = Ladder.Backend;
 
-const BrightnessState = struct { class: Class = .backlight, dev: [max_dev_len]u8 = undefined, dev_len: usize = 0, pin: [max_dev_len]u8 = undefined, pin_len: usize = 0, pct: u8 = 0, has_value: bool = false, sysfs_denied: bool = false };
-var g: BrightnessState = .{};
-var test_base: ?[]const u8 = null;
+const State = struct {
+    class: Class = .backlight,
+    dev: [max_dev_len]u8 = undefined,
+    dev_len: usize = 0,
+    pin: [max_dev_len]u8 = undefined,
+    pin_len: usize = 0,
+    pct: u8 = 0,
+    has_value: bool = false,
+    sysfs_denied: bool = false,
+    test_base: ?[]const u8 = null,
+    chain: Ladder = .{ .backends = &backends, .retry_ms = absent_reprobe_ms, .tolerance = miss_tolerance },
+};
+var g: State = .{};
 
 fn fsBase() []const u8 {
-    return test_base orelse "";
+    return g.test_base orelse "";
 }
 
 const bt_get_cmd = "brightnessctl get";
@@ -224,8 +234,6 @@ fn brightnessctlWrite(pct: u8) bool {
 
 const backends = [_]Backend{ .{ .read = sysfsRead, .write = sysfsWrite, .writable = sysfsWritable, .immediate = true }, .{ .read = brightnessctlRead, .write = brightnessctlWrite, .immediate = false } };
 
-var chain: Ladder = .{ .backends = &backends, .retry_ms = absent_reprobe_ms, .tolerance = miss_tolerance };
-
 fn syncPin(pin_opt: ?[]const u8) void {
     const pin = pin_opt orelse "";
     const new_len: usize = if (pin.len > max_dev_len) 0 else pin.len;
@@ -236,7 +244,7 @@ fn syncPin(pin_opt: ?[]const u8) void {
     g.dev_len = 0;
     g.sysfs_denied = false;
     g.has_value = false;
-    chain.reset();
+    g.chain.reset();
 }
 
 fn syncConfigPin() void {
@@ -250,8 +258,8 @@ fn pollBrightness() ReadOutcome {
     syncConfigPin();
     const had_value = g.has_value;
     const old_pct = g.pct;
-    const pct = chain.read(core.monotonicMs()) orelse {
-        if (g.has_value and chain.retry_at_ms != 0) {
+    const pct = g.chain.read(core.monotonicMs()) orelse {
+        if (g.has_value and g.chain.retry_at_ms != 0) {
             g.has_value = false;
             return .changed;
         }
@@ -271,21 +279,21 @@ fn recoverAfterFailedWrite() void {
 }
 
 fn commitCost() slider.CommitCost {
-    return if (chain.isImmediate()) .immediate else .rate_limited;
+    return if (g.chain.isImmediate()) .immediate else .rate_limited;
 }
 
 fn write(w: slider.Write, v: u8) void {
     const pct = slider.clampPct(v);
     switch (w) {
         .preview => {
-            if (chain.writable()) g.pct = pct;
+            if (g.chain.writable()) g.pct = pct;
         },
         .commit => {
-            if (chain.active != null and !chain.write(pct)) recoverAfterFailedWrite();
+            if (g.chain.active != null and !g.chain.write(pct)) recoverAfterFailedWrite();
         },
         .apply => {
-            if (chain.active == null) return;
-            if (chain.write(pct)) _ = readBrightness() else recoverAfterFailedWrite();
+            if (g.chain.active == null) return;
+            if (g.chain.write(pct)) _ = readBrightness() else recoverAfterFailedWrite();
         },
     }
 }
@@ -300,7 +308,7 @@ pub fn setDisplayForTest(pct: u8) void {
 }
 
 pub fn setBaseForTest(base: ?[]const u8) void {
-    test_base = base;
+    g.test_base = base;
 }
 
 pub fn syncPinForTest(pin: ?[]const u8) void {
@@ -309,8 +317,6 @@ pub fn syncPinForTest(pin: ?[]const u8) void {
 
 pub fn resetForTest() void {
     g = .{};
-    test_base = null;
-    chain.reset();
 }
 
 pub fn label(config: *const bar_config.Config, buf: []u8) drawing.Label {
@@ -323,7 +329,7 @@ fn currentLevel() ?u8 {
 }
 
 fn writable() bool {
-    return chain.writable();
+    return g.chain.writable();
 }
 
 pub const sub: slider.Sub = .{ .name = "brightness", .read_interval_ms = 1000, .level = currentLevel, .writable = writable, .read = readBrightness, .write = write, .commit_cost = commitCost, .label = label, .probeNaturalWidth = 44 };

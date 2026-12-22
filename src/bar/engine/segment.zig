@@ -125,7 +125,7 @@ pub inline fn all() []const contract.Segment {
 }
 
 pub inline fn segmentAt(id: usize) *const contract.Segment {
-    if (comptime !hasRegisteredSegments()) unreachable;
+    if (comptime !hasRegisteredSegments()) @panic("segmentAt called without registered bar segments");
     return &bar_mods[id];
 }
 

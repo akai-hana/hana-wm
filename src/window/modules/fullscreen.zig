@@ -54,30 +54,30 @@ pub const PendingBarTable = struct {
     }
 };
 
-var g_pending_bars: PendingBarTable = .{};
-
 const Suspended = struct { win: model.WindowId, by: model.WindowId, ws: model.WSId };
-var g_suspended: ?Suspended = null;
-var g_net_wm_state: xcb.xcb_atom_t = 0;
-var g_net_wm_state_fullscreen: xcb.xcb_atom_t = 0;
+
+const State = struct {
+    pending_bars: PendingBarTable = .{},
+    suspended: ?Suspended = null,
+    net_wm_state: xcb.xcb_atom_t = 0,
+    net_wm_state_fullscreen: xcb.xcb_atom_t = 0,
+};
+var g: State = .{};
 
 fn resetState() void {
-    g_pending_bars.clear();
-    g_suspended = null;
-    g_net_wm_state = 0;
-    g_net_wm_state_fullscreen = 0;
+    g = .{};
 }
 
 fn forgetSuspended(win: model.WindowId) void {
-    if (g_suspended) |s| {
-        if (s.win == win or s.by == win) g_suspended = null;
+    if (g.suspended) |s| {
+        if (s.win == win or s.by == win) g.suspended = null;
     }
 }
 
 pub fn init() anyerror!void {
     resetState();
-    g_net_wm_state = atoms.getAtomOrZero("_NET_WM_STATE");
-    g_net_wm_state_fullscreen = atoms.getAtomOrZero("_NET_WM_STATE_FULLSCREEN");
+    g.net_wm_state = atoms.getAtomOrZero("_NET_WM_STATE");
+    g.net_wm_state_fullscreen = atoms.getAtomOrZero("_NET_WM_STATE_FULLSCREEN");
 }
 
 pub fn deinit() void {
@@ -88,7 +88,7 @@ pub fn toggleFullscreen(m: *model.Model, win: model.WindowId) bool {
     if (registry.callHookBool(.isWindowHidden, .{ m, win })) return false;
     const e = m.store.getPtr(win) orelse return false;
     if (e.covering_ws != null) {
-        const suspended = g_suspended;
+        const suspended = g.suspended;
         releaseCovering(m, win);
         if (suspended) |s| if (s.by == win) restoreSuspended(m, s);
         return true;
@@ -97,7 +97,7 @@ pub fn toggleFullscreen(m: *model.Model, win: model.WindowId) bool {
         if (model.coveringOccupantOn(m, m.current, .anchored_or_visible)) |occupant| if (occupant != win) {
             const suspends = model.isPinnedFloat(e.*);
             releaseCovering(m, occupant);
-            if (suspends) g_suspended = .{ .win = occupant, .by = win, .ws = m.current };
+            if (suspends) g.suspended = .{ .win = occupant, .by = win, .ws = m.current };
         };
     }
     e.presence = .covering;
@@ -128,12 +128,12 @@ pub fn moveFullscreenTo(m: *model.Model, win: model.WindowId, ws: model.WSId) vo
 }
 
 pub fn setEwmhFullscreenState(win: u32, is_fullscreen: bool) void {
-    if (g_net_wm_state == xcb.XCB_ATOM_NONE or g_net_wm_state_fullscreen == xcb.XCB_ATOM_NONE) return;
-    pipeline.currentCtx().sink.setStateAtom(win, g_net_wm_state, g_net_wm_state_fullscreen, is_fullscreen);
+    if (g.net_wm_state == xcb.XCB_ATOM_NONE or g.net_wm_state_fullscreen == xcb.XCB_ATOM_NONE) return;
+    pipeline.currentCtx().sink.setStateAtom(win, g.net_wm_state, g.net_wm_state_fullscreen, is_fullscreen);
 }
 
 pub fn notifyConfigureIfPending(win: u32, width: u16, height: u16) void {
-    const pending = g_pending_bars.peek(win) orelse return;
+    const pending = g.pending_bars.peek(win) orelse return;
     const cs = core.getState();
     const screen_w: u16 = @intCast(cs.screen.width_in_pixels);
     const screen_h: u16 = @intCast(cs.screen.height_in_pixels);
@@ -141,32 +141,32 @@ pub fn notifyConfigureIfPending(win: u32, width: u16, height: u16) void {
     const covering = if (m.store.get(win)) |e| e.presence == .covering else false;
     if (pending.hide) {
         if (width == screen_w and height == screen_h and covering) {
-            _ = g_pending_bars.take(win);
+            _ = g.pending_bars.take(win);
             core.fullscreen.bump();
         }
     } else if (width != screen_w or height != screen_h) {
         if (!covering) {
-            _ = g_pending_bars.take(win);
+            _ = g.pending_bars.take(win);
             core.fullscreen.bump();
         }
     }
 }
 
 pub fn armPendingBarHide(win: u32) void {
-    g_pending_bars.arm(win, true);
+    g.pending_bars.arm(win, true);
 }
 
 pub fn armPendingBarShow(win: u32) void {
-    g_pending_bars.arm(win, false);
+    g.pending_bars.arm(win, false);
 }
 
 pub fn resolvePendingBarNow(win: u32) void {
-    _ = g_pending_bars.take(win);
+    _ = g.pending_bars.take(win);
 }
 
 pub fn onWindowGone(win: u32) void {
     forgetSuspended(win);
-    const pending = g_pending_bars.take(win) orelse return;
+    const pending = g.pending_bars.take(win) orelse return;
     if (!pending.hide) core.fullscreen.bump();
 }
 
@@ -192,9 +192,9 @@ pub fn fullscreenSetWindow(win: model.WindowId, want: ?bool) void {
     if (kind != .exit and !was_focused) ft = focus.prepareAndSetFocus(m, win, .user_command);
     if (kind == .exit) surfaces.updateBarVisibilityForWorkspace(m.current.index);
     {
-        const g = pipeline.grabScoped();
-        defer g.deinit();
-        g.reconcileNow(.{ .force_restack = true });
+        const grab = pipeline.grabScoped();
+        defer grab.deinit();
+        grab.reconcileNow(.{ .force_restack = true });
         focus.applyPendingFocus(ft);
         for (&window_mods) |*wm_mod| {
             const hook = wm_mod.setEwmhFullscreenState orelse continue;

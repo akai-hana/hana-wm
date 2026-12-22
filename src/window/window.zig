@@ -75,32 +75,36 @@ pub fn getGeometry(conn: core.Connection, win: u32) ?model_mod.Rect {
 }
 
 const capacity: usize = 64;
-var cache: idmap.IdMap(u32, capacity) = .{};
+
+const State = struct {
+    cache: idmap.IdMap(u32, capacity) = .{},
+    prop_dirty: idmap.IdMap(u3, idmap.max_window_cache) = .{},
+};
+var g: State = .{};
 
 pub fn reset() void {
-    cache = .{};
-    prop_dirty = .{};
+    g = .{};
 }
 
 pub fn put(child: u32, managed: u32) void {
     if (child == managed) return;
-    _ = cache.put(child, managed);
+    _ = g.cache.put(child, managed);
 }
 
 pub fn get(child: u32) ?u32 {
-    return cache.get(child);
+    return g.cache.get(child);
 }
 
 pub fn evictFor(managed_win: u32) void {
     var stale: [capacity]u32 = undefined;
     var n: usize = 0;
-    var it = cache.iterator();
+    var it = g.cache.iterator();
     while (it.next()) |item| {
         if (item.val.* != managed_win) continue;
         stale[n] = item.key;
         n += 1;
     }
-    for (stale[0..n]) |child| _ = cache.remove(child);
+    for (stale[0..n]) |child| _ = g.cache.remove(child);
 }
 
 pub const ParentStep = union(enum) { fail, stop, parent: u32 };
@@ -120,7 +124,7 @@ pub fn findManagedWindowWith(win: u32, is_managed: *const fn (u32) bool, ctx: *a
     if (is_managed(win)) return win;
     if (get(win)) |managed| {
         if (is_managed(managed)) return managed;
-        _ = cache.remove(win);
+        _ = g.cache.remove(win);
     }
     var current = win;
     for (0..max_window_tree_depth) |_| {
@@ -240,12 +244,11 @@ pub fn handlePropertyNotify(event: *const xcb.xcb_property_notify_event_t) void 
 const prop_dirty_title: u3 = 1;
 const prop_dirty_hints: u3 = 2;
 const prop_dirty_strut: u3 = 4;
-var prop_dirty: idmap.IdMap(u3, idmap.max_window_cache) = .{};
 
 fn markPropertyDirty(win: u32, bit: u3, comptime refresh: fn (u32) void) void {
-    if (prop_dirty.getPtr(win)) |bits| {
+    if (g.prop_dirty.getPtr(win)) |bits| {
         bits.* |= bit;
-    } else if (!prop_dirty.put(win, bit)) {
+    } else if (!g.prop_dirty.put(win, bit)) {
         refresh(win);
     }
 }
@@ -263,10 +266,10 @@ fn refreshHintsNow(win: u32) void {
 }
 
 pub fn flushPropertyRefresh() void {
-    if (prop_dirty.count() == 0) return;
+    if (g.prop_dirty.count() == 0) return;
     const conn = core.getState().conn;
     var reflow = false;
-    var it = prop_dirty.iterator();
+    var it = g.prop_dirty.iterator();
     while (it.next()) |item| {
         const win = item.key;
         const bits = item.val.*;
@@ -275,12 +278,12 @@ pub fn flushPropertyRefresh() void {
         if (bits & prop_dirty_hints != 0 and refreshSizeHints(win)) reflow = true;
         if (bits & prop_dirty_strut != 0 and struts.refresh(conn, win)) reflow = true;
     }
-    prop_dirty.clear();
+    g.prop_dirty.clear();
     if (reflow) pipeline.reconcileGrab(.{});
 }
 
 pub fn pendingPropertyRefreshCount() usize {
-    return prop_dirty.count();
+    return g.prop_dirty.count();
 }
 
 fn refreshSizeHints(win: u32) bool {

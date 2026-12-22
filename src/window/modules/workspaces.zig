@@ -50,10 +50,10 @@ pub fn tagRemove(m: *model.Model, win: model.WindowId, ws: model.WSId) bool {
     const new_mask = e.mask & ~model.bit(ws);
     const home = model.findHome(m, win);
     const home_removed = if (home) |hw| hw.eql(ws) else false;
-    const dest: ?model.WSId = if (home_removed and e.anchor == .tiled) model.lowestBit(new_mask) orelse unreachable else null;
+    const dest: ?model.WSId = if (home_removed and e.anchor == .tiled) model.lowestBit(new_mask) else null;
     if (dest) |d| if (m.ws[d.index].tiled_order.len >= model.max_tiled_per_ws) return false;
     e.mask = new_mask;
-    if (model.isCoveringOn(m, win, ws)) retargetOrDropFullscreen(m, win, model.lowestBit(e.mask) orelse unreachable);
+    if (model.isCoveringOn(m, win, ws)) if (model.lowestBit(e.mask)) |dest_ws| retargetOrDropFullscreen(m, win, dest_ws);
     if (home_removed) {
         model.removeValue(&m.ws[home.?.index].tiled_order, win);
         if (dest) |d| _ = m.ws[d.index].tiled_order.append(win);

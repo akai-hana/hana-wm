@@ -14,6 +14,9 @@ pub const KeyPress = struct { response_type: u8, state: u16, detail: u8, keysym:
 
 pub const DirtySources = packed struct(u2) { focus: bool = false, frame: bool = false };
 
+// Callbacks return anyerror because module hooks are an open extension seam:
+// a dropped-in module may fail with its own I/O or allocation errors, and the
+// bar reports/logs them at the hook boundary.
 pub const BarOverlay = struct { is_active: *const fn () bool, toggle: *const fn () void, draw: *const fn (*DrawCtx, x: u16) anyerror!u16, needsRepaint: *const fn () bool };
 
 pub const Painted = struct {
@@ -64,4 +67,6 @@ pub fn collect(comptime entries: anytype) [collectCount(entries)]Segment {
     };
 }
 
+// Module hooks are an open seam (drop-in modules own their failure modes), so
+// init/draw keep anyerror and the engine logs or falls back at the call site.
 pub const Segment = struct { name: []const u8 = "", self_ticking: bool = false, center_slot: bool = false, dirty_sources: DirtySources = .{}, needsRepaint: ?*const fn () bool = null, clickable: bool = true, init: ?*const fn (std.mem.Allocator, *const Connection, ?*const BarHandlers) anyerror!void = null, deinit: ?*const fn (std.mem.Allocator) void = null, pollTimeoutMs: ?*const fn () i32 = null, onPollWakeup: ?*const fn () void = null, secondsElapsed: ?*const fn ([]const u8) bool = null, invalidate: ?*const fn () void = null, measureString: ?*const fn () []const u8 = null, naturalWidth: ?*const fn (*const Frame, u16) u16 = null, draw: ?*const fn (*DrawCtx, u16) anyerror!Painted = null, onPainted: ?*const fn (u16) void = null, onClick: ?*const fn (*const ClickCtx) bool = null, onScroll: ?*const fn (i8, *const fn () void) bool = null, onDragMotion: ?*const fn (u16, *const fn () void) bool = null, onDragEnd: ?*const fn (*const fn () void) void = null, handleKeypress: ?*const fn (*const KeyPress, ?*const types.Action) bool = null, consumeRedrawRequest: ?*const fn () bool = null, invalidateReloadCaches: ?*const fn () void = null, onBarShown: ?*const fn () void = null, overlay: ?BarOverlay = null };

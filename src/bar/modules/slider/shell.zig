@@ -133,7 +133,7 @@ fn reservedWidth(idx: usize) u16 {
     inline for (0..subs.len) |i| {
         if (i == idx) return widthStateFor(i).resolved(subs[i].probeNaturalWidth);
     }
-    unreachable;
+    @panic("slider.reservedWidth: unknown sub index");
 }
 
 fn pctAt(idx: usize, offset: u16) u8 {
