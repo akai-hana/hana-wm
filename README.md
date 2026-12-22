@@ -369,6 +369,10 @@ Copy one into the matching `src/**/modules/` directory and edit the TODOs. Templ
 
 For details on the bar's internals, see [`src/bar/README.md`](src/bar/README.md).
 
+## License
+
+Licensed under the GNU General Public License, version 2 only (GPL-2.0-only). See [`LICENSE`](LICENSE).
+
 ---
 
 <div align="center">
