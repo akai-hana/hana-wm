@@ -54,7 +54,7 @@ pub fn detectTerminal() []const u8 {
             return cmd;
         }
     }
-    log.warn("No preferred terminal found, using '{s}'", .{fallback_terminal});
+    log.info("No preferred terminal found, using '{s}'", .{fallback_terminal});
     return fallback_terminal;
 }
 
