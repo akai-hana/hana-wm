@@ -1,6 +1,7 @@
 #!/bin/sh
 # Normalize volatile output from harness dumps so runs are comparable.
 #
+#   - Root window id (xwininfo root lines) -> ROOT
 #   - Window ids (0x + >=5 hex digits) -> stable tokens (W01, W02, ...) in
 #     first-appearance order. Creation order is deterministic per scenario,
 #     so token assignment is stable across runs.
@@ -31,6 +32,10 @@ for f in "$@"; do
 			next if /Best-effort op failed \(bar drawSegment\): error\.NoFont/;
 			s/(_NET_WM_PID\(CARDINAL\) = )\d+/${1}PID/g;
 			s/\b\d{1,2}:\d{2}(?::\d{2})?\b/TIME/g;
+			# Root window id varies with the server allocation order
+			# (e.g. 0x3a0 locally vs 0x21f in CI) and is too short for
+			# the generic token threshold; normalize it by role.
+			s/^(\s*(?:xwininfo: Window id|Root window id): )0x[0-9a-fA-F]+/${1}ROOT/;
 			# Window ids: 0x-prefixed (xwininfo/xprop) AND bare >=6-hex-digit
 			# forms, including PURE DECIMAL ones, because dump_state prints
 			# its Focused:/window ids in decimal ({d}, e.g. 800001). Verified
@@ -44,8 +49,9 @@ for f in "$@"; do
 		}
 	' "$f" >"$f.norm"
 	if [ "${HW_KEEP_RAW:-0}" = "1" ]; then
-		mv "$f.norm" "${f%.raw}.norm"
+		target="${f%.raw}.norm"
 	else
-		mv "$f.norm" "$f"
+		target="$f"
 	fi
+	[ "$f.norm" = "$target" ] || mv "$f.norm" "$target"
 done

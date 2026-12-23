@@ -1,7 +1,7 @@
 
-xwininfo: Window id: 0x3a0 (the root window) (has no name)
+xwininfo: Window id: ROOT (the root window) (has no name)
 
-  Root window id: 0x3a0 (the root window) (has no name)
+  Root window id: ROOT (the root window) (has no name)
   Parent window id: 0x0 (none)
      3 children:
      W01 "A": ("XClient" "XClient")  1256x756+8+8  +8+8
