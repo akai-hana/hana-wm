@@ -33,10 +33,10 @@ const State = struct {
     test_base: ?[]const u8 = null,
     chain: Ladder = .{ .backends = &backends, .retry_ms = absent_reprobe_ms, .tolerance = miss_tolerance },
 };
-var g: State = .{};
+var brightnessState: State = .{};
 
 fn fsBase() []const u8 {
-    return g.test_base orelse "";
+    return brightnessState.test_base orelse "";
 }
 
 const bt_get_cmd = "brightnessctl get";
@@ -184,29 +184,29 @@ pub fn findDevice(base: []const u8, pin: []const u8, out_class: *Class, out_dev:
 }
 
 fn discoverDevice(base: []const u8) void {
-    g.dev_len = findDevice(base, g.pin[0..g.pin_len], &g.class, &g.dev) orelse 0;
+    brightnessState.dev_len = findDevice(base, brightnessState.pin[0..brightnessState.pin_len], &brightnessState.class, &brightnessState.dev) orelse 0;
 }
 
 fn sysfsRead() ?u8 {
-    if (g.dev_len == 0) discoverDevice(fsBase());
-    if (g.dev_len == 0) return null;
-    if (readPctFrom(fsBase(), g.class, g.dev[0..g.dev_len])) |p| return p;
+    if (brightnessState.dev_len == 0) discoverDevice(fsBase());
+    if (brightnessState.dev_len == 0) return null;
+    if (readPctFrom(fsBase(), brightnessState.class, brightnessState.dev[0..brightnessState.dev_len])) |p| return p;
     // The device vanished (or its attributes became unreadable); let the next
     // walk re-discover rather than pinning a dead path forever.
-    g.dev_len = 0;
+    brightnessState.dev_len = 0;
     return null;
 }
 
 fn sysfsWrite(pct: u8) bool {
-    if (g.dev_len == 0) discoverDevice(fsBase());
-    if (g.dev_len == 0) return false;
-    switch (applyPctTo(fsBase(), g.class, g.dev[0..g.dev_len], pct)) {
+    if (brightnessState.dev_len == 0) discoverDevice(fsBase());
+    if (brightnessState.dev_len == 0) return false;
+    switch (applyPctTo(fsBase(), brightnessState.class, brightnessState.dev[0..brightnessState.dev_len], pct)) {
         .ok => {
-            g.sysfs_denied = false;
+            brightnessState.sysfs_denied = false;
             return true;
         },
         .denied => {
-            g.sysfs_denied = true;
+            brightnessState.sysfs_denied = true;
             return false;
         },
         .transient => return false,
@@ -214,7 +214,7 @@ fn sysfsWrite(pct: u8) bool {
 }
 
 fn sysfsWritable() bool {
-    return !g.sysfs_denied;
+    return !brightnessState.sysfs_denied;
 }
 
 fn brightnessctlRead() ?u8 {
@@ -237,14 +237,14 @@ const backends = [_]Backend{ .{ .read = sysfsRead, .write = sysfsWrite, .writabl
 fn syncPin(pin_opt: ?[]const u8) void {
     const pin = pin_opt orelse "";
     const new_len: usize = if (pin.len > max_dev_len) 0 else pin.len;
-    const changed = g.pin_len != new_len or !std.mem.eql(u8, g.pin[0..g.pin_len], pin[0..new_len]);
+    const changed = brightnessState.pin_len != new_len or !std.mem.eql(u8, brightnessState.pin[0..brightnessState.pin_len], pin[0..new_len]);
     if (!changed) return;
-    g.pin_len = new_len;
-    @memcpy(g.pin[0..g.pin_len], pin[0..g.pin_len]);
-    g.dev_len = 0;
-    g.sysfs_denied = false;
-    g.has_value = false;
-    g.chain.reset();
+    brightnessState.pin_len = new_len;
+    @memcpy(brightnessState.pin[0..brightnessState.pin_len], pin[0..brightnessState.pin_len]);
+    brightnessState.dev_len = 0;
+    brightnessState.sysfs_denied = false;
+    brightnessState.has_value = false;
+    brightnessState.chain.reset();
 }
 
 fn syncConfigPin() void {
@@ -256,17 +256,17 @@ const ReadOutcome = enum { unchanged, changed, missing };
 
 fn pollBrightness() ReadOutcome {
     syncConfigPin();
-    const had_value = g.has_value;
-    const old_pct = g.pct;
-    const pct = g.chain.read(core.monotonicMs()) orelse {
-        if (g.has_value and g.chain.retry_at_ms != 0) {
-            g.has_value = false;
+    const had_value = brightnessState.has_value;
+    const old_pct = brightnessState.pct;
+    const pct = brightnessState.chain.read(core.monotonicMs()) orelse {
+        if (brightnessState.has_value and brightnessState.chain.retry_at_ms != 0) {
+            brightnessState.has_value = false;
             return .changed;
         }
         return .missing;
     };
-    g.pct = pct;
-    g.has_value = true;
+    brightnessState.pct = pct;
+    brightnessState.has_value = true;
     return if (!had_value or pct != old_pct) .changed else .unchanged;
 }
 
@@ -275,25 +275,25 @@ fn readBrightness() bool {
 }
 
 fn recoverAfterFailedWrite() void {
-    if (pollBrightness() == .missing) g.has_value = false;
+    if (pollBrightness() == .missing) brightnessState.has_value = false;
 }
 
 fn commitCost() slider.CommitCost {
-    return if (g.chain.isImmediate()) .immediate else .rate_limited;
+    return if (brightnessState.chain.isImmediate()) .immediate else .rate_limited;
 }
 
 fn write(w: slider.Write, v: u8) void {
     const pct = slider.clampPct(v);
     switch (w) {
         .preview => {
-            if (g.chain.writable()) g.pct = pct;
+            if (brightnessState.chain.writable()) brightnessState.pct = pct;
         },
         .commit => {
-            if (g.chain.active != null and !g.chain.write(pct)) recoverAfterFailedWrite();
+            if (brightnessState.chain.active != null and !brightnessState.chain.write(pct)) recoverAfterFailedWrite();
         },
         .apply => {
-            if (g.chain.active == null) return;
-            if (g.chain.write(pct)) _ = readBrightness() else recoverAfterFailedWrite();
+            if (brightnessState.chain.active == null) return;
+            if (brightnessState.chain.write(pct)) _ = readBrightness() else recoverAfterFailedWrite();
         },
     }
 }
@@ -304,11 +304,11 @@ fn renderDisplay(config: *const bar_config.Config, pct: u8, buf: []u8) drawing.L
 }
 
 pub fn setDisplayForTest(pct: u8) void {
-    g.pct = pct;
+    brightnessState.pct = pct;
 }
 
 pub fn setBaseForTest(base: ?[]const u8) void {
-    g.test_base = base;
+    brightnessState.test_base = base;
 }
 
 pub fn syncPinForTest(pin: ?[]const u8) void {
@@ -316,20 +316,20 @@ pub fn syncPinForTest(pin: ?[]const u8) void {
 }
 
 pub fn resetForTest() void {
-    g = .{};
+    brightnessState = .{};
 }
 
 pub fn label(config: *const bar_config.Config, buf: []u8) drawing.Label {
     syncPin(config.brightness_device);
-    return renderDisplay(config, g.pct, buf);
+    return renderDisplay(config, brightnessState.pct, buf);
 }
 
 fn currentLevel() ?u8 {
-    return if (g.has_value) g.pct else null;
+    return if (brightnessState.has_value) brightnessState.pct else null;
 }
 
 fn writable() bool {
-    return g.chain.writable();
+    return brightnessState.chain.writable();
 }
 
 pub const sub: slider.Sub = .{ .name = "brightness", .read_interval_ms = 1000, .level = currentLevel, .writable = writable, .read = readBrightness, .write = write, .commit_cost = commitCost, .label = label, .probeNaturalWidth = 44 };

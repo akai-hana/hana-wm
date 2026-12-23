@@ -1,15 +1,18 @@
-//! Config color decoding: literals, palette references, and `+` color mixes.
+//! Config color semantics: typed value decoding, palette references, and `+`
+//! color mixes. Raw hex literal decoding is `parser.parseColor` (lexing-level
+//! token helper); this module owns config-level forms and resolution.
 
 const std = @import("std");
 const log = std.log.scoped(.color);
 const parser = @import("parser");
+const parse_value = @import("value");
 const types = @import("types");
 
 const Value = parser.Value;
 
 pub fn colorFromValue(val: Value) ?types.Color {
-    if (val.asScalar(types.Color)) |c| return c;
-    if (val.asScalar(i64)) |i| {
+    if (parse_value.asScalar(val, types.Color)) |c| return c;
+    if (parse_value.asScalar(val, i64)) |i| {
         if (i < 0) return null;
         // Bare all-digit colors are hex: 6 digits = RRGGBB, 8 = RRGGBBAA.
         var buf: [20]u8 = undefined;
@@ -17,7 +20,7 @@ pub fn colorFromValue(val: Value) ?types.Color {
         if (digits.len == 6 or digits.len == 8) return parser.parseColor(digits) catch null;
         return null;
     }
-    if (val.asScalar([]const u8)) |s| return parser.parseColor(s) catch null;
+    if (parse_value.asScalar(val, []const u8)) |s| return parser.parseColor(s) catch null;
     return null;
 }
 
@@ -33,7 +36,7 @@ fn resolveMixOperand(operand: []const u8, palette: *const std.StringHashMap(type
 
 fn resolveMixOperandValue(val: Value, palette: *const std.StringHashMap(types.Color)) ?types.Color {
     if (colorFromValue(val)) |c| return c;
-    if (val.asScalar([]const u8)) |s| return palette.get(s);
+    if (parse_value.asScalar(val, []const u8)) |s| return palette.get(s);
     return null;
 }
 
@@ -47,7 +50,7 @@ fn pushMixOperand(out: *[max_mix_operands]MixOperand, count: *usize, color: type
 fn extractMixOperands(val: Value, palette: *const std.StringHashMap(types.Color), out: *[max_mix_operands]MixOperand) ?usize {
     var count: usize = 0;
 
-    // Match on the variant: asScalar would descend into an array's last element.
+    // Match on the variant: scalar conversion descends into an array's last element.
     switch (val) {
         .string => |s| {
             if (std.mem.indexOfScalar(u8, s, '+') == null) return null;
@@ -185,10 +188,10 @@ fn resolvePaletteDecl(val: Value, palette: *const std.StringHashMap(types.Color)
     if (colorFromValue(val)) |c| return c;
     if (val == .array) {
         if (resolveColorExpr(val, palette)) |c| return c;
-        if (val.asScalar([]const u8)) |s| return palette.get(s);
+        if (parse_value.asScalar(val, []const u8)) |s| return palette.get(s);
         return null;
     }
-    if (val.asScalar([]const u8)) |s| {
+    if (parse_value.asScalar(val, []const u8)) |s| {
         if (std.mem.indexOfScalar(u8, s, '+') != null) return resolveColorExpr(val, palette);
         return palette.get(s);
     }
@@ -221,6 +224,8 @@ pub fn collectPalette(doc: *parser.Document) void {
             if (may == null) continue;
             const name = parser.palette_var_names[i];
             if (resolvePaletteDecl(may.?, &doc.palette)) |c| {
+                // Palette population is best-effort: on OOM the variable is
+                // dropped and referencing colors fall back to their defaults.
                 doc.palette.put(name, c) catch {};
                 last[i] = null;
                 progress = true;
@@ -238,10 +243,10 @@ pub fn collectPalette(doc: *parser.Document) void {
 fn isMixAttempt(val: parser.Value) bool {
     if (val != .array) return false;
     for (val.asArray().?) |item| {
-        if (item.asScalar([]const u8)) |s| {
+        if (parse_value.asScalar(item, []const u8)) |s| {
             if (std.mem.indexOfScalar(u8, s, '+') != null) return true;
         }
-        if (parser.isWeightToken(item.asScalar([]const u8) orelse "")) return true;
+        if (parser.isWeightToken(parse_value.asScalar(item, []const u8) orelse "")) return true;
     }
     return false;
 }
@@ -253,7 +258,7 @@ pub fn getColorFromValue(key: []const u8, val: parser.Value, default: types.Colo
         log.warn("Invalid color mix for '{s}': coalesced + weights may not exceed 100 and the head operand cannot carry a weight (using default)", .{key});
         return default;
     }
-    if (val.asScalar([]const u8)) |s| {
+    if (parse_value.asScalar(val, []const u8)) |s| {
         if (palette.get(s)) |c| return c;
         log.warn("Invalid color for {s}: '{s}' (not a hex code, palette reference, or + mix)", .{ key, s });
         return default;

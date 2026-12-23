@@ -25,18 +25,18 @@ pub fn Lifecycle(comptime P: type) type {
         }
 
         pub fn arm(idx: usize) void {
-            const st = &state(idx).core;
-            if (st.armed) return;
-            st.armed = true;
+            const segmentState = &state(idx).core;
+            if (segmentState.armed) return;
+            segmentState.armed = true;
             P.onArm(idx);
             _ = P.read(idx);
-            st.next_read_ms = core.monotonicMs() + P.intervalAfterRead(idx);
+            segmentState.next_read_ms = core.monotonicMs() + P.intervalAfterRead(idx);
         }
 
         pub fn pollDeadlineMsFor(idx: usize) i32 {
-            const st = &state(idx).core;
-            if (!st.armed) return -1;
-            var deadline = st.next_read_ms;
+            const segmentState = &state(idx).core;
+            if (!segmentState.armed) return -1;
+            var deadline = segmentState.next_read_ms;
             if (P.extraDeadlineMs(idx)) |extra| deadline = @min(deadline, extra);
             const left = deadline - core.monotonicMs();
             if (left <= 0) return 0;
@@ -44,20 +44,20 @@ pub fn Lifecycle(comptime P: type) type {
         }
 
         pub fn onPollWakeupFor(idx: usize) void {
-            const st = &state(idx).core;
-            if (!st.armed) return;
+            const segmentState = &state(idx).core;
+            if (!segmentState.armed) return;
             P.beforeRead(idx);
             const now = core.monotonicMs();
-            if (now < st.next_read_ms) return;
+            if (now < segmentState.next_read_ms) return;
             const changed = P.read(idx);
-            st.next_read_ms = now + P.intervalAfterRead(idx);
-            if (changed) st.pending_redraw = true;
+            segmentState.next_read_ms = now + P.intervalAfterRead(idx);
+            if (changed) segmentState.pending_redraw = true;
         }
 
         pub fn consumeRedrawRequestFor(comptime idx: usize) bool {
-            const st = &state(idx).core;
-            const pending = st.pending_redraw;
-            st.pending_redraw = false;
+            const segmentState = &state(idx).core;
+            const pending = segmentState.pending_redraw;
+            segmentState.pending_redraw = false;
             const width = if (P.width_redraw_on_consume)
                 widthStateFor(idx).consumeRedrawRequest()
             else

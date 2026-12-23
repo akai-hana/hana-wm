@@ -14,13 +14,13 @@ test "a clean EOF is success" {
     // A successful execvp closes the O_CLOEXEC write end, so the parent reads
     // zero bytes. Zero bytes is the ONLY success signal, which is why the
     // classifier is a length test and not a tag comparison.
-    try testing.expect(!spawn.conversationFailed(""));
+    try testing.expect(!spawn.conversationHasData(""));
 }
 
 test "the real tag_failed byte is failure" {
     // A classifier that compares the tag to itself would conclude this byte is
     // not tag_failed, and register a spawn that had never exec'd.
-    try testing.expect(spawn.conversationFailed(&[_]u8{spawn.tag_failed}));
+    try testing.expect(spawn.conversationHasData(&[_]u8{spawn.tag_failed}));
 }
 
 test "a byte that is NOT the tag is still failure, not success" {
@@ -28,8 +28,8 @@ test "a byte that is NOT the tag is still failure, not success" {
     // old predicate treated it as the failure and the real tag as success --
     // exactly backwards. Either way the answer is failure: crediting an
     // unrecognized message as a launch would route focus to nothing.
-    try testing.expect(spawn.conversationFailed(&[_]u8{0}));
-    try testing.expect(spawn.conversationFailed(&[_]u8{0xff}));
+    try testing.expect(spawn.conversationHasData(&[_]u8{0}));
+    try testing.expect(spawn.conversationHasData(&[_]u8{0xff}));
 }
 
 test "a multi-byte tail never reads as success" {
@@ -37,9 +37,9 @@ test "a multi-byte tail never reads as success" {
     // conversation. It is asserted anyway because the rule is "any bytes mean
     // failure": a future change that enlarges `buf` must not reintroduce a
     // pattern-match that could let a longer buffer slip through as success.
-    try testing.expect(spawn.conversationFailed(&[_]u8{ 1, 0 }));
-    try testing.expect(spawn.conversationFailed(&[_]u8{ 0, 1 }));
-    try testing.expect(spawn.conversationFailed(&[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 }));
+    try testing.expect(spawn.conversationHasData(&[_]u8{ 1, 0 }));
+    try testing.expect(spawn.conversationHasData(&[_]u8{ 0, 1 }));
+    try testing.expect(spawn.conversationHasData(&[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 }));
 }
 
 test "the fixtures above use the real wire tag" {

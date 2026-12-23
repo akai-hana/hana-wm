@@ -35,28 +35,28 @@ const CompState = struct {
     is_completions_loaded: bool = false,
 };
 
-var g: CompState = .{};
+var completionState: CompState = .{};
 
 pub fn ghost() []const u8 {
-    return g.ghost_buf[0..g.ghost_len];
+    return completionState.ghost_buf[0..completionState.ghost_len];
 }
 
 pub fn clearGhost() void {
-    g.ghost_len = 0;
+    completionState.ghost_len = 0;
 }
 
 pub fn isCompletionsLoaded() bool {
-    return g.is_completions_loaded;
+    return completionState.is_completions_loaded;
 }
 
 pub fn isHistLoaded() bool {
-    return g.is_hist_loaded;
+    return completionState.is_hist_loaded;
 }
 
 pub fn loadCompletions() void {
-    g.comp_count = 0;
+    completionState.comp_count = 0;
     // Mark attempted up front so a missing $PATH never re-triggers the scan.
-    g.is_completions_loaded = true;
+    completionState.is_completions_loaded = true;
     const path_env_ptr = std.c.getenv("PATH") orelse return;
     const path_env = std.mem.span(path_env_ptr);
 
@@ -78,7 +78,7 @@ pub fn loadCompletions() void {
     }
 
     // Sort for O(log n) binary search in updateGhost.
-    const entries = g.comp_names[0..g.comp_count];
+    const entries = completionState.comp_names[0..completionState.comp_count];
     std.sort.pdq([max_completion_len + 1:0]u8, entries, {}, struct {
         fn lt(_: void, a: [max_completion_len + 1:0]u8, b: [max_completion_len + 1:0]u8) bool {
             return std.mem.order(u8, std.mem.sliceTo(&a, 0), std.mem.sliceTo(&b, 0)) == .lt;
@@ -95,16 +95,16 @@ fn isRunnableFile(dir_path: []const u8, name: []const u8) bool {
 }
 
 fn offerCompletion(name: []const u8) bool {
-    const slot = &g.comp_names[g.comp_count];
+    const slot = &completionState.comp_names[completionState.comp_count];
     @memcpy(slot[0..name.len], name);
     slot[name.len] = 0;
-    g.comp_count += 1;
-    return g.comp_count >= max_completions;
+    completionState.comp_count += 1;
+    return completionState.comp_count >= max_completions;
 }
 
 fn compLowerBound(prefix: []const u8) usize {
     var lo: usize = 0;
-    var hi: usize = g.comp_count;
+    var hi: usize = completionState.comp_count;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         if (std.mem.order(u8, compName(mid), prefix) == .lt) lo = mid + 1 else hi = mid;
@@ -113,17 +113,17 @@ fn compLowerBound(prefix: []const u8) usize {
 }
 
 fn compName(i: usize) []const u8 {
-    return std.mem.sliceTo(&g.comp_names[i], 0);
+    return std.mem.sliceTo(&completionState.comp_names[i], 0);
 }
 
 fn histEntry(i: usize) []const u8 {
-    return std.mem.sliceTo(&g.hist_entries[(g.hist_head + i) % max_history], 0);
+    return std.mem.sliceTo(&completionState.hist_entries[(completionState.hist_head + i) % max_history], 0);
 }
 
 inline fn setGhost(suffix: []const u8) void {
     const n = @min(suffix.len, max_completion_len);
-    @memcpy(g.ghost_buf[0..n], suffix[0..n]);
-    g.ghost_len = n;
+    @memcpy(completionState.ghost_buf[0..n], suffix[0..n]);
+    completionState.ghost_len = n;
 }
 
 const WordAtCursor = struct { token: []const u8, start: usize };
@@ -155,7 +155,7 @@ pub fn historyCompletion(token: []const u8, entry: []const u8) ?[]const u8 {
 
 fn completeFromHistory(token: []const u8) ?[]const u8 {
     var i: usize = 0;
-    while (i < g.hist_count) : (i += 1) {
+    while (i < completionState.hist_count) : (i += 1) {
         if (historyCompletion(token, histEntry(i))) |tail| return tail;
     }
     return null;
@@ -163,7 +163,7 @@ fn completeFromHistory(token: []const u8) ?[]const u8 {
 
 fn completeFromExecutables(token: []const u8) ?[]const u8 {
     var i: usize = compLowerBound(token);
-    while (i < g.comp_count) : (i += 1) {
+    while (i < completionState.comp_count) : (i += 1) {
         const name = compName(i);
         if (!std.mem.startsWith(u8, name, token)) return null; // past all matches
         if (name.len <= token.len) continue; // exact match, not a completion
@@ -173,7 +173,7 @@ fn completeFromExecutables(token: []const u8) ?[]const u8 {
 }
 
 pub fn updateGhost(is_insert: bool, buf: []const u8, cursor: usize) void {
-    g.ghost_len = 0;
+    completionState.ghost_len = 0;
 
     if (!is_insert or buf.len == 0 or cursor != buf.len) return;
 
@@ -192,13 +192,13 @@ pub fn updateGhost(is_insert: bool, buf: []const u8, cursor: usize) void {
 fn histPrepend(cmd: []const u8) bool {
     if (cmd.len == 0 or cmd.len > max_history_line) return false;
     // Shell convention: re-running the newest command must not stack the ring.
-    if (g.hist_count > 0 and std.mem.eql(u8, histEntry(0), cmd)) return false;
+    if (completionState.hist_count > 0 and std.mem.eql(u8, histEntry(0), cmd)) return false;
 
-    g.hist_head = if (g.hist_head == 0) max_history - 1 else g.hist_head - 1;
-    const slot = &g.hist_entries[g.hist_head];
+    completionState.hist_head = if (completionState.hist_head == 0) max_history - 1 else completionState.hist_head - 1;
+    const slot = &completionState.hist_entries[completionState.hist_head];
     @memcpy(slot[0..cmd.len], cmd);
     slot[cmd.len] = 0;
-    if (g.hist_count < max_history) g.hist_count += 1;
+    if (completionState.hist_count < max_history) completionState.hist_count += 1;
     return true;
 }
 
@@ -268,7 +268,7 @@ const hist_read_window: usize = 256 * 1024 - 1;
 const LineSpan = struct { start: usize, end: usize };
 
 fn histLoadFile(allocator: std.mem.Allocator, path: []const u8, budget: usize) void {
-    if (budget == 0 or g.hist_count >= max_history) return;
+    if (budget == 0 or completionState.hist_count >= max_history) return;
     const io = std.Options.debug_io;
     const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return;
     defer file.close(io);
@@ -309,13 +309,14 @@ fn histLoadFile(allocator: std.mem.Allocator, path: []const u8, budget: usize) v
     // earlier histLoadFile calls in the same session.
     var seen = std.AutoHashMapUnmanaged(u64, void){};
     defer seen.deinit(allocator);
-    for (0..g.hist_count) |di| {
+    for (0..completionState.hist_count) |di| {
+        // Best-effort dedup set: OOM only allows a duplicate history entry.
         seen.put(allocator, std.hash.Wyhash.hash(0, histEntry(di)), {}) catch {};
     }
 
     // Walk newest -> oldest so the most recent distinct entries survive dedup
     // and any per-file budget cap.
-    const limit = @min(budget, max_history - g.hist_count);
+    const limit = @min(budget, max_history - completionState.hist_count);
     const keep = @min(total, max_lines);
     var picked: [max_history]LineSpan = undefined;
     var picked_n: usize = 0;
@@ -327,6 +328,7 @@ fn histLoadFile(allocator: std.mem.Allocator, path: []const u8, budget: usize) v
         if (len == 0) continue;
         const h = std.hash.Wyhash.hash(0, out_line[0..len]);
         if (seen.contains(h)) continue;
+        // Best-effort dedup: still keep the line if marking it fails.
         seen.put(allocator, h, {}) catch {};
         picked[picked_n] = span;
         picked_n += 1;
@@ -347,7 +349,7 @@ fn histLoadFile(allocator: std.mem.Allocator, path: []const u8, budget: usize) v
 const min_history_per_source: usize = 8;
 
 pub fn loadHistory(allocator: std.mem.Allocator) void {
-    g.is_hist_loaded = true;
+    completionState.is_hist_loaded = true;
     var path_buf: [history_path_buf_len]u8 = undefined;
     const home = std.mem.span(std.c.getenv("HOME") orelse return);
 
@@ -355,7 +357,7 @@ pub fn loadHistory(allocator: std.mem.Allocator) void {
     for (history_suffixes, 0..) |suffix, i| {
         const remaining_sources = history_suffixes.len - 1 - i;
         const reserve = remaining_sources * min_history_per_source;
-        const budget = max_history -| g.hist_count -| reserve;
+        const budget = max_history -| completionState.hist_count -| reserve;
         if (budget == 0) continue;
         const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ home, suffix }) catch {
             log.warn("prompt: history path for '{s}' exceeds {d} bytes; skipped", .{ suffix, history_path_buf_len });

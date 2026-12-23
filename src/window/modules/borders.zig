@@ -88,4 +88,10 @@ fn reloadBorders() void {
     }
 }
 
-pub const module: @import("window.contract").WindowModule = .{ .name = "borders", .colorOf = colorOf, .updateWorkspaceBorders = updateWorkspaceBorders, .updateFloatingWindowBorders = updateFloatingWindowBorders, .reloadBorders = reloadBorders };
+pub const module: @import("window.contract").WindowModule = .{
+    .name = "borders",
+    .colorOf = colorOf,
+    .updateWorkspaceBorders = updateWorkspaceBorders,
+    .updateFloatingWindowBorders = updateFloatingWindowBorders,
+    .reloadBorders = reloadBorders,
+};

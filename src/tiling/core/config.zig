@@ -3,6 +3,7 @@
 const std = @import("std");
 const model = @import("model");
 const parser = @import("parser");
+const parse_value = @import("value");
 const scaling = @import("scaling");
 const types = @import("types");
 const knob = @import("knob");
@@ -73,7 +74,17 @@ fn masterStack(dedicated_key: []const u8, flat_key: []const u8, kind: knob.Kind)
     return .{ .places = &.{ knob.place(types.section_tiling_layouts_master_stack, dedicated_key), knob.place(types.section_tiling, flat_key) }, .target = flat_key, .kind = kind, .requires = types.section_tiling };
 }
 
-pub const knobs = [_]knob.Knob{ knob.knobGated(&.{knob.place(types.section_tiling, "global_layout")}, "global_layout", .b, types.section_tiling), knob.knobGated(&.{knob.place(types.section_tiling, "min_window_dim")}, "min_window_dim", .{ .int = .{ .T = u16, .min = 1 } }, types.section_tiling), knob.knob(&.{knob.place(types.section_tiling, "gap_width")}, "gap_width", .{ .scalable = 0.0 }), knob.knob(&.{knob.place(types.section_tiling, "border_width")}, "border_width", .{ .scalable = 0.0 }), knob.knob(&.{knob.place(types.section_tiling, "border_focused")}, "border_focused", .color), knob.knob(&.{knob.place(types.section_tiling, "border_unfocused")}, "border_unfocused", .color), masterStack("count", "master_count", .{ .int = .{ .T = u8, .min = 1 } }), masterStack("side", "master_side", .{ .enum_read = .{ .T = MasterSide, .ci = true } }), masterStack("width", "master_width", .scalable_free) };
+pub const knobs = [_]knob.Knob{
+    knob.knobGated(&.{knob.place(types.section_tiling, "global_layout")}, "global_layout", .b, types.section_tiling),
+    knob.knobGated(&.{knob.place(types.section_tiling, "min_window_dim")}, "min_window_dim", .{ .int = .{ .T = u16, .min = 1 } }, types.section_tiling),
+    knob.knob(&.{knob.place(types.section_tiling, "gap_width")}, "gap_width", .{ .scalable = 0.0 }),
+    knob.knob(&.{knob.place(types.section_tiling, "border_width")}, "border_width", .{ .scalable = 0.0 }),
+    knob.knob(&.{knob.place(types.section_tiling, "border_focused")}, "border_focused", .color),
+    knob.knob(&.{knob.place(types.section_tiling, "border_unfocused")}, "border_unfocused", .color),
+    masterStack("count", "master_count", .{ .int = .{ .T = u8, .min = 1 } }),
+    masterStack("side", "master_side", .{ .enum_read = .{ .T = MasterSide, .ci = true } }),
+    masterStack("width", "master_width", .scalable_free),
+};
 
 comptime {
     knob.validateTable(Config, &knobs, &.{});
@@ -138,10 +149,10 @@ pub fn parseTilingStructures(allocator: std.mem.Allocator, doc: *parser.Document
     cfg.clearWorkspaceLayoutOverrides(allocator);
     cfg.workspace_master_count_overrides.clearRetainingCapacity();
     types.freeStringMap(&cfg.variants, allocator, types.keep_capacity);
-    if (section.getAsOrWarn([]const parser.Value, "layouts")) |arr| {
+    if (parse_value.getAsOrWarn(section, []const parser.Value, "layouts")) |arr| {
         try parseLayoutsArray(allocator, arr, cfg);
     } else {
-        const layout_str = section.getAsOrWarn([]const u8, "layout") orelse types.canon_master_layout;
+        const layout_str = parse_value.getAsOrWarn(section, []const u8, "layout") orelse types.canon_master_layout;
         try seedDefaultLayout(allocator, cfg, layout_names.canonicalLayoutName(layout_str));
     }
     try parseTilingLayoutSubtables(allocator, doc, cfg);
@@ -171,7 +182,7 @@ fn canonicalLayoutSectionName(buf: *[layout_names.max_layout_name]u8, raw: []con
 
 fn parseTilingLayoutSubtables(allocator: std.mem.Allocator, doc: *parser.Document, cfg: *Config) !void {
     if (doc.getSection(types.section_tiling)) |sec| for (flat_variant_keys) |fk| {
-        if (sec.getAsOrWarn([]const u8, fk.key)) |v| try setTilingVariant(allocator, cfg, fk.canon, v);
+        if (parse_value.getAsOrWarn(sec, []const u8, fk.key)) |v| try setTilingVariant(allocator, cfg, fk.canon, v);
     };
 
     const prefix = types.section_prefix_tiling_layouts;
@@ -189,7 +200,7 @@ fn parseTilingLayoutSubtables(allocator: std.mem.Allocator, doc: *parser.Documen
                 var inner = entry.value_ptr.orderedIterator();
                 while (inner.next()) |p| {
                     const ws_1based = tryParseWsToken(p.key, model.max_workspaces, "master-stack.counts: invalid workspace key '{s}', skipping", .{p.key}) orelse continue;
-                    const count_val = p.value.asScalar(i64) orelse {
+                    const count_val = parse_value.asScalar(p.value, i64) orelse {
                         log.warn("master-stack.counts: non-integer count for workspace {}, skipping", .{ws_1based});
                         continue;
                     };
@@ -201,7 +212,7 @@ fn parseTilingLayoutSubtables(allocator: std.mem.Allocator, doc: *parser.Documen
             }
         } else if (std.mem.indexOfScalar(u8, tail, '.') == null) {
             const canon = canonicalLayoutSectionName(&name_buf, tail) orelse continue;
-            if (entry.value_ptr.getAsOrWarn([]const u8, "variants")) |v| try setTilingVariant(allocator, cfg, canon, v);
+            if (parse_value.getAsOrWarn(entry.value_ptr, []const u8, "variants")) |v| try setTilingVariant(allocator, cfg, canon, v);
         }
     }
 }
@@ -235,7 +246,7 @@ const Trailing = struct { variants: ?[]const u8, ws_list: ?[]const u8 };
 
 fn parseLayoutTrailing(allocator: std.mem.Allocator, cfg: *Config, name_lower: []const u8, arr: []const parser.Value, i: *usize) !?Trailing {
     if (i.* + 1 >= arr.len) return null;
-    const peek = arr[i.* + 1].asScalar([]const u8) orelse return null;
+    const peek = parse_value.asScalar(arr[i.* + 1], []const u8) orelse return null;
     if (isWorkspaceList(peek)) {
         i.* += 1;
         return .{ .variants = null, .ws_list = peek };
@@ -244,7 +255,7 @@ fn parseLayoutTrailing(allocator: std.mem.Allocator, cfg: *Config, name_lower: [
     try setTilingVariant(allocator, cfg, layout_names.canonicalLayoutName(name_lower), peek);
     i.* += 1;
     if (i.* + 1 < arr.len) {
-        if (arr[i.* + 1].asScalar([]const u8)) |peek2| {
+        if (parse_value.asScalar(arr[i.* + 1], []const u8)) |peek2| {
             if (isWorkspaceList(peek2)) {
                 i.* += 1;
                 return .{ .variants = peek, .ws_list = peek2 };
@@ -257,7 +268,7 @@ fn parseLayoutTrailing(allocator: std.mem.Allocator, cfg: *Config, name_lower: [
 fn parseLayoutsArray(allocator: std.mem.Allocator, arr: []const parser.Value, cfg: *Config) !void {
     var i: usize = 0;
     while (i < arr.len) : (i += 1) {
-        const raw_name = arr[i].asScalar([]const u8) orelse {
+        const raw_name = parse_value.asScalar(arr[i], []const u8) orelse {
             log.warn("layouts array: expected a string at index {}, skipping", .{i});
             continue;
         };

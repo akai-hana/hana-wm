@@ -137,10 +137,21 @@ pub const DrawContext = struct {
             }
         }
 
-        return create(allocator, cairo_surface, ctx, height, .{ .x = .{ .conn = conn, .window = window, .pixmap = pixmap, .gc = gc, .copy_gc = copy_gc, .is_argb = is_argb, .probe = if (is_argb) CompositorProbe.init(conn) else null, .alpha_u8 = if (is_argb)
-            @intFromFloat(@round(std.math.clamp(transparency, 0.0, 1.0) * 255.0))
-        else
-            0xFF } }, dpi);
+        return create(allocator, cairo_surface, ctx, height, .{
+            .x = .{
+                .conn = conn,
+                .window = window,
+                .pixmap = pixmap,
+                .gc = gc,
+                .copy_gc = copy_gc,
+                .is_argb = is_argb,
+                .probe = if (is_argb) CompositorProbe.init(conn) else null,
+                .alpha_u8 = if (is_argb)
+                    @intFromFloat(@round(std.math.clamp(transparency, 0.0, 1.0) * 255.0))
+                else
+                    0xFF,
+            },
+        }, dpi);
     }
 
     pub fn initImage(allocator: std.mem.Allocator, width: u16, height: u16, dpi: f32) !*DrawContext {

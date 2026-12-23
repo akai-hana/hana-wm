@@ -24,12 +24,12 @@ const Arg = union(enum) { none, find_char: u8, g_prefix };
 const Prefix = struct { count: u32 = 0, op: u8 = 0, op_count: u32 = 0, arg: Arg = .none };
 
 const VimState = struct { prefix: Prefix = .{}, last_find_kind: u8 = 0, last_find_ch: u8 = 0, yank_buf: []u8 = &.{}, yank_len: usize = 0 };
-var g: VimState = .{};
+var vimState: VimState = .{};
 
 const MotionResult = struct { pos: usize, inclusive: bool = false, range_start_override: ?usize = null };
 
 fn resetPrefix() void {
-    g.prefix = .{};
+    vimState.prefix = .{};
 }
 
 pub fn onDeactivate(vs: *EditorState) void {
@@ -63,13 +63,13 @@ pub fn handleInsert(vs: *EditorState, sym: xcb.xcb_keysym_t) Action {
 
 fn handleOperatorArm(vs: *EditorState, sym: xcb.xcb_keysym_t) Action {
     const op: u8 = @truncate(sym);
-    if (g.prefix.op == 0) {
-        g.prefix.op = op;
-        g.prefix.op_count = g.prefix.count;
-        g.prefix.count = 0;
+    if (vimState.prefix.op == 0) {
+        vimState.prefix.op = op;
+        vimState.prefix.op_count = vimState.prefix.count;
+        vimState.prefix.count = 0;
         return .none;
     }
-    if (g.prefix.op == op) {
+    if (vimState.prefix.op == op) {
         applyOperator(vs, op, .{ .pos = vs.len, .range_start_override = 0 });
     }
     resetPrefix();
@@ -79,7 +79,7 @@ fn handleOperatorArm(vs: *EditorState, sym: xcb.xcb_keysym_t) Action {
 fn execNormalKey(vs: *EditorState, sym: xcb.xcb_keysym_t, cnt: u32) Action {
     switch (sym) {
         xk_escape => {
-            const act: Action = if (g.prefix.op == 0 and g.prefix.count == 0) .deactivate else .none;
+            const act: Action = if (vimState.prefix.op == 0 and vimState.prefix.count == 0) .deactivate else .none;
             resetPrefix();
             return act;
         },
@@ -135,18 +135,18 @@ inline fn clampCursorForMode(vs: *EditorState) void {
 }
 
 fn tryAccumulateDigit(sym: xcb.xcb_keysym_t) bool {
-    const digit = if (sym >= '1' and sym <= '9') @as(u32, @truncate(sym - '0')) else if (sym == '0' and g.prefix.count > 0) 0 else return false;
-    g.prefix.count = @min(g.prefix.count *% 10 +% digit, 1_000_000);
+    const digit = if (sym >= '1' and sym <= '9') @as(u32, @truncate(sym - '0')) else if (sym == '0' and vimState.prefix.count > 0) 0 else return false;
+    vimState.prefix.count = @min(vimState.prefix.count *% 10 +% digit, 1_000_000);
     return true;
 }
 
 fn tryArmFindPrefix(sym: xcb.xcb_keysym_t) bool {
     if (sym == 'g') {
-        g.prefix.arg = .g_prefix;
+        vimState.prefix.arg = .g_prefix;
         return true;
     }
     if (sym == 'f' or sym == 'F' or sym == 't' or sym == 'T') {
-        g.prefix.arg = .{ .find_char = @truncate(sym) };
+        vimState.prefix.arg = .{ .find_char = @truncate(sym) };
         return true;
     }
     return false;
@@ -165,14 +165,14 @@ fn resolveGPrefixPos(vs: *EditorState, sym: xcb.xcb_keysym_t, cnt: u32) ?usize {
 const MotionKeyResult = struct { mr: ?MotionResult = null, op: u8 = 0 };
 
 inline fn commitMotion(mr: MotionResult) MotionKeyResult {
-    const op = g.prefix.op;
+    const op = vimState.prefix.op;
     resetPrefix();
     return .{ .mr = mr, .op = op };
 }
 
 fn resolveMotionKey(vs: *EditorState, sym: xcb.xcb_keysym_t) ?MotionKeyResult {
-    if (g.prefix.arg == .find_char) return resolvePendingFindChar(vs, sym);
-    if (g.prefix.arg == .g_prefix) return resolvePendingGPrefix(vs, sym);
+    if (vimState.prefix.arg == .find_char) return resolvePendingFindChar(vs, sym);
+    if (vimState.prefix.arg == .g_prefix) return resolvePendingGPrefix(vs, sym);
 
     if (tryAccumulateDigit(sym)) return .{};
 
@@ -180,9 +180,9 @@ fn resolveMotionKey(vs: *EditorState, sym: xcb.xcb_keysym_t) ?MotionKeyResult {
 
     // ;/, repeat last find.
     if (sym == ';' or sym == ',') {
-        if (g.last_find_kind != 0) {
-            const kind = if (sym == ',') reverseFindKind(g.last_find_kind) else g.last_find_kind;
-            return commitMotion(motionFind(vs, kind, g.last_find_ch, cnt));
+        if (vimState.last_find_kind != 0) {
+            const kind = if (sym == ',') reverseFindKind(vimState.last_find_kind) else vimState.last_find_kind;
+            return commitMotion(motionFind(vs, kind, vimState.last_find_ch, cnt));
         }
         resetPrefix();
         return .{};
@@ -201,9 +201,9 @@ fn resolvePendingFindChar(vs: *EditorState, sym: xcb.xcb_keysym_t) ?MotionKeyRes
         return .{};
     }
     const ch: u8 = @truncate(sym);
-    const kind = g.prefix.arg.find_char;
-    g.last_find_kind = kind;
-    g.last_find_ch = ch;
+    const kind = vimState.prefix.arg.find_char;
+    vimState.last_find_kind = kind;
+    vimState.last_find_ch = ch;
     const mr = motionFind(vs, kind, ch, effectiveCount());
     return commitMotion(mr);
 }
@@ -238,9 +238,9 @@ fn setCursor(vs: *EditorState, mr: MotionResult) void {
 fn yankRange(vs: *EditorState, from: usize, to: usize) void {
     if (from >= to or to > vs.len) return;
     const n = to - from;
-    if (n > g.yank_buf.len) return;
-    @memcpy(g.yank_buf[0..n], vs.buf[from..to]);
-    g.yank_len = n;
+    if (n > vimState.yank_buf.len) return;
+    @memcpy(vimState.yank_buf[0..n], vs.buf[from..to]);
+    vimState.yank_len = n;
 }
 
 fn deleteAndYank(vs: *EditorState, from: usize, to: usize) void {
@@ -255,14 +255,14 @@ fn clearAndYankAll(vs: *EditorState) void {
 }
 
 fn paste(vs: *EditorState, after: bool) bool {
-    if (g.yank_len == 0 or g.yank_len > g.yank_buf.len) return false;
+    if (vimState.yank_len == 0 or vimState.yank_len > vimState.yank_buf.len) return false;
     // A full buffer rejects the insert, so advancing first would move the
     // normal-mode cursor past the last character for a paste that never
     // happened.
     if (vs.max_input == 0 or vs.len + 1 >= vs.max_input) return false;
     if (after and vs.cursor < vs.len) vs.cursor += 1;
     const before_len = vs.len;
-    prompt.insertSlice(vs, g.yank_buf[0..g.yank_len]);
+    prompt.insertSlice(vs, vimState.yank_buf[0..vimState.yank_len]);
     if (vs.len == before_len) return false;
     vs.cursor = prompt.boundaryFloor(vs.buf[0..vs.len], vs.cursor -| 1);
     return true;
@@ -325,7 +325,7 @@ fn execDirectSym(vs: *EditorState, sym: u8, cnt: u32) void {
 }
 
 fn effectiveCount() u32 {
-    return @max(g.prefix.count, 1) *| @max(g.prefix.op_count, 1);
+    return @max(vimState.prefix.count, 1) *| @max(vimState.prefix.op_count, 1);
 }
 
 inline fn isWordChar(ch: u8) bool {
@@ -423,15 +423,15 @@ fn modeLabel(m: Mode) []const u8 {
 pub fn init(allocator: std.mem.Allocator, max_input: usize) !void {
     // Reset before allocating: a failed init must not leave a stale register
     // length or prefix behind from an earlier lifecycle.
-    g = .{};
-    g.yank_buf = try allocator.alloc(u8, max_input);
+    vimState = .{};
+    vimState.yank_buf = try allocator.alloc(u8, max_input);
 }
 
 pub fn deinit(allocator: std.mem.Allocator) void {
-    if (g.yank_buf.len > 0) allocator.free(g.yank_buf);
+    if (vimState.yank_buf.len > 0) allocator.free(vimState.yank_buf);
     // Clear the whole owner state (length, prefix, last find), not just the
     // freed slice: a later init must not paste stale or uninitialized bytes.
-    g = .{};
+    vimState = .{};
 }
 
 pub fn register() void {

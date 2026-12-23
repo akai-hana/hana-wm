@@ -35,7 +35,7 @@ pub fn dumpState() void {
     if (core.tilingEnabled()) {
         const m = pipeline.state();
         log.info("Tiling enabled: true", .{});
-        log.info("Tiling layout:  {s}", .{layout.nameFor(pipeline.getCurrentLayout())});
+        log.info("Tiling layout:  {s}", .{layout.query.nameFor(pipeline.getCurrentLayout())});
         log.info("Tiled windows:  {}", .{model.tiledCountOnWs(m, m.current)});
     }
 

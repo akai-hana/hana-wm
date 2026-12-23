@@ -121,6 +121,8 @@ pub fn setDpi(v: f32) void {
 pub const baseline_dpi: f32 = 96.0;
 
 // clock_gettime with a best-effort fallback to the other clock id, then nanos.
+// Linux vDSO clock_gettime can fail only on a bad clock id or seccomp filter;
+// the fallback preserves a monotonic-ish timestamp instead of zeroing time.
 fn clockNs(clock_id: std.os.linux.clockid_t) u64 {
     var ts: std.os.linux.timespec = undefined;
     if (std.os.linux.clock_gettime(clock_id, &ts) != 0) {
@@ -148,6 +150,8 @@ pub inline fn realtimeNs() u64 {
     return clockNs(.REALTIME);
 }
 
+/// Short Linux-only nap used by bounded waits: retries EINTR through the
+/// remaining time so a signal cannot cut a timeout grace sleep short.
 pub fn sleepMs(ms: u64) void {
     const ns = ms * std.time.ns_per_ms;
     var req = std.os.linux.timespec{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };

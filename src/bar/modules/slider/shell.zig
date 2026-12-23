@@ -71,14 +71,14 @@ pub const Throttle = struct {
 
 pub const SubState = struct { core: polled.CoreState = .{}, drag: bool = false, scroll_half: u16 = 0, scroll_stale: bool = true, scroll_seen_lands: u32 = 0, throttle: Throttle, scratch: [128]u8 = undefined };
 
-var g_state: [subs.len]SubState = blk: {
+var shellState: [subs.len]SubState = blk: {
     var states: [subs.len]SubState = undefined;
     for (0..subs.len) |i| states[i] = .{ .throttle = .{ .interval_ms = throttle_ms, .write = subs[i].write } };
     break :blk states;
 };
 
 fn applyCommitWindow(idx: usize) void {
-    if (subs[idx].commit_window_ms) |w| g_state[idx].throttle.interval_ms = w;
+    if (subs[idx].commit_window_ms) |w| shellState[idx].throttle.interval_ms = w;
 }
 
 const Policy = struct {
@@ -87,7 +87,7 @@ const Policy = struct {
     pub const width_redraw_on_paint = true;
 
     pub fn states() []SubState {
-        return &g_state;
+        return &shellState;
     }
     pub fn name(comptime idx: usize) []const u8 {
         return subs[idx].name;
@@ -97,14 +97,14 @@ const Policy = struct {
     }
     pub fn read(idx: usize) bool {
         const changed = subs[idx].read();
-        noteReadResult(&g_state[idx], changed);
+        noteReadResult(&shellState[idx], changed);
         return changed;
     }
     pub fn beforeRead(idx: usize) void {
-        g_state[idx].throttle.flushOwed();
+        shellState[idx].throttle.flushOwed();
     }
     pub fn extraDeadlineMs(idx: usize) ?i64 {
-        const th = &g_state[idx].throttle;
+        const th = &shellState[idx].throttle;
         return if (th.pending_pct != null) th.last_ms + th.interval_ms else null;
     }
     pub fn deadlineCapMs(_: usize) i64 {
@@ -133,35 +133,38 @@ fn reservedWidth(idx: usize) u16 {
     inline for (0..subs.len) |i| {
         if (i == idx) return widthStateFor(i).resolved(subs[i].probeNaturalWidth);
     }
-    @panic("slider.reservedWidth: unknown sub index");
+    // Callers pass module indices from the generated registry; an unknown one
+    // has no reserved slot, so fall back to zero width rather than crashing.
+    log.err("slider.reservedWidth: unknown sub index {d}", .{idx});
+    return 0;
 }
 
 fn pctAt(idx: usize, offset: u16) u8 {
     return pctFromSlot(0, reservedWidth(idx), offset);
 }
 
-pub fn noteReadResult(st: *SubState, changed: bool) void {
-    const th = &st.throttle;
-    if (th.lands != st.scroll_seen_lands) {
-        st.scroll_seen_lands = th.lands;
+pub fn noteReadResult(subState: *SubState, changed: bool) void {
+    const th = &subState.throttle;
+    if (th.lands != subState.scroll_seen_lands) {
+        subState.scroll_seen_lands = th.lands;
         return;
     }
-    if (changed and th.pending_pct == null) st.scroll_stale = true;
+    if (changed and th.pending_pct == null) subState.scroll_stale = true;
 }
 
 pub const ScrollStep = enum { changed, unchanged };
 
-pub fn scrollStep(sub: Sub, st: *SubState, dir: i8) ScrollStep {
+pub fn scrollStep(sub: Sub, subState: *SubState, dir: i8) ScrollStep {
     const current = slider.subLevelOrZero(sub);
-    var half = st.scroll_half;
-    if (st.scroll_stale) half = @as(u16, current) * 2;
+    var half = subState.scroll_half;
+    if (subState.scroll_stale) half = @as(u16, current) * 2;
     const target_half = slider.snapHalfVisible(half, dir, current);
     // The sub speaks whole percent: truncate the half step for the label and
     // the backend, but keep the detent in the cursor so the next step
     // continues from 2.5/7.5 instead of rounding the fraction away.
     const pct: u8 = @intCast(target_half / 2);
-    st.scroll_half = target_half;
-    st.scroll_stale = false;
+    subState.scroll_half = target_half;
+    subState.scroll_stale = false;
     // Boundary: the clamped detent equals the current level, so this wheel
     // step changes nothing. Claim it without writing or repainting --
     // scrolling at 0/100 % is a true no-op, never backend traffic.
@@ -169,14 +172,14 @@ pub fn scrollStep(sub: Sub, st: *SubState, dir: i8) ScrollStep {
     // Optimistic display + throttled commit: the label follows immediately
     // while the write is coalesced; truth arrives on the read cadence.
     sub.write(.preview, pct);
-    st.throttle.apply(sub.commit_cost(), pct);
+    subState.throttle.apply(sub.commit_cost(), pct);
     return .changed;
 }
 
 fn commitPreview(idx: usize, pct: u8) void {
     const sub = subs[idx];
     sub.write(.preview, pct);
-    g_state[idx].throttle.apply(sub.commit_cost(), pct);
+    shellState[idx].throttle.apply(sub.commit_cost(), pct);
 }
 
 fn drawDragBar(dc: *segmod.DrawCtx, x: u16, slot: u16, pct: u8) u16 {
@@ -200,7 +203,7 @@ fn drawDragBar(dc: *segmod.DrawCtx, x: u16, slot: u16, pct: u8) u16 {
 pub fn drawFor(comptime idx: usize, ctx: *contract.DrawCtx, x: u16) !contract.Painted {
     const dc = segmod.castDraw(ctx);
     const sub = subs[idx];
-    const st = &g_state[idx];
+    const subState = &shellState[idx];
     // First draw arms the control: fill its label before its own cadence.
     Lifecycle.arm(idx);
     // Absent backend: zero-width slot, unclickable; naturalWidth reports 0 so
@@ -210,8 +213,8 @@ pub fn drawFor(comptime idx: usize, ctx: *contract.DrawCtx, x: u16) !contract.Pa
     // While scrubbed the control is a loading bar; the label resumes on the
     // drag-end redraw. The scrub fills the reserved slot, so the label width
     // must survive the scrub and not be overwritten by the painted span.
-    if (st.drag) return contract.Painted.span(x, drawDragBar(dc, x, reservedWidth(idx), slider.subLevelOrZero(subs[idx])));
-    const label = sub.label(dc.config, &st.scratch);
+    if (subState.drag) return contract.Painted.span(x, drawDragBar(dc, x, reservedWidth(idx), slider.subLevelOrZero(subs[idx])));
+    const label = sub.label(dc.config, &subState.scratch);
     const end_x = try drawing.drawPaddedSegmentValue(dc.dc, dc.config, dc.height, x, sub.name, label.text, label.value_start, label.value_len, dc.config.segmentProps(sub.name));
     // Report the ACTUAL painted width, not the row reservation: the module's
     // pending flag means the other repaint reason, a committed value; both
@@ -221,7 +224,7 @@ pub fn drawFor(comptime idx: usize, ctx: *contract.DrawCtx, x: u16) !contract.Pa
 
 pub fn onClickFor(idx: usize, ctx: *const contract.ClickCtx) bool {
     const sub = subs[idx];
-    const st = &g_state[idx];
+    const subState = &shellState[idx];
     if (!ctx.is_left and !ctx.is_right) return false;
     if (!slider.subPresent(subs[idx])) return false;
     // Bound by the SAME width the row reserved, not the last painted width:
@@ -233,45 +236,45 @@ pub fn onClickFor(idx: usize, ctx: *const contract.ClickCtx) bool {
         // Enter drag immediately; restart the commit clock so the first
         // motion doesn't double-send. The press sets a level outside the
         // wheel detent cursor, so the next wheel step re-seeds from it.
-        st.drag = true;
-        st.scroll_stale = true;
+        subState.drag = true;
+        subState.scroll_stale = true;
         sub.write(.apply, pctAt(idx, ctx.offset));
-        st.throttle.reset();
+        subState.throttle.reset();
     } else {
         const secondary = sub.secondary orelse return false;
         secondary();
     }
-    st.core.pending_redraw = true;
+    subState.core.pending_redraw = true;
     ctx.redraw();
     return true;
 }
 
 pub fn onScrollFor(idx: usize, dir: i8, redraw: *const fn () void) bool {
     const sub = subs[idx];
-    const st = &g_state[idx];
-    if (!st.core.armed) return false;
+    const subState = &shellState[idx];
+    if (!subState.core.armed) return false;
     if (!slider.subPresent(subs[idx])) return false;
     if (!sub.writable()) return false;
-    if (scrollStep(sub, st, dir) == .changed) redraw();
+    if (scrollStep(sub, subState, dir) == .changed) redraw();
     return true;
 }
 
 pub fn onDragMotionFor(idx: usize, offset: u16, redraw: *const fn () void) bool {
-    if (!g_state[idx].drag) return false;
+    if (!shellState[idx].drag) return false;
     if (!subs[idx].writable()) return false;
-    g_state[idx].scroll_stale = true;
+    shellState[idx].scroll_stale = true;
     commitPreview(idx, pctAt(idx, offset));
     redraw();
     return true;
 }
 
 pub fn onDragEndFor(idx: usize, redraw: *const fn () void) void {
-    const st = &g_state[idx];
-    st.throttle.finish();
-    if (st.drag) {
-        st.drag = false;
+    const subState = &shellState[idx];
+    subState.throttle.finish();
+    if (subState.drag) {
+        subState.drag = false;
         _ = Policy.read(idx);
-        st.core.pending_redraw = true;
+        subState.core.pending_redraw = true;
         redraw();
     }
 }
@@ -279,7 +282,7 @@ pub fn onDragEndFor(idx: usize, redraw: *const fn () void) void {
 fn invalidateFor(comptime idx: usize) void {
     Lifecycle.invalidateWidthFor(idx);
     Lifecycle.disarmFor(idx);
-    g_state[idx].scroll_stale = true;
+    shellState[idx].scroll_stale = true;
 }
 
 pub fn segmentFor(comptime idx: usize) contract.Segment {
@@ -303,7 +306,15 @@ pub fn segmentFor(comptime idx: usize) contract.Segment {
             invalidateFor(idx);
         }
     };
-    return Lifecycle.segmentFor(idx, .{ .name = subs[idx].name, .clickable = true, .draw = Hooks.draw, .onClick = Hooks.onClick, .onScroll = Hooks.onScroll, .onDragMotion = Hooks.onDragMotion, .onDragEnd = Hooks.onDragEnd }, Hooks.invalidate);
+    return Lifecycle.segmentFor(idx, .{
+        .name = subs[idx].name,
+        .clickable = true,
+        .draw = Hooks.draw,
+        .onClick = Hooks.onClick,
+        .onScroll = Hooks.onScroll,
+        .onDragMotion = Hooks.onDragMotion,
+        .onDragEnd = Hooks.onDragEnd,
+    }, Hooks.invalidate);
 }
 
 // ---------------------------------------------------------------------------

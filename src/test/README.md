@@ -1,5 +1,5 @@
-# #### test/ #### #
-# "THE GATEKEEPER" #
+# Test
+*The gatekeeper*
 
 Unit and integration tests for hana, grouped by area. The build discovers the
 `*_test.zig` files under this directory.

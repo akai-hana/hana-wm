@@ -1182,7 +1182,7 @@ test "fixture: makeBareModel deliberately leaves module stores alone" {
     _ = helpers.makeBareModel();
     try testing.expect(floating.isDragging());
 
-    floating.resetState(); // leave the global clean for the next test
+    floating.resetForTests(); // leave the global clean for the next test
     try testing.expect(!floating.isDragging());
 }
 

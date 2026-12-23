@@ -22,7 +22,16 @@ pub const Drain = struct { is_dock: bool = false, strut: ?Insets = null };
 pub fn fireCookies(conn: core.Connection, win: u32) Cookies {
     const type_atom = atoms.getAtomOrZero("_NET_WM_WINDOW_TYPE");
     const strut_atom = atoms.getAtomOrZero("_NET_WM_STRUT_PARTIAL");
-    return .{ .type_cookie = if (type_atom != 0) icccm.firePropQuery(conn, win, type_atom, xcb.XCB_ATOM_ATOM, icccm.property_max_length) else null, .strut_cookie = if (strut_atom != 0) icccm.firePropQuery(conn, win, strut_atom, xcb.XCB_ATOM_CARDINAL, 12) else null };
+    return .{
+        .type_cookie = if (type_atom != 0)
+            icccm.firePropQuery(conn, win, type_atom, xcb.XCB_ATOM_ATOM, icccm.property_max_length)
+        else
+            null,
+        .strut_cookie = if (strut_atom != 0)
+            icccm.firePropQuery(conn, win, strut_atom, xcb.XCB_ATOM_CARDINAL, 12)
+        else
+            null,
+    };
 }
 
 pub fn drain(conn: core.Connection, cookies: Cookies) Drain {

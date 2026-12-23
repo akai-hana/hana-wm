@@ -13,7 +13,12 @@ const core = @import("core");
 
 pub const Scroll = struct { off: f32, cycle: f32, active: bool };
 
-pub const Scroller = struct { offsetFor: *const fn (win: u32, title: []const u8, text_w: u16, avail_w: u16, enabled: bool, speed_px_s: u16, gap_px: u16, now_ms: i64) Scroll, pivot: *const fn () void, pollDeadlineMs: *const fn (now_ms: i64, hz: f64) i32, retire: *const fn () void };
+pub const Scroller = struct {
+    offsetFor: *const fn (win: u32, title: []const u8, text_w: u16, avail_w: u16, enabled: bool, speed_px_s: u16, gap_px: u16, now_ms: i64) Scroll,
+    pivot: *const fn () void,
+    pollDeadlineMs: *const fn (now_ms: i64, hz: f64) i32,
+    retire: *const fn () void,
+};
 
 pub const Binding = Scroller;
 const subs = @import("bar.title_subs").subs;
@@ -29,11 +34,11 @@ const pivot: *const fn () void = if (scroller) |s| s.pivot else noPivot;
 
 fn retireScroller() void {
     if (scroller) |s| s.retire();
-    g.scroll_active = false;
+    titleState.scroll_active = false;
 }
 
 fn resetLifecycle() void {
-    g.overlay_was_active = false;
+    titleState.overlay_was_active = false;
     retireScroller();
 }
 
@@ -115,14 +120,14 @@ fn drawFittedTitle(ctx: vocab.TitleRenderContext, baseline_y: u16, sg: SegmentGe
     if (scroll_enabled) {
         if (scroller) |s| {
             const scroll = s.offsetFor(window, title, text_w, sg.avail_w, ctx.config.carousel_enabled, ctx.config.carousel_speed_px_s, ctx.config.carousel_gap_px, now);
-            g.scroll_active = scroll.active;
+            titleState.scroll_active = scroll.active;
             if (scroll.active) {
                 const x0: f64 = @as(f64, @floatFromInt(sg.text_x)) - scroll.off;
                 ctx.dc.drawTextScrolled(sg.seg_x, sg.seg_w, baseline_y, .{ x0, x0 + scroll.cycle }, title, text_fg);
                 return;
             }
         } else {
-            g.scroll_active = false;
+            titleState.scroll_active = false;
         }
     }
 
@@ -167,11 +172,11 @@ fn drawSegmentedTitles(ctx: vocab.TitleRenderContext, snapshot: vocab.TitleSnaps
 // Segment hooks
 
 const TitleState = struct { overlay_was_active: bool = false, scroll_active: bool = false };
-var g: TitleState = .{};
+var titleState: TitleState = .{};
 
 fn drawHook(ctx: *contract.DrawCtx, x: u16) !contract.Painted {
     if (overlay) |o| if (o.is_active()) {
-        g.overlay_was_active = true;
+        titleState.overlay_was_active = true;
         // The overlay returns advanced x, not a width report: it covers
         // the whole slot, so the span is the reserved width by construction.
         // The title declares no `onPainted` -- its reservation is
@@ -180,8 +185,8 @@ fn drawHook(ctx: *contract.DrawCtx, x: u16) !contract.Painted {
     };
     // Overlay just closed after at least one overlay frame: pivot the scroller's
     // elapsed-time base so motion continues from the last shown offset.
-    if (g.overlay_was_active) {
-        g.overlay_was_active = false;
+    if (titleState.overlay_was_active) {
+        titleState.overlay_was_active = false;
         pivot();
     }
     const c = segmod.castDraw(ctx);
@@ -214,29 +219,31 @@ fn pollTimeoutMsHook() i32 {
     if (overlayActive()) return -1;
     // Only a frame that actually drew an active marquee arms a deadline: a
     // title removed from the layout never consumes a stale carousel state.
-    if (!g.scroll_active) return -1;
+    if (!titleState.scroll_active) return -1;
     if (scroller) |s| return s.pollDeadlineMs(core.monotonicMs(), hz.detectedHz());
     return -1;
 }
 
 fn needsRepaintHook() bool {
     if (overlay) |o| if (o.is_active()) return o.needsRepaint();
-    return g.scroll_active;
+    return titleState.scroll_active;
 }
 
 pub const module = segmod.module("title", drawHook, null, .{
     .mode = .self_measured,
-    .center_slot = true,
-    .dirty_sources = .{ .focus = true, .frame = true },
-    .needsRepaint = needsRepaintHook,
-    .pollTimeoutMs = pollTimeoutMsHook,
-    .natural_width = naturalWidthHook,
-    .on_click = onClickHook,
-    // On show: a marquee scrolling when the bar hid resumes from its
-    // last shown offset rather than catching the hidden gap in one frame.
-    .onBarShown = pivot,
-    // Creation/reload retires the scroller and clears the draw-observed
-    // gate so a removed title cannot leave a poll wake loop running.
-    .invalidate = resetLifecycle,
-    .invalidateReloadCaches = resetLifecycle,
+    .segment = .{
+        .center_slot = true,
+        .dirty_sources = .{ .focus = true, .frame = true },
+        .needsRepaint = needsRepaintHook,
+        .pollTimeoutMs = pollTimeoutMsHook,
+        .naturalWidth = naturalWidthHook,
+        .onClick = onClickHook,
+        // On show: a marquee scrolling when the bar hid resumes from its
+        // last shown offset rather than catching the hidden gap in one frame.
+        .onBarShown = pivot,
+        // Creation/reload retires the scroller and clears the draw-observed
+        // gate so a removed title cannot leave a poll wake loop running.
+        .invalidate = resetLifecycle,
+        .invalidateReloadCaches = resetLifecycle,
+    },
 });

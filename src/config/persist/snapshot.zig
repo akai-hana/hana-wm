@@ -95,6 +95,8 @@ fn deleteTreeAbsolute(io: std.Io, abs_path: []const u8) void {
     if (base.len == 0) return;
     var d = std.Io.Dir.openDirAbsolute(io, parent, .{}) catch return;
     defer d.close(io);
+    // Best-effort cleanup of a staging/snapshot directory; the next snapshot
+    // write recreates it, so a failed delete only leaves stale bytes behind.
     d.deleteTree(io, base) catch {};
 }
 

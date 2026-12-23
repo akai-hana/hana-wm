@@ -31,5 +31,7 @@ __pycache__/
 dev/harness/out/
 dev/harness/.cache/
 
-# any new .mds
+# local notes and audit reports (for example PLAN.md, SECOND-PASS-REPORT.md)
+# stay ignored; tracked README docs are explicitly un-ignored below
 *.md
+!README.md

@@ -119,7 +119,11 @@ pub const SizeHints = struct {
     max_aspect: f32 = 0.0,
 
     pub fn isEmpty(self: SizeHints) bool {
-        return self.min_width == 0 and self.min_height == 0 and self.max_width == 0 and self.max_height == 0 and self.inc_width == 0 and self.inc_height == 0 and self.base_width == 0 and self.base_height == 0 and self.min_aspect == 0.0 and self.max_aspect == 0.0;
+        return self.min_width == 0 and self.min_height == 0 and
+            self.max_width == 0 and self.max_height == 0 and
+            self.inc_width == 0 and self.inc_height == 0 and
+            self.base_width == 0 and self.base_height == 0 and
+            self.min_aspect == 0.0 and self.max_aspect == 0.0;
     }
 
     pub fn aspectFit(self: SizeHints, w: u16, h: u16) struct { width: u16, height: u16 } {

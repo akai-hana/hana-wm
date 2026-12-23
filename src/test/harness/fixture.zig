@@ -214,7 +214,7 @@ pub const Fx = struct {
             std.heap.page_allocator.destroy(fx);
             return null;
         };
-        pipeline.init();
+        pipeline.init(window.borderColorOf);
         // Seed the config layout cycle in canonical order with the modules
         // actually compiled in — `cycleLayoutKind` cycles this list (a real
         // boot's parser seeds it from config; `composed.Config{}` leaves it
@@ -246,7 +246,7 @@ pub const Fx = struct {
         }
         self.tracked_count = 0;
         self.flush();
-        pipeline.init();
+        pipeline.init(window.borderColorOf);
     }
 
     pub fn deinit(self: *Fx) void {

@@ -1,5 +1,5 @@
-# )#{<> core >/=!= #
-# "The Foundation" #
+# Core
+*The Foundation*
 
 `core/` represents the foundation of hana.
 

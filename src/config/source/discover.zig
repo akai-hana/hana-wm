@@ -3,6 +3,7 @@
 const std = @import("std");
 const log = std.log.scoped(.discover);
 const parser = @import("parser");
+const parse_value = @import("value");
 const composed = @import("composed");
 
 pub const max_file_bytes = 1024 * 1024;
@@ -95,7 +96,7 @@ pub fn mergeIncludes(allocator: std.mem.Allocator, dst: *parser.Document, src_do
         return;
     };
     for (includes) |item| {
-        const rel = item.asScalar([]const u8) orelse {
+        const rel = parse_value.asScalar(item, []const u8) orelse {
             log.warn("include entries must be strings; skipping", .{});
             continue;
         };
@@ -152,6 +153,7 @@ fn discoverDirNames(allocator: std.mem.Allocator, dir_path: []const u8) !std.Arr
 pub const entry_file = "config.toml";
 
 pub fn warnInertSiblings(allocator: std.mem.Allocator, dir_path: []const u8, read: *const ReadSet) void {
+    // Missing/empty directory means there is nothing to warn about.
     var names = discoverDirNames(allocator, dir_path) catch return;
     defer {
         for (names.items) |n| allocator.free(n);
@@ -159,6 +161,7 @@ pub fn warnInertSiblings(allocator: std.mem.Allocator, dir_path: []const u8, rea
     }
     for (names.items) |name| {
         if (std.mem.eql(u8, name, entry_file)) continue;
+        // Best-effort diagnostic: OOM skips this warning, not the load.
         const abs = std.fs.path.join(allocator, &.{ dir_path, name }) catch continue;
         defer allocator.free(abs);
         var consumed = false;
@@ -174,6 +177,7 @@ pub fn warnInertSiblings(allocator: std.mem.Allocator, dir_path: []const u8, rea
 }
 
 pub fn warnEntrylessDir(allocator: std.mem.Allocator, dir_path: []const u8) void {
+    // Missing/empty directory means there is no entryless-dir warning to log.
     var names = discoverDirNames(allocator, dir_path) catch return;
     defer {
         for (names.items) |n| allocator.free(n);

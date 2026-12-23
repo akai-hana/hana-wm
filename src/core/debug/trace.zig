@@ -65,7 +65,17 @@ pub fn watches(win: u32) bool {
     return false;
 }
 
-const event_names = [_][]const u8{ "Other", "Other", "KeyPress", "KeyRelease", "ButtonPress", "ButtonRelease", "MotionNotify", "EnterNotify", "LeaveNotify", "FocusIn", "FocusOut", "KeymapNotify", "Expose", "GraphicsExposure", "NoExposure", "VisibilityNotify", "CreateNotify", "DestroyNotify", "UnmapNotify", "MapNotify", "MapRequest", "ReparentNotify", "ConfigureNotify", "ConfigureRequest", "GravityNotify", "ResizeRequest", "CirculateNotify", "CirculateRequest", "PropertyNotify", "SelectionClear", "SelectionRequest", "SelectionNotify", "ColormapNotify", "ClientMessage", "MappingNotify" };
+const event_names = [_][]const u8{
+    "Other",          "Other",            "KeyPress",         "KeyRelease",
+    "ButtonPress",    "ButtonRelease",    "MotionNotify",     "EnterNotify",
+    "LeaveNotify",    "FocusIn",          "FocusOut",         "KeymapNotify",
+    "Expose",         "GraphicsExposure", "NoExposure",       "VisibilityNotify",
+    "CreateNotify",   "DestroyNotify",    "UnmapNotify",      "MapNotify",
+    "MapRequest",     "ReparentNotify",   "ConfigureNotify",  "ConfigureRequest",
+    "GravityNotify",  "ResizeRequest",    "CirculateNotify",  "CirculateRequest",
+    "PropertyNotify", "SelectionClear",   "SelectionRequest", "SelectionNotify",
+    "ColormapNotify", "ClientMessage",    "MappingNotify",
+};
 
 fn name(t: u8) []const u8 {
     const code = masks.coreEventType(t);

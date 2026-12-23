@@ -25,7 +25,7 @@ pub fn measureStringFor(m: DisplayMode) []const u8 {
 }
 
 fn measureString() []const u8 {
-    return measureStringFor(g.mode);
+    return measureStringFor(clockState.mode);
 }
 
 pub const DisplayMode = enum(u2) { date_time, time, date };
@@ -36,10 +36,10 @@ const date_format: []const u8 = "%Y-%m-%d";
 pub const fmt_limit: usize = 128;
 
 const ClockState = struct { mode: DisplayMode = .date_time, on_screen: bool = false, rendered_sec: i64 = -1, rendered_mode: DisplayMode = .date_time, rendered_fmt_buf: [fmt_limit]u8 = undefined, rendered_fmt_len: usize = 0 };
-var g: ClockState = .{};
+var clockState: ClockState = .{};
 
 pub inline fn displayMode() DisplayMode {
-    return g.mode;
+    return clockState.mode;
 }
 
 pub fn effectiveFormatFor(base: []const u8, m: DisplayMode) []const u8 {
@@ -71,18 +71,18 @@ pub fn stalenessFor(sec: i64, rendered_sec_val: i64, m: DisplayMode, rendered_mo
 }
 
 fn secondElapsed(base_fmt: []const u8) bool {
-    if (!g.on_screen) return false;
+    if (!clockState.on_screen) return false;
     const sec = currentEpochSeconds();
-    const fmt = effectiveFormatFor(base_fmt, g.mode);
-    return stalenessFor(sec, g.rendered_sec, g.mode, g.rendered_mode, fmt, g.rendered_fmt_buf[0..g.rendered_fmt_len]);
+    const fmt = effectiveFormatFor(base_fmt, clockState.mode);
+    return stalenessFor(sec, clockState.rendered_sec, clockState.mode, clockState.rendered_mode, fmt, clockState.rendered_fmt_buf[0..clockState.rendered_fmt_len]);
 }
 
 fn recordRendered(sec: i64, m: DisplayMode, fmt: []const u8) void {
-    g.rendered_sec = sec;
-    g.rendered_mode = m;
+    clockState.rendered_sec = sec;
+    clockState.rendered_mode = m;
     const src = clip(fmt);
-    g.rendered_fmt_len = src.len;
-    @memcpy(g.rendered_fmt_buf[0..src.len], src);
+    clockState.rendered_fmt_len = src.len;
+    @memcpy(clockState.rendered_fmt_buf[0..src.len], src);
 }
 
 pub fn deadlineFromMs(now_ms: i64) i32 {
@@ -90,31 +90,31 @@ pub fn deadlineFromMs(now_ms: i64) i32 {
 }
 
 fn tickDeadlineMs() i32 {
-    if (!g.on_screen) return -1;
+    if (!clockState.on_screen) return -1;
     return deadlineFromMs(core.realtimeMs());
 }
 
 fn invalidateFor() void {
-    g.on_screen = false;
+    clockState.on_screen = false;
 }
 
 // Drawing
 
 fn draw(dc: *drawing.DrawContext, config: *const bar_config.Config, height: u16, start_x: u16) !contract.Painted {
     var buf: [64]u8 = undefined;
-    g.on_screen = true;
+    clockState.on_screen = true;
     const sec = currentEpochSeconds();
-    const fmt = effectiveFormatFor(drawing.clockFormat(config), g.mode);
+    const fmt = effectiveFormatFor(drawing.clockFormat(config), clockState.mode);
     // Record the attempt BEFORE rendering. A persistent render failure
     // (e.g. fonts unavailable) must degrade to one retry per boundary --
     // the second-boundary cadence -- never to a per-event-batch retry
     // storm, and only an assignment ahead of the fallible call can
     // promise that.
-    recordRendered(sec, g.mode, fmt);
+    recordRendered(sec, clockState.mode, fmt);
     // Propagation is fine: the record above is already written, so a
     // failure still leaves the next retry one boundary away.
     const str = try formatTime(&buf, sec, fmt);
-    return contract.Painted.span(start_x, try drawing.drawPaddedSegment(dc, config, height, start_x, "clock", str, measureStringFor(g.mode), config.segmentProps("clock")));
+    return contract.Painted.span(start_x, try drawing.drawPaddedSegment(dc, config, height, start_x, "clock", str, measureStringFor(clockState.mode), config.segmentProps("clock")));
 }
 
 fn currentEpochSeconds() i64 {
@@ -138,19 +138,21 @@ fn formatTime(buf: []u8, sec: i64, fmt: []const u8) ![]const u8 {
 }
 
 fn onClickHook(ctx: *const contract.ClickCtx) bool {
-    g.mode = cycledMode(g.mode, ctx.is_left);
+    clockState.mode = cycledMode(clockState.mode, ctx.is_left);
     return true;
 }
 
 pub const module = segmod.module("clock", draw, null, .{
-    .self_ticking = true,
-    .invalidate = invalidateFor,
-    .invalidateReloadCaches = invalidateFor,
-    .on_click = onClickHook,
-    .pollTimeoutMs = tickDeadlineMs,
-    .secondsElapsed = secondElapsed,
-    .measureString = measureString,
-    // Reserved width is measured per mode, not observed from what
-    // painted -- see SlotMode.self_measured.
     .mode = .self_measured,
+    .segment = .{
+        .self_ticking = true,
+        .invalidate = invalidateFor,
+        .invalidateReloadCaches = invalidateFor,
+        .onClick = onClickHook,
+        .pollTimeoutMs = tickDeadlineMs,
+        .secondsElapsed = secondElapsed,
+        .measureString = measureString,
+        // Reserved width is measured per mode, not observed from what
+        // painted -- see SlotMode.self_measured.
+    },
 });

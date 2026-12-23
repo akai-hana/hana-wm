@@ -61,7 +61,7 @@ pub fn bootAverage(cur: Sample) ?u8 {
 }
 
 const CpuState = struct { prev: ?Sample = null, num: [16]u8 = undefined };
-var g: CpuState = .{};
+var cpuState: CpuState = .{};
 
 pub fn aggregateLineComplete(bytes: []const u8, truncated: bool) bool {
     if (!truncated) return true;
@@ -76,12 +76,12 @@ fn read() ?systatus.Sample {
     if (!aggregateLineComplete(r.bytes, r.truncated)) return null;
     const cur = parseCpuLine(r.bytes) orelse return null;
 
-    const pct = if (g.prev) |prev|
+    const pct = if (cpuState.prev) |prev|
         utilBetween(prev, cur)
     else
         bootAverage(cur);
-    g.prev = cur;
-    return systatus.percentSample(&g.num, pct orelse return null);
+    cpuState.prev = cur;
+    return systatus.percentSample(&cpuState.num, pct orelse return null);
 }
 
 pub const sub: systatus.Sub = .{ .name = "cpu", .label = "CPU", .read = read };

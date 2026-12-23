@@ -1,7 +1,6 @@
 const std = @import("std");
 const model = @import("model");
 const window_state_ops = @import("window_state_ops");
-const build_options = @import("build_options");
 
 const core = @import("core");
 const reconcile = @import("reconcile");
@@ -11,27 +10,16 @@ const test_sink = @import("test_sink");
 /// and tiling fixtures so no caller threads it through every init.
 pub const std_wa: model.Rect = .{ .x = 0, .y = 0, .width = 800, .height = 600 };
 
-/// Deterministically re-arms the process-global module stores (minimize,
-/// fullscreen) that back the model transitions, so a test's first assertions
-/// never depend on which earlier tests left records behind ("pass in any
-/// order"). Both modules' init()/deinit() are idempotent resets (they
-/// only clear their static stores), so calling this redundantly is harmless.
-/// No-ops for modules absent from this build.
+const window_modules = @import("window_modules").modules;
+
+/// Re-arms every stateful window-module store before a model fixture is built.
+/// Each module opts in by exposing `resetForTests` in its `WindowModule`
+/// declaration, so adding a stateful module needs no central list here.
+/// `init()`/`deinit()` on these stores are idempotent clears; calling this
+/// redundantly is harmless, and absent modules are simply not in the registry.
 fn testReset() void {
-    if (build_options.has_minimize) {
-        @import("window.minimize").deinit();
-        @import("window.minimize").init() catch unreachable;
-    }
-    if (build_options.has_fullscreen) {
-        @import("window.fullscreen").deinit();
-        @import("window.fullscreen").init() catch unreachable;
-    }
-    // Floating's drag state gets the same re-arm. It is a process-global
-    // like the other two, and a left-active drag is not a cosmetic leak:
-    // `startDrag` early-returns while `g_state.drag.active`, so one test that
-    // did not end its drag silently disables dragging for every test after it.
-    if (build_options.has_floating) {
-        @import("window.floating").resetState();
+    inline for (window_modules) |module| {
+        if (module.resetForTests) |reset| reset();
     }
 }
 
@@ -143,71 +131,3 @@ pub const std_env: @FieldType(reconcile.Ctx, "env") = .{
 /// fixtures. Single source of truth so the test layouts list can't drift from
 /// the config's accepted set (src/config/config.zig canonical layout names).
 pub const std_layout_names = [_][]const u8{ "master", "monocle", "grid", "fibonacci", "leaf", "scroll" };
-
-// --- bench timings go to a FILE, not to stderr ---
-
-/// Appends one bench timing line to `.zig-cache/bench/timings.txt`.
-///
-/// Why a file and not `std.debug.print`: the Zig test protocol treats any
-/// stderr output as a failed command, so printing the numbers would make
-/// `zig build test -Dbench=true` -- the only way to compile bench mode -- exit
-/// non-zero on a fully passing suite.
-///
-/// Writing here instead keeps the numbers, keeps the exit green, and makes the
-/// output land somewhere a reader looks for it. Best-effort by design: a
-/// timing that cannot be recorded must not fail a test, so every error here is
-/// swallowed, exactly as the `note`/`flush` instrumentation is.
-/// The one open handle for the timings file, opened on first use.
-///
-/// It has to be ONE handle, not one per call: `createFile` has no
-/// append mode, so every fresh handle starts writing at offset 0 and each
-/// record overwrites the head of the last one -- a timing truncated to its
-/// own tail ("...=130 (configure=50,map=40)" with the label and the numbers
-/// before it gone). Holding the handle for the run keeps ONE process
-/// sequential, but `build.zig` compiles one test binary PER `*_test` module
-/// and runs those in parallel -- all appending here. That position is stable
-/// only until another process writes, so every record re-seeks to EOF under
-/// an exclusive lock: with a stale offset a line lands on another process's
-/// tail, and `perf_test`'s selftest (which pins `size_before` at EOF) fails
-/// because its own marker arrives before it.
-///
-/// The handle is intentionally never closed: this is a short-lived test
-/// process, and a close would need a teardown hook the test protocol does not
-/// offer. One fd at process exit is not worth a shutdown path.
-var bench_file: ?std.Io.File = null;
-
-pub fn benchLog(comptime fmt: []const u8, args: anytype) void {
-    const io = std.testing.io;
-    if (bench_file == null) {
-        const cwd = std.Io.Dir.cwd();
-        cwd.createDirPath(io, ".zig-cache/bench") catch return;
-        bench_file = cwd.createFile(io, ".zig-cache/bench/timings.txt", .{
-            .truncate = false,
-            .permissions = @fromBackingInt(@intCast(0o644)),
-        }) catch return;
-    }
-    // Append a newline only if the caller's format does not already end in
-    // one -- the bench formats all do, and adding another would leave a blank
-    // line between every record.
-    var buf: [512]u8 = undefined;
-    const with_nl = comptime if (std.mem.endsWith(u8, fmt, "\n")) fmt else fmt ++ "\n";
-    const line = std.fmt.bufPrint(&buf, with_nl, args) catch return;
-    const f = bench_file orelse return;
-    // The lock spans the seek-then-write pair so a parallel test binary
-    // cannot interleave between them; a failed lock still writes, best-effort
-    // like every other error here. CreateFileOptions has no append mode, so
-    // EOF is re-established by hand -- and createFile leaves the handle at
-    // START OF FILE, so a fresh process must seek before its first record or
-    // it clobbers the previous run's tail. std.os.linux wraps no lseek, so
-    // we reach for it through the fused built-in end endpoints;
-    // wrap the syscall for plain portability to our Linux-only test harness.
-    var locked = false;
-    if (f.lock(io, .exclusive)) {
-        locked = true;
-    } else |_| {}
-    defer if (locked) f.unlock(io);
-    if (@import("builtin").os.tag == .linux) {
-        _ = std.os.linux.lseek(f.handle, 0, std.os.linux.SEEK.END);
-    }
-    f.writeStreamingAll(io, line) catch return;
-}

@@ -15,7 +15,19 @@ pub fn moduleOf(kind: u8) ?*const Layout {
     return moduleOfRegistry(tiling_mods, kind);
 }
 
-pub const Layout = struct { name: []const u8 = "", compute: ?*const fn (*const View, *List) void = null, variant_count: u8 = 1, fifo_variant: ?u8 = null, variant_parse: ?*const fn ([]const u8) ?u8 = null, slotWidth: ?*const fn (u16) i32 = null, maxOffset: ?*const fn (usize, i32, u16) i32 = null, preReconcile: ?*const fn (model.LayoutParams, usize, u16) model.LayoutParams = null, splitPlan: ?*const fn (*const model.Model, model.WindowId, port.SplitEdge, model.Rect, model.Rect, bool) ?port.SplitPlan = null, icon: ?[]const u8 = null, indicators: ?[]const []const u8 = null };
+pub const Layout = struct {
+    name: []const u8 = "",
+    compute: ?*const fn (*const View, *List) void = null,
+    variant_count: u8 = 1,
+    fifo_variant: ?u8 = null,
+    variant_parse: ?*const fn ([]const u8) ?u8 = null,
+    slotWidth: ?*const fn (u16) i32 = null,
+    maxOffset: ?*const fn (usize, i32, u16) i32 = null,
+    preReconcile: ?*const fn (model.LayoutParams, usize, u16) model.LayoutParams = null,
+    splitPlan: ?*const fn (*const model.Model, model.WindowId, port.SplitEdge, model.Rect, model.Rect, bool) ?port.SplitPlan = null,
+    icon: ?[]const u8 = null,
+    indicators: ?[]const []const u8 = null,
+};
 
 pub const View = port.Request;
 pub const List = port.List;

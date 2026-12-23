@@ -15,6 +15,7 @@ const testing = std.testing;
 const model = @import("model");
 const build_options = @import("build_options");
 const helpers = @import("helpers");
+const bench_log = @import("bench_log");
 const test_sink = @import("test_sink");
 const focus = @import("focus");
 const window_state_ops = @import("window_state_ops");
@@ -70,7 +71,7 @@ test "bench: findHome scan (100 wins, 10 workspaces)" {
     const elapsed_ns = nowNs() - t0;
     const per_call_ns = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(iterations * 10));
     if (bench)
-        helpers.benchLog("[bench] findHome (100 wins, 10 workspaces): {d:.1} ns/call\n", .{per_call_ns});
+        bench_log.benchLog("[bench] findHome (100 wins, 10 workspaces): {d:.1} ns/call\n", .{per_call_ns});
 
     for (0..100) |i| {
         try testing.expect(model.findHome(&m, @intCast(i + 1)) != null);
@@ -91,7 +92,7 @@ test "bench: coveringOccupantOn AND-rule store scan (50 wins)" {
     }
     const elapsed_ns = nowNs() - t0;
     const per_call_ns = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(iterations));
-    if (bench) helpers.benchLog("[bench] coveringOccupantOn AND (50 wins): {d:.1} ns/call\n", .{per_call_ns});
+    if (bench) bench_log.benchLog("[bench] coveringOccupantOn AND (50 wins): {d:.1} ns/call\n", .{per_call_ns});
     try testing.expectEqual(@as(?WindowId, 25), model.coveringOccupantOn(&m, model.WSId.fromIndex(0), .anchored_and_visible));
 }
 
@@ -109,7 +110,7 @@ test "bench: coveringOccupantOn OR-rule store scan (50 wins)" {
     }
     const elapsed_ns = nowNs() - t0;
     const per_call_ns = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(iterations));
-    if (bench) helpers.benchLog("[bench] coveringOccupantOn OR (50 wins): {d:.1} ns/call\n", .{per_call_ns});
+    if (bench) bench_log.benchLog("[bench] coveringOccupantOn OR (50 wins): {d:.1} ns/call\n", .{per_call_ns});
     try testing.expectEqual(@as(?WindowId, 25), model.coveringOccupantOn(&m, model.WSId.fromIndex(0), .anchored_or_visible));
 }
 
@@ -129,7 +130,7 @@ test "bench: moveWindowToWs round-trip (50 wins)" {
     }
     const elapsed_ns = nowNs() - t0;
     const per_op_ns = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(iterations * 100));
-    if (bench) helpers.benchLog("[bench] moveWindowToWs round-trip (50 wins): {d:.1} ns/op\n", .{per_op_ns});
+    if (bench) bench_log.benchLog("[bench] moveWindowToWs round-trip (50 wins): {d:.1} ns/op\n", .{per_op_ns});
     var expected: [50]WindowId = undefined;
     for (&expected, 0..) |*w, i| w.* = @intCast(i + 1);
     try helpers.expectOrder(&m, model.WSId.fromIndex(0), &expected);
@@ -155,7 +156,7 @@ test "bench: minimize/restore cycle (32 wins, max budget)" {
     }
     const elapsed_ns = nowNs() - t0;
     const per_op_ns = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(iterations * 64));
-    if (bench) helpers.benchLog("[bench] minimize/restore cycle (32 wins): {d:.1} ns/op\n", .{per_op_ns});
+    if (bench) bench_log.benchLog("[bench] minimize/restore cycle (32 wins): {d:.1} ns/op\n", .{per_op_ns});
     for (0..32) |i| {
         try testing.expect(!minimize.isMinimized(&m, @intCast(i + 1)));
     }
@@ -173,7 +174,7 @@ test "bench: reorderTiled (50 wins)" {
     }
     const elapsed_ns = nowNs() - t0;
     const per_op_ns = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(iterations * 2));
-    if (bench) helpers.benchLog("[bench] reorderTiled (50 wins): {d:.1} ns/op\n", .{per_op_ns});
+    if (bench) bench_log.benchLog("[bench] reorderTiled (50 wins): {d:.1} ns/op\n", .{per_op_ns});
     var expected: [50]WindowId = undefined;
     for (&expected, 0..) |*w, i| w.* = @intCast(i + 1);
     try helpers.expectOrder(&m, model.WSId.fromIndex(0), &expected);
@@ -195,7 +196,7 @@ test "bench: reconcile pass (50 windows)" {
     defer reconcile.init();
 
     const per_pass_ns = helpers.benchReconcile(&m, if (bench) 1_000 else 1);
-    if (bench) helpers.benchLog("[bench] reconcile (50 wins): {d:.1} ns/pass\n", .{per_pass_ns});
+    if (bench) bench_log.benchLog("[bench] reconcile (50 wins): {d:.1} ns/pass\n", .{per_pass_ns});
 
     // Steady-state shape, per the focus-latency precedent: benchReconcile's
     // warm pass seeded the sent ledger, so a further pass with the same color
@@ -278,7 +279,7 @@ test "bench: drag tick full reconcile vs targeted reconcileDragTick" {
     const per_full_ns = @as(f64, @floatFromInt(elapsed1)) / @as(f64, @floatFromInt(iterations));
 
     if (bench)
-        helpers.benchLog(
+        bench_log.benchLog(
             "[drag] full reconcile (50 wins): {d:.1} ns/tick; targeted reconcileDragTick: {d:.1} ns/tick; speedup {d:.1}x\n",
             .{ per_full_ns, per_tick_ns, per_full_ns / per_tick_ns },
         );
@@ -293,7 +294,7 @@ test "bench: register (50 wins)" {
     }
     const elapsed_ns = nowNs() - t0;
     const per_reg_ns = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(iterations * 50));
-    if (bench) helpers.benchLog("[bench] register (50 wins): {d:.1} ns/reg\n", .{per_reg_ns});
+    if (bench) bench_log.benchLog("[bench] register (50 wins): {d:.1} ns/reg\n", .{per_reg_ns});
 
     // Window-count shape behind the bench's name: a fresh fill leaves every
     // id findable on a workspace.
@@ -318,7 +319,7 @@ test "bench: fallbackFocusCandidate (50 wins)" {
     }
     const elapsed_ns = nowNs() - t0;
     const per_call_ns = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(iterations));
-    if (bench) helpers.benchLog("[bench] fallbackFocusCandidate (50 wins): {d:.1} ns/call\n", .{per_call_ns});
+    if (bench) bench_log.benchLog("[bench] fallbackFocusCandidate (50 wins): {d:.1} ns/call\n", .{per_call_ns});
     // With all 50 visible and 50 the newest focus, the walk resolves to it;
     // null or any other id means the candidate tiers lost their inputs.
     try testing.expectEqual(@as(?WindowId, 50), focus.fallbackFocusCandidate(&m, model.WSId.fromIndex(0), null));
@@ -336,7 +337,7 @@ test "bench: store.get linear scan (max_tiled_windows, worst case)" {
     }
     const elapsed_ns = nowNs() - t0;
     const per_call_ns = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(iterations));
-    if (bench) helpers.benchLog("[bench] store.get ({d} wins, worst case): {d:.1} ns/call\n", .{ n, per_call_ns });
+    if (bench) bench_log.benchLog("[bench] store.get ({d} wins, worst case): {d:.1} ns/call\n", .{ n, per_call_ns });
     // The two ends of the scan being timed: the last registered id hits,
     // one past the fill misses.
     try testing.expect(m.store.get(@intCast(n)) != null);
@@ -387,7 +388,7 @@ test "bench: sent ledger (64 wins: cold fill + warm hit sweep)" {
     try testing.expect(reconcile.sentGetOrPut(4001) != null);
 
     if (bench)
-        helpers.benchLog(
+        bench_log.benchLog(
             "[bench] sent ledger ({d} wins): cold {d:.1} ns/op; warm {d:.1} ns/op ({d:.2} us/sweep)\n",
             .{ n, per_cold_ns, per_warm_ns, per_warm_ns * @as(f64, @floatFromInt(n)) / 1000.0 },
         );
@@ -420,7 +421,7 @@ test "bench mode records its timings to a file, not to stderr" {
         else => return err,
     }
 
-    helpers.benchLog("bench-selftest {d}", .{@as(u32, 12345)});
+    bench_log.benchLog("bench-selftest {d}", .{@as(u32, 12345)});
     const bytes = cwd.readFileAlloc(io, path, testing.allocator, .limited(1 << 20)) catch |err| {
         std.debug.print("bench read: {s}\n", .{@errorName(err)});
         return err;

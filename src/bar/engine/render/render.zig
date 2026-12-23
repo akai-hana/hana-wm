@@ -25,12 +25,18 @@ const max_click_bounds = state.max_click_bounds;
 
 // Center-row layout math
 
+// Center-row layout math
+
+// Divide leftover width across center slots; earlier slots take the remainder
+// so rounding never loses pixels.
 pub fn centerShare(remaining: u16, count: u16, idx: u16) u16 {
     const base = @divFloor(remaining, count);
     const extra: u16 = @intCast(@rem(remaining, count));
     return if (idx < extra) base + 1 else base;
 }
 
+/// Width left for center slots after fixed-width left segments claim their
+/// natural widths and spacing. Center slots themselves are not measured here.
 pub fn centerRowBudget(lay: bar_config.BarLayout, avail: u16, scaled_spacing: u16, frame: *const segmod.Frame, clock_width: u16) struct { remaining: u16, center_count: u16 } {
     var remaining: u16 = 0;
     var center_count: u16 = 0;
@@ -54,14 +60,15 @@ pub fn mergedClockWidth(ctx: anytype, config: *const bar_config.Config, height: 
     var width: u16 = 0;
     if (comptime self_ticking_ids.len == 0) return width;
     for (self_ticking_ids) |cid| {
-        if (segmod.segmentAt(cid).measureString) |ms|
-            width = @max(width, measure(ctx, ms(), config.segmentProps(segmod.segmentAt(cid).name)) +|
+        if (segmod.segmentAt(cid).measureString) |measureStringHook|
+            width = @max(width, measure(ctx, measureStringHook(), config.segmentProps(segmod.segmentAt(cid).name)) +|
                 config.scaledSegmentPadding(height) *| 2);
     }
     return width;
 }
 
-// Live-state collection into frame scratch.
+// Live-state collection into frame scratch. Window ids are snapshotted once
+// per full draw; titles and geometry stay lazy until the row is painted.
 
 const collect_hidden_set = window.providerOf(.collectHiddenSet);
 
@@ -148,6 +155,8 @@ pub fn clearSegmentDirty(self: *State, id: ?usize) void {
     self.dirty.segments[i] = false;
 }
 
+/// Union a painted horizontal span into the blit region. Width is clamped to
+/// u16 so a long row cannot wrap the blit bounds.
 pub inline fn extendDirtySpan(self: *State, x: u16, w: u16) void {
     if (w == 0) return;
     const x32: u32 = x;
@@ -222,6 +231,8 @@ pub fn hasLayoutSegmentDirty(self: *const State) bool {
     return anyLayoutSegment(self, segDirty);
 }
 
+/// Remember clickable segment bounds for the current layout generation.
+/// Bounds are capped; overflow simply stops recording new hit regions.
 pub fn recordClickBound(self: *State, id: ?usize, x: u16, w: u16) void {
     const i = id orelse return;
     if (!segmod.segmentAt(i).clickable) return;
@@ -261,6 +272,8 @@ pub fn adoptFreshClockWidth(self: *State) bool {
     return true;
 }
 
+/// Redraw only self-ticking clock slots in place; the cached scope must match
+/// the current layout generation because a row re-solve invalidates positions.
 pub fn drawClockOnly(s: *State) void {
     if (comptime self_ticking_ids.len == 0) return;
     for (self_ticking_ids, 0..) |cid, i| {
@@ -317,6 +330,8 @@ pub fn blitWindow() void {
     s.render.dc.queueBlit(0, s.render.width);
 }
 
+/// Request a full redraw from any callback without borrowing render state;
+/// the next paint pass picks up the dirty flag.
 pub fn requestFullRedraw() void {
     if (state.gBar.state) |s| markDirty(s);
 }
@@ -379,6 +394,8 @@ fn redrawSlotScoped(s: *State, id: usize, x: u16, bound_w: u16, pinned_w: ?u16, 
     if (flush_blit) s.render.dc.blitRegion(x, blit_w) else s.render.dc.queueBlit(x, blit_w);
 }
 
+/// Repaint only the segment currently under a scroll or drag gesture, using
+/// its recorded bound as the clip so neighbors are not disturbed.
 pub fn redrawScopedSegment() void {
     const s = state.gBar.state orelse return;
     const id = s.scroll_segment orelse s.drag_segment orelse return;
@@ -390,6 +407,8 @@ pub fn redrawScopedSegment() void {
 const max_right_segments: usize = 16;
 const max_row_slots: usize = 64;
 
+/// Right-anchored layouts are measured left-to-right for budgeting, then laid
+/// out right-to-left at paint time so their outer edge stays flush with the bar.
 const RightCluster = struct { widths: [max_right_segments]u16 = undefined, count: usize = 0, ridx: usize = 0, total_raw: u32 = 0, scaled_spacing: u16 = 0, right_x: u16 = 0 };
 
 pub const RowSlot = struct { id: ?usize = null, w: u16, x: u16 = 0, omit_gap: bool = false, center_idx: u16 = 0, repaintable: bool = false, self_ticking: bool = false, is_right: bool = false, right_layout_start: bool = false };
@@ -424,6 +443,9 @@ inline fn reportDrewNothing(x: u16, s: *State, id: ?usize) contract.Painted {
     return contract.Painted.nothing(x);
 }
 
+/// Draw one segment and translate its painted span into row bookkeeping.
+/// A draw error is best-effort: log at a throttled rate, leave the segment
+/// dirty, and let a later full draw retry it.
 fn drawSegment(s: *State, ctx: *segmod.DrawCtx, id: ?usize, x: u16, width: ?u16) Drawn {
     const i = id orelse return .{ .painted = reportDrewNothing(x, s, null), .drew = false, .ok = false };
     const seg = segmod.segmentAt(i);
@@ -468,6 +490,9 @@ fn drawAllInner(s: *State, ctx: *segmod.DrawCtx) void {
     paintRowPlan(s, ctx, &plan, is_full_redraw);
 }
 
+/// Resolve every layout row into painted slot positions. Left/center rows are
+/// budgeted with the measured right cluster width held back; right rows are
+/// then placed right-to-left from the bar edge.
 pub fn solveRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *RowPlan) void {
     s.layout_gen +%= 1;
     const r = &s.render;
@@ -541,6 +566,9 @@ pub fn solveRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *RowPlan) void {
     }
 }
 
+/// Execute a solved row plan. Full redraws skip per-slot clearing; partial
+/// redraws clear each repaintable slot plus the gap it owns, and only clear
+/// the segment bit after a successful paint.
 pub fn paintRowPlan(s: *State, ctx: *segmod.DrawCtx, plan: *const RowPlan, is_full_redraw: bool) void {
     const scaled_spacing = plan.cluster.scaled_spacing;
     var x: u16 = 0;

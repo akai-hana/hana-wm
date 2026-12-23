@@ -5,6 +5,8 @@ const model = @import("model");
 const tiling = @import("tiling");
 const scaling = @import("scaling");
 
+// Positive balance gives the stack's top pane extra weight; negative gives
+// the bottom pane extra weight. Weights are relative to one per pane.
 const StackBoost = struct {
     top: f32 = 0,
     bottom: f32 = 0,
@@ -22,16 +24,16 @@ fn compute(v: *const tiling.View, out: *tiling.List) void {
     const windows = v.order;
     const n = windows.len;
     const ctx = tiling.LayoutCtx.init(v, out);
-    const m = ctx.m;
+    const margins = ctx.m;
     const screen_w = tiling.waWidth(v.workarea);
     const screen_h = tiling.waHeight(v.workarea);
-    if (!tiling.insetFits(screen_w, screen_h, tiling.totalInset(m.gap, m))) {
+    if (!tiling.insetFits(screen_w, screen_h, tiling.totalInset(margins.gap, margins))) {
         tiling.emitAllHidden(ctx.out, windows);
         return;
     }
     // Floor the row pitch denominator so a zero min_dim/gap/border Env cannot panic.
-    const space_per_window: u16 = ctx.min_dim +| rowPitch(m);
-    const available: u32 = @as(u32, screen_h) -| @as(u32, m.gap);
+    const space_per_window: u16 = ctx.min_dim +| rowPitch(margins);
+    const available: u32 = @as(u32, screen_h) -| @as(u32, margins.gap);
     const row_fit: u16 = @intCast(@max(1, available / @max(1, @as(u32, space_per_window))));
     const master_n: u16 = @intCast(@max(1, @min(@min(v.params.primary_count, n), row_fit)));
     const stack_n: u16 = @intCast(n - master_n);
@@ -50,16 +52,18 @@ fn compute(v: *const tiling.View, out: *tiling.List) void {
     const master_w: u16 = screen_w -| stack_w;
     const master_x: u16 = if (is_primary_on_right) screen_w -| master_w else 0;
 
-    const master_margin = if (stack_n > 0) stackSeamMargin(m) else tiling.totalInset(m.gap, m);
+    // A non-empty stack reserves the seam gap plus a row pitch so the primary
+    // column and stack never share borders.
+    const master_margin = if (stack_n > 0) stackSeamMargin(margins) else tiling.totalInset(margins.gap, margins);
     if (master_w > master_margin) {
         const master_inner_w = tiling.shrinkClamped(master_w, master_margin, ctx.min_dim);
-        tileColumn(ctx, windows[0..master_n], master_x +| m.gap, y, screen_h, master_inner_w, .{});
+        tileColumn(ctx, windows[0..master_n], master_x +| margins.gap, y, screen_h, master_inner_w, .{});
     } else {
         tiling.emitAllHidden(ctx.out, windows[0..master_n]);
     }
 
     if (stack_n == 0) return;
-    const stack_origin: u16 = if (is_primary_on_right) m.gap else master_w;
+    const stack_origin: u16 = if (is_primary_on_right) margins.gap else master_w;
     tileStack(ctx, stack_windows, stack_origin, y, stack_w, screen_h, row_fit, StackBoost.fromBalance(v.params.secondary_balance));
 }
 
@@ -84,6 +88,9 @@ fn tileColumn(ctx: tiling.LayoutCtx, windows: []const model.WindowId, x: u16, y_
     }
 }
 
+/// Per-window height assignment: first pin panes whose max height is below
+/// their fair share, then distribute the remaining height among uncapped panes
+/// using either equal chunks or cumulative-rounded boost weights.
 const FillSlot = struct { max_h: u16 = 0, capped: bool = false };
 
 fn fillHeights(ctx: tiling.LayoutCtx, windows: []const model.WindowId, avail: u16, boost: StackBoost, out: []u16) u32 {
@@ -144,12 +151,12 @@ inline fn windowWeight(i: u16, count: u16, boost: StackBoost) f32 {
     return w;
 }
 
-inline fn stackSeamMargin(m: model.Margins) u16 {
-    return tiling.seamGap(m) +| rowPitch(m);
+inline fn stackSeamMargin(margins: model.Margins) u16 {
+    return tiling.seamGap(margins) +| rowPitch(margins);
 }
 
-inline fn rowPitch(m: model.Margins) u16 {
-    return m.gap +| model.doubledBorder(m);
+inline fn rowPitch(margins: model.Margins) u16 {
+    return margins.gap +| model.doubledBorder(margins);
 }
 
 fn minStackWidth(ctx: tiling.LayoutCtx, windows: []const model.WindowId) u16 {
@@ -177,6 +184,9 @@ fn tileStack(ctx: tiling.LayoutCtx, windows: []const model.WindowId, x: u16, y_o
     tileStackExtra(ctx, windows, x, y_offset, w, h, row_fit);
 }
 
+/// Overflow stack: wrap rows into a column-major grid. `max_fit` panes fill
+/// the first column, the next `max_fit` the second, and so on; rows with fewer
+/// panes than columns stop early so the grid stays compact.
 fn tileStackExtra(ctx: tiling.LayoutCtx, windows: []const model.WindowId, x: u16, y_offset: u16, w: u16, h: u16, max_fit: u16) void {
     const stack_n: u16 = @intCast(windows.len);
     const row_avail = calcAvailableHeight(h, max_fit, ctx.m);
@@ -223,8 +233,8 @@ inline fn emitRow(ctx: tiling.LayoutCtx, win: model.WindowId, px: u16, py: u16, 
     tiling.emitRect(ctx.v, ctx.out, win, @as(i32, @intCast(px)) + tiling.waX(ctx.v.workarea), @intCast(py), w, h);
 }
 
-inline fn calcAvailableHeight(total_h: u16, count: u16, m: model.Margins) u16 {
-    const overhead = m.gap +| count *| rowPitch(m);
+inline fn calcAvailableHeight(total_h: u16, count: u16, margins: model.Margins) u16 {
+    const overhead = margins.gap +| count *| rowPitch(margins);
     return total_h -| overhead;
 }
 
@@ -234,8 +244,11 @@ inline fn windowHeight(i: u16, count: u16, available: u16, min_dim: u16) u16 {
     return @max(min_dim, @as(u16, @intCast(hi - lo)));
 }
 
-fn splitPlan(m: *const model.Model, win: model.WindowId, edge: tiling.SplitEdge, rect: model.Rect, wa: model.Rect, primary_on_right: bool) ?tiling.SplitPlan {
-    const p = m.viewParamsConst().*;
+/// Return the resize knob and starting fraction for a split gesture, or null
+/// when the edge or slot cannot be adjusted (e.g. stack top/bottom simplify
+/// to a balance knob, and outer edges are left to the layout).
+fn splitPlan(margins: *const model.Model, win: model.WindowId, edge: tiling.SplitEdge, rect: model.Rect, wa: model.Rect, primary_on_right: bool) ?tiling.SplitPlan {
+    const p = margins.viewParamsConst().*;
     const base: tiling.SplitPlan = .{ .sign = if (primary_on_right) -1 else 1, .start = 0, .wa_w = @floatFromInt(wa.width), .wa_h = @floatFromInt(wa.height) };
     switch (edge) {
         .left, .right => {
@@ -247,7 +260,7 @@ fn splitPlan(m: *const model.Model, win: model.WindowId, edge: tiling.SplitEdge,
         .top, .bottom => {
             // Slot index comes from the layout's own order so all-view resolves too.
             var order_buf: [model.store_capacity]model.WindowId = undefined;
-            const order = order_buf[0..model.tiledOrderOnWs(m, m.current, &order_buf)];
+            const order = order_buf[0..model.tiledOrderOnWs(margins, margins.current, &order_buf)];
             const idx = std.mem.indexOfScalar(model.WindowId, order, win) orelse return null;
             if (idx < p.primary_count) return null;
             const outer = if (edge == .top)

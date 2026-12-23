@@ -4,6 +4,7 @@ const std = @import("std");
 const log = std.log.scoped(.workspaces_config);
 const model = @import("model");
 const parser = @import("parser");
+const parse_value = @import("value");
 const types = @import("types");
 const knob = @import("knob");
 
@@ -18,7 +19,10 @@ pub const Config = struct {
     }
 };
 
-pub const knobs = [_]knob.Knob{ knob.knob(&.{ knob.place(types.section_bar_modules_workspaces, "count"), knob.place(types.section_workspaces, "count") }, "count", .{ .int = .{ .T = u8, .min = 1, .max = model.max_workspaces } }), knob.knob(&.{knob.place(types.section_workspaces, "pinning")}, "pinning", .b) };
+pub const knobs = [_]knob.Knob{
+    knob.knob(&.{ knob.place(types.section_bar_modules_workspaces, "count"), knob.place(types.section_workspaces, "count") }, "count", .{ .int = .{ .T = u8, .min = 1, .max = model.max_workspaces } }),
+    knob.knob(&.{knob.place(types.section_workspaces, "pinning")}, "pinning", .b),
+};
 
 comptime {
     knob.validateTable(Config, &knobs, &.{});
@@ -69,7 +73,12 @@ fn parseNumberedRuleSections(allocator: std.mem.Allocator, doc: *parser.Document
     var section_iter = doc.sections.iterator();
     while (section_iter.next()) |entry| {
         const name = entry.key_ptr.*;
-        const suffix_len = if (std.mem.startsWith(u8, name, types.section_prefix_workspace_rules)) types.section_prefix_workspace_rules.len else if (std.mem.startsWith(u8, name, types.section_prefix_rules)) types.section_prefix_rules.len else continue;
+        const suffix_len = if (std.mem.startsWith(u8, name, types.section_prefix_workspace_rules))
+            types.section_prefix_workspace_rules.len
+        else if (std.mem.startsWith(u8, name, types.section_prefix_rules))
+            types.section_prefix_rules.len
+        else
+            continue;
         const ws_num = std.fmt.parseInt(usize, name[suffix_len..], 10) catch {
             log.warn("Section [{s}]: workspace suffix is not a number, skipping", .{name});
             continue;
@@ -81,7 +90,7 @@ fn parseNumberedRuleSections(allocator: std.mem.Allocator, doc: *parser.Document
 }
 
 fn tryAddClassRule(allocator: std.mem.Allocator, cfg: *Config, class_name: []const u8, value: parser.Value) !void {
-    if (value.asScalar([]const u8)) |s| {
+    if (parse_value.asScalar(value, []const u8)) |s| {
         if (std.mem.eql(u8, s, "float")) {
             try addRule(allocator, cfg, class_name, null);
             return;
@@ -89,7 +98,7 @@ fn tryAddClassRule(allocator: std.mem.Allocator, cfg: *Config, class_name: []con
         log.warn("Rule for '{s}' has string value '{s}', only integer or \"float\" supported, skipping", .{ class_name, s });
         return;
     }
-    const ws_num = value.asScalar(i64) orelse {
+    const ws_num = parse_value.asScalar(value, i64) orelse {
         log.warn("Rule for '{s}' has non-integer value, skipping", .{class_name});
         return;
     };
@@ -124,6 +133,6 @@ fn parseWorkspaceRuleSection(allocator: std.mem.Allocator, cfg: *Config, rules_s
         };
         if (!checkWorkspaceBound(ws_num, entry.key, cfg.count)) continue;
         if (entry.value.asArray()) |arr|
-            for (arr) |item| if (item.asScalar([]const u8)) |class_name| try addRule(allocator, cfg, class_name, ws_num);
+            for (arr) |item| if (parse_value.asScalar(item, []const u8)) |class_name| try addRule(allocator, cfg, class_name, ws_num);
     }
 }

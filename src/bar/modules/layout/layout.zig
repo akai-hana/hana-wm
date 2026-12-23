@@ -14,8 +14,8 @@ const segmod = @import("segment");
 const fallback_icon = "><>";
 
 fn getIcon() []const u8 {
-    const st = layout.status(pipeline.getCurrentLayout());
-    return st.icon orelse fallback_icon;
+    const status = layout.query.status(pipeline.getCurrentLayout());
+    return status.icon orelse fallback_icon;
 }
 
 fn draw(dc: *drawing.DrawContext, config: *const bar_config.Config, height: u16, start_x: u16) !bar_contract.Painted {

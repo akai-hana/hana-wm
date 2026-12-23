@@ -72,7 +72,14 @@ pub const Clock = struct { width: u16 = 0, segs: [self_ticking_ids.len]SelfTicke
 
 const Clicks = struct { bounds: [max_click_bounds]SegBound = undefined, len: usize = 0 };
 
-const FrameState = struct { frame: segmod.Frame = .{}, ws_has_windows: [model.max_workspaces]bool = @splat(false), entries: [max_frame_windows]vocab.TitleEntry = undefined, entries_len: usize = 0, last_ctx: segmod.DrawCtx = undefined, ctx_valid: bool = false };
+const FrameState = struct {
+    frame: segmod.Frame = .{},
+    ws_has_windows: [model.max_workspaces]bool = @splat(false),
+    entries: [max_frame_windows]vocab.TitleEntry = undefined,
+    entries_len: usize = 0,
+    last_ctx: segmod.DrawCtx = undefined,
+    ctx_valid: bool = false,
+};
 
 const TitleScratch = struct { minimized: std.AutoHashMapUnmanaged(u32, void) = .{}, minimized_api: segmod.MinimizedApi = .{} };
 

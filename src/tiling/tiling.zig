@@ -290,7 +290,31 @@ pub fn adjustPrimaryWidth(m: *model.Model, delta: f32) void {
     p.primary_width = std.math.clamp(p.primary_width + delta, model.min_master_width, model.max_master_width);
 }
 
-pub const provider: port.Provider = .{ .count = tiling_mods.len, .compute = compute, .status = statusOf, .indexByName = layoutByName, .nameFor = moduleName, .variantCount = variantCount, .hasVariantParse = hasVariantParseOf, .variantParse = variantParseOf, .cycleKind = cycleKind, .preReconcile = preReconcileOf, .viewport = viewportOf, .spawnHeadSlot = spawnHeadSlotOf, .splitPlan = splitPlanOf, .reorderTiled = reorderTiled, .stepTiled = stepTiled, .swapFocusedWithPrevious = swapFocusedWithPrevious, .adjustPrimaryWidth = adjustPrimaryWidth };
+pub const provider: port.Provider = .{
+    .query = .{
+        .count = tiling_mods.len,
+        .compute = compute,
+        .status = statusOf,
+        .indexByName = layoutByName,
+        .nameFor = moduleName,
+        .variantCount = variantCount,
+        .hasVariantParse = hasVariantParseOf,
+        .variantParse = variantParseOf,
+        .cycleKind = cycleKind,
+    },
+    .geometry = .{
+        .preReconcile = preReconcileOf,
+        .viewport = viewportOf,
+        .spawnHeadSlot = spawnHeadSlotOf,
+        .splitPlan = splitPlanOf,
+    },
+    .mutation = .{
+        .reorderTiled = reorderTiled,
+        .stepTiled = stepTiled,
+        .swapFocusedWithPrevious = swapFocusedWithPrevious,
+        .adjustPrimaryWidth = adjustPrimaryWidth,
+    },
+};
 
 fn statusOf(kind: u8) port.Status {
     const md = contract.moduleOf(kind) orelse return .{};

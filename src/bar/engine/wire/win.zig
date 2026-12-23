@@ -8,14 +8,36 @@ const xcb = core.xcb;
 const drawing = @import("drawing");
 
 const atom = @import("atoms");
-const BarAtoms = struct { strut_partial: xcb.xcb_atom_t = 0, window_type: xcb.xcb_atom_t = 0, window_type_dock: xcb.xcb_atom_t = 0, wm_state: xcb.xcb_atom_t = 0, state_above: xcb.xcb_atom_t = 0, state_sticky: xcb.xcb_atom_t = 0, allowed_actions: xcb.xcb_atom_t = 0, action_close: xcb.xcb_atom_t = 0, action_above: xcb.xcb_atom_t = 0, action_stick: xcb.xcb_atom_t = 0 };
+const BarAtoms = struct {
+    strut_partial: xcb.xcb_atom_t = 0,
+    window_type: xcb.xcb_atom_t = 0,
+    window_type_dock: xcb.xcb_atom_t = 0,
+    wm_state: xcb.xcb_atom_t = 0,
+    state_above: xcb.xcb_atom_t = 0,
+    state_sticky: xcb.xcb_atom_t = 0,
+    allowed_actions: xcb.xcb_atom_t = 0,
+    action_close: xcb.xcb_atom_t = 0,
+    action_above: xcb.xcb_atom_t = 0,
+    action_stick: xcb.xcb_atom_t = 0,
+};
 
 var atoms: BarAtoms = .{};
 
 const log = std.log.scoped(.bar);
 
 pub fn initAtoms() void {
-    const entries = .{ .{ "strut_partial", "_NET_WM_STRUT_PARTIAL" }, .{ "window_type", "_NET_WM_WINDOW_TYPE" }, .{ "window_type_dock", "_NET_WM_WINDOW_TYPE_DOCK" }, .{ "wm_state", "_NET_WM_STATE" }, .{ "state_above", "_NET_WM_STATE_ABOVE" }, .{ "state_sticky", "_NET_WM_STATE_STICKY" }, .{ "allowed_actions", "_NET_WM_ALLOWED_ACTIONS" }, .{ "action_close", "_NET_WM_ACTION_CLOSE" }, .{ "action_above", "_NET_WM_ACTION_ABOVE" }, .{ "action_stick", "_NET_WM_ACTION_STICK" } };
+    const entries = .{
+        .{ "strut_partial", "_NET_WM_STRUT_PARTIAL" },
+        .{ "window_type", "_NET_WM_WINDOW_TYPE" },
+        .{ "window_type_dock", "_NET_WM_WINDOW_TYPE_DOCK" },
+        .{ "wm_state", "_NET_WM_STATE" },
+        .{ "state_above", "_NET_WM_STATE_ABOVE" },
+        .{ "state_sticky", "_NET_WM_STATE_STICKY" },
+        .{ "allowed_actions", "_NET_WM_ALLOWED_ACTIONS" },
+        .{ "action_close", "_NET_WM_ACTION_CLOSE" },
+        .{ "action_above", "_NET_WM_ACTION_ABOVE" },
+        .{ "action_stick", "_NET_WM_ACTION_STICK" },
+    };
     var missing = false;
     inline for (entries) |e| {
         const id = atom.getAtomCached(e[1]) orelse 0;
@@ -47,7 +69,12 @@ pub fn setWindowProperties(win_id: u32, height: u16) void {
         .{ 0, 0, height, 0, 0, 0, 0, 0, 0, cs.screen.width_in_pixels, 0, 0 }
     else
         .{ 0, 0, 0, height, 0, 0, 0, 0, 0, 0, 0, cs.screen.width_in_pixels };
-    const entries = .{ .{ "strut_partial", xcb.XCB_ATOM_CARDINAL, &strut }, .{ "window_type", xcb.XCB_ATOM_ATOM, &[_]u32{atoms.window_type_dock} }, .{ "wm_state", xcb.XCB_ATOM_ATOM, &[_]u32{ atoms.state_above, atoms.state_sticky } }, .{ "allowed_actions", xcb.XCB_ATOM_ATOM, &[_]u32{ atoms.action_close, atoms.action_above, atoms.action_stick } } };
+    const entries = .{
+        .{ "strut_partial", xcb.XCB_ATOM_CARDINAL, &strut },
+        .{ "window_type", xcb.XCB_ATOM_ATOM, &[_]u32{atoms.window_type_dock} },
+        .{ "wm_state", xcb.XCB_ATOM_ATOM, &[_]u32{ atoms.state_above, atoms.state_sticky } },
+        .{ "allowed_actions", xcb.XCB_ATOM_ATOM, &[_]u32{ atoms.action_close, atoms.action_above, atoms.action_stick } },
+    };
     inline for (entries) |e| {
         const id = @field(atoms, e[0]);
         if (id != 0)

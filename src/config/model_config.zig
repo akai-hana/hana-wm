@@ -62,13 +62,13 @@ pub fn applyConfigReload(m: *model_mod.Model, tpl: model_mod.LayoutParams) void 
 
 fn resolveVariant(cfg: anytype, kind: u8, override_variant: ?[]const u8) u8 {
     var value_string: ?[]const u8 = override_variant;
-    const status = layout.status(kind);
+    const status = layout.query.status(kind);
     var v_idx: u8 = 0;
     if (status.active) {
         if (value_string == null) value_string = cfg.variants.get(status.name);
         if (value_string) |vs| {
-            if (layout.hasVariantParse(kind)) {
-                v_idx = layout.variantParse(kind, vs) orelse blk: {
+            if (layout.query.hasVariantParse(kind)) {
+                v_idx = layout.query.variantParse(kind, vs) orelse blk: {
                     if (override_variant != null)
                         log.warn("Config: workspace layout variant '{s}' ignored — not a variant of the active layout", .{vs})
                     else

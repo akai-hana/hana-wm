@@ -28,6 +28,9 @@ pub const SpawnEntry = struct { workspace: u8, pid: u32 };
 
 pub const SpawnMatch = struct { index: usize, heuristic: bool };
 
+/// Match a new window against queued spawns. An exact PID match wins; when
+/// the queue holds exactly one entry, an unknown PID (for example a client
+/// that never sets _NET_WM_PID) falls back to that sole entry.
 pub fn spawnQueueMatch(queue: []const SpawnEntry, win_pid: u32) ?SpawnMatch {
     for (queue, 0..) |e, i| if (win_pid != 0 and e.pid == win_pid) return .{ .index = i, .heuristic = false };
     if (queue.len != 1) return null;
@@ -58,9 +61,14 @@ pub fn allocator() ?std.mem.Allocator {
     return if (state) |s| s.alloc else null;
 }
 
+/// Rebuild the class/instance rule map. The first rule for a key wins; a
+/// floating rule is stored as a null workspace so matching stays a single map
+/// lookup. Allocation failure skips that rule rather than failing admission.
 pub fn buildRulesMapFrom(rules: *std.StringHashMapUnmanaged(?u8), alloc: std.mem.Allocator, config_rules: []const types.Rule) void {
     rules.clearRetainingCapacity();
     for (config_rules) |rule| {
+        // Rules are a best-effort lookup cache: an allocation failure skips
+        // that class rule instead of failing admission or boot.
         const gop = rules.getOrPut(alloc, rule.class_name) catch continue;
         if (!gop.found_existing) gop.value_ptr.* = if (rule.float) null else rule.workspace;
     }
@@ -87,6 +95,8 @@ fn findAdmissionRuleByClass(cookie: xcb.xcb_get_property_cookie_t) ?AdmissionRul
     return matchRule(&state.?.rules_map, wc.instance, wc.class);
 }
 
+/// Look up a window class/instance pair, preferring the class name.
+/// Empty keys never match; null value means float.
 pub fn matchRule(rules: *const std.StringHashMapUnmanaged(?u8), instance: []const u8, class: []const u8) ?AdmissionRule {
     for ([_][]const u8{ class, instance }) |key| {
         if (key.len == 0) continue;
@@ -112,6 +122,9 @@ fn findSpawnQueueWorkspace(c_net_wm_pid: xcb.xcb_get_property_cookie_t) ?u8 {
 
 const AdmissionDecision = struct { workspace: core.WorkspaceId, float: bool };
 
+/// Choose a new window's workspace and float state in priority order:
+/// configured class rule, queued spawn workspace, then the current workspace.
+/// The spawn queue entry is consumed only when it actually routes the window.
 pub fn resolveAdmissionDecision(current_ws: core.WorkspaceId, cookies: WorkspaceCookies) AdmissionDecision {
     const cs = core.getState();
     if (cookies.wm_class) |cookie| if (findAdmissionRuleByClass(cookie)) |rule| {
@@ -176,7 +189,17 @@ pub fn fireAdmissionCookies(conn: core.Connection, win: u32) AdmissionCookies {
     const protocols = icccm.fireWMProtocolsQuery(conn, win) orelse icccm.firePropQuery(conn, win, 0, xcb.XCB_ATOM_ATOM, icccm.property_max_length);
     const hints = icccm.firePropQuery(conn, win, xcb.XCB_ATOM_WM_HINTS, xcb.XCB_ATOM_WM_HINTS, icccm.wm_hints_long_length);
     const transient = icccm.firePropQuery(conn, win, xcb.XCB_ATOM_WM_TRANSIENT_FOR, xcb.XCB_ATOM_WINDOW, 1);
-    return .{ .workspace = .{ .wm_class = wm_class, .net_wm_pid = net_wm_pid }, .payload = .{ .normal_hints = normal_hints, .protocols = protocols, .hints = hints, .transient = transient, .title = title_cache.fireTitleCookies(conn, win), .strut = struts.fireCookies(conn, win) } };
+    return .{
+        .workspace = .{ .wm_class = wm_class, .net_wm_pid = net_wm_pid },
+        .payload = .{
+            .normal_hints = normal_hints,
+            .protocols = protocols,
+            .hints = hints,
+            .transient = transient,
+            .title = title_cache.fireTitleCookies(conn, win),
+            .strut = struts.fireCookies(conn, win),
+        },
+    };
 }
 
 fn claimManagedEventMask(conn: core.Connection, win: u32) void {
@@ -206,6 +229,8 @@ pub fn discardAdmissionCookies(conn: core.Connection, cookies: AdmissionCookies)
     cookies.payload.discard(conn);
 }
 
+/// Admit a mapped window into the model. Capacity failure leaves the window
+/// unmanaged and clears every cache populated by the admission queries.
 pub fn mapRequest(win: model_mod.WindowId, target_ws: u8, on_current: bool, float_rect: ?model_mod.Rect, size_hints: ?model_mod.SizeHints) void {
     const m = pipeline.mut();
     if (query.isManaged(win)) return;
@@ -225,19 +250,19 @@ pub fn mapRequest(win: model_mod.WindowId, target_ws: u8, on_current: bool, floa
         if (e) |ep| model_mod.detachTiledToFloating(m, ep, win, rect);
     } else {
         const home: model_mod.WSId = if (on_current) m.current else window.clampToValidWorkspace(target_ws, model_mod.WSId.fromIndex(m.current.index));
-        if (layout.spawnHeadSlot(m, home)) |head_slot| layout.reorderTiled(m, win, head_slot);
+        if (layout.geometry.spawnHeadSlot(m, home)) |head_slot| layout.mutation.reorderTiled(m, win, head_slot);
     }
     focus.initWindowGrabs(win);
     core.window.bump();
     if (!on_current) return;
-    const ft = focus.prepareAndSetFocus(m, win, .window_spawn);
-    pipeline.reconcileGrabFocus(.{}, ft, .after, null);
+    const focusTransition = focus.prepareAndSetFocus(m, win, .window_spawn);
+    pipeline.reconcileGrabFocus(.{}, focusTransition, .after, null);
 }
 
 pub fn focusAfterGeometry() void {
     if (pipeline.state().focused) |focused| {
-        const ft = focus.prepareAndSetFocus(pipeline.mut(), focused, .window_spawn);
-        pipeline.reconcileGrabFocus(.{}, ft, .after, null);
+        const focusTransition = focus.prepareAndSetFocus(pipeline.mut(), focused, .window_spawn);
+        pipeline.reconcileGrabFocus(.{}, focusTransition, .after, null);
     } else {
         pipeline.reconcileGrab(.{});
     }

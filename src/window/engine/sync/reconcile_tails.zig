@@ -53,7 +53,7 @@ fn cycleActiveLayout(m: *model_mod.Model, dir: i32) void {
     if (!build_options.has_tiling) return;
     const cfg = &core.getState().config.tiling;
     const p = m.viewParams();
-    const next_kind = layout.cycleKind(p.kind, dir, cfg.layouts.items);
+    const next_kind = layout.query.cycleKind(p.kind, dir, cfg.layouts.items);
     p.kind = next_kind;
     p.variant_idx = 0;
     if (cfg.global_layout) {
@@ -67,16 +67,16 @@ fn cycleActiveLayout(m: *model_mod.Model, dir: i32) void {
 }
 
 pub fn stepVariantDir(dir: i32) void {
-    if (layout.count == 0) return;
+    if (layout.query.count == 0) return;
     const m = pipeline.mut();
     const p = m.viewParams();
-    p.variant_idx = @intCast(model_mod.wrapIndex(p.variant_idx, dir, layout.variantCount(p.kind)));
+    p.variant_idx = @intCast(model_mod.wrapIndex(p.variant_idx, dir, layout.query.variantCount(p.kind)));
     retile(.{ .full_redraw = true }, null);
 }
 
 pub fn adjustPrimaryWidthAction(delta: f32) void {
     const m = pipeline.mut();
-    layout.adjustPrimaryWidth(m, delta);
+    layout.mutation.adjustPrimaryWidth(m, delta);
     pipeline.reconcileGrab(.{});
 }
 
@@ -100,7 +100,7 @@ pub fn swapPrimaryAction(focus_swap: bool) void {
     const mru = m.ws[m.current.index].focus_mru.constSlice();
     if (mru.len < 2 or mru[0] != focused) return;
     const displaced = focus.previousFocusCandidate(m, m.current, focused) orelse return;
-    layout.swapFocusedWithPrevious(m);
+    layout.mutation.swapFocusedWithPrevious(m);
     var ft: focus.FocusTransition = .none;
     if (focus_swap) ft = focus.prepareAndSetFocus(m, displaced, .tiling_operation);
     retile(.{ .mode = .focus }, ft);
@@ -109,7 +109,7 @@ pub fn swapPrimaryAction(focus_swap: bool) void {
 pub fn moveFocused(delta: i32) void {
     const m = pipeline.mut();
     const win = m.focused orelse return;
-    layout.stepTiled(m, win, delta);
+    layout.mutation.stepTiled(m, win, delta);
     pipeline.reconcileGrab(.{});
 }
 
@@ -121,7 +121,7 @@ fn viewportContext(m: *const model_mod.Model) ViewportContext {
     const p = m.viewParamsConst();
     const n = model_mod.tiledCountOnWs(m, m.current);
     const wa = usable_area.workArea(core.getState().screen);
-    const vp = layout.viewport(p.kind, n, wa.width) orelse return viewport_inactive;
+    const vp = layout.geometry.viewport(p.kind, n, wa.width) orelse return viewport_inactive;
     return .{ .active = true, .tiled_count = n, .slot_w = vp.slot_w, .max_off = vp.max_off };
 }
 
@@ -164,7 +164,7 @@ pub fn snapViewportFocusedDuty() void {
 }
 
 fn activeViewport() ?struct { m: *model_mod.Model, p: *model_mod.LayoutParams, sc: ViewportContext } {
-    if (layout.count == 0) return null;
+    if (layout.query.count == 0) return null;
     const m = pipeline.mut();
     const p = m.viewParams();
     const sc = viewportContext(m);

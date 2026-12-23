@@ -11,12 +11,14 @@ const testing = std.testing;
 
 const parser = @import("parser");
 const bar_config = @import("bar.config");
+const bar_validate = @import("bar.validate");
 const diagnostics = @import("diagnostics");
 const segmod = @import("segment");
 
 fn load(a: std.mem.Allocator, cfg: *bar_config.Config, src: []const u8) !void {
     var doc = try parser.parse(a, src, "<bar-config-test>");
     try bar_config.parseBar(testing.allocator, &doc, cfg);
+    try bar_validate.validateDocument(&doc);
 }
 
 test "no per-anchor layout: defaults land, icons pad to the workspace count" {

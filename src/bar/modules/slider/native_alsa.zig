@@ -30,7 +30,12 @@ pub const ElemList = extern struct { offset: c_uint, space: c_uint, used: c_uint
 
 const InfoInteger = extern struct { min: c_long, max: c_long, step: c_long };
 
-const InfoUnion = extern union { integer: InfoInteger, integer64: extern struct { min: i64, max: i64, step: i64 }, enumerated: extern struct { items: c_uint, item: c_uint, name: [64]u8, names_ptr: u64, names_length: c_uint }, reserved: [128]u8 };
+const InfoUnion = extern union {
+    integer: InfoInteger,
+    integer64: extern struct { min: i64, max: i64, step: i64 },
+    enumerated: extern struct { items: c_uint, item: c_uint, name: [64]u8, names_ptr: u64, names_length: c_uint },
+    reserved: [128]u8,
+};
 
 pub const ElemInfo = extern struct { id: ElemId, type: c_int, access: c_uint, count: c_uint, owner: c_int, value: InfoUnion, reserved: [64]u8 };
 

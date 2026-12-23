@@ -1,4 +1,13 @@
 //! Model-pipeline glue: owns the global Model, builds reconcile.Ctx per tick, runs sync/reconcile/grab phases, and exposes layout queries.
+//!
+//! Lifecycle/ownership:
+//! - `runtime` is process-lifetime state. `init()` runs after `core.init()` and
+//!   resets the model while reusing the X connection cached in `sink_obj`.
+//!   Tests re-arm the model by calling `init()` again through the fixture.
+//! - `state()`/`mut()` require a ready model; calling either before `init()`
+//!   panics with the missing-lifecycle diagnostic below.
+//! - `ctx()` is scratch owned by the active server grab (or rebuilt for the
+//!   next non-grab caller). `currentCtx()` is valid only while `grab_depth > 0`.
 
 const std = @import("std");
 const model_mod = @import("model");
@@ -16,32 +25,45 @@ const layout = @import("layout_provider").provider;
 const scaling = @import("scaling");
 const reconcile = @import("reconcile");
 const sink = @import("sink");
-// Cycle-accepted: pipeline -> window -> registry -> window_modules -> any module ->
-// pipeline. Needed only for the borders color hook.
-const window = @import("window");
+// Border colors are supplied by startup (window.borderColorOf) instead of
+// importing window here. The remaining pipeline -> layout_provider -> tiling
+// -> layout modules -> pipeline cycle is accepted: the pipeline owns the model
+// and the layout adapters query/update it through this module.
 
-var instance: model_mod.Model = undefined;
+pub const BorderColorOf = *const fn (model_mod.WindowId, *const model_mod.Model) u32;
 
-pub fn init() void {
-    instance = .{}; // bounded lists: no allocator inside the model
-    g_sink = .{ .conn = core.getState().conn };
+const Runtime = struct {
+    model: model_mod.Model = .{},
+    sink_obj: xcb_sink.XcbSink = undefined,
+    ctx: reconcile.Ctx = undefined,
+    grab_depth: u32 = 0,
+    border_color_of: BorderColorOf = undefined,
+};
+var runtime: Runtime = .{};
+
+pub fn init(border_color_of: BorderColorOf) void {
+    if (!core.isReady()) @panic("pipeline.init() called before core.init()");
+    runtime.model = .{}; // bounded lists: no allocator inside the model
+    runtime.sink_obj = .{ .conn = core.getState().conn };
+    runtime.grab_depth = 0;
+    runtime.border_color_of = border_color_of;
     core.markModelReady();
     reconcile.init();
 }
 
 pub fn clearFocusMru() void {
     if (!core.isModelReady()) return;
-    for (&instance.ws) |*s| s.focus_mru.clear();
+    for (&runtime.model.ws) |*s| s.focus_mru.clear();
 }
 
 pub inline fn state() *const model_mod.Model {
-    if (!core.isModelReady()) @panic("pipeline.state() called before init()");
-    return &instance;
+    if (!core.isModelReady()) @panic("pipeline.state() called before pipeline.init()");
+    return &runtime.model;
 }
 
 pub inline fn mut() *model_mod.Model {
-    if (!core.isModelReady()) @panic("pipeline.mut() called before init()");
-    return &instance;
+    if (!core.isModelReady()) @panic("pipeline.mut() called before pipeline.init()");
+    return &runtime.model;
 }
 
 pub inline fn getCurrentLayout() u8 {
@@ -59,57 +81,61 @@ pub fn defaultIndexForLayoutName(name: []const u8) u8 {
     return port.kindFallingBack(&layout, name, port.default_kind);
 }
 
-var g_sink: xcb_sink.XcbSink = undefined;
-
 pub inline fn syncSink() sink.Sink {
-    return (&g_sink).sink();
+    return (&runtime.sink_obj).sink();
 }
-
-var g_ctx: reconcile.Ctx = undefined;
 
 fn ctx() *reconcile.Ctx {
     // Inside a server grab the ctx belongs to the operation that took the grab:
     // rebuilding it would recompute workarea/bar_win under a committed body and
     // re-run pre-reconcile duties after geometry was applied.
-    assertGrab(grab_depth == 0);
+    assertGrab(runtime.grab_depth == 0);
     const cs = core.getState();
     const m = state();
     const screen_h = cs.screen.height_in_pixels;
-    const env: port.Env = if (comptime !build_options.has_tiling) .{ .margins = .{ .gap = 0, .border = 0 }, .min_dim = types.default_min_window_dim, .primary_on_right = false } else .{ .margins = .{ .gap = scaling.scaleBorderWidth(cs.config.tiling.gap_width, screen_h), .border = core.borderWidth() }, .min_dim = cs.config.tiling.min_window_dim, .primary_on_right = cs.config.tiling.master_side == .right };
-    g_ctx = .{
+    const env: port.Env = if (comptime !build_options.has_tiling)
+        .{ .margins = .{ .gap = 0, .border = 0 }, .min_dim = types.default_min_window_dim, .primary_on_right = false }
+    else
+        .{
+            .margins = .{
+                .gap = scaling.scaleBorderWidth(cs.config.tiling.gap_width, screen_h),
+                .border = core.borderWidth(),
+            },
+            .min_dim = cs.config.tiling.min_window_dim,
+            .primary_on_right = cs.config.tiling.master_side == .right,
+        };
+    runtime.ctx = .{
         .sink = syncSink(),
         .screen = .{ .x = 0, .y = 0, .width = cs.screen.width_in_pixels, .height = screen_h },
         .workarea = usable_area.workArea(cs.screen),
         .env = env,
-        .color_of = window.borderColorOf,
+        .color_of = runtime.border_color_of,
         .bar_win = usable_area.mappedSurfaceWindow(),
         // Resolved once here through the same provider the bar reads.
-        .layout_active = layout.status(m.viewParamsConst().kind).active,
+        .layout_active = layout.query.status(m.viewParamsConst().kind).active,
     };
-    return &g_ctx;
+    return &runtime.ctx;
 }
 
 fn preReconcileDuties() void {
-    if (layout.count == 0) return;
+    if (layout.query.count == 0) return;
     // Internal choke point: writes through window_state_ops.applyViewParamsDelta.
-    const ws = instance.current;
-    const p = instance.viewParamsConst().*;
-    const n = model_mod.tiledCountOnWs(&instance, ws);
+    const ws = runtime.model.current;
+    const p = runtime.model.viewParamsConst().*;
+    const n = model_mod.tiledCountOnWs(&runtime.model, ws);
     const wa = usable_area.workArea(core.getState().screen);
-    const next = layout.preReconcile(p.kind, p, n, wa.width) orelse return;
-    window_state_ops.applyViewParamsDelta(&instance, next);
+    const next = layout.geometry.preReconcile(p.kind, p, n, wa.width) orelse return;
+    window_state_ops.applyViewParamsDelta(&runtime.model, next);
 }
 
 pub fn currentCtx() *reconcile.Ctx {
-    assertGrab(grab_depth > 0);
-    return &g_ctx;
+    assertGrab(runtime.grab_depth > 0);
+    return &runtime.ctx;
 }
-
-var grab_depth: u32 = 0;
 
 inline fn assertGrab(cond: bool) void {
     if (comptime build_options.strict_grabs) {
-        if (!cond) std.debug.panic("grab-depth invariant violated (pipeline)", .{});
+        if (!cond) std.debug.panic("pipeline: server-grab depth invariant violated (expected zero for ctx(), nonzero for currentCtx())", .{});
     }
 }
 
@@ -118,37 +144,37 @@ pub const ScopedGrab = struct {
     s: sink.Sink,
 
     pub fn deinit(self: ScopedGrab) void {
-        if (grab_depth == 0) @panic("ScopedGrab.deinit: grab already released");
-        grab_depth -= 1;
+        if (runtime.grab_depth == 0) @panic("ScopedGrab.deinit: grab already released (deinit called twice?)");
+        runtime.grab_depth -= 1;
         self.s.ungrabAndFlush();
     }
 
     pub fn reconcileNow(self: ScopedGrab, o: reconcile.Opts) void {
-        const c = self.c orelse @panic("ScopedGrab.reconcileNow: token has no reconcile ctx (use grabScoped)");
+        const c = self.c orelse @panic("ScopedGrab.reconcileNow: grabOnly token has no reconcile ctx (use grabScoped)");
         // Refresh screen-derived fields from live state immediately before geometry
         // is emitted: a surface can change what it claims while the grab is held.
         c.workarea = usable_area.workArea(core.getState().screen);
         c.bar_win = usable_area.mappedSurfaceWindow();
-        reconcile.run(&instance, c, o);
-        model_mod.debugCheckInvariants(&instance);
+        reconcile.run(&runtime.model, c, o);
+        model_mod.debugCheckInvariants(&runtime.model);
     }
 };
 
 pub fn grabScoped() ScopedGrab {
-    assertGrab(grab_depth == 0);
+    assertGrab(runtime.grab_depth == 0);
     preReconcileDuties();
     const c = ctx();
     const s = syncSink();
     s.grabServer();
-    grab_depth += 1;
+    runtime.grab_depth += 1;
     return .{ .c = c, .s = s };
 }
 
 pub fn grabOnly() ScopedGrab {
-    assertGrab(grab_depth == 0);
+    assertGrab(runtime.grab_depth == 0);
     const s = syncSink();
     s.grabServer();
-    grab_depth += 1;
+    runtime.grab_depth += 1;
     return .{ .c = null, .s = s };
 }
 
@@ -167,7 +193,7 @@ pub const FocusOrder = enum { before, after };
 
 pub inline fn reconcileGrabFocus(o: reconcile.Opts, t: focus.FocusTransition, order: FocusOrder, duty: ?*const fn () void) void {
     if (order == .after and duty != null)
-        @panic("reconcileGrabFocus: duty is only supported with FocusOrder.before");
+        @panic("reconcileGrabFocus: duty requires FocusOrder.before");
     const g = grabScoped();
     defer g.deinit();
     if (order == .before) {

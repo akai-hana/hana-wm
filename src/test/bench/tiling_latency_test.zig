@@ -17,6 +17,7 @@ const std = @import("std");
 const model = @import("model");
 const tiling = @import("tiling");
 const helpers = @import("helpers");
+const bench_log = @import("bench_log");
 const test_sink = @import("test_sink");
 const build_options = @import("build_options");
 const focus = @import("focus");
@@ -95,7 +96,7 @@ test "tiling: reconcile CPU cost + request count, all-on-1-workspace, 1..50 win"
         try std.testing.expectEqual(@as(usize, 0), steady.total);
 
         if (bench)
-            helpers.benchLog(
+            bench_log.benchLog(
                 "[tiling] n={d} (1ws): steady reconcile={d:.1} ns/pass, layout-change reconcile={d:.1} ns, requests on change={d} (configure={d},map={d})\n",
                 // Was `move.geom`: TestSink has no `geom` counter. The
                 // configure counter is the geometry-send counter -- configure
@@ -138,7 +139,7 @@ test "tiling: reconcile cost with windows spread across 10 workspaces" {
         try std.testing.expectEqual(@as(usize, 0), probe.total);
 
         if (bench)
-            helpers.benchLog(
+            bench_log.benchLog(
                 "[tiling] total={d} (10ws, {d}/ws): steady reconcile={d:.1} ns/pass (current workspace: {d} windows)\n",
                 .{ total, per_ws, per_pass_ns, per_ws },
             );
@@ -206,7 +207,7 @@ test "tiling: reconcile cost with resize_parked across 10 workspaces" {
         try std.testing.expectEqual(@as(usize, 0), off.total);
 
         if (bench)
-            helpers.benchLog(
+            bench_log.benchLog(
                 "[tiling] total={d} (10ws, {d}/ws): steady reconcile={d:.1} ns/pass, +resize_parked={d:.1} ns/pass (+{d:.1}%)\n",
                 .{ total, per_ws, off_ns, on_ns, 100.0 * (on_ns - off_ns) / off_ns },
             );
@@ -262,7 +263,7 @@ test "tiling: decompose layout.compute vs full reconcile walk" {
     const reconcile_ns = helpers.benchReconcile(&m, if (bench) 5_000 else 1);
 
     if (bench)
-        helpers.benchLog(
+        bench_log.benchLog(
             "[tiling] n={d}: layout.compute={d:.1} ns/pass ({d:.1}% of reconcile), full reconcile walk={d:.1} ns/pass\n",
             .{ n, compute_ns, 100.0 * compute_ns / reconcile_ns, reconcile_ns },
         );
@@ -314,7 +315,7 @@ test "tiling: XCB request count on a changing retile (layout switch)" {
         try std.testing.expectEqual(@as(usize, 0), steady.total);
 
         if (bench)
-            helpers.benchLog(
+            bench_log.benchLog(
                 "[tiling] layout switch n={d}: {d} XCB requests queued in grab (configure={d}, map={d}, park={d}, pixel={d})\n",
                 // `sink` did not exist in this scope at all -- the sink
                 // here is `counting` -- and `geom`/`bw` are not TestSink

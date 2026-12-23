@@ -29,9 +29,29 @@ const alloc = std.heap.c_allocator;
 const log = std.log.scoped(.main);
 const log_warn_available = builtin.mode == .debug;
 
-const config_warn_scopes: []const std.log.ScopeLevel = if (build_options.config_warn and !log_warn_available) &.{ .{ .scope = .config, .level = .warn }, .{ .scope = .parser, .level = .warn }, .{ .scope = .document, .level = .warn }, .{ .scope = .knob, .level = .warn }, .{ .scope = .color, .level = .warn }, .{ .scope = .discover, .level = .warn }, .{ .scope = .fallback, .level = .warn }, .{ .scope = .binds, .level = .warn }, .{ .scope = .action_names, .level = .warn }, .{ .scope = .reload, .level = .warn }, .{ .scope = .snapshot, .level = .warn }, .{ .scope = .model_config, .level = .warn } } else &.{};
+const config_warn_scopes: []const std.log.ScopeLevel = if (build_options.config_warn and !log_warn_available) &.{
+    .{ .scope = .config, .level = .warn },
+    .{ .scope = .parser, .level = .warn },
+    .{ .scope = .document, .level = .warn },
+    .{ .scope = .knob, .level = .warn },
+    .{ .scope = .color, .level = .warn },
+    .{ .scope = .discover, .level = .warn },
+    .{ .scope = .fallback, .level = .warn },
+    .{ .scope = .binds, .level = .warn },
+    .{ .scope = .action_names, .level = .warn },
+    .{ .scope = .reload, .level = .warn },
+    .{ .scope = .snapshot, .level = .warn },
+    .{ .scope = .model_config, .level = .warn },
+} else &.{};
 
-pub const std_options: std.Options = .{ .log_level = if (log_warn_available) .debug else .err, .log_scope_levels = config_warn_scopes, .enable_segfault_handler = log_warn_available, .allow_stack_tracing = log_warn_available, .signal_stack_size = if (log_warn_available) (1 << 18) else null, .logFn = logFn };
+pub const std_options: std.Options = .{
+    .log_level = if (log_warn_available) .debug else .err,
+    .log_scope_levels = config_warn_scopes,
+    .enable_segfault_handler = log_warn_available,
+    .allow_stack_tracing = log_warn_available,
+    .signal_stack_size = if (log_warn_available) (1 << 18) else null,
+    .logFn = logFn,
+};
 
 fn logFn(comptime message_level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
     diagnostics.capture(message_level, scope, format, args);
@@ -160,7 +180,7 @@ pub fn main(init: std.process.Init) !void {
     try window.init(alloc);
     defer window.deinit();
 
-    pipeline.init();
+    pipeline.init(window.borderColorOf);
     seed.seedParamsFromConfig();
 
     // Non-fatal; deinit tolerates a half-completed init.

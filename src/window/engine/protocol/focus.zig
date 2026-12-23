@@ -17,7 +17,14 @@ const reconcile = @import("reconcile");
 
 const SpawnCursor = struct { x: i16 = 0, y: i16 = 0 };
 
-const State = struct { last_applied: ?u32 = null, suppress_reason: core.FocusSuppressReason = .none, net_active_window: xcb.xcb_atom_t = xcb.XCB_ATOM_NONE, tiling_op_cookie: ?xcb.xcb_get_input_focus_cookie_t = null, spawn_cursor: SpawnCursor = .{}, warned_focus_steal: bool = false };
+const State = struct {
+    last_applied: ?u32 = null,
+    suppress_reason: core.FocusSuppressReason = .none,
+    net_active_window: xcb.xcb_atom_t = xcb.XCB_ATOM_NONE,
+    tiling_op_cookie: ?xcb.xcb_get_input_focus_cookie_t = null,
+    spawn_cursor: SpawnCursor = .{},
+    warned_focus_steal: bool = false,
+};
 
 var state: State = .{};
 
@@ -152,7 +159,18 @@ pub fn prepareFocus(win: u32, reason: Reason) FocusTransition {
     const same_applied = state.last_applied == win;
     if (same_applied and !raise) return .none;
     const old: ?u32 = if (same_applied) null else state.last_applied;
-    return .{ .set = .{ .win = win, .old = old, .flags = .{ .set_input_focus = et.force_set_input_focus or resolved.model != .globally_active, .raise = raise, .take_focus_known = resolved.take_focus, .new_suppress = et.suppress orelse state.suppress_reason } } };
+    return .{
+        .set = .{
+            .win = win,
+            .old = old,
+            .flags = .{
+                .set_input_focus = et.force_set_input_focus or resolved.model != .globally_active,
+                .raise = raise,
+                .take_focus_known = resolved.take_focus,
+                .new_suppress = et.suppress orelse state.suppress_reason,
+            },
+        },
+    };
 }
 
 pub fn prepareClearFocus() FocusTransition {

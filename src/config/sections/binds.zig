@@ -5,14 +5,39 @@ const keymap = @import("keymap");
 const log = std.log.scoped(.binds);
 const masks = @import("masks");
 const parser = @import("parser");
+const parse_value = @import("value");
 const types = @import("types");
 const action_names = @import("action_names");
 
 const max_modifier_key_bytes = 16;
 const max_key_name_bytes = 64;
-const mod_map = std.StaticStringMap(u16).initComptime(.{ .{ "super", masks.mod_super }, .{ "mod4", masks.mod_super }, .{ "alt", masks.mod_alt }, .{ "mod1", masks.mod_alt }, .{ "control", masks.mod_control }, .{ "ctrl", masks.mod_control }, .{ "shift", masks.mod_shift } });
+const mod_map = std.StaticStringMap(u16).initComptime(.{
+    .{ "super", masks.mod_super },
+    .{ "mod4", masks.mod_super },
+    .{ "alt", masks.mod_alt },
+    .{ "mod1", masks.mod_alt },
+    .{ "control", masks.mod_control },
+    .{ "ctrl", masks.mod_control },
+    .{ "shift", masks.mod_shift },
+});
 
-const mouse_button_map = std.StaticStringMap(u8).initComptime(.{ .{ "button1", 1 }, .{ "left_click", 1 }, .{ "leftclick", 1 }, .{ "button2", 2 }, .{ "middle_click", 2 }, .{ "middleclick", 2 }, .{ "button3", 3 }, .{ "right_click", 3 }, .{ "rightclick", 3 }, .{ "button4", 4 }, .{ "scroll_up", 4 }, .{ "scrollup", 4 }, .{ "button5", 5 }, .{ "scroll_down", 5 }, .{ "scrolldown", 5 } });
+const mouse_button_map = std.StaticStringMap(u8).initComptime(.{
+    .{ "button1", 1 },
+    .{ "left_click", 1 },
+    .{ "leftclick", 1 },
+    .{ "button2", 2 },
+    .{ "middle_click", 2 },
+    .{ "middleclick", 2 },
+    .{ "button3", 3 },
+    .{ "right_click", 3 },
+    .{ "rightclick", 3 },
+    .{ "button4", 4 },
+    .{ "scroll_up", 4 },
+    .{ "scrollup", 4 },
+    .{ "button5", 5 },
+    .{ "scroll_down", 5 },
+    .{ "scrolldown", 5 },
+});
 
 const GlobEntry = struct { key: []const u8, ws_idx: u16, owned: bool };
 const max_glob_expansion: usize = 256;
@@ -103,7 +128,7 @@ fn actionFromValue(allocator: std.mem.Allocator, value: parser.Value, ws_idx: u1
                 acts.deinit(allocator);
             }
             for (items) |elem| {
-                const cmd = elem.asScalar([]const u8) orelse continue;
+                const cmd = parse_value.asScalar(elem, []const u8) orelse continue;
                 var act = try resolveElement(allocator, cmd, ws_idx, kill);
                 acts.append(allocator, act) catch |err| {
                     act.deinit(allocator);
@@ -203,11 +228,11 @@ pub fn parseKeybindings(allocator: std.mem.Allocator, doc: *parser.Document, cfg
     var iter = section.orderedIterator();
     while (iter.next()) |entry| {
         if (std.ascii.eqlIgnoreCase(entry.key, "Mod")) {
-            mod_placeholder = entry.value.asScalar([]const u8);
+            mod_placeholder = parse_value.asScalar(entry.value, []const u8);
             continue;
         }
         if (std.ascii.eqlIgnoreCase(entry.key, "kill")) {
-            kill_placeholder = entry.value.asScalar([]const u8);
+            kill_placeholder = parse_value.asScalar(entry.value, []const u8);
             continue;
         }
         const glob_entries = try expandGlobKeys(allocator, entry.key);

@@ -14,10 +14,14 @@ const State = struct {
     recs: bounded.BoundedList(Rec, max_minimized) = .{},
     seq: u32 = 0,
 };
-var g: State = .{};
+var minimizeState: State = .{};
 
 fn resetState() void {
-    g = .{};
+    minimizeState = .{};
+}
+
+pub fn resetForTests() void {
+    resetState();
 }
 
 pub fn init() anyerror!void {
@@ -41,11 +45,11 @@ const PackedMinimize = extern struct { magic: u8 align(1), slot: u32 align(1), s
 pub fn minimize(m: *model.Model, win: model.WindowId) MinimizeError!void {
     if (isMinimized(m, win)) return;
     if (m.store.get(win) == null) return;
-    if (g.recs.len >= max_minimized) return error.CapacityFull;
+    if (minimizeState.recs.len >= max_minimized) return error.CapacityFull;
     var origin: ?model.WSId = null;
     const slot = parkEntry(m, win, &origin);
-    std.debug.assert(g.recs.append(.{ .win = win, .slot = slot, .seq = g.seq, .origin = origin }));
-    g.seq = g.seq +| 1;
+    std.debug.assert(minimizeState.recs.append(.{ .win = win, .slot = slot, .seq = minimizeState.seq, .origin = origin }));
+    minimizeState.seq = minimizeState.seq +| 1;
 }
 
 fn parkEntry(m: *model.Model, win: model.WindowId, origin: *?model.WSId) ?usize {
@@ -62,8 +66,8 @@ fn parkEntry(m: *model.Model, win: model.WindowId, origin: *?model.WSId) ?usize 
 }
 
 pub fn restore(m: *model.Model, win: model.WindowId) void {
-    const idx = g.recs.indexOfByIdField(.win, win) orelse return;
-    const rec = g.recs.slice()[idx];
+    const idx = minimizeState.recs.indexOfByIdField(.win, win) orelse return;
+    const rec = minimizeState.recs.slice()[idx];
     const e = m.store.getPtr(win) orelse return;
     if (e.anchor == .tiled) {
         const h: model.WSId = model.preferredSeat(e.*, m.current) orelse return;
@@ -79,7 +83,7 @@ pub fn restore(m: *model.Model, win: model.WindowId) void {
         }
     }
     e.presence = if (e.covering_ws != null) .covering else .present;
-    _ = g.recs.orderedRemove(idx);
+    _ = minimizeState.recs.orderedRemove(idx);
 }
 
 fn slotLess(a: ?usize, b: ?usize) bool {
@@ -96,7 +100,7 @@ fn parkedOnWs(m: *const model.Model, rec: Rec, ws: model.WSId) bool {
 fn bestSeq(m: *const model.Model, ws: model.WSId, order: model.RestoreOrder, skip_covering: bool) ?model.WindowId {
     var best: ?model.WindowId = null;
     var best_seq: u32 = 0;
-    for (g.recs.constSlice()) |rec| {
+    for (minimizeState.recs.constSlice()) |rec| {
         if (!parkedOnWs(m, rec, ws)) continue;
         if (skip_covering) if (m.store.get(rec.win)) |e| if (e.covering_ws != null) continue;
         const better = switch (order) {
@@ -128,7 +132,7 @@ fn restoreLessThan(_: void, a: RestoreCandidate, b: RestoreCandidate) bool {
 pub fn restoreAllOnWs(m: *model.Model, ws: model.WSId) void {
     var cands: [max_minimized]RestoreCandidate = undefined;
     var n: usize = 0;
-    for (g.recs.constSlice()) |rec| {
+    for (minimizeState.recs.constSlice()) |rec| {
         if (!parkedOnWs(m, rec, ws)) continue;
         cands[n] = .{ .win = rec.win, .slot = rec.slot, .seq = rec.seq };
         n += 1;
@@ -138,23 +142,25 @@ pub fn restoreAllOnWs(m: *model.Model, ws: model.WSId) void {
 }
 
 pub fn isMinimized(_: *const model.Model, win: model.WindowId) bool {
-    return g.recs.indexOfByIdField(.win, win) != null;
+    return minimizeState.recs.indexOfByIdField(.win, win) != null;
 }
 
 pub fn count() u32 {
-    return @intCast(g.recs.len);
+    return @intCast(minimizeState.recs.len);
 }
 
 pub fn collectHiddenSet(_: *const model.Model, set: *std.AutoHashMapUnmanaged(model.WindowId, void), allocator: std.mem.Allocator) void {
     set.clearRetainingCapacity();
-    for (g.recs.constSlice()) |rec| set.put(allocator, rec.win, {}) catch {};
+    // Best-effort snapshot for title rendering: on OOM a hidden window is
+    // omitted from the set and may show a title/layout hint, but state stays valid.
+    for (minimizeState.recs.constSlice()) |rec| set.put(allocator, rec.win, {}) catch {};
 }
 
 pub fn serializeWindow(m: *const model.Model, win: u32, alloc: std.mem.Allocator) ?[]const u8 {
-    const idx = g.recs.indexOfByIdField(.win, win) orelse return null;
+    const idx = minimizeState.recs.indexOfByIdField(.win, win) orelse return null;
     const e = m.store.get(win) orelse return null;
     if (e.presence != .parked) return null;
-    const rec = g.recs.slice()[idx];
+    const rec = minimizeState.recs.slice()[idx];
     const held = alloc.alloc(u8, @sizeOf(PackedMinimize)) catch return null;
     const blob: PackedMinimize = .{ .magic = min_magic, .slot = @intCast(rec.slot orelse std.math.maxInt(u32)), .seq = rec.seq };
     @memcpy(held, std.mem.asBytes(&blob));
@@ -163,9 +169,9 @@ pub fn serializeWindow(m: *const model.Model, win: u32, alloc: std.mem.Allocator
 
 pub fn deserializeWindow(win: u32, bytes: []const u8, m: *model.Model) bool {
     if (bytes.len != 9 or bytes[0] != min_magic) return false;
-    if (g.recs.indexOfByIdField(.win, win) != null) return true;
+    if (minimizeState.recs.indexOfByIdField(.win, win) != null) return true;
     if (m.store.getPtr(win) == null) return true;
-    if (g.recs.len >= max_minimized) {
+    if (minimizeState.recs.len >= max_minimized) {
         log.warn("minimize: record list full; window 0x{x} not restored minimized", .{win});
         return true;
     }
@@ -173,13 +179,13 @@ pub fn deserializeWindow(win: u32, bytes: []const u8, m: *model.Model) bool {
     const slot: ?usize = if (raw.slot == std.math.maxInt(u32)) null else raw.slot;
     var origin: ?model.WSId = null;
     _ = parkEntry(m, win, &origin);
-    if (g.seq <= raw.seq) g.seq = raw.seq +| 1;
-    _ = g.recs.append(.{ .win = win, .slot = slot, .seq = raw.seq, .origin = origin });
+    if (minimizeState.seq <= raw.seq) minimizeState.seq = raw.seq +| 1;
+    _ = minimizeState.recs.append(.{ .win = win, .slot = slot, .seq = raw.seq, .origin = origin });
     return true;
 }
 
 pub fn onWindowGone(win: u32) void {
-    _ = g.recs.removeById(.win, win);
+    _ = minimizeState.recs.removeById(.win, win);
 }
 
 pub fn minimizeWindow(focused: ?model.WindowId) void {
@@ -230,4 +236,23 @@ fn restoreAndFocus(m: *model.Model, win: model.WindowId) void {
     pipeline.reconcileGrabFocus(.{ .force_restack = true }, prep, .before, null);
 }
 
-pub const module: @import("window.contract").WindowModule = .{ .name = "minimize", .init = init, .deinit = deinit, .onWindowGone = onWindowGone, .serializeWindow = serializeWindow, .deserializeWindow = deserializeWindow, .hideWindow = minimize, .restoreWindow = restore, .restoreCandidateOn = restoreCandidate, .restoreOnWs = restoreAllOnWs, .latestHiddenOnWs = latestMinimizedBase, .isWindowHidden = isMinimized, .collectHiddenSet = collectHiddenSet, .minimizeWindow = minimizeWindow, .unminimize = unminimize, .unminimizeOrdered = unminimizeOrdered, .unminimizeAll = unminimizeAll };
+pub const module: @import("window.contract").WindowModule = .{
+    .name = "minimize",
+    .init = init,
+    .deinit = deinit,
+    .resetForTests = resetForTests,
+    .onWindowGone = onWindowGone,
+    .serializeWindow = serializeWindow,
+    .deserializeWindow = deserializeWindow,
+    .hideWindow = minimize,
+    .restoreWindow = restore,
+    .restoreCandidateOn = restoreCandidate,
+    .restoreOnWs = restoreAllOnWs,
+    .latestHiddenOnWs = latestMinimizedBase,
+    .isWindowHidden = isMinimized,
+    .collectHiddenSet = collectHiddenSet,
+    .minimizeWindow = minimizeWindow,
+    .unminimize = unminimize,
+    .unminimizeOrdered = unminimizeOrdered,
+    .unminimizeAll = unminimizeAll,
+};

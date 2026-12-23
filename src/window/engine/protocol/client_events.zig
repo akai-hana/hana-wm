@@ -43,8 +43,18 @@ fn sendSyntheticConfigureNotify(win: u32) void {
     sendConfigureNotify(win, resolveConfigureGeometry(win) orelse return);
 }
 
+fn configureReqFromEvent(event: *const xcb.xcb_configure_request_event_t, mask: u16) model_mod.ConfigureReq {
+    return .{
+        .x = if (mask & xcb.XCB_CONFIG_WINDOW_X != 0) event.x else null,
+        .y = if (mask & xcb.XCB_CONFIG_WINDOW_Y != 0) event.y else null,
+        .width = if (mask & xcb.XCB_CONFIG_WINDOW_WIDTH != 0) event.width else null,
+        .height = if (mask & xcb.XCB_CONFIG_WINDOW_HEIGHT != 0) event.height else null,
+        .border_width = if (mask & xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH != 0) event.border_width else null,
+    };
+}
+
 fn handleManagedConfigureRequest(win: u32, event: *const xcb.xcb_configure_request_event_t, mask: u16) void {
-    const req: model_mod.ConfigureReq = .{ .x = if (mask & xcb.XCB_CONFIG_WINDOW_X != 0) event.x else null, .y = if (mask & xcb.XCB_CONFIG_WINDOW_Y != 0) event.y else null, .width = if (mask & xcb.XCB_CONFIG_WINDOW_WIDTH != 0) event.width else null, .height = if (mask & xcb.XCB_CONFIG_WINDOW_HEIGHT != 0) event.height else null, .border_width = if (mask & xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH != 0) event.border_width else null };
+    const req = configureReqFromEvent(event, mask);
     const floating = registry.providerOf(.honorConfigureRequest) orelse {
         // ICCCM 4.1.5 still requires the synthetic echo when floating is absent.
         sendSyntheticConfigureNotify(win);
@@ -93,7 +103,13 @@ pub fn handleConfigureRequest(event: *const xcb.xcb_configure_request_event_t) v
 }
 
 fn sendRequestedConfigure(win: u32, event: *const xcb.xcb_configure_request_event_t, mask: u16) void {
-    const fields = .{ .{ xcb.XCB_CONFIG_WINDOW_X, model_mod.toXcbCoord(event.x) }, .{ xcb.XCB_CONFIG_WINDOW_Y, model_mod.toXcbCoord(event.y) }, .{ xcb.XCB_CONFIG_WINDOW_WIDTH, event.width }, .{ xcb.XCB_CONFIG_WINDOW_HEIGHT, event.height }, .{ xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH, event.border_width } };
+    const fields = .{
+        .{ xcb.XCB_CONFIG_WINDOW_X, model_mod.toXcbCoord(event.x) },
+        .{ xcb.XCB_CONFIG_WINDOW_Y, model_mod.toXcbCoord(event.y) },
+        .{ xcb.XCB_CONFIG_WINDOW_WIDTH, event.width },
+        .{ xcb.XCB_CONFIG_WINDOW_HEIGHT, event.height },
+        .{ xcb.XCB_CONFIG_WINDOW_BORDER_WIDTH, event.border_width },
+    };
     var values: [5]u32 = undefined;
     var n: usize = 0;
     inline for (fields) |f| if (mask & f[0] != 0) {
@@ -103,7 +119,14 @@ fn sendRequestedConfigure(win: u32, event: *const xcb.xcb_configure_request_even
     _ = xcb.xcb_configure_window(core.getState().conn, win, mask, &values);
 }
 
-const State = struct { warned_unmanaged_fs_request: bool = false, warned_active_ignore: bool = false, warned_active_unreachable: bool = false, warned_unmanaged_state: bool = false };
+const WarnKind = enum {
+    unmanaged_fullscreen_request,
+    active_ignore,
+    active_unreachable,
+    unmanaged_state,
+};
+
+const State = struct { warned: std.EnumSet(WarnKind) = .empty };
 
 var state: State = .{};
 
@@ -111,9 +134,9 @@ pub fn reset() void {
     state = .{};
 }
 
-fn warnOnce(latch: *bool, comptime fmt: []const u8, args: anytype) void {
-    if (latch.*) return;
-    latch.* = true;
+fn warnOnce(kind: WarnKind, comptime fmt: []const u8, args: anytype) void {
+    if (state.warned.contains(kind)) return;
+    state.warned.insert(kind);
     log.warn(fmt, args);
 }
 
@@ -127,7 +150,7 @@ pub fn handleClientMessage(event: *const xcb.xcb_client_message_event_t) void {
     if (hasType(event, "_NET_WM_FULLSCREEN_REQUEST")) {
         const win = event.window;
         if (!query.isValidManagedWindow(win)) {
-            warnOnce(&state.warned_unmanaged_fs_request, "Ignoring _NET_WM_FULLSCREEN_REQUEST for unmanaged window 0x{x}", .{win});
+            warnOnce(.unmanaged_fullscreen_request, "Ignoring _NET_WM_FULLSCREEN_REQUEST for unmanaged window 0x{x}", .{win});
             return;
         }
         const target = switch (event.data.data32[0]) {
@@ -141,11 +164,11 @@ pub fn handleClientMessage(event: *const xcb.xcb_client_message_event_t) void {
     if (hasType(event, "_NET_ACTIVE_WINDOW")) {
         const win = event.window;
         if (!query.isValidManagedWindow(win)) {
-            warnOnce(&state.warned_active_ignore, "Ignoring _NET_ACTIVE_WINDOW for unmanaged window 0x{x}", .{win});
+            warnOnce(.active_ignore, "Ignoring _NET_ACTIVE_WINDOW for unmanaged window 0x{x}", .{win});
             return;
         }
         if (!focus.canFocusReach(win)) {
-            warnOnce(&state.warned_active_unreachable, "Ignoring _NET_ACTIVE_WINDOW for unreachable window 0x{x} (other workspace or hidden)", .{win});
+            warnOnce(.active_unreachable, "Ignoring _NET_ACTIVE_WINDOW for unreachable window 0x{x} (other workspace or hidden)", .{win});
             return;
         }
         focus.grabFocus(win, .user_command);
@@ -179,7 +202,7 @@ pub fn handleClientMessage(event: *const xcb.xcb_client_message_event_t) void {
     if (event.data.data32[1] != fs_atom and event.data.data32[2] != fs_atom) return;
     const win = event.window;
     if (!query.isValidManagedWindow(win)) {
-        warnOnce(&state.warned_unmanaged_state, "Ignoring _NET_WM_STATE request for unmanaged window 0x{x}", .{win});
+        warnOnce(.unmanaged_state, "Ignoring _NET_WM_STATE request for unmanaged window 0x{x}", .{win});
         return;
     }
     const want: ?bool = switch (event.data.data32[0]) {

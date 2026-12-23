@@ -72,7 +72,17 @@ pub const Sink = struct {
     ptr: *anyopaque,
     vt: *const VTable,
 
-    const VTable = struct { map: *const fn (*anyopaque, model.WindowId) void, configure: *const fn (*anyopaque, model.WindowId, Configure) void, border_pixel: *const fn (*anyopaque, model.WindowId, u32) void, park: *const fn (*anyopaque, model.WindowId) void, stack_only: *const fn (*anyopaque, model.WindowId, Stack) void, set_state_atom: *const fn (*anyopaque, model.WindowId, u32, u32, bool) void, flush: *const fn (*anyopaque) void, grab_server: *const fn (*anyopaque) void, ungrab_and_flush: *const fn (*anyopaque) void };
+    const VTable = struct {
+        map: *const fn (*anyopaque, model.WindowId) void,
+        configure: *const fn (*anyopaque, model.WindowId, Configure) void,
+        border_pixel: *const fn (*anyopaque, model.WindowId, u32) void,
+        park: *const fn (*anyopaque, model.WindowId) void,
+        stack_only: *const fn (*anyopaque, model.WindowId, Stack) void,
+        set_state_atom: *const fn (*anyopaque, model.WindowId, u32, u32, bool) void,
+        flush: *const fn (*anyopaque) void,
+        grab_server: *const fn (*anyopaque) void,
+        ungrab_and_flush: *const fn (*anyopaque) void,
+    };
 
     pub inline fn map(self: Sink, win: model.WindowId) void {
         self.vt.map(self.ptr, win);
@@ -210,7 +220,17 @@ pub const XcbSink = struct {
     }
 };
 
-const xcb_vtable: Sink.VTable = .{ .map = XcbSink.mapShim, .configure = XcbSink.configureShim, .border_pixel = XcbSink.borderPixelShim, .park = XcbSink.parkShim, .stack_only = XcbSink.stackOnlyShim, .set_state_atom = XcbSink.setStateAtomShim, .flush = XcbSink.flushShim, .grab_server = XcbSink.grabShim, .ungrab_and_flush = XcbSink.ungrabAndFlushShim };
+const xcb_vtable: Sink.VTable = .{
+    .map = XcbSink.mapShim,
+    .configure = XcbSink.configureShim,
+    .border_pixel = XcbSink.borderPixelShim,
+    .park = XcbSink.parkShim,
+    .stack_only = XcbSink.stackOnlyShim,
+    .set_state_atom = XcbSink.setStateAtomShim,
+    .flush = XcbSink.flushShim,
+    .grab_server = XcbSink.grabShim,
+    .ungrab_and_flush = XcbSink.ungrabAndFlushShim,
+};
 
 inline fn stackMode(s: Stack) u32 {
     return switch (s) {

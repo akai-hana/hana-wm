@@ -1,4 +1,15 @@
 //! Config document model and dialect reader for hana's TOML-like format.
+//!
+//! Dialect grammar notes:
+//! - Sections are single-level `[name]` headers; duplicate headers merge keys.
+//! - Keys are bare (no dots). Missing `=` gives the bare boolean `true`.
+//! - Outside arrays, whitespace-separated bare values accumulate into an array;
+//!   one bare value stays a scalar. A line may end with `;` or `#` comment.
+//! - Arrays are `[ value (','? value)* ','? ]`: the comma is optional, trailing
+//!   commas are accepted, nested arrays are allowed up to `max_array_depth`, and
+//!   spaces/newlines/comments may separate elements.
+//! - Generic conversion to config field types lives in `config/parse/value.zig`;
+//!   this module only lexes primitives and literal color/scalable tokens.
 const std = @import("std");
 const log = std.log.scoped(.parser);
 const types = @import("types");
@@ -13,34 +24,6 @@ pub const Value = union(enum) {
     array: struct { list: std.ArrayList(Value), accumulated: bool = false },
     color: types.Color,
     scalable: types.ScalableValue,
-
-    fn lastScalar(self: Value) ?Value {
-        return switch (self) {
-            .array => |arr| if (arr.accumulated and arr.list.items.len > 0) arr.list.items[arr.list.items.len - 1].lastScalar() else null,
-            else => self,
-        };
-    }
-
-    pub fn asScalar(self: Value, comptime T: type) ?T {
-        const scalar = self.lastScalar() orelse return null;
-        return switch (T) {
-            i64 => if (scalar == .integer) scalar.integer else null,
-            bool => if (scalar == .boolean) scalar.boolean else null,
-            f32 => switch (scalar) {
-                .integer => |i| @floatFromInt(i),
-                .scalable => |sc| sc.value,
-                else => null,
-            },
-            []const u8 => if (scalar == .string) scalar.string else null,
-            types.Color => if (scalar == .color) scalar.color else null,
-            types.ScalableValue => switch (scalar) {
-                .scalable => |s| s,
-                .integer => |i| types.ScalableValue.absolute(@floatFromInt(i)),
-                else => null,
-            },
-            else => @compileError("asScalar: unsupported type " ++ @typeName(T)),
-        };
-    }
 
     pub inline fn asArray(self: Value) ?[]const Value {
         return if (self == .array) self.array.list.items else null;
@@ -60,58 +43,63 @@ pub const Section = struct {
         return null;
     }
 
-    fn fileLabel(e: Entry) []const u8 {
+    pub fn fileLabel(e: Entry) []const u8 {
         return if (e.file.len == 0) "<input>" else e.file;
     }
 
+    /// Iterates entries in declaration order and marks each one consumed.
     pub fn orderedIterator(self: *Section) OrderedIterator {
         return .{ .section = self, .idx = 0 };
     }
 
+    /// Explicit consumption for keys handled outside `get`/`orderedIterator`.
     pub fn markConsumed(self: *Section, key: []const u8) void {
         const i = self.indexOf(key) orelse return;
         self.entries.items[i].consumed = true;
     }
 
+    /// Reports keys never read. Only the first call emits warnings because
+    /// reads consume entries permanently; callers should read before linting.
     pub fn warnUnconsumed(self: *const Section, section_name: []const u8) void {
         for (self.entries.items) |e| if (!e.consumed)
             log.warn("Unrecognized key '{s}' in section [{s}] ({s}:{d}); ignoring", .{ e.key, section_name, fileLabel(e), e.line });
     }
 
-    pub fn get(self: *Section, key: []const u8) ?Value {
+    /// Looks up `key`, marks it consumed, and warns once if a scalar read
+    /// collapses a duplicate-key accumulation. Returns the entry so callers
+    /// can inspect its value and source location without a second lookup.
+    pub fn getEntry(self: *Section, key: []const u8) ?*const Entry {
         const i = self.indexOf(key) orelse return null;
         self.entries.items[i].consumed = true;
         self.warnScalarDuplicate(i);
-        return self.entries.items[i].value;
+        return &self.entries.items[i];
+    }
+
+    /// Reads `key` and marks it consumed (the default document-read contract).
+    /// Read order affects which keys `warnUnconsumed` reports; consume every
+    /// supported key before linting. Scalar type conversion lives in the
+    /// config layer (`config/parse/value.zig`).
+    pub fn get(self: *Section, key: []const u8) ?Value {
+        const entry = self.getEntry(key) orelse return null;
+        return entry.value;
+    }
+
+    fn isAccumulateExempt(self: *const Section, key: []const u8) bool {
+        // Root `include` is consumed separately by the loader and may repeat.
+        if (self.name.len == 0 and std.mem.eql(u8, key, "include")) return true;
+        for (self.accumulate_exempt) |sk| {
+            if (std.mem.eql(u8, sk.section, self.name) and (sk.key.len == 0 or std.mem.eql(u8, sk.key, key))) return true;
+        }
+        return false;
     }
 
     fn warnScalarDuplicate(self: *Section, i: usize) void {
         const e = &self.entries.items[i];
         if (e.value != .array or !e.duplicated or e.scalar_dup_warned) return;
-        var exempt = self.name.len == 0 and std.mem.eql(u8, e.key, "include");
-        if (!exempt) for (self.accumulate_exempt) |sk| {
-            if (std.mem.eql(u8, sk.section, self.name) and (sk.key.len == 0 or std.mem.eql(u8, sk.key, e.key))) {
-                exempt = true;
-                break;
-            }
-        };
-        if (exempt) return;
+        if (self.isAccumulateExempt(e.key)) return;
         e.scalar_dup_warned = true;
-        log.warn("Duplicate key '{s}' in section [{s}] accumulates into an array ({d} declarations, first at {s}:{d}); scalar reads use the last value", .{ e.key, if (self.name.len == 0) "root" else self.name, e.value.array.list.items.len, fileLabel(e.*), e.line });
-    }
-
-    pub fn getAs(self: *Section, comptime T: type, key: []const u8) ?T {
-        const v = self.get(key) orelse return null;
-        return if (T == []const Value) v.asArray() else v.asScalar(T);
-    }
-
-    pub fn getAsOrWarn(self: *Section, comptime T: type, key: []const u8) ?T {
-        const out = self.getAs(T, key);
-        if (out == null) if (self.indexOf(key)) |i| {
-            const e = self.entries.items[i];
-            log.warn("Key '{s}' in section [{s}] expects {s}, got {s} ({s}:{d}); ignoring (keeping default)", .{ key, self.name, typeLabel(T), valueTypeLabel(e.value), fileLabel(e), e.line });
-        };
-        return out;
+        log.warn("Duplicate key '{s}' in section [{s}] accumulates into an array ({d} declarations, first at {s}:{d}); " ++
+            "scalar reads use the last value", .{ e.key, if (self.name.len == 0) "root" else self.name, e.value.array.list.items.len, fileLabel(e.*), e.line });
     }
 };
 
@@ -122,29 +110,6 @@ pub fn expectedForm(err: ParseError) []const u8 {
         error.InvalidValue => "a value: a number, true/false, a quoted string, a [list], a color (#RRGGBB / 0xRRGGBB), or a size (10 for px, 10% of base; no px suffix)",
         error.InvalidColor => "a color: #RRGGBB, #RRGGBBAA, 0xRRGGBB, 0xRRGGBBAA, or a 6/8-digit hex number",
         error.OutOfMemory => "enough memory to continue parsing",
-    };
-}
-
-fn typeLabel(comptime T: type) []const u8 {
-    return switch (T) {
-        i64, f32 => "a number",
-        bool => "a boolean",
-        []const u8 => "a string",
-        []const Value => "an array",
-        types.ScalableValue => "a size or percentage",
-        types.Color => "a color",
-        else => "a different type",
-    };
-}
-
-fn valueTypeLabel(val: Value) []const u8 {
-    return switch (val) {
-        .integer => "a number",
-        .boolean => "a boolean",
-        .string => "a string",
-        .array => "an array",
-        .color => "a color",
-        .scalable => "a size or percentage",
     };
 }
 
@@ -261,6 +226,9 @@ fn hexPrefixLen(value: []const u8) ?usize {
     return if (value.len > 2 and value[0] == '0' and (value[1] == 'x' or value[1] == 'X')) 2 else null;
 }
 
+/// Token-level color literal decode used while lexing bare values.
+/// Config-level color semantics (numeric forms, palette aliases, and `+`
+/// mixes) live in `color.zig`; this helper only decodes explicit hex forms.
 pub fn parseColor(value: []const u8) !types.Color {
     if (value.len == 0) return error.InvalidColor;
     const hex_part = value[hexPrefixLen(value) orelse 0 ..];
@@ -394,6 +362,9 @@ const Parser = struct {
 
     const max_array_depth = 16;
 
+    /// `[ value (','? value)* ','? ]` with optional newlines/comments and a
+    /// nesting guard. Commas are separators, not required delimiters; see the
+    /// file header for the full array grammar.
     fn parseArray(self: *Parser) ParseError!std.ArrayList(Value) {
         self.array_depth += 1;
         defer self.array_depth -= 1;

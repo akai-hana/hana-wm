@@ -56,7 +56,24 @@ pub fn mappedSplitDelta(split: TiledSplit, dx: i32, dy: i32) f32 {
 
 pub const WaEdges = struct { left: i32, right: i32, top: i32, bottom: i32 };
 
-pub const DragState = struct { active: bool = false, window: core.WindowId = 0, mode: DragMode = .move, split: TiledSplit = .{}, resize_corner: ResizeCorner = .bottom_right, start_x: i16 = 0, start_y: i16 = 0, start_win_x: i16 = 0, start_win_y: i16 = 0, start_win_width: u16 = 0, start_win_height: u16 = 0, snap_px: i32 = 0, workarea: WaEdges = .{ .left = 0, .right = 0, .top = 0, .bottom = 0 }, last_commit_ns: u64 = 0, pending_rect: ?model.Rect = null, last_committed: ?model.Rect = null };
+pub const DragState = struct {
+    active: bool = false,
+    window: core.WindowId = 0,
+    mode: DragMode = .move,
+    split: TiledSplit = .{},
+    resize_corner: ResizeCorner = .bottom_right,
+    start_x: i16 = 0,
+    start_y: i16 = 0,
+    start_win_x: i16 = 0,
+    start_win_y: i16 = 0,
+    start_win_width: u16 = 0,
+    start_win_height: u16 = 0,
+    snap_px: i32 = 0,
+    workarea: WaEdges = .{ .left = 0, .right = 0, .top = 0, .bottom = 0 },
+    last_commit_ns: u64 = 0,
+    pending_rect: ?model.Rect = null,
+    last_committed: ?model.Rect = null,
+};
 
 const max_resize_commit_hz: f64 = 60.0;
 
@@ -93,10 +110,14 @@ pub fn nearestResizeCorner(x: i16, y: i16, rect: model.Rect) ResizeCorner {
 }
 
 const State = struct { drag: DragState = .{}, pending_float: bool = false };
-var g_state: State = .{};
+var floatingState: State = .{};
 
 pub fn resetState() void {
-    g_state = .{};
+    floatingState = .{};
+}
+
+pub fn resetForTests() void {
+    resetState();
 }
 
 pub fn init() anyerror!void {
@@ -107,26 +128,45 @@ pub fn deinit() void {
     resetState();
 }
 
+/// Test-only hook to plant an active drag without an X press. Calling it from
+/// production code is rejected at comptime.
 pub fn seedLeakedDragForTest(win: model.WindowId) void {
-    if (!builtin.is_test) @panic("floating.seedLeakedDragForTest is test-only");
-    g_state = .{ .drag = .{ .active = true, .window = win } };
+    if (comptime !builtin.is_test) @compileError("floating.seedLeakedDragForTest is test-only");
+    floatingState = .{ .drag = .{ .active = true, .window = win } };
 }
 
 pub fn startDrag(win: u32, button: u8, x: i16, y: i16) void {
     const cs = core.getState();
-    if (g_state.drag.active or usable_area.isSurfaceWindow(win) or model.isCovering(pipeline.state(), win)) return;
+    if (floatingState.drag.active or usable_area.isSurfaceWindow(win) or model.isCovering(pipeline.state(), win)) return;
     if (pipeline.state().store.get(win) == null) return;
     const cur = reconcile.truthRect(pipeline.state(), win) orelse (window.getGeometry(cs.conn, win) orelse return);
     const resize_corner: ResizeCorner = if (button == 1) .bottom_right else nearestResizeCorner(x, y, cur);
     const split_plan: ?TiledSplit = if (query.isTiledMode(win)) blk: {
         const m = pipeline.state();
         const edge = grabEdge(x, y, cur) orelse break :blk null;
-        break :blk layout.splitPlan(m, win, edge, cur, usable_area.workArea(cs.screen), primaryOnRight(), m.viewParamsConst().kind);
+        break :blk layout.geometry.splitPlan(m, win, edge, cur, usable_area.workArea(cs.screen), primaryOnRight(), m.viewParamsConst().kind);
     } else null;
     const snap_px = snapDistance();
     const mode: DragMode = if (split_plan != null) .tiled_split else if (button == 1) .move else .resize;
     const wa: WaEdges = if (snap_px > 0) workarea() else .{ .left = 0, .right = 0, .top = 0, .bottom = 0 };
-    g_state = .{ .drag = .{ .active = true, .window = win, .mode = mode, .split = split_plan orelse .{}, .resize_corner = resize_corner, .start_x = x, .start_y = y, .start_win_x = cur.x, .start_win_y = cur.y, .start_win_width = cur.width, .start_win_height = cur.height, .snap_px = snap_px, .workarea = wa }, .pending_float = split_plan == null and query.isTiledMode(win) };
+    floatingState = .{
+        .drag = .{
+            .active = true,
+            .window = win,
+            .mode = mode,
+            .split = split_plan orelse .{},
+            .resize_corner = resize_corner,
+            .start_x = x,
+            .start_y = y,
+            .start_win_x = cur.x,
+            .start_win_y = cur.y,
+            .start_win_width = cur.width,
+            .start_win_height = cur.height,
+            .snap_px = snap_px,
+            .workarea = wa,
+        },
+        .pending_float = split_plan == null and query.isTiledMode(win),
+    };
     focus.grabFocus(win, .user_command);
     if (split_plan == null) {
         const s = pipeline.syncSink();
@@ -156,7 +196,13 @@ pub const HintLimits = struct { min_w: i32, min_h: i32, max_w: i32, max_h: i32, 
 
 fn sizeEnvelope(hints: model.SizeHints, bw2: i32, min_dim: i32) HintLimits {
     const unbounded: i32 = @as(i32, std.math.maxInt(u16));
-    return .{ .min_w = @max(min_dim, if (hints.min_width == 0) 0 else @as(i32, hints.min_width) + bw2), .min_h = @max(min_dim, if (hints.min_height == 0) 0 else @as(i32, hints.min_height) + bw2), .max_w = if (hints.max_width == 0) unbounded else @as(i32, hints.max_width) + bw2, .max_h = if (hints.max_height == 0) unbounded else @as(i32, hints.max_height) + bw2, .hints = hints };
+    return .{
+        .min_w = @max(min_dim, if (hints.min_width == 0) 0 else @as(i32, hints.min_width) + bw2),
+        .min_h = @max(min_dim, if (hints.min_height == 0) 0 else @as(i32, hints.min_height) + bw2),
+        .max_w = if (hints.max_width == 0) unbounded else @as(i32, hints.max_width) + bw2,
+        .max_h = if (hints.max_height == 0) unbounded else @as(i32, hints.max_height) + bw2,
+        .hints = hints,
+    };
 }
 
 fn clampOuter(v: u16, min: i32, max: i32) u16 {
@@ -247,11 +293,11 @@ fn commitTiledSplit(drag: *DragState, dx: i32, dy: i32) void {
 }
 
 pub fn updateDrag(x: i16, y: i16, break_aspect: bool) void {
-    if (!g_state.drag.active) return;
-    const drag = &g_state.drag;
-    const was_pending_float = g_state.pending_float;
-    if (g_state.pending_float) {
-        g_state.pending_float = false;
+    if (!floatingState.drag.active) return;
+    const drag = &floatingState.drag;
+    const was_pending_float = floatingState.pending_float;
+    if (floatingState.pending_float) {
+        floatingState.pending_float = false;
         if (!detachToFloating(drag.window)) {
             drag.active = false;
             return;
@@ -259,54 +305,55 @@ pub fn updateDrag(x: i16, y: i16, break_aspect: bool) void {
     }
     const dx: i32 = @as(i32, x) - @as(i32, drag.start_x);
     const dy: i32 = @as(i32, y) - @as(i32, drag.start_y);
-    if (drag.mode == .tiled_split) {
-        commitTiledSplit(drag, dx, dy);
-        return;
-    }
     const wa = drag.workarea;
-    const rect = switch (drag.mode) {
-        .move => computeMoveRect(drag.*, dx, dy, wa, was_pending_float),
-        .resize => computeResizeRect(drag.*, dx, dy, wa, sizeHintLimits(drag.window), break_aspect),
-        .tiled_split => unreachable,
+    const step: struct { rect: model.Rect, rate: f64 } = switch (drag.mode) {
+        .move => .{
+            .rect = computeMoveRect(drag.*, dx, dy, wa, was_pending_float),
+            .rate = hz.detectedHz(),
+        },
+        .resize => .{
+            .rect = computeResizeRect(drag.*, dx, dy, wa, sizeHintLimits(drag.window), break_aspect),
+            .rate = @min(hz.detectedHz(), max_resize_commit_hz),
+        },
+        .tiled_split => {
+            commitTiledSplit(drag, dx, dy);
+            return;
+        },
     };
-    drag.pending_rect = rect;
-    const rate: f64 = switch (drag.mode) {
-        .move => hz.detectedHz(),
-        .resize => @min(hz.detectedHz(), max_resize_commit_hz),
-        .tiled_split => unreachable,
-    };
+    drag.pending_rect = step.rect;
+    const rate = step.rate;
     const now = core.monotonicNs();
     if (now - drag.last_commit_ns >= commitPeriodNs(rate)) {
-        if (rectChanged(drag, rect)) {
+        if (rectChanged(drag, step.rect)) {
             drag.last_commit_ns = now;
-            drag.last_committed = rect;
-            dragRect(drag.window, rect);
+            drag.last_committed = step.rect;
+            dragRect(drag.window, step.rect);
         }
         drag.pending_rect = null;
     }
 }
 
 pub fn stopDrag() void {
-    if (g_state.drag.active) {
-        const drag = &g_state.drag;
+    if (floatingState.drag.active) {
+        const drag = &floatingState.drag;
         if (drag.pending_rect) |r| {
             if (rectChanged(drag, r)) dragRect(drag.window, r);
             drag.pending_rect = null;
         }
     }
-    g_state = .{};
+    floatingState = .{};
 }
 
 pub fn cancelDragForWindow(win: u32) void {
-    if (g_state.drag.active and g_state.drag.window == win) g_state = .{};
+    if (floatingState.drag.active and floatingState.drag.window == win) floatingState = .{};
 }
 
 pub fn isDragging() bool {
-    return g_state.drag.active;
+    return floatingState.drag.active;
 }
 
 pub fn isResizingWindow(win: u32) bool {
-    return g_state.drag.active and g_state.drag.mode == .resize and g_state.drag.window == win;
+    return floatingState.drag.active and floatingState.drag.mode == .resize and floatingState.drag.window == win;
 }
 
 pub fn setFloatingRect(m: *model.Model, win: model.WindowId, r: model.Rect) void {
@@ -365,4 +412,18 @@ fn repairStrandedHome(m: *model.Model, e: *model.Entry, win: model.WindowId) boo
     return m.ws[dest.index].tiled_order.append(win);
 }
 
-pub const module: @import("window.contract").WindowModule = .{ .name = "floating", .init = init, .deinit = deinit, .startDrag = startDrag, .stopDrag = stopDrag, .updateDrag = updateDrag, .isDragging = isDragging, .isResizingWindow = isResizingWindow, .cancelDragForWindow = cancelDragForWindow, .setFloatingRect = setFloatingRect, .honorConfigureRequest = honorConfigureRequest, .toggleFloatingWindow = toggleFloating };
+pub const module: @import("window.contract").WindowModule = .{
+    .name = "floating",
+    .init = init,
+    .deinit = deinit,
+    .resetForTests = resetForTests,
+    .startDrag = startDrag,
+    .stopDrag = stopDrag,
+    .updateDrag = updateDrag,
+    .isDragging = isDragging,
+    .isResizingWindow = isResizingWindow,
+    .cancelDragForWindow = cancelDragForWindow,
+    .setFloatingRect = setFloatingRect,
+    .honorConfigureRequest = honorConfigureRequest,
+    .toggleFloatingWindow = toggleFloating,
+};

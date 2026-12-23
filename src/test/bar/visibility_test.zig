@@ -6,6 +6,8 @@
 //! runs over the shared window fixture and self-skips when no X display is
 //! reachable.
 
+// x-gated: true
+
 // build-gate: bar
 
 const std = @import("std");

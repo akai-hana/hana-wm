@@ -1,4 +1,19 @@
-//! X11 window protocol facade: lifecycle, property dispatch, child-to-toplevel resolution, border/reconcile tails, and module hook fan-out.
+//! Stable X11 window facade: public re-exports, lifecycle, property dispatch,
+//! child-to-toplevel resolution, border color lookup, and module hook fan-out.
+//!
+//! Ownership map (keep public names on this module so callers stay unchanged):
+//! - Module hook fan-out and provider lookup: `registry.zig` / generated registry.
+//! - Admission and map-request policy: `admission.zig`.
+//! - ICCCM/EWMH protocol and input protocol events: `icccm.zig`,
+//!   `client_events.zig`, `focus.zig`.
+//! - Geometry/action reconcile tails: `reconcile_tails.zig`.
+//! - Child-to-toplevel cache and deferred property-refresh queue: this file
+//!   (`windowState` below); these are process-lifetime facade caches.
+//! - Geometry queries, parent traversal, and size-hint parsing: helper
+//!   functions in this file, kept behind the facade for callers.
+//!
+//! A future structural split should move the cache/refresh queue and geometry
+//! helpers into internal files while preserving this module as the public face.
 
 const std = @import("std");
 const core = @import("core");
@@ -23,6 +38,8 @@ const requests = @import("requests");
 const reconcile_tails = @import("reconcile_tails");
 const reconcile = @import("reconcile");
 const struts = @import("struts");
+
+// Re-exports: module hooks, reconcile tails, and protocol event entry points.
 
 pub const dispatchAll = registry.dispatchAll;
 pub const callHook = registry.callHook;
@@ -49,6 +66,8 @@ pub const handleLeaveNotify = client_events.handleLeaveNotify;
 pub const handleFocusIn = focus.handleFocusIn;
 pub const handleClientMessage = client_events.handleClientMessage;
 
+// Window-module border hooks.
+
 pub fn updateWorkspaceBorders() void {
     registry.callHook(.updateWorkspaceBorders, .{});
 }
@@ -61,10 +80,14 @@ pub fn reloadBorders() void {
     registry.callHook(.reloadBorders, .{});
 }
 
+// Border color lookup, injected into pipeline at startup.
+
 pub fn borderColorOf(win: model_mod.WindowId, m: *const model_mod.Model) u32 {
     if (registry.providerOf(.colorOf)) |hooks| return hooks.colorOf.?(win, m);
     return 0;
 }
+
+// Geometry query and child-to-managed-window resolution.
 
 pub const max_window_tree_depth: usize = 10;
 
@@ -80,31 +103,31 @@ const State = struct {
     cache: idmap.IdMap(u32, capacity) = .{},
     prop_dirty: idmap.IdMap(u3, idmap.max_window_cache) = .{},
 };
-var g: State = .{};
+var windowState: State = .{};
 
 pub fn reset() void {
-    g = .{};
+    windowState = .{};
 }
 
 pub fn put(child: u32, managed: u32) void {
     if (child == managed) return;
-    _ = g.cache.put(child, managed);
+    _ = windowState.cache.put(child, managed);
 }
 
 pub fn get(child: u32) ?u32 {
-    return g.cache.get(child);
+    return windowState.cache.get(child);
 }
 
 pub fn evictFor(managed_win: u32) void {
     var stale: [capacity]u32 = undefined;
     var n: usize = 0;
-    var it = g.cache.iterator();
+    var it = windowState.cache.iterator();
     while (it.next()) |item| {
         if (item.val.* != managed_win) continue;
         stale[n] = item.key;
         n += 1;
     }
-    for (stale[0..n]) |child| _ = g.cache.remove(child);
+    for (stale[0..n]) |child| _ = windowState.cache.remove(child);
 }
 
 pub const ParentStep = union(enum) { fail, stop, parent: u32 };
@@ -124,7 +147,7 @@ pub fn findManagedWindowWith(win: u32, is_managed: *const fn (u32) bool, ctx: *a
     if (is_managed(win)) return win;
     if (get(win)) |managed| {
         if (is_managed(managed)) return managed;
-        _ = g.cache.remove(win);
+        _ = windowState.cache.remove(win);
     }
     var current = win;
     for (0..max_window_tree_depth) |_| {
@@ -146,6 +169,8 @@ pub fn findManagedWindow(conn: core.Connection, win: u32, is_managed: *const fn 
     var ctx: WalkCtx = .{ .conn = conn };
     return findManagedWindowWith(win, is_managed, &ctx, windowParentOf);
 }
+
+// Lifecycle: facade caches, protocol state, and module init hooks.
 
 pub fn init(alloc: std.mem.Allocator) !void {
     reset();
@@ -171,6 +196,8 @@ pub fn deinit() void {
 pub const isValidManagedWindow = query.isValidManagedWindow;
 pub const clampToValidWorkspace = admission.clampToValidWorkspace;
 
+// Map request admission.
+
 pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t) void {
     const win = event.window;
     const conn = core.getState().conn;
@@ -189,7 +216,13 @@ pub fn handleMapRequest(event: *const xcb.xcb_map_request_event_t) void {
     admission.admitWindow(win, target_ws.index, on_current, decision.float or drain.is_dock, drain.size_hints, drain.transient_for);
     if (build_options.profile_key) {
         const t_map = core.monotonicNs();
-        log.info("[TIMING] spawn 0x{x}: local={d}us drain={d}us after_drain={d}us total={d}us", .{ win, @as(u64, @intCast(t_fire - t0)) / 1000, @as(u64, @intCast(t_drain - t_fire)) / 1000, @as(u64, @intCast(t_map - t_drain)) / 1000, @as(u64, @intCast(t_map - t0)) / 1000 });
+        log.info("[TIMING] spawn 0x{x}: local={d}us drain={d}us after_drain={d}us total={d}us", .{
+            win,
+            @as(u64, @intCast(t_fire - t0)) / 1000,
+            @as(u64, @intCast(t_drain - t_fire)) / 1000,
+            @as(u64, @intCast(t_map - t_drain)) / 1000,
+            @as(u64, @intCast(t_map - t0)) / 1000,
+        });
     }
 }
 
@@ -220,6 +253,8 @@ pub fn handleDestroyNotify(event: *const xcb.xcb_destroy_notify_event_t) void {
     if (isValidManagedWindow(event.window)) unmanageWindow(event.window);
 }
 
+// Unmap/destroy/property events and deferred property refresh queue.
+
 pub fn handlePropertyNotify(event: *const xcb.xcb_property_notify_event_t) void {
     if (!isValidManagedWindow(event.window)) return;
     const conn = core.getState().conn;
@@ -246,9 +281,9 @@ const prop_dirty_hints: u3 = 2;
 const prop_dirty_strut: u3 = 4;
 
 fn markPropertyDirty(win: u32, bit: u3, comptime refresh: fn (u32) void) void {
-    if (g.prop_dirty.getPtr(win)) |bits| {
+    if (windowState.prop_dirty.getPtr(win)) |bits| {
         bits.* |= bit;
-    } else if (!g.prop_dirty.put(win, bit)) {
+    } else if (!windowState.prop_dirty.put(win, bit)) {
         refresh(win);
     }
 }
@@ -266,10 +301,10 @@ fn refreshHintsNow(win: u32) void {
 }
 
 pub fn flushPropertyRefresh() void {
-    if (g.prop_dirty.count() == 0) return;
+    if (windowState.prop_dirty.count() == 0) return;
     const conn = core.getState().conn;
     var reflow = false;
-    var it = g.prop_dirty.iterator();
+    var it = windowState.prop_dirty.iterator();
     while (it.next()) |item| {
         const win = item.key;
         const bits = item.val.*;
@@ -278,13 +313,15 @@ pub fn flushPropertyRefresh() void {
         if (bits & prop_dirty_hints != 0 and refreshSizeHints(win)) reflow = true;
         if (bits & prop_dirty_strut != 0 and struts.refresh(conn, win)) reflow = true;
     }
-    g.prop_dirty.clear();
+    windowState.prop_dirty.clear();
     if (reflow) pipeline.reconcileGrab(.{});
 }
 
 pub fn pendingPropertyRefreshCount() usize {
-    return g.prop_dirty.count();
+    return windowState.prop_dirty.count();
 }
+
+// Size-hint query and parsing.
 
 fn refreshSizeHints(win: u32) bool {
     const conn = core.getState().conn;

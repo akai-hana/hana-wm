@@ -13,6 +13,8 @@
 //!   client-controlled, and the right to shrink everyone's work area is not
 //!   granted to every client.
 
+// x-gated: true
+
 const std = @import("std");
 const testing = std.testing;
 const core = @import("core");

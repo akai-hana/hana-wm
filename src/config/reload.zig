@@ -24,6 +24,8 @@ pub fn handleConfigReload() !void {
     var source: config.DefaultSource = .fallback;
     // Reload always reads the live config tree, never the re-exec snapshot.
     var new_config = config.loadConfigDefault(cs.alloc, &source, false) catch |err| {
+        // A failed load never produced a config to swap: keep the live one
+        // and let the caller report the error.
         std.debug.assert(decide(false, source) == .fail_keep_old);
         return err;
     };
@@ -39,13 +41,18 @@ pub fn handleConfigReload() !void {
     };
 
     switch (decide(true, source)) {
-        .fail_keep_old => unreachable,
+        .apply_new => {},
         .reject_keep_old => {
             log.err("Config reload rejected: no user config file found. " ++
                 "Keeping current config (the embedded fallback is boot-only)", .{});
             return;
         },
-        .apply_new => {},
+        .fail_keep_old => {
+            // `decide(true, ...)` never yields this arm; if the table ever
+            // changes, keep the live config rather than crashing the WM.
+            log.err("Config reload: unexpected keep-old decision after a successful load; keeping current config", .{});
+            return;
+        },
     }
 
     // Detect before swap: the swap releases the old config.

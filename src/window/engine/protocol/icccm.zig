@@ -25,23 +25,23 @@ const State = struct {
     cache_slots: idmap.IdMap(CachedProps, max_window_cache) = .{},
     last_event_time: u32 = 0,
 };
-var g: State = .{};
+var icccmState: State = .{};
 
 pub fn reset() void {
-    g.cache_slots.clear();
-    g.last_event_time = 0;
+    icccmState.cache_slots.clear();
+    icccmState.last_event_time = 0;
 }
 
 pub fn evict(win: u32) void {
-    _ = g.cache_slots.remove(win);
+    _ = icccmState.cache_slots.remove(win);
 }
 
 pub fn put(win: u32, p: CachedProps) void {
-    _ = g.cache_slots.put(win, p);
+    _ = icccmState.cache_slots.put(win, p);
 }
 
 pub fn peek(win: u32) ?CachedProps {
-    return g.cache_slots.get(win);
+    return icccmState.cache_slots.get(win);
 }
 
 fn inputModelFrom(supports_take_focus: bool, accepts_input: bool) InputModel {
@@ -93,11 +93,11 @@ pub fn refreshCachedPropHalf(conn: core.Connection, win: u32, atom: u32) void {
 }
 
 pub inline fn getLastEventTime() u32 {
-    return g.last_event_time;
+    return icccmState.last_event_time;
 }
 
 pub inline fn setLastEventTime(t: u32) void {
-    g.last_event_time = t;
+    icccmState.last_event_time = t;
 }
 
 pub fn populateFocusCacheFromCookies(conn: core.Connection, win: u32, protocols_cookie: xcb.xcb_get_property_cookie_t, hints_cookie: xcb.xcb_get_property_cookie_t) void {

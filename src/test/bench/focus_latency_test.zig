@@ -22,6 +22,7 @@
 const std = @import("std");
 const model = @import("model");
 const helpers = @import("helpers");
+const bench_log = @import("bench_log");
 const test_sink = @import("test_sink");
 const build_options = @import("build_options");
 const focus = @import("focus");
@@ -74,7 +75,7 @@ test "latency: reconcile cost + request count at focus change" {
         try std.testing.expectEqual(@as(usize, 0), probe.total);
 
         if (bench)
-            helpers.benchLog(
+            bench_log.benchLog(
                 "[latency] reconcile n={d}: {d:.1} ns/pass, requests/pass={d}\n",
                 .{ n, per_pass_ns, probe.total },
             );
@@ -134,7 +135,7 @@ test "latency: Mod+k folded focus + viewport-snap reconcile" {
     try std.testing.expectEqual(@as(usize, 0), s2.total);
 
     if (bench)
-        helpers.benchLog(
+        bench_log.benchLog(
             "[latency] Mod+k n={d}: single folded reconcile={d:.1} ns (a second grab+reconcile would add {d:.1}%)\n",
             .{ n, focus_ns, @as(f64, 100.0) * snap_ns / focus_ns },
         );

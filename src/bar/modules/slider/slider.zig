@@ -12,7 +12,20 @@ pub const Write = enum { preview, commit, apply };
 
 pub const CommitCost = enum { immediate, rate_limited };
 
-pub const Sub = struct { name: []const u8, read_interval_ms: i64 = 5000, read_interval_ms_of: ?*const fn () i64 = null, level: ?*const fn () ?u8 = null, writable: *const fn () bool, read: *const fn () bool, write: *const fn (Write, u8) void, commit_cost: *const fn () CommitCost, commit_window_ms: ?i16 = null, label: *const fn (*const bar_config.Config, []u8) drawing.Label, secondary: ?*const fn () void = null, probeNaturalWidth: u16 = 44 };
+pub const Sub = struct {
+    name: []const u8,
+    read_interval_ms: i64 = 5000,
+    read_interval_ms_of: ?*const fn () i64 = null,
+    level: ?*const fn () ?u8 = null,
+    writable: *const fn () bool,
+    read: *const fn () bool,
+    write: *const fn (Write, u8) void,
+    commit_cost: *const fn () CommitCost,
+    commit_window_ms: ?i16 = null,
+    label: *const fn (*const bar_config.Config, []u8) drawing.Label,
+    secondary: ?*const fn () void = null,
+    probeNaturalWidth: u16 = 44,
+};
 
 pub const Binding = Sub;
 

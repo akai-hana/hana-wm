@@ -5,6 +5,7 @@
 //! Self-skips without a server so `zig build test` stays green headless.
 
 // build-gate: tiling, fullscreen
+// x-gated: true
 
 const std = @import("std");
 

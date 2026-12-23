@@ -17,6 +17,7 @@ const testing = std.testing;
 const core = @import("core");
 const xcb = core.xcb;
 const prompt = @import("bar.prompt");
+const line_editor = @import("bar.line_editor");
 const vim = @import("bar.vim");
 
 const Mode = prompt.Mode;
@@ -534,23 +535,23 @@ test "vim deinit clears the yank register, prefix, and reinit starts clean" {
 
 test "UTF-8 boundary helpers snap and clamp to codepoint edges" {
     const text = "aé€"; // 1 + 2 + 3 bytes
-    try testing.expectEqual(@as(usize, 0), prompt.boundaryFloor(text, 0));
-    try testing.expectEqual(@as(usize, 1), prompt.boundaryFloor(text, 1));
-    try testing.expectEqual(@as(usize, 1), prompt.boundaryFloor(text, 2));
-    try testing.expectEqual(@as(usize, 3), prompt.boundaryFloor(text, 4));
-    try testing.expectEqual(@as(usize, 3), prompt.boundaryFloor(text, 5));
-    try testing.expectEqual(text.len, prompt.boundaryFloor(text, 99));
+    try testing.expectEqual(@as(usize, 0), line_editor.boundaryFloor(text, 0));
+    try testing.expectEqual(@as(usize, 1), line_editor.boundaryFloor(text, 1));
+    try testing.expectEqual(@as(usize, 1), line_editor.boundaryFloor(text, 2));
+    try testing.expectEqual(@as(usize, 3), line_editor.boundaryFloor(text, 4));
+    try testing.expectEqual(@as(usize, 3), line_editor.boundaryFloor(text, 5));
+    try testing.expectEqual(text.len, line_editor.boundaryFloor(text, 99));
 
-    try testing.expectEqual(@as(usize, 1), prompt.boundaryCeil(text, 1));
-    try testing.expectEqual(@as(usize, 3), prompt.boundaryCeil(text, 2));
-    try testing.expectEqual(@as(usize, 3), prompt.boundaryCeil(text, 3));
-    try testing.expectEqual(@as(usize, 6), prompt.boundaryCeil(text, 4));
-    try testing.expectEqual(text.len, prompt.boundaryCeil(text, 99));
+    try testing.expectEqual(@as(usize, 1), line_editor.boundaryCeil(text, 1));
+    try testing.expectEqual(@as(usize, 3), line_editor.boundaryCeil(text, 2));
+    try testing.expectEqual(@as(usize, 3), line_editor.boundaryCeil(text, 3));
+    try testing.expectEqual(@as(usize, 6), line_editor.boundaryCeil(text, 4));
+    try testing.expectEqual(text.len, line_editor.boundaryCeil(text, 99));
 
-    try testing.expectEqual(@as(usize, 1), prompt.codepointEnd(text, 0));
-    try testing.expectEqual(@as(usize, 3), prompt.codepointEnd(text, 1));
-    try testing.expectEqual(@as(usize, 6), prompt.codepointEnd(text, 3));
-    try testing.expectEqual(text.len, prompt.codepointEnd(text, 99));
+    try testing.expectEqual(@as(usize, 1), line_editor.codepointEnd(text, 0));
+    try testing.expectEqual(@as(usize, 3), line_editor.codepointEnd(text, 1));
+    try testing.expectEqual(@as(usize, 6), line_editor.codepointEnd(text, 3));
+    try testing.expectEqual(text.len, line_editor.codepointEnd(text, 99));
     // A malformed leading byte still terminates after one byte.
-    try testing.expectEqual(@as(usize, 1), prompt.codepointEnd("\xffa", 0));
+    try testing.expectEqual(@as(usize, 1), line_editor.codepointEnd("\xffa", 0));
 }

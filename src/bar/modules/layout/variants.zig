@@ -14,8 +14,8 @@ const segmod = @import("segment");
 const no_variant_icon = "";
 
 fn getIndicator() []const u8 {
-    const st = layout.status(pipeline.getCurrentLayout());
-    const inds = st.variant_indicators orelse return no_variant_icon;
+    const status = layout.query.status(pipeline.getCurrentLayout());
+    const inds = status.variant_indicators orelse return no_variant_icon;
     const idx = pipeline.getCurrentVariantIdx();
     if (idx >= inds.len) return no_variant_icon;
     return inds[idx];

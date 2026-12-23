@@ -23,8 +23,18 @@ const workspace_labels: [model.max_workspaces][]const u8 = blk: {
 const fallback_width: u16 = 270;
 
 const all_view_label = "花";
-const TagsState = struct { label_widths: [workspace_labels.len]u16 = @splat(0), ws_width: u16 = 0, cache_valid: bool = false, cache_ws_current: u8 = 0, cache_ws_all_active: bool = false, all_view_label_width: u16 = 0, all_view_cell_width: u16 = 0, cached_ind_x_off: u16 = 0, cached_ind_y: u16 = 0 };
-var g: TagsState = .{};
+const TagsState = struct {
+    label_widths: [workspace_labels.len]u16 = @splat(0),
+    ws_width: u16 = 0,
+    cache_valid: bool = false,
+    cache_ws_current: u8 = 0,
+    cache_ws_all_active: bool = false,
+    all_view_label_width: u16 = 0,
+    all_view_cell_width: u16 = 0,
+    cached_ind_x_off: u16 = 0,
+    cached_ind_y: u16 = 0,
+};
+var tagsState: TagsState = .{};
 
 inline fn getLabel(i: usize, config: *const bar_config.Config) []const u8 {
     if (i < config.workspace_icons.items.len) return config.workspace_icons.items[i];
@@ -33,28 +43,28 @@ inline fn getLabel(i: usize, config: *const bar_config.Config) []const u8 {
 }
 
 fn invalidate() void {
-    g.cache_valid = false;
+    tagsState.cache_valid = false;
 }
 
 fn ensureCache(dc: *drawing.DrawContext, config: *const bar_config.Config, height: u16, ws_current: u8, ws_all_active: bool) void {
-    if (g.cache_valid and g.cache_ws_current == ws_current and g.cache_ws_all_active == ws_all_active) return;
-    const count = @min(query.getWorkspaceCount(), g.label_widths.len);
+    if (tagsState.cache_valid and tagsState.cache_ws_current == ws_current and tagsState.cache_ws_all_active == ws_all_active) return;
+    const count = @min(query.getWorkspaceCount(), tagsState.label_widths.len);
     // Each label uses its per-state styling; selected may be bold.
-    for (g.label_widths[0..count], 0..) |*w, i| {
+    for (tagsState.label_widths[0..count], 0..) |*w, i| {
         const is_current = ws_all_active or (i == ws_current);
         w.* = dc.measureTextWidthStyled(getLabel(i, config), config.workspaceIconProps(is_current));
     }
-    g.ws_width = config.scaledWorkspaceWidth(height);
-    g.all_view_label_width = dc.measureTextWidthStyled(all_view_label, config.workspaceIconProps(true));
-    g.all_view_cell_width = @max(g.ws_width, g.all_view_label_width);
-    g.cache_valid = true;
-    g.cache_ws_current = ws_current;
-    g.cache_ws_all_active = ws_all_active;
+    tagsState.ws_width = config.scaledWorkspaceWidth(height);
+    tagsState.all_view_label_width = dc.measureTextWidthStyled(all_view_label, config.workspaceIconProps(true));
+    tagsState.all_view_cell_width = @max(tagsState.ws_width, tagsState.all_view_label_width);
+    tagsState.cache_valid = true;
+    tagsState.cache_ws_current = ws_current;
+    tagsState.cache_ws_all_active = ws_all_active;
 
     const ind_size = config.scaledIndicatorSize(height);
-    const pos = indicatorPos(g.ws_width, height, ind_size, ind_size, config.indicator_location, config.indicator_padding);
-    g.cached_ind_x_off = pos.x;
-    g.cached_ind_y = pos.y;
+    const pos = indicatorPos(tagsState.ws_width, height, ind_size, ind_size, config.indicator_location, config.indicator_padding);
+    tagsState.cached_ind_x_off = pos.x;
+    tagsState.cached_ind_y = pos.y;
 }
 
 fn indicatorPos(cell_w: u16, bar_height: u16, item_w: u16, item_h: u16, location: bar_config.IndicatorLocation, padding: f32) struct { x: u16, y: u16 } {
@@ -97,7 +107,7 @@ fn drawCell(dc: *drawing.DrawContext, config: *const bar_config.Config, height: 
         else
             config.indicator_unfocused orelse types.default_indicator_unfocused;
         const color = config.workspaceIndicatorColor(is_current);
-        try dc.drawTextSized(x + g.cached_ind_x_off, g.cached_ind_y, glyph, config.scaledIndicatorSize(height), color);
+        try dc.drawTextSized(x + tagsState.cached_ind_x_off, tagsState.cached_ind_y, glyph, config.scaledIndicatorSize(height), color);
     }
 }
 
@@ -112,14 +122,14 @@ fn drawFrame(dc: *drawing.DrawContext, config: *const bar_config.Config, height:
     var x = start_x;
 
     if (ws_all_active) {
-        try drawCell(dc, config, height, x, g.all_view_cell_width, all_view_label, g.all_view_label_width, anyWorkspaceHasWindows(ws_has_windows), true);
-        x += g.all_view_cell_width;
+        try drawCell(dc, config, height, x, tagsState.all_view_cell_width, all_view_label, tagsState.all_view_label_width, anyWorkspaceHasWindows(ws_has_windows), true);
+        x += tagsState.all_view_cell_width;
         return contract.Painted.span(start_x, x);
     }
 
     for (ws_has_windows, 0..) |has_windows, i| {
-        try drawCell(dc, config, height, x, g.ws_width, getLabel(i, config), g.label_widths[i], has_windows, i == ws_current);
-        x += g.ws_width;
+        try drawCell(dc, config, height, x, tagsState.ws_width, getLabel(i, config), tagsState.label_widths[i], has_windows, i == ws_current);
+        x += tagsState.ws_width;
     }
     return contract.Painted.span(start_x, x);
 }
@@ -130,7 +140,7 @@ fn draw(ctx: *segmod.DrawCtx, start_x: u16) !contract.Painted {
 }
 
 fn cellWidth() u16 {
-    return g.ws_width;
+    return tagsState.ws_width;
 }
 
 fn naturalWidthHook(f: *const contract.Frame, _: u16) u16 {
@@ -138,7 +148,7 @@ fn naturalWidthHook(f: *const contract.Frame, _: u16) u16 {
     if (comptime !build_options.has_workspaces) return 0;
     if (f.workspace_count == 0) return fallback_width;
     if (f.is_all_view_active) {
-        if (g.all_view_cell_width > 0) return g.all_view_cell_width;
+        if (tagsState.all_view_cell_width > 0) return tagsState.all_view_cell_width;
         return fallback_width;
     }
     const cell_w = cellWidth();
@@ -171,4 +181,21 @@ fn onClickHook(ctx: *const contract.ClickCtx) bool {
     return true;
 }
 
-pub const module = segmod.module("workspaces", draw, null, .{ .mode = .self_measured, .dirty_sources = .{ .frame = true }, .invalidate = invalidate, .invalidateReloadCaches = invalidate, .natural_width = naturalWidthHook, .on_click = onClickHook });
+fn onDragMotionHook(offset: u16, _: *const fn () void) bool {
+    // Left-drag across the tag row switches as the pointer enters each cell.
+    const idx = resolveWorkspaceClick(offset) orelse return false;
+    window.callHook(.switchWorkspace, .{@as(u8, @intCast(idx))});
+    return true;
+}
+
+pub const module = segmod.module("workspaces", draw, null, .{
+    .mode = .self_measured,
+    .segment = .{
+        .dirty_sources = .{ .frame = true },
+        .invalidate = invalidate,
+        .invalidateReloadCaches = invalidate,
+        .naturalWidth = naturalWidthHook,
+        .onClick = onClickHook,
+        .onDragMotion = onDragMotionHook,
+    },
+});

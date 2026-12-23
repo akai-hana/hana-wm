@@ -43,9 +43,9 @@ fn shellRung(comptime get: []const u8, comptime mute_get: []const u8, comptime m
 }
 
 fn closeAlsa() void {
-    if (g.alsa) |m| {
+    if (volumeState.alsa) |m| {
         m.close();
-        g.alsa = null;
+        volumeState.alsa = null;
     }
 }
 
@@ -54,8 +54,8 @@ fn alsaRead() ?Reading {
         closeAlsa();
         return null;
     }
-    if (g.alsa == null) g.alsa = native_alsa.openMaster();
-    const m = g.alsa orelse return null;
+    if (volumeState.alsa == null) volumeState.alsa = native_alsa.openMaster();
+    const m = volumeState.alsa orelse return null;
     const pct = m.readVolumePct() orelse {
         closeAlsa();
         return null;
@@ -73,7 +73,7 @@ fn alsaWrite(r: Reading) bool {
         closeAlsa();
         return false;
     }
-    const m = g.alsa orelse return false;
+    const m = volumeState.alsa orelse return false;
     if (!m.setVolumePct(r.pct)) {
         closeAlsa();
         return false;
@@ -86,7 +86,7 @@ fn alsaToggle(_: Reading) bool {
         closeAlsa();
         return false;
     }
-    const m = g.alsa orelse return false;
+    const m = volumeState.alsa orelse return false;
     if (m.switch_numid == 0 or m.switch_count == 0) return false;
     const muted = m.readMuted() orelse {
         closeAlsa();
@@ -101,7 +101,17 @@ fn alsaToggle(_: Reading) bool {
 
 const alsa_rung: Backend = .{ .read = alsaRead, .write = alsaWrite, .secondary = alsaToggle, .immediate = true };
 
-const rungs = [_]Backend{ shellRung("pactl get-sink-volume @DEFAULT_SINK@", "pactl get-sink-mute @DEFAULT_SINK@", "Mute: yes", "pactl set-sink-volume @DEFAULT_SINK@ {d}%", "pactl set-sink-mute @DEFAULT_SINK@ toggle"), shellRung("amixer get Master", "", "[off]", "amixer set Master {d}%", "amixer set Master toggle"), alsa_rung };
+const rungs = [_]Backend{
+    shellRung(
+        "pactl get-sink-volume @DEFAULT_SINK@",
+        "pactl get-sink-mute @DEFAULT_SINK@",
+        "Mute: yes",
+        "pactl set-sink-volume @DEFAULT_SINK@ {d}%",
+        "pactl set-sink-mute @DEFAULT_SINK@ toggle",
+    ),
+    shellRung("amixer get Master", "", "[off]", "amixer set Master {d}%", "amixer set Master toggle"),
+    alsa_rung,
+};
 
 const State = struct {
     alsa: ?native_alsa.Master = null,
@@ -114,7 +124,7 @@ const State = struct {
     reachable: ?bool = null,
     chain: Ladder = .{ .backends = &rungs, .retry_ms = reprobe_interval_ms, .tolerance = 1, .early = pulseEarly },
 };
-var g: State = .{};
+var volumeState: State = .{};
 
 pub const Probe = struct { walk: bool };
 
@@ -156,16 +166,16 @@ pub fn pulseServerReachable(server: []const u8) bool {
 }
 
 fn pulseEarly(now: i64, failed_at_ms: i64, _: i64) bool {
-    if (g.reachable == null) {
-        g.reachable = pulseReachable();
-        g.recheck_at_ms = now + reprobe_interval_ms;
+    if (volumeState.reachable == null) {
+        volumeState.reachable = pulseReachable();
+        volumeState.recheck_at_ms = now + reprobe_interval_ms;
         return false;
     }
-    if (now < g.recheck_at_ms) return false;
+    if (now < volumeState.recheck_at_ms) return false;
     const reachable = pulseReachable();
-    const walk = probeDecision(now, failed_at_ms, g.recheck_at_ms, g.reachable, reachable).walk;
-    g.recheck_at_ms = now + reprobe_interval_ms;
-    g.reachable = reachable;
+    const walk = probeDecision(now, failed_at_ms, volumeState.recheck_at_ms, volumeState.reachable, reachable).walk;
+    volumeState.recheck_at_ms = now + reprobe_interval_ms;
+    volumeState.reachable = reachable;
     return walk;
 }
 
@@ -185,20 +195,20 @@ pub fn parsePercent(out: []const u8) ?u8 {
 }
 
 fn accept(r: Reading) bool {
-    const changed = !g.has_value or g.pct != r.pct or g.muted != r.muted;
-    g.pct = r.pct;
-    g.muted = r.muted;
-    g.has_value = true;
-    g.warned = false;
+    const changed = !volumeState.has_value or volumeState.pct != r.pct or volumeState.muted != r.muted;
+    volumeState.pct = r.pct;
+    volumeState.muted = r.muted;
+    volumeState.has_value = true;
+    volumeState.warned = false;
     return changed;
 }
 
 fn readVolume() bool {
-    const reading = g.chain.read(core.monotonicMs()) orelse {
-        if (!g.warned) log.warn("volume: no usable backend (pactl, amixer and /dev/snd/controlC* all failed); {s}", .{if (g.has_value) "clearing the reading" else "showing MUTE"});
-        g.warned = true;
-        if (g.has_value and g.chain.retry_at_ms != 0) {
-            g.has_value = false;
+    const reading = volumeState.chain.read(core.monotonicMs()) orelse {
+        if (!volumeState.warned) log.warn("volume: no usable backend (pactl, amixer and /dev/snd/controlC* all failed); {s}", .{if (volumeState.has_value) "clearing the reading" else "showing MUTE"});
+        volumeState.warned = true;
+        if (volumeState.has_value and volumeState.chain.retry_at_ms != 0) {
+            volumeState.has_value = false;
             return true;
         }
         return false;
@@ -207,40 +217,40 @@ fn readVolume() bool {
 }
 
 fn commitCost() slider.CommitCost {
-    return if (g.chain.isImmediate()) .immediate else .rate_limited;
+    return if (volumeState.chain.isImmediate()) .immediate else .rate_limited;
 }
 
 fn write(w: slider.Write, v: u8) void {
     const pct = slider.clampPct(v);
     if (w == .preview) {
-        if (g.chain.writable()) g.pct = pct;
+        if (volumeState.chain.writable()) volumeState.pct = pct;
         return;
     }
-    const had_active = g.chain.active != null;
-    const ok = g.chain.write(.{ .pct = pct, .muted = g.muted });
+    const had_active = volumeState.chain.active != null;
+    const ok = volumeState.chain.write(.{ .pct = pct, .muted = volumeState.muted });
     if (ok) {
-        g.write_warned = false;
-        if (w == .apply) g.pct = pct;
+        volumeState.write_warned = false;
+        if (w == .apply) volumeState.pct = pct;
         return;
     }
     if (!had_active) return;
-    if (!g.write_warned) {
+    if (!volumeState.write_warned) {
         log.warn("volume: write failed; re-reading the sink", .{});
-        g.write_warned = true;
+        volumeState.write_warned = true;
     }
     // A failed write never accepted the optimistic value: re-read the real
     // sink, or clear presence when the ladder cannot answer.
-    if (!readVolume() and g.chain.active == null and g.has_value) g.has_value = false;
+    if (!readVolume() and volumeState.chain.active == null and volumeState.has_value) volumeState.has_value = false;
 }
 
 fn toggleMute() void {
-    if (g.chain.active == null) return;
-    const ok = g.chain.secondary(.{ .pct = g.pct, .muted = g.muted });
+    if (volumeState.chain.active == null) return;
+    const ok = volumeState.chain.secondary(.{ .pct = volumeState.pct, .muted = volumeState.muted });
     if (ok) {
-        g.write_warned = false;
-    } else if (!g.write_warned) {
+        volumeState.write_warned = false;
+    } else if (!volumeState.write_warned) {
         log.warn("volume: mute toggle failed; re-reading the sink", .{});
-        g.write_warned = true;
+        volumeState.write_warned = true;
     }
     // Re-read whether the toggle succeeded or fell through, so the display
     // follows the sink and clears presence if no backend answers.
@@ -248,32 +258,32 @@ fn toggleMute() void {
 }
 
 pub fn label(config: *const bar_config.Config, buf: []u8) drawing.Label {
-    const muted = g.muted or !g.has_value;
+    const muted = volumeState.muted or !volumeState.has_value;
     const fmt = if (muted)
         (config.volume_muted_format orelse default_muted_format)
     else
         (config.volume_format orelse default_format);
-    return drawing.renderLineValue(fmt, g.pct, if (muted) "mute" else "unmute", buf);
+    return drawing.renderLineValue(fmt, volumeState.pct, if (muted) "mute" else "unmute", buf);
 }
 
 pub fn setDisplayForTest(pct: u8, muted: bool) void {
-    g.pct = pct;
-    g.muted = muted;
-    g.has_value = true;
+    volumeState.pct = pct;
+    volumeState.muted = muted;
+    volumeState.has_value = true;
 }
 
 pub fn clearValueForTest() void {
-    g.has_value = false;
+    volumeState.has_value = false;
 }
 
 pub fn setRungsForTest(backends: []const Backend) void {
-    g.chain.reset();
-    g.chain.backends = backends;
+    volumeState.chain.reset();
+    volumeState.chain.backends = backends;
 }
 
 pub fn restoreRungsForTest() void {
     closeAlsa();
-    g = .{};
+    volumeState = .{};
 }
 
 pub fn latchStubForTest(immediate: ?bool) void {
@@ -290,19 +300,31 @@ pub fn latchStubForTest(immediate: ?bool) void {
         const imm: Backend = .{ .read = stubRead, .write = stubWrite, .secondary = stubSecondary, .immediate = true };
         const lazy: Backend = .{ .read = stubRead, .write = stubWrite, .secondary = stubSecondary };
     };
-    if (immediate) |i| g.chain.latch(if (i) &Stub.imm else &Stub.lazy) else g.chain.reset();
+    if (immediate) |i| volumeState.chain.latch(if (i) &Stub.imm else &Stub.lazy) else volumeState.chain.reset();
 }
 
 fn currentLevel() ?u8 {
-    return if (g.has_value) g.pct else null;
+    return if (volumeState.has_value) volumeState.pct else null;
 }
 
 fn writable() bool {
-    return g.chain.writable();
+    return volumeState.chain.writable();
 }
 
 fn readIntervalMsFromConfig() i64 {
     return core.getState().config.bar.volume_read_interval_ms;
 }
 
-pub const sub: slider.Sub = .{ .name = "volume", .read_interval_ms = 5000, .read_interval_ms_of = readIntervalMsFromConfig, .level = currentLevel, .writable = writable, .read = readVolume, .write = write, .commit_cost = commitCost, .label = label, .secondary = toggleMute, .probeNaturalWidth = 56 };
+pub const sub: slider.Sub = .{
+    .name = "volume",
+    .read_interval_ms = 5000,
+    .read_interval_ms_of = readIntervalMsFromConfig,
+    .level = currentLevel,
+    .writable = writable,
+    .read = readVolume,
+    .write = write,
+    .commit_cost = commitCost,
+    .label = label,
+    .secondary = toggleMute,
+    .probeNaturalWidth = 56,
+};

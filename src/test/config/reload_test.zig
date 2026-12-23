@@ -37,6 +37,14 @@ test "decide: a successful user-sourced load applies" {
     try testing.expectEqual(reload.Decision.apply_new, reload.decide(true, .user));
 }
 
+test "decide: successful loads never take the keep-old failure arm" {
+    // handleConfigReload switches on decide after a successful load; the
+    // fail_keep_old arm there is only a defensive fallback, so neither user
+    // nor fallback sources may reach it once loaded.
+    try testing.expect(reload.decide(true, .user) != .fail_keep_old);
+    try testing.expect(reload.decide(true, .fallback) != .fail_keep_old);
+}
+
 test "decide: the decision table is pinned" {
     // A new or renamed arm must be a deliberate edit here AND at the
     // exhaustive switch in handleConfigReload: both fail loudly otherwise,

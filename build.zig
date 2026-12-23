@@ -11,6 +11,10 @@ const reserved_module_names = [_][]const u8{ "build_options", "fallback_toml", "
 fn lessStrings(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
+/// Resolve the build optimization mode. `-Doptimize` is authoritative; the
+/// legacy `-Drelease=true` compatibility option maps to `.fast` when
+/// `-Doptimize` is absent, and otherwise the runner's release mode is followed
+/// with `.fast` as the default shipped profile.
 fn resolveOptimize(b: *std.Build) std.builtin.OptimizeMode {
     if (b.option(std.builtin.OptimizeMode, "optimize", "Prioritize performance, safety, or binary size (default: ReleaseFast)")) |mode| return mode;
     if (b.option(bool, "release", "Optimize for end users (same as --release=fast)") orelse false) return .fast;
@@ -24,7 +28,59 @@ const Area = enum { pure, other, tests };
 const Import = struct { name: []const u8, module: *std.Build.Module };
 const CModules = struct { libc: *std.Build.Module, xcb: *std.Build.Module, xkb: *std.Build.Module };
 const UsrDirs = struct { lib: bool, include: bool };
-const SourceFile = struct { rel: []const u8, name: []const u8, mod: *std.Build.Module, area: Area, system: ?[]const u8, pub_module: bool = false, pub_segments: bool = false, pub_sub: bool = false, pub_binding: bool = false, gate: ?[]const u8 = null };
+const SourceFile = struct {
+    rel: []const u8,
+    name: []const u8,
+    mod: *std.Build.Module,
+    area: Area,
+    system: ?[]const u8,
+    pub_module: bool = false,
+    pub_segments: bool = false,
+    pub_sub: bool = false,
+    pub_binding: bool = false,
+    gate: ?[]const u8 = null,
+    x_gated: bool = false,
+};
+
+/// Records generated Zig sources under `.zig-cache/generated/` when
+/// `-Ddump-generated` is passed, so build failures in generated code can be
+/// inspected without reading the in-memory templates.
+const GeneratedDump = struct {
+    enabled: bool = false,
+    dir_ready: bool = false,
+    manifest: std.ArrayList(u8) = .empty,
+
+    fn record(self: *GeneratedDump, b: *std.Build, filename: []const u8, module_name: []const u8, generator: []const u8, source: []const u8) void {
+        if (!self.enabled) return;
+        const io = b.graph.io;
+        const root = b.root.root_dir.handle;
+        if (!self.dir_ready) {
+            root.createDirPath(io, ".zig-cache/generated") catch |err| {
+                std.debug.print("build: -Ddump-generated could not create .zig-cache/generated: {}\n", .{err});
+                self.enabled = false;
+                return;
+            };
+            self.dir_ready = true;
+        }
+        const rel = std.fmt.allocPrint(b.allocator, ".zig-cache/generated/{s}", .{filename}) catch return;
+        root.writeFile(io, .{ .sub_path = rel, .data = source }) catch |err| {
+            std.debug.print("build: -Ddump-generated could not write {s}: {}\n", .{ rel, err });
+            return;
+        };
+        self.manifest.appendSlice(b.allocator, std.fmt.allocPrint(b.allocator, "{s}\t{s}\t{s}\n", .{ module_name, rel, generator }) catch return) catch {};
+    }
+
+    fn finish(self: *GeneratedDump, b: *std.Build) void {
+        if (!self.enabled or !self.dir_ready) return;
+        const path = ".zig-cache/generated/manifest.txt";
+        b.root.root_dir.handle.writeFile(b.graph.io, .{ .sub_path = path, .data = self.manifest.items }) catch |err| {
+            std.debug.print("build: -Ddump-generated could not write {s}: {}\n", .{ path, err });
+            return;
+        };
+        std.debug.print("build: generated modules written to .zig-cache/generated/ (manifest: {s})\n", .{path});
+    }
+};
+var generated_dump: GeneratedDump = .{};
 const Package = struct { owner: []const u8, core: []const u8, subs: std.ArrayList([]const u8) = .empty, has_segments: bool = false };
 const Discovery = struct {
     files: []const SourceFile,
@@ -78,6 +134,8 @@ pub fn build(b: *std.Build) !void {
     const config_warn = b.option(bool, "config-warn", "Retain warn diagnostics for config scopes in release builds") orelse false;
     const bench_enabled = b.option(bool, "bench", "Run benchmark tests with full iteration counts") orelse false;
     const cursor_enabled = b.option(bool, "cursor", "Theme the root cursor via xcb-util-cursor") orelse true;
+    const dump_generated = b.option(bool, "dump-generated", "Write generated modules to .zig-cache/generated/ for inspection") orelse false;
+    generated_dump = .{ .enabled = dump_generated };
     const test_filter = b.option([]const u8, "test-filter", "Run only this *_test file (e.g. model_test)");
     const discovery = try discover(b, target, optimize);
     if (!featureOn(&discovery, "tiling") and !featureOn(&discovery, "floating")) @panic("hana requires at least one windowing paradigm: src/tiling/ or src/window/modules/floating.zig");
@@ -108,6 +166,7 @@ pub fn build(b: *std.Build) !void {
     try generateOwnerRegistries(b, &discovery, target, optimize, &generated);
     try generateSubsRegistries(b, &discovery, target, optimize, &generated);
     try addGenerated(&discovery, &generated, "composed", try buildComposedModule(b, &discovery, target, optimize));
+    generated_dump.finish(b);
     var gen_it = generated.valueIterator();
     while (gen_it.next()) |m| finalizeModule(m.*, optimize, has_usr);
     for (discovery.files) |*f| finalizeModuleLinked(f.mod, optimize, has_usr);
@@ -174,11 +233,37 @@ fn discover(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
             .system = systemOf(rel),
         };
         var lines = std.mem.splitScalar(u8, src, '\n');
+        var in_block_comment = false;
         while (lines.next()) |raw| {
-            const line = std.mem.trim(u8, raw, " \t\r");
+            var line = std.mem.trim(u8, raw, " \t\r");
             if (std.mem.startsWith(u8, line, "// build-gate:")) {
                 if (info.gate == null) info.gate = std.mem.trim(u8, line["// build-gate:".len..], " \t");
                 continue;
+            }
+            if (std.mem.startsWith(u8, line, "// x-gated:")) {
+                const value = std.mem.trim(u8, line["// x-gated:".len..], " \t");
+                if (std.mem.eql(u8, value, "true")) {
+                    info.x_gated = true;
+                } else if (!std.mem.eql(u8, value, "false")) {
+                    std.debug.print("Error: {s} has malformed x-gated directive '{s}' (expected true or false).\n", .{ rel, value });
+                    return error.InvalidXGatedDirective;
+                }
+                continue;
+            }
+            if (in_block_comment) {
+                const close = std.mem.indexOf(u8, line, "*/") orelse continue;
+                line = std.mem.trim(u8, line[close + 2 ..], " \t\r");
+                in_block_comment = false;
+                if (line.len == 0) continue;
+            }
+            if (std.mem.startsWith(u8, line, "/*")) {
+                if (std.mem.indexOf(u8, line[2..], "*/")) |close| {
+                    line = std.mem.trim(u8, line[2 + close + 2 ..], " \t\r");
+                    if (line.len == 0) continue;
+                } else {
+                    in_block_comment = true;
+                    continue;
+                }
             }
             if (std.mem.startsWith(u8, line, "//")) continue;
             if (declares(line, "module")) info.pub_module = true;
@@ -215,11 +300,29 @@ fn discover(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
         }
     }
     var packages: std.ArrayList(Package) = .empty;
-    var pit = pkg_map.valueIterator();
-    while (pit.next()) |agg| {
-        const ci = agg.core orelse continue;
+    var pit = pkg_map.iterator();
+    while (pit.next()) |entry| {
+        const package_name = entry.key_ptr.*;
+        const agg = entry.value_ptr;
+        var has_sub_siblings = false;
+        for (agg.siblings.items) |sib_name| {
+            const si = by_name.get(sib_name) orelse continue;
+            if (files.items[si].pub_sub) has_sub_siblings = true;
+        }
+        const ci = agg.core orelse {
+            // Deletion builds may remove only a package core while leaving
+            // addon files behind; those addons are inert without the core.
+            if (has_sub_siblings) std.debug.print("build: warning: package '{s}' has `pub const sub` files but no core module; ignoring orphaned add-ons\n", .{package_name});
+            continue;
+        };
         const core = files.items[ci];
-        if (!core.pub_binding) continue;
+        if (!core.pub_binding) {
+            if (has_sub_siblings) {
+                std.debug.print("Error: package core '{s}' has sub modules but does not declare `pub const Binding`.\n", .{core.rel});
+                return error.MissingPackageBinding;
+            }
+            continue;
+        }
         var pkg = Package{ .owner = agg.owner, .core = core.name, .has_segments = core.pub_segments };
         for (agg.siblings.items) |sib_name| {
             const si = by_name.get(sib_name) orelse continue;
@@ -265,6 +368,14 @@ fn walkSource(b: *std.Build, dir_path: []const u8, paths: *std.ArrayList([]const
         }
     }
 }
+/// Discovery convention: a hilariously small source scanner recognizes
+/// top-level declarations of the form
+/// `pub const module|segments|sub|Binding` followed by whitespace, `:`, or `=`
+/// on a trimmed, comment-free line. These opt a file into the generated
+/// owner/packages registries; helper files without such a declaration stay
+/// ordinary modules. Comment lines (`//`) and block comments (`/* ... */`) are
+/// ignored, and `// build-gate:` / `// x-gated:` directives live in line
+/// comments near the top of a file.
 fn declares(line: []const u8, comptime name: []const u8) bool {
     const needle = "pub const " ++ name;
     if (!std.mem.startsWith(u8, line, needle)) return false;
@@ -318,7 +429,12 @@ fn modulesPath(rel: []const u8) ?ModulesPath {
 }
 fn areaOf(rel: []const u8) Area {
     if (std.mem.startsWith(u8, rel, "src/test/")) return .tests;
-    if (std.mem.eql(u8, rel, "src/core/model.zig") or std.mem.eql(u8, rel, "src/core/display/scaling.zig") or std.mem.eql(u8, rel, "src/core/architecture/layout_port.zig") or std.mem.eql(u8, rel, "src/core/input/masks.zig") or std.mem.startsWith(u8, rel, "src/core/pure/") or std.mem.startsWith(u8, rel, "src/tiling/")) return .pure;
+    if (std.mem.eql(u8, rel, "src/core/model.zig") or
+        std.mem.eql(u8, rel, "src/core/display/scaling.zig") or
+        std.mem.eql(u8, rel, "src/core/architecture/layout_port.zig") or
+        std.mem.eql(u8, rel, "src/core/input/masks.zig") or
+        std.mem.startsWith(u8, rel, "src/core/pure/") or
+        std.mem.startsWith(u8, rel, "src/tiling/")) return .pure;
     if (std.mem.startsWith(u8, rel, "src/config/")) {
         if (std.mem.eql(u8, rel, "src/config/reload.zig") or std.mem.eql(u8, rel, "src/config/model_config.zig")) return .other;
         return .pure;
@@ -344,9 +460,22 @@ fn addGenerated(d: *const Discovery, generated: *std.StringHashMap(*std.Build.Mo
     }
     try generated.put(name, mod);
 }
-fn makeGeneratedModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, filename: []const u8, source: []const u8, imports: []const Import) *std.Build.Module {
+/// Builds a generated module from an embedded Zig template. The prelude names
+/// the generating function so a compile error points back to build.zig, and
+/// `-Ddump-generated` records the exact source under `.zig-cache/generated/`.
+fn makeGeneratedModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    filename: []const u8,
+    source: []const u8,
+    generator: []const u8,
+    imports: []const Import,
+) *std.Build.Module {
+    const decorated = std.fmt.allocPrint(b.allocator, "//! Generated by build.zig ({s}); inspect with -Ddump-generated.\n{s}", .{ generator, source }) catch source;
+    generated_dump.record(b, filename, std.fs.path.stem(filename), generator, decorated);
     const write = b.addWriteFiles();
-    const mod = b.createModule(.{ .root_source_file = write.add(filename, source), .target = target, .optimize = optimize });
+    const mod = b.createModule(.{ .root_source_file = write.add(filename, decorated), .target = target, .optimize = optimize });
     for (imports) |imp| mod.addImport(imp.name, imp.module);
     return mod;
 }
@@ -360,7 +489,7 @@ fn buildSurfacesModule(b: *std.Build, d: *const Discovery, build_opts: *std.Buil
     try imports.append(b.allocator, .{ .name = "build_options", .module = build_opts });
     if (d.by_name.get("bar")) |idx| try imports.append(b.allocator, .{ .name = "bar", .module = d.files[idx].mod });
     if (d.by_name.get("no_surfaces")) |idx| try imports.append(b.allocator, .{ .name = "no_surfaces", .module = d.files[idx].mod });
-    return makeGeneratedModule(b, target, optimize, "surfaces.zig", source, imports.items);
+    return makeGeneratedModule(b, target, optimize, "surfaces.zig", source, "buildSurfacesModule", imports.items);
 }
 fn buildLayoutProviderModule(b: *std.Build, d: *const Discovery, build_opts: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) !*std.Build.Module {
     const source =
@@ -373,7 +502,7 @@ fn buildLayoutProviderModule(b: *std.Build, d: *const Discovery, build_opts: *st
     try imports.append(b.allocator, .{ .name = "build_options", .module = build_opts });
     try imports.append(b.allocator, .{ .name = "layout_port", .module = try d.mod("layout_port") });
     if (d.by_name.get("tiling")) |idx| try imports.append(b.allocator, .{ .name = "tiling", .module = d.files[idx].mod });
-    return makeGeneratedModule(b, target, optimize, "layout_provider.zig", source, imports.items);
+    return makeGeneratedModule(b, target, optimize, "layout_provider.zig", source, "buildLayoutProviderModule", imports.items);
 }
 fn generateOwnerRegistries(b: *std.Build, d: *const Discovery, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, generated: *std.StringHashMap(*std.Build.Module)) !void {
     const owner_names = [_][]const u8{ "bar", "tiling", "window" };
@@ -416,7 +545,7 @@ fn generateOwnerRegistries(b: *std.Build, d: *const Discovery, target: std.Build
                 try imports.append(b.allocator, .{ .name = pkg.core, .module = try d.mod(pkg.core) });
             }
         }
-        const mod = makeGeneratedModule(b, target, optimize, b.fmt("{s}.zig", .{registry_name}), src.items, imports.items);
+        const mod = makeGeneratedModule(b, target, optimize, b.fmt("{s}.zig", .{registry_name}), src.items, "generateOwnerRegistries", imports.items);
         try addGenerated(d, generated, registry_name, mod);
     }
 }
@@ -430,7 +559,7 @@ fn generateSubsRegistries(b: *std.Build, d: *const Discovery, target: std.Build.
         var imports: std.ArrayList(Import) = .empty;
         try imports.append(b.allocator, .{ .name = pkg.core, .module = try d.mod(pkg.core) });
         for (pkg.subs.items) |sib| try imports.append(b.allocator, .{ .name = sib, .module = try d.mod(sib) });
-        const mod = makeGeneratedModule(b, target, optimize, b.fmt("{s}.zig", .{registry_name}), src.items, imports.items);
+        const mod = makeGeneratedModule(b, target, optimize, b.fmt("{s}.zig", .{registry_name}), src.items, "generateSubsRegistries", imports.items);
         try addGenerated(d, generated, registry_name, mod);
     }
 }
@@ -471,23 +600,52 @@ fn discoverFragments(b: *std.Build, d: *const Discovery) ![]ConfigFragment {
 fn buildComposedModule(b: *std.Build, d: *const Discovery, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) !*std.Build.Module {
     const fragments = try discoverFragments(b, d);
     var src: std.ArrayList(u8) = .empty;
-    try src.appendSlice(b.allocator, "const std = @import(\"std\");\nconst types = @import(\"types\");\nconst parser = @import(\"parser\");\nconst color = @import(\"color\");\nconst knob = @import(\"knob\");\nconst core_config = @import(\"core_config\");\n\n");
+    try src.appendSlice(b.allocator, "const std = @import(\"std\");\n" ++
+        "const types = @import(\"types\");\n" ++
+        "const parser = @import(\"parser\");\n" ++
+        "const color = @import(\"color\");\n" ++
+        "const knob = @import(\"knob\");\n" ++
+        "const core_config = @import(\"core_config\");\n\n");
     for (fragments) |f| try src.print(b.allocator, "const {s} = @import(\"{s}\");\n", .{ f.local, f.stem });
     try src.appendSlice(b.allocator, "\npub const Config = struct {\n    core: types.CoreConfig = .{},\n");
     for (fragments) |f| try src.print(b.allocator, "    {s}: {s}.Config = .{{}},\n", .{ f.owner, f.local });
-    try src.appendSlice(b.allocator, "    pub fn deinit(self: *Config, allocator: std.mem.Allocator) void {\n        self.core.deinit(allocator);\n");
+    try src.appendSlice(b.allocator, "    pub fn deinit(self: *Config, allocator: std.mem.Allocator) void {\n" ++
+        "        self.core.deinit(allocator);\n");
     for (fragments) |f| try src.print(b.allocator, "        self.{s}.deinit(allocator);\n", .{f.owner});
-    try src.appendSlice(b.allocator, "    }\n};\n\npub fn parse(allocator: std.mem.Allocator, doc: *parser.Document) !Config {\n    var cfg: Config = .{};\n    errdefer cfg.deinit(allocator);\n    color.collectPalette(doc);\n    cfg.core = try core_config.parse(allocator, doc);\n    try core_config.validate(&cfg.core);\n");
-    for (fragments) |f| try src.print(b.allocator, "    cfg.{0s} = try {1s}.parse(allocator, doc);\n    try {1s}.validate(&cfg.{0s});\n", .{ f.owner, f.local });
-    try src.appendSlice(b.allocator, "    return cfg;\n}\npub const knob_schema = knob.collectSchema(&.{\n    .{ .root = types.CoreConfig, .knobs = if (@hasDecl(core_config, \"knobs\")) &core_config.knobs else &[_]knob.Knob{} },\n");
+    try src.appendSlice(b.allocator, "    }\n};\n\n" ++
+        "pub fn parse(allocator: std.mem.Allocator, doc: *parser.Document) !Config {\n" ++
+        "    var cfg: Config = .{};\n" ++
+        "    errdefer cfg.deinit(allocator);\n" ++
+        "    color.collectPalette(doc);\n" ++
+        "    cfg.core = try core_config.parse(allocator, doc);\n" ++
+        "    try core_config.validate(&cfg.core);\n");
+    for (fragments) |f| try src.print(b.allocator, "    cfg.{0s} = try {1s}.parse(allocator, doc);\n" ++
+        "    try {1s}.validate(&cfg.{0s});\n" ++
+        "    if (@hasDecl({1s}, \"validateDocument\")) try {1s}.validateDocument(doc);\n", .{ f.owner, f.local });
+    try src.appendSlice(b.allocator, "    return cfg;\n}\n" ++
+        "pub const knob_schema = knob.collectSchema(&.{\n" ++
+        "    .{ .root = types.CoreConfig, .knobs = if (@hasDecl(core_config, \"knobs\")) &core_config.knobs else &[_]knob.Knob{} },\n");
     for (fragments) |f| try src.print(b.allocator, "    .{{ .root = {0s}.Config, .knobs = if (@hasDecl({0s}, \"knobs\")) &{0s}.knobs else &[_]knob.Knob{{}} }},\n", .{f.local});
-    try src.appendSlice(b.allocator, "});\npub const knob_schema_json = knob.schemaJson(knob_schema);\nfn aggregate(comptime decl: []const u8, comptime T: type) []const T {\n    @setEvalBranchQuota(50_000);\n    const frags = .{ core_config");
+    try src.appendSlice(b.allocator, "});\n" ++
+        "pub const knob_schema_json = knob.schemaJson(knob_schema);\n" ++
+        "fn aggregate(comptime decl: []const u8, comptime T: type) []const T {\n" ++
+        "    @setEvalBranchQuota(50_000);\n" ++
+        "    const frags = .{ core_config");
     for (fragments) |f| try src.print(b.allocator, ", {s}", .{f.local});
-    try src.appendSlice(b.allocator, " };\n    var out: []const T = &.{};\n    for (frags) |frag| {\n        if (@hasDecl(frag, decl)) out = out ++ @field(frag, decl);\n    }\n    return out;\n}\npub const known_section_names = aggregate(\"sections\", []const u8);\npub const known_section_prefix_names = aggregate(\"section_prefixes\", []const u8);\npub const inert_family_list = aggregate(\"inert_families\", types.InertFamily);\npub const accumulate_exempt_list = aggregate(\"accumulate_exempt\", types.SectionKey);\n");
+    try src.appendSlice(b.allocator, " };\n" ++
+        "    var out: []const T = &.{};\n" ++
+        "    for (frags) |frag| {\n" ++
+        "        if (@hasDecl(frag, decl)) out = out ++ @field(frag, decl);\n" ++
+        "    }\n" ++
+        "    return out;\n}\n" ++
+        "pub const known_section_names = aggregate(\"sections\", []const u8);\n" ++
+        "pub const known_section_prefix_names = aggregate(\"section_prefixes\", []const u8);\n" ++
+        "pub const inert_family_list = aggregate(\"inert_families\", types.InertFamily);\n" ++
+        "pub const accumulate_exempt_list = aggregate(\"accumulate_exempt\", types.SectionKey);\n");
     var imports: std.ArrayList(Import) = .empty;
     for ([_][]const u8{ "types", "parser", "color", "knob", "core_config" }) |name| try imports.append(b.allocator, .{ .name = name, .module = try d.mod(name) });
     for (fragments) |f| try imports.append(b.allocator, .{ .name = f.stem, .module = try d.mod(f.stem) });
-    return makeGeneratedModule(b, target, optimize, "composed.zig", src.items, imports.items);
+    return makeGeneratedModule(b, target, optimize, "composed.zig", src.items, "buildComposedModule", imports.items);
 }
 fn wireSourceModules(b: *std.Build, d: *const Discovery, generated: *const std.StringHashMap(*std.Build.Module), gen_names: []const []const u8, c: CModules) !void {
     const pure_generated = [_][]const u8{ "build_options", "fallback_toml", "composed", "layout_provider", "tiling_modules" };
@@ -549,7 +707,8 @@ fn systemAliases(b: *std.Build, d: *const Discovery, self_idx: usize, generated:
 }
 fn wireUnitTests(b: *std.Build, d: *const Discovery, cursor_enabled: bool, test_filter: ?[]const u8) !*std.Build.Step {
     const unit_test_step = b.step("test", "Run unit tests");
-    const x_gated_names = [_][]const u8{ "actions_test", "ewmh_test", "pipeline_test", "visibility_test", "borders_test", "struts_test" };
+    // X-gated test files declare `// x-gated: true` near the top; they
+    // serialize behind each other because each drives the same X server.
     var x_gated_run: ?*std.Build.Step = null;
     var filter_matched = false;
     for (d.files) |f| {
@@ -571,9 +730,6 @@ fn wireUnitTests(b: *std.Build, d: *const Discovery, cursor_enabled: bool, test_
             if (!std.mem.eql(u8, stem, want)) continue;
             filter_matched = true;
         }
-        const x_gated = for (x_gated_names) |g| {
-            if (std.mem.eql(u8, stem, g)) break true;
-        } else false;
         SystemLibraries.link(f.mod, featureOn(d, "bar"), cursor_enabled);
         if (d.by_name.get("diagnostics")) |di| f.mod.addImport("diagnostics", d.files[di].mod);
         const t = b.addTest(.{ .root_module = f.mod, .test_runner = .{ .path = b.path("dev/scripts/test_runner.zig"), .mode = .server } });
@@ -582,7 +738,7 @@ fn wireUnitTests(b: *std.Build, d: *const Discovery, cursor_enabled: bool, test_
         const one_desc = std.fmt.allocPrint(b.allocator, "Run only {s}.zig", .{stem}) catch @panic("oom");
         b.step(one_name, one_desc).dependOn(&run.step);
         unit_test_step.dependOn(&run.step);
-        if (x_gated) {
+        if (f.x_gated) {
             if (x_gated_run) |prev| run.step.dependOn(prev);
             x_gated_run = &run.step;
         }
@@ -606,6 +762,7 @@ fn buildFallbackTomlModule(b: *std.Build, content: ?[]const u8, target: std.Buil
     const write = b.addWriteFiles();
     if (content) |toml| _ = write.add("fallback.toml", toml);
     const stub = if (content != null) "pub const content: []const u8 = @embedFile(\"fallback.toml\");\n" else "pub const content: []const u8 = \"\";\n";
+    generated_dump.record(b, "fallback_toml.zig", "fallback_toml", "buildFallbackTomlModule", stub);
     return b.createModule(.{ .root_source_file = write.add("fallback_toml.zig", stub), .target = target, .optimize = optimize });
 }
 fn buildCModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, has_usr: UsrDirs) CModules {
@@ -640,6 +797,10 @@ fn finalizeModuleLinked(mod: *std.Build.Module, optimize: std.builtin.OptimizeMo
     mod.link_libc = true;
     finalizeModule(mod, optimize, has_usr);
 }
+// build.zig.zon is parsed locally only for the system-library list: the build
+// API has no direct access to the manifest's `.links`, so we mirror just the
+// fields this build consumes. Field mismatches or malformed TOML fail through
+// std.zon's diagnostics; an empty `.links` list is rejected by loadLinks.
 const SystemLibraries = struct {
     var links: []const []const u8 = &.{};
     const Name = enum { hana };

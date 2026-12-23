@@ -92,8 +92,8 @@ fn createBar(m: Metrics, y_pos: i16) !BarSetup {
     const dc = try barwin.createDrawContext(setup, height, m.font_size);
     errdefer dc.deinit();
     log.info("Bar transparency: {s}", .{if (setup.has_argb) "enabled (ARGB)" else "disabled (opaque)"});
-    const st = try State.init(cs.alloc, cs.conn, setup.win_id, setup.colormap, cs.screen.width_in_pixels, height, dc, cs.config.bar);
-    return .{ .setup = setup, .state = st };
+    const barState = try State.init(cs.alloc, cs.conn, setup.win_id, setup.colormap, cs.screen.width_in_pixels, height, dc, cs.config.bar);
+    return .{ .setup = setup, .state = barState };
 }
 
 // Lifecycle
@@ -352,27 +352,28 @@ pub fn updateClock() void {
     render.drawClockOnly(s);
 }
 
-pub const Surfaces = struct {
-    init: *const fn () anyerror!void,
-    deinit: *const fn () void,
-    // Event-loop hooks.
-    handleExpose: *const fn (*const xcb.xcb_expose_event_t) void,
-    updateIfDirty: *const fn () void,
-    pollTimeoutMs: *const fn () ?i32,
-    onPollWakeup: *const fn () void,
-    updateClock: *const fn () void,
-    onReload: *const fn () void,
-    chromeHandleKeypress: *const fn (*const xcb.xcb_key_press_event_t, u32, ?*const types.Action) bool,
-    isBarWindow: *const fn (u32) bool,
-    handleButtonPress: *const fn (*const xcb.xcb_button_press_event_t) void,
-    handleButtonMotion: *const fn (*const xcb.xcb_motion_notify_event_t) void,
-    handleButtonRelease: *const fn (*const xcb.xcb_button_release_event_t) void,
-    setBarState: *const fn (types.Action) void,
-    updateBarVisibilityForWorkspace: *const fn (u8) void,
-    hideBarForFullscreen: *const fn () void,
-    toggleBarSegmentAnchor: *const fn () void,
-    barForcedHiddenByFullscreen: ?*const fn (*const model.Model, u8) bool,
-    chromeToggleOverlay: *const fn () void,
-};
+const surfaces_port = @import("surfaces_port");
 
-pub const surfaces = Surfaces{ .init = init, .deinit = deinit, .handleExpose = input_events.handleExpose, .updateIfDirty = updateIfDirty, .pollTimeoutMs = pollTimeoutMs, .onPollWakeup = onPollWakeup, .updateClock = updateClock, .onReload = reload, .chromeHandleKeypress = chromeHandleKeypress, .isBarWindow = isBarWindow, .handleButtonPress = input_events.handleButtonPress, .handleButtonMotion = input_events.handleButtonMotion, .handleButtonRelease = input_events.handleButtonRelease, .setBarState = setBarState, .hideBarForFullscreen = hideBarForFullscreen, .updateBarVisibilityForWorkspace = updateBarVisibilityForWorkspace, .toggleBarSegmentAnchor = toggleBarSegmentAnchor, .barForcedHiddenByFullscreen = visibility.barForcedHiddenByFullscreen, .chromeToggleOverlay = chromeToggleOverlay };
+pub const Surfaces = surfaces_port.Surfaces;
+
+pub const surfaces = Surfaces{
+    .init = init,
+    .deinit = deinit,
+    .handleExpose = input_events.handleExpose,
+    .updateIfDirty = updateIfDirty,
+    .pollTimeoutMs = pollTimeoutMs,
+    .onPollWakeup = onPollWakeup,
+    .updateClock = updateClock,
+    .onReload = reload,
+    .chromeHandleKeypress = chromeHandleKeypress,
+    .isBarWindow = isBarWindow,
+    .handleButtonPress = input_events.handleButtonPress,
+    .handleButtonMotion = input_events.handleButtonMotion,
+    .handleButtonRelease = input_events.handleButtonRelease,
+    .setBarState = setBarState,
+    .hideBarForFullscreen = hideBarForFullscreen,
+    .updateBarVisibilityForWorkspace = updateBarVisibilityForWorkspace,
+    .toggleBarSegmentAnchor = toggleBarSegmentAnchor,
+    .barForcedHiddenByFullscreen = visibility.barForcedHiddenByFullscreen,
+    .chromeToggleOverlay = chromeToggleOverlay,
+};

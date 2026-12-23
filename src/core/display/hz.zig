@@ -81,7 +81,15 @@ const CachedMode = struct { id: xcb.xcb_randr_mode_t, hz: f64 };
 
 var state: State = .{};
 
-const State = struct { rate_hz: f64 = default_hz, randr_first_event: u8 = 0, initialized: bool = false, last_redetect_ns: u64 = 0, redetect_pending: bool = false, cached_modes: [max_cached_modes]CachedMode = undefined, cached_mode_count: usize = 0 };
+const State = struct {
+    rate_hz: f64 = default_hz,
+    randr_first_event: u8 = 0,
+    initialized: bool = false,
+    last_redetect_ns: u64 = 0,
+    redetect_pending: bool = false,
+    cached_modes: [max_cached_modes]CachedMode = undefined,
+    cached_mode_count: usize = 0,
+};
 
 fn cacheModes(modes: []xcb.xcb_randr_mode_info_t) void {
     if (modes.len > max_cached_modes) {

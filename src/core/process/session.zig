@@ -12,7 +12,7 @@ const port = @import("layout_port");
 const pipeline_mod = @import("pipeline");
 const window_mods = @import("window_modules").modules;
 
-const MAX_WS = model.max_workspaces;
+const max_ws = model.max_workspaces;
 
 const handoff_version: u32 = 5;
 
@@ -44,7 +44,7 @@ pub const WindowRecord = struct { win: u32, mask: model.Mask, anchor: model.Base
 
 const WsRecord = struct { params: model.LayoutParams, tiled: []const u32, mru: []const u32 };
 
-const StateFile = struct { version: u32, current: u8, focused: ?u32, all_view_active: bool, all_view_params: model.LayoutParams = .{}, all_view_params_seeded: bool = false, workspaces: [MAX_WS]WsRecord, windows: []const WindowRecord };
+const StateFile = struct { version: u32, current: u8, focused: ?u32, all_view_active: bool, all_view_params: model.LayoutParams = .{}, all_view_params_seeded: bool = false, workspaces: [max_ws]WsRecord, windows: []const WindowRecord };
 
 var loaded_parsed: ?std.json.Parsed(StateFile) = null;
 
@@ -71,7 +71,7 @@ pub fn discardOrphan(alloc: std.mem.Allocator) void {
 const Snapshot = struct {
     allocator: std.mem.Allocator,
     windows: []WindowRecord,
-    workspaces: [MAX_WS]WsRecord,
+    workspaces: [max_ws]WsRecord,
     ws_filled: usize,
 
     fn deinit(self: *Snapshot) void {
@@ -115,7 +115,7 @@ fn saveSnapshot(allocator: std.mem.Allocator, m: *const model.Model) !Snapshot {
         snap.ws_filled = i + 1;
     }
     // The loader reads the whole fixed-size workspace array; a short fill is a bug.
-    std.debug.assert(snap.ws_filled == MAX_WS);
+    std.debug.assert(snap.ws_filled == max_ws);
     return snap;
 }
 
@@ -153,6 +153,8 @@ fn atomicWrite(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8
     const file = blk: {
         const attempt = createExclusive(io, tmp) catch |err| switch (err) {
             error.PathAlreadyExists => {
+                // Stale temp from a crashed run: remove it best-effort; the
+                // exclusive create below still fails cleanly if it remains.
                 std.Io.Dir.deleteFileAbsolute(io, tmp) catch {};
                 break :blk try createExclusive(io, tmp);
             },
@@ -160,6 +162,7 @@ fn atomicWrite(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8
         };
         break :blk attempt;
     };
+    // Cleanup is best-effort; the original write/rename error is what matters.
     errdefer std.Io.Dir.deleteFileAbsolute(io, tmp) catch {};
     defer file.close(io);
     try file.writeStreamingAll(io, bytes);
@@ -177,7 +180,16 @@ pub fn save(allocator: std.mem.Allocator, m: *const model.Model, path: []const u
     var snap = try saveSnapshot(allocator, m);
     defer snap.deinit();
     // Snapshot OWNS duped records + blobs; StateFile is the pure wire value.
-    const state = StateFile{ .version = handoff_version, .current = @intCast(m.current.index), .focused = m.focused, .all_view_active = m.all_view_active, .all_view_params = m.all_view_params, .all_view_params_seeded = m.all_view_params_seeded, .workspaces = snap.workspaces, .windows = snap.windows };
+    const state = StateFile{
+        .version = handoff_version,
+        .current = @intCast(m.current.index),
+        .focused = m.focused,
+        .all_view_active = m.all_view_active,
+        .all_view_params = m.all_view_params,
+        .all_view_params_seeded = m.all_view_params_seeded,
+        .workspaces = snap.workspaces,
+        .windows = snap.windows,
+    };
     var aw: std.Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
     try std.json.Stringify.value(state, .{ .whitespace = .indent_2 }, &aw.writer);
@@ -242,7 +254,7 @@ fn dropAlreadyListed(list: anytype, earlier: []const model.WsState) void {
 }
 
 fn restoreLayoutParams(p: *model.LayoutParams) void {
-    const restored = layout.status(p.kind);
+    const restored = layout.query.status(p.kind);
     if (restored.active) {
         const vc = restored.variant_count;
         if (p.variant_idx >= vc) {
@@ -251,9 +263,9 @@ fn restoreLayoutParams(p: *model.LayoutParams) void {
         }
         return;
     }
-    if (layout.count > 0) {
+    if (layout.query.count > 0) {
         const fallback = resumableDefaultKind();
-        log.warn("handoff: restoring persisted layout kind {} which no longer resolves ({} registered); using default kind {}", .{ p.kind, layout.count, fallback });
+        log.warn("handoff: restoring persisted layout kind {} which no longer resolves ({} registered); using default kind {}", .{ p.kind, layout.query.count, fallback });
         p.kind = fallback;
         p.variant_idx = 0;
     }
@@ -270,7 +282,7 @@ pub fn applyModelLevel(m: *model.Model) void {
         if (r.covering_ws) |cws| e.covering_ws = cws;
     }
 
-    if (f.current < MAX_WS) m.current = model.WSId.fromIndex(f.current);
+    if (f.current < max_ws) m.current = model.WSId.fromIndex(f.current);
     m.all_view_active = f.all_view_active;
     // Focus is authoritative: clear it when the persisted focus is absent or
     // its window did not survive.

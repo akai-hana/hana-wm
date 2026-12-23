@@ -3,6 +3,7 @@
 const std = @import("std");
 const log = std.log.scoped(.knob);
 const parser = @import("parser");
+const parse_value = @import("value");
 const types = @import("types");
 const scaling = @import("scaling");
 const color = @import("color");
@@ -23,7 +24,21 @@ pub fn knobGated(places: []const Placement, target: []const u8, kind: Kind, requ
 
 pub const EnumRead = struct { T: type, ci: bool = false, warn: bool = false, default_label: []const u8 = "" };
 
-pub const Kind = union(enum) { b, int: struct { T: type, min: ?comptime_int = null, max: ?comptime_int = null }, scalable: f32, scalable_free, auto_scalable, color, color_from: []const u8, color_opt: []const u8, ratio, ratio_strict, str, opt_float: struct { min: f32, max: f32 }, enum_read: EnumRead };
+pub const Kind = union(enum) {
+    b,
+    int: struct { T: type, min: ?comptime_int = null, max: ?comptime_int = null },
+    scalable: f32,
+    scalable_free,
+    auto_scalable,
+    color,
+    color_from: []const u8,
+    color_opt: []const u8,
+    ratio,
+    ratio_strict,
+    str,
+    opt_float: struct { min: f32, max: f32 },
+    enum_read: EnumRead,
+};
 
 pub const Knob = struct { places: []const Placement, target: []const u8, kind: Kind, requires: []const u8 = "", copy_when_absent: bool = false, needs: []const []const u8 = &.{} };
 
@@ -143,7 +158,7 @@ fn getInRange(comptime T: type, section: *parser.Section, key: []const u8, defau
             else => @compileError("Unsupported type: " ++ @typeName(T)),
         }
     }
-    const i = section.getAsOrWarn(i64, key) orelse return default;
+    const i = parse_value.getAsOrWarn(section, i64, key) orelse return default;
     // Check the type's span before casting so @intCast cannot trap.
     const lo: i64 = std.math.minInt(T);
     const hi: i64 = @min(std.math.maxInt(T), std.math.maxInt(i64));
@@ -156,7 +171,7 @@ fn getInRange(comptime T: type, section: *parser.Section, key: []const u8, defau
 }
 
 fn getScalableInRange(section: *parser.Section, key: []const u8, default: ?types.ScalableValue, min: f32, comptime fallback_label: []const u8) ?types.ScalableValue {
-    const val = section.getAsOrWarn(types.ScalableValue, key) orelse return default;
+    const val = parse_value.getAsOrWarn(section, types.ScalableValue, key) orelse return default;
     if (val.value < min) {
         log.warn("Value for '{s}' ({d}) below minimum ({d}), using {s}", .{ key, val.value, min, fallback_label });
         return default;
@@ -166,7 +181,7 @@ fn getScalableInRange(section: *parser.Section, key: []const u8, default: ?types
 
 fn getRatio(comptime ints_are_percent: bool, section: *parser.Section, key: []const u8, default: f32) f32 {
     const val = section.get(key) orelse return default;
-    if (val.asScalar(i64)) |i| {
+    if (parse_value.asScalar(val, i64)) |i| {
         if (comptime ints_are_percent) {
             if (i < 0 or i > 100) {
                 log.warn("Invalid {s} value {} (must be 0-100), using default", .{ key, i });
@@ -181,7 +196,7 @@ fn getRatio(comptime ints_are_percent: bool, section: *parser.Section, key: []co
         log.warn("{s} value {d} is a bare integer; write a ratio (0.0-1.0) or a percentage (0-100%), using default", .{ key, i });
         return default;
     }
-    if (val.asScalar(types.ScalableValue)) |s| {
+    if (parse_value.asScalar(val, types.ScalableValue)) |s| {
         const f = scaling.asRatio(s);
         if (f < 0.0 or f > 1.0) {
             log.warn("Invalid {s} value {d} (must be 0.0-1.0 or 0-100%), using default", .{ key, f });
@@ -189,7 +204,7 @@ fn getRatio(comptime ints_are_percent: bool, section: *parser.Section, key: []co
         }
         return f;
     }
-    if (val.asScalar([]const u8)) |str|
+    if (parse_value.asScalar(val, []const u8)) |str|
         log.warn("{s} value '{s}' is quoted; write it unquoted (e.g. {s} = 0.5), using default", .{ key, str, key })
     else if (val != .array)
         log.warn("{s} expects a number or ratio, got an unreadable value; using default", .{key});
@@ -216,10 +231,10 @@ pub fn applyAll(comptime CfgT: type, doc: *parser.Document, allocator: std.mem.A
         };
         const p = walkPtr(CfgT, cfg, k.target);
         switch (k.kind) {
-            .b => if (hit) |h| set(p, h.sec.getAsOrWarn(bool, h.key) orelse p.*),
+            .b => if (hit) |h| set(p, parse_value.getAsOrWarn(h.sec, bool, h.key) orelse p.*),
             .int => |spec| if (hit) |h| set(p, getInRange(spec.T, h.sec, h.key, p.*, spec.min, spec.max)),
             .scalable => |min| if (hit) |h| set(p, getScalableInRange(h.sec, h.key, p.*, min, "default") orelse p.*),
-            .scalable_free => if (hit) |h| set(p, h.sec.getAsOrWarn(types.ScalableValue, h.key) orelse p.*),
+            .scalable_free => if (hit) |h| set(p, parse_value.getAsOrWarn(h.sec, types.ScalableValue, h.key) orelse p.*),
             .auto_scalable => if (hit) |h| set(p, getScalableInRange(h.sec, h.key, null, 0, "auto")),
             .color => if (hit) |h| if (h.sec.get(h.key)) |val| set(p, color.getColorFromValue(h.key, val, p.*, palette)),
             .color_from => |sibling| {
@@ -229,14 +244,14 @@ pub fn applyAll(comptime CfgT: type, doc: *parser.Document, allocator: std.mem.A
             .color_opt => |sibling| if (hit) |h| if (h.sec.get(h.key)) |val| set(p, color.getColorFromValue(h.key, val, walkVal(CfgT, cfg, sibling), palette)),
             .ratio => if (hit) |h| set(p, getRatio(true, h.sec, h.key, p.*)),
             .ratio_strict => if (hit) |h| set(p, getRatio(false, h.sec, h.key, p.*)),
-            .str => if (hit) |h| if (h.sec.getAsOrWarn([]const u8, h.key)) |val| try assignStr(allocator, p, val),
+            .str => if (hit) |h| if (parse_value.getAsOrWarn(h.sec, []const u8, h.key)) |val| try assignStr(allocator, p, val),
             .opt_float => |spec| if (hit) |h| {
-                if (h.sec.getAsOrWarn(f32, h.key)) |v| {
+                if (parse_value.getAsOrWarn(h.sec, f32, h.key)) |v| {
                     if (v < spec.min or v > spec.max) log.warn("{s}.{s} = {d} is outside {d}..{d}; ignoring and detecting instead", .{ h.sec.name, h.key, v, spec.min, spec.max }) else set(p, v);
                 }
             },
             .enum_read => |er| if (hit) |h| {
-                if (h.sec.getAsOrWarn([]const u8, h.key)) |s| {
+                if (parse_value.getAsOrWarn(h.sec, []const u8, h.key)) |s| {
                     const parsed = if (er.ci) types.enumFromString(er.T, s) else std.meta.stringToEnum(er.T, s);
                     if (parsed) |v| set(p, v) else if (er.warn) log.warn("Unknown {s} '{s}', using default '{s}'", .{ h.key, s, er.default_label });
                 }

@@ -14,17 +14,54 @@ pub const IndicatorLocation = enum {
     down_left,
     down_right,
 
-    pub const string_map = std.StaticStringMap(IndicatorLocation).initComptime(.{ .{ "up", .up }, .{ "down", .down }, .{ "left", .left }, .{ "right", .right }, .{ "up-left", .up_left }, .{ "up_left", .up_left }, .{ "left-up", .up_left }, .{ "left_up", .up_left }, .{ "up-right", .up_right }, .{ "up_right", .up_right }, .{ "right-up", .up_right }, .{ "right_up", .up_right }, .{ "down-left", .down_left }, .{ "down_left", .down_left }, .{ "left-down", .down_left }, .{ "left_down", .down_left }, .{ "down-right", .down_right }, .{ "down_right", .down_right }, .{ "right-down", .down_right }, .{ "right_down", .down_right } });
+    pub const string_map = std.StaticStringMap(IndicatorLocation).initComptime(.{
+        .{ "up", .up },
+        .{ "down", .down },
+        .{ "left", .left },
+        .{ "right", .right },
+        .{ "up-left", .up_left },
+        .{ "up_left", .up_left },
+        .{ "left-up", .up_left },
+        .{ "left_up", .up_left },
+        .{ "up-right", .up_right },
+        .{ "up_right", .up_right },
+        .{ "right-up", .up_right },
+        .{ "right_up", .up_right },
+        .{ "down-left", .down_left },
+        .{ "down_left", .down_left },
+        .{ "left-down", .down_left },
+        .{ "left_down", .down_left },
+        .{ "down-right", .down_right },
+        .{ "down_right", .down_right },
+        .{ "right-down", .down_right },
+        .{ "right_down", .down_right },
+    });
 };
 
 pub const BarScreenPosition = enum {
     top,
     bottom,
 
-    pub const string_map = std.StaticStringMap(BarScreenPosition).initComptime(.{ .{ "top", .top }, .{ "bottom", .bottom } });
+    pub const string_map = std.StaticStringMap(BarScreenPosition).initComptime(.{
+        .{ "top", .top },
+        .{ "bottom", .bottom },
+    });
 };
 
 pub const BarSegmentAnchor = enum { left, center, right };
+
+/// Fixed left/center/right layout column vocabulary shared by parsing and
+/// segment-name validation.
+pub const LayoutAnchor = struct {
+    name: []const u8,
+    position: BarSegmentAnchor,
+    default_seg: []const u8,
+};
+pub const layout_anchors = [_]LayoutAnchor{
+    .{ .name = "left", .position = .left, .default_seg = "workspaces" },
+    .{ .name = "center", .position = .center, .default_seg = "title" },
+    .{ .name = "right", .position = .right, .default_seg = "clock" },
+};
 
 pub const BarLayout = struct {
     position: BarSegmentAnchor,
@@ -103,11 +140,11 @@ pub fn freeSegmentMaps(cfg: *Config, allocator: std.mem.Allocator) void {
     freeSegmentMap(SegmentProps, &cfg.segment_props, allocator);
 }
 
-inline fn freeOwnedStrings(self: *Config, allocator: std.mem.Allocator) void {
-    const info = @typeInfo(Config).@"struct";
-    inline for (info.field_names, info.field_types) |name, T| {
-        if (T == ?[]const u8) if (@field(self, name)) |s| allocator.free(s);
-    }
+/// Frees an allocator-owned optional string and clears the field so repeated
+/// cleanup cannot free it twice.
+inline fn freeOptionalString(field: *?[]const u8, allocator: std.mem.Allocator) void {
+    if (field.*) |s| allocator.free(s);
+    field.* = null;
 }
 
 pub const Config = struct {
@@ -170,11 +207,23 @@ pub const Config = struct {
     transparency: f32 = 1.0,
 
     pub fn deinit(self: *Config, allocator: std.mem.Allocator) void {
+        // Explicit ownership groups: adding an owned field requires adding it
+        // to exactly one group below.
         types.freeStrings(&self.workspace_icons, allocator, types.free_storage);
         types.freeStrings(&self.fonts, allocator, types.free_storage);
         freeBarLayouts(&self.layout, allocator, types.free_storage);
         freeSegmentMaps(self, allocator);
-        freeOwnedStrings(self, allocator);
+
+        // Optional strings duped by config parsing (and legacy aliases such as
+        // `drun_prompt`, which map onto the same fields).
+        freeOptionalString(&self.indicator_focused, allocator);
+        freeOptionalString(&self.indicator_unfocused, allocator);
+        freeOptionalString(&self.clock_format, allocator);
+        freeOptionalString(&self.volume_format, allocator);
+        freeOptionalString(&self.volume_muted_format, allocator);
+        freeOptionalString(&self.brightness_format, allocator);
+        freeOptionalString(&self.brightness_device, allocator);
+        freeOptionalString(&self.run_prompt, allocator);
     }
 
     pub inline fn runBg(self: *const Config) types.Color {

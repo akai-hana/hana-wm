@@ -31,6 +31,8 @@
 //!   exactly (the behavioural audit of that list is the display-free
 //!   ewmh_supported_test).
 
+// x-gated: true
+
 const std = @import("std");
 const core = @import("core");
 const model = @import("model");

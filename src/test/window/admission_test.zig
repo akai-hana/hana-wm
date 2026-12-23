@@ -92,17 +92,17 @@ test "admission spawn placement: fifo -> head (0), lifo -> tail (null)" {
 
     // fifo variant active: a spawn reorders to the head slot.
     m.ws[home.index].params = .{ .kind = ms_kind, .variant_idx = fifo_v };
-    try testing.expectEqual(@as(?usize, 0), layout.spawnHeadSlot(&m, home));
+    try testing.expectEqual(@as(?usize, 0), layout.geometry.spawnHeadSlot(&m, home));
 
     // lifo variant active: no reorder; the new window appends at the tail.
     m.ws[home.index].params = .{ .kind = ms_kind, .variant_idx = lifo_v };
-    try testing.expectEqual(@as(?usize, null), layout.spawnHeadSlot(&m, home));
+    try testing.expectEqual(@as(?usize, null), layout.geometry.spawnHeadSlot(&m, home));
 
     // fifo but only one window (or none): nothing to displace, no reorder.
     m.ws[home.index].params = .{ .kind = ms_kind, .variant_idx = fifo_v };
     m.ws[home.index].tiled_order.clear();
     try testing.expect(m.ws[home.index].tiled_order.append(10));
-    try testing.expectEqual(@as(?usize, null), layout.spawnHeadSlot(&m, home));
+    try testing.expectEqual(@as(?usize, null), layout.geometry.spawnHeadSlot(&m, home));
 }
 
 // Under all-view the layout places every visible window, so the fifo head
@@ -127,11 +127,11 @@ test "admission spawn placement: all-view fifo counts every visible window" {
     m.ws[home.index].params = .{ .kind = ms_kind, .variant_idx = fifo_v };
 
     // Normal mode: home shows only the new window -> nothing to displace.
-    try testing.expectEqual(@as(?usize, null), layout.spawnHeadSlot(&m, home));
+    try testing.expectEqual(@as(?usize, null), layout.geometry.spawnHeadSlot(&m, home));
 
     // All-view: three windows are placed, so the new one takes the head slot.
     m.all_view_active = true;
-    try testing.expectEqual(@as(?usize, 0), layout.spawnHeadSlot(&m, home));
+    try testing.expectEqual(@as(?usize, 0), layout.geometry.spawnHeadSlot(&m, home));
 }
 
 // ---- The admission spine ----

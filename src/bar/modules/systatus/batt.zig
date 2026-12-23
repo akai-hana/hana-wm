@@ -12,7 +12,7 @@ pub fn parseCapacity(contents: []const u8) ?u8 {
 }
 
 const BattState = struct { num: [16]u8 = undefined };
-var g: BattState = .{};
+var battState: BattState = .{};
 
 fn read() ?systatus.Sample {
     for (0..battery_probe_slots) |i| {
@@ -23,7 +23,7 @@ fn read() ?systatus.Sample {
         if (r.truncated) continue;
         // An unreadable/invalid slot is not fatal: try the next battery, and
         // report absence only once every probed slot has come up empty.
-        if (parseCapacity(r.bytes)) |v| return systatus.percentSample(&g.num, v);
+        if (parseCapacity(r.bytes)) |v| return systatus.percentSample(&battState.num, v);
     }
     return null;
 }

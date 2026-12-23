@@ -5,7 +5,6 @@ const core = @import("core");
 
 const drawing = @import("drawing");
 const vocab = @import("vocab");
-const types = @import("types");
 const bar_config = @import("bar.config");
 const contract = @import("bar.contract");
 const model = @import("model");
@@ -124,6 +123,9 @@ pub inline fn all() []const contract.Segment {
     return &bar_mods;
 }
 
+/// Return a registered segment by id. Callers must check
+/// `hasRegisteredSegments()` and use a validated id; the comptime guard keeps
+/// mis-wired bar builds from silently indexing an empty registry.
 pub inline fn segmentAt(id: usize) *const contract.Segment {
     if (comptime !hasRegisteredSegments()) @panic("segmentAt called without registered bar segments");
     return &bar_mods[id];
@@ -198,7 +200,13 @@ const OnClick = *const fn (*const contract.ClickCtx) bool;
 
 const SlotMode = enum { measured_relayout, measured_no_relayout, self_measured, unmeasured };
 
-const Opts = struct { mode: SlotMode = .measured_no_relayout, self_ticking: bool = false, center_slot: bool = false, dirty_sources: contract.DirtySources = .{}, needsRepaint: ?*const fn () bool = null, clickable: bool = true, init: ?*const fn (std.mem.Allocator, *const contract.Connection, ?*const BarHandlers) anyerror!void = null, deinit: ?*const fn (std.mem.Allocator) void = null, pollTimeoutMs: ?*const fn () i32 = null, onPollWakeup: ?*const fn () void = null, secondsElapsed: ?*const fn ([]const u8) bool = null, onBarShown: ?*const fn () void = null, invalidate: ?*const fn () void = null, invalidateReloadCaches: ?*const fn () void = null, consumeRedrawRequest: ?*const fn () bool = null, handleKeypress: ?*const fn (*const contract.KeyPress, ?*const types.Action) bool = null, measureString: ?*const fn () []const u8 = null, natural_width: ?NaturalWidth = null, on_click: ?OnClick = null, overlay: ?contract.BarOverlay = null };
+// Builder options wrap the canonical hook struct so adding a segment hook is
+// a single edit in contract.zig. `mode` controls layout/redraw behavior; the
+// builder derives name, draw, naturalWidth, onPainted, and onClick.
+const Opts = struct {
+    mode: SlotMode = .measured_no_relayout,
+    segment: contract.Segment = .{ .clickable = true },
+};
 
 fn drawHook(comptime draw: anytype) *const fn (*contract.DrawCtx, u16) anyerror!contract.Painted {
     const info = @typeInfo(@TypeOf(draw)).@"fn";
@@ -230,46 +238,30 @@ pub fn module(comptime name: []const u8, comptime draw: anytype, comptime action
     const W = widthState(name);
     // self_measured needs a reservation source or it reserves zero forever.
     comptime {
-        if (opts.mode == .self_measured and opts.natural_width == null and opts.measureString == null)
-            @compileError("segment '" ++ name ++ "' is .self_measured and must supply .natural_width or .measureString");
+        if (opts.mode == .self_measured and opts.segment.naturalWidth == null and opts.segment.measureString == null)
+            @compileError("segment '" ++ name ++ "' is .self_measured and must supply .naturalWidth or .measureString");
     }
     const natural_width: ?NaturalWidth = switch (opts.mode) {
         // Only an explicit probe participates.
-        .unmeasured => opts.natural_width,
-        .self_measured => opts.natural_width orelse passthroughWidth,
-        .measured_relayout, .measured_no_relayout => opts.natural_width orelse (if (opts.measureString != null) passthroughWidth else W.naturalWidth),
+        .unmeasured => opts.segment.naturalWidth,
+        .self_measured => opts.segment.naturalWidth orelse passthroughWidth,
+        .measured_relayout, .measured_no_relayout => opts.segment.naturalWidth orelse (if (opts.segment.measureString != null) passthroughWidth else W.naturalWidth),
     };
-    return .{
-        .name = name,
-        .self_ticking = opts.self_ticking,
-        .center_slot = opts.center_slot,
-        .dirty_sources = opts.dirty_sources,
-        .needsRepaint = opts.needsRepaint,
-        .clickable = opts.clickable,
-        .init = opts.init,
-        .deinit = opts.deinit,
-        .pollTimeoutMs = opts.pollTimeoutMs,
-        .onPollWakeup = opts.onPollWakeup,
-        .secondsElapsed = opts.secondsElapsed,
-        .onBarShown = opts.onBarShown,
-        .invalidate = opts.invalidate,
-        .invalidateReloadCaches = opts.invalidateReloadCaches,
-        // Raw walker overrides mode-derived request path.
-        .consumeRedrawRequest = if (opts.consumeRedrawRequest) |c| c else switch (opts.mode) {
-            .measured_relayout => W.consumeRedrawRequest,
-            else => null,
-        },
-        .handleKeypress = opts.handleKeypress,
-        .measureString = opts.measureString,
-        .naturalWidth = natural_width,
-        .draw = drawHook(draw),
-        // Width report lands in this module's width state.
-        .onPainted = switch (opts.mode) {
-            .measured_relayout, .measured_no_relayout => W.store,
-            .self_measured, .unmeasured => null,
-        },
-        .overlay = opts.overlay,
-        // Explicit click wins; otherwise direction adapter if action is non-null.
-        .onClick = if (opts.on_click) |oc| oc else if (@TypeOf(action) == @TypeOf(null)) null else clickHook(action),
+    var result = opts.segment;
+    result.name = name;
+    // Raw walker overrides mode-derived request path.
+    result.consumeRedrawRequest = if (opts.segment.consumeRedrawRequest) |c| c else switch (opts.mode) {
+        .measured_relayout => W.consumeRedrawRequest,
+        else => null,
     };
+    result.naturalWidth = natural_width;
+    result.draw = drawHook(draw);
+    // Width report lands in this module's width state.
+    result.onPainted = switch (opts.mode) {
+        .measured_relayout, .measured_no_relayout => W.store,
+        .self_measured, .unmeasured => null,
+    };
+    // Explicit click wins; otherwise direction adapter if action is non-null.
+    result.onClick = if (opts.segment.onClick) |oc| oc else if (@TypeOf(action) == @TypeOf(null)) null else clickHook(action);
+    return result;
 }

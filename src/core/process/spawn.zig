@@ -22,11 +22,30 @@ fn ensureSubreaper() void {
 var subreaper_installed: bool = false;
 
 pub const tag_failed: u8 = 1;
+const max_tag_bytes = 1;
+
+/// Best-effort close for descriptors being torn down. `close` has no useful
+/// recovery (EBADF means already gone, EINTR must not retry a reused fd).
+fn closeFd(fd: c_int) void {
+    _ = c.close(fd);
+}
+
+/// Write the one-byte failure tag from the forked child before exiting.
+/// EINTR is retried; other failures are ignored because the child has no
+/// recovery left and must still exit.
+fn writeFailureTag(fd: c_int) void {
+    const msg = [max_tag_bytes]u8{tag_failed};
+    while (true) {
+        const n = c.write(fd, &msg, msg.len);
+        if (n == msg.len) return;
+        if (n < 0 and std.posix.errno(n) == .INTR) continue;
+        return;
+    }
+}
 
 fn failWithTag(pipe_write: c_int) noreturn {
-    const msg = [1]u8{tag_failed};
-    _ = c.write(pipe_write, &msg, msg.len);
-    _ = c.close(pipe_write);
+    writeFailureTag(pipe_write);
+    closeFd(pipe_write);
     std.process.exit(1);
 }
 
@@ -43,12 +62,14 @@ pub fn makePipe() ![2]std.posix.fd_t {
 }
 
 fn execShell(cmd_z: [*:0]const u8) void {
+    // `execvp` only returns on failure; callers own the failure path.
     _ = c.execvp("/bin/sh", @ptrCast(&[_:null]?[*:0]const u8{ "/bin/sh", "-c", cmd_z, null }));
 }
 
 fn execDetached(pipe_write: c_int, cmd_z: [*:0]const u8) noreturn {
     // setsid() makes the child a session leader so a terminal emulator can
-    // acquire a controlling terminal.
+    // acquire a controlling terminal. Failure is non-fatal: the command still
+    // runs in the WM's session.
     _ = c.setsid();
     execShell(cmd_z);
     failWithTag(pipe_write);
@@ -70,7 +91,9 @@ fn isHeapResolved(z: [:0]const u8, buf: *const [stack_cmd_capacity]u8) bool {
     return @intFromPtr(z.ptr) != @intFromPtr(buf);
 }
 
-const spawn_msg_max: usize = 1;
+// The child writes at most one byte (the failure tag): enough to distinguish
+// exec failure from the clean EOF of O_CLOEXEC on successful exec.
+const spawn_msg_max: usize = max_tag_bytes;
 const cmd_report_max: usize = 96;
 const spawn_timeout_ms: i64 = 5_000;
 
@@ -112,18 +135,18 @@ pub fn executeShellCommand(cmd: []const u8) !void {
     ensureSubreaper();
     const pid = c.fork();
     if (pid < 0) {
-        _ = c.close(pipe_fds[0]);
-        _ = c.close(pipe_fds[1]);
+        closeFd(pipe_fds[0]);
+        closeFd(pipe_fds[1]);
         log.err("First fork failed: {s}", .{cmd});
         return error.ForkFailed;
     }
     if (pid == 0) {
         // Keep pipe_write open: O_CLOEXEC closes it on successful execvp;
         // only an exec failure writes to it.
-        _ = c.close(pipe_fds[0]);
+        closeFd(pipe_fds[0]);
         execDetached(pipe_fds[1], cmd_z.ptr);
     }
-    _ = c.close(pipe_fds[1]);
+    closeFd(pipe_fds[1]);
 
     var entry = PendingSpawn{ .pid = pid, .spawn_fd = pipe_fds[0], .spawn_ws = spawn_ws, .started_ms = core.monotonicMs() };
     const keep = @min(cmd.len, cmd_report_max);
@@ -173,13 +196,14 @@ pub fn drainPendingSpawns() void {
             if (n > 0) {
                 entry.len += @intCast(n);
                 if (entry.len == entry.buf.len) {
-                    _ = c.close(fd);
+                    closeFd(fd);
                     entry.spawn_fd = null;
                 }
             } else if (n < 0 and (std.posix.errno(n) == .AGAIN or std.posix.errno(n) == .INTR)) {
                 // Not ready yet (or interrupted); retry on the next call.
             } else {
-                _ = c.close(fd);
+                // EOF (n == 0) or a read error ends the pipe conversation.
+                closeFd(fd);
                 entry.spawn_fd = null;
             }
         }
@@ -187,8 +211,9 @@ pub fn drainPendingSpawns() void {
         // closes the fd and attempts one last reap.
         if (entry.spawn_fd != null and entry.started_ms != 0 and now_ms - entry.started_ms > spawn_timeout_ms) {
             log.warn("spawn stuck for {d}ms, dropping: '{s}'", .{ spawn_timeout_ms, entry.command() });
-            _ = c.close(entry.spawn_fd.?);
+            closeFd(entry.spawn_fd.?);
             entry.spawn_fd = null;
+            // Best-effort nonblocking reap; the entry is dropped either way.
             if (entry.pid > 0) {
                 if (c.waitpid(entry.pid, null, c.WNOHANG) > 0) entry.pid = -1;
             }
@@ -203,6 +228,7 @@ pub fn drainPendingSpawns() void {
         // `drained_pid` captures the real pid before any clearing: finishSpawn
         // passes it to registerSpawn, where -1 would @intCast into a huge u32.
         const drained_pid = entry.pid;
+        // Best-effort reap; if it is still running, init/reaper sweeps it later.
         if (entry.pid > 0 and c.waitpid(entry.pid, null, c.WNOHANG) > 0)
             entry.pid = -1;
         finishSpawn(entry, drained_pid);
@@ -210,12 +236,14 @@ pub fn drainPendingSpawns() void {
     }
 }
 
-pub fn conversationFailed(data: []const u8) bool {
+/// True when the spawn pipe carried any byte. A successful exec closes the
+/// O_CLOEXEC pipe (empty EOF); only an exec failure writes the tag byte.
+pub fn conversationHasData(data: []const u8) bool {
     return data.len != 0;
 }
 
 fn finishSpawn(entry: *PendingSpawn, pid: i32) void {
-    if (conversationFailed(entry.buf[0..entry.len])) {
+    if (conversationHasData(entry.buf[0..entry.len])) {
         log.warn("spawn failed: '{s}' (exec did not succeed)", .{entry.command()});
         return;
     }
@@ -223,6 +251,7 @@ fn finishSpawn(entry: *PendingSpawn, pid: i32) void {
 }
 
 pub fn reapPendingChildren() void {
+    // Sweep every exited child; <= 0 means none ready (or ECHILD).
     while (c.waitpid(-1, null, c.WNOHANG) > 0) {}
 }
 
@@ -266,6 +295,7 @@ pub fn execSynchronousBounded(alloc: std.mem.Allocator, cmd: []const u8, timeout
         // rc == 0: still running. Enforce the deadline.
         if (core.monotonicMs() >= deadline_ms) {
             log.warn("sync_exec timed out after {d}ms; killing: '{s}'", .{ timeout_ms, cmd });
+            // Best-effort kill: the grace loop below reaps what lands.
             _ = c.kill(pid, c.SIGKILL);
             // Bounded reap grace: SIGKILL lands unless the child is stuck in
             // uninterruptible sleep; then the waitpid(-1) sweep collects it later.
@@ -273,16 +303,10 @@ pub fn execSynchronousBounded(alloc: std.mem.Allocator, cmd: []const u8, timeout
             while (grace < 50) : (grace += 1) { // ~500ms of 10ms naps
                 const r2 = c.waitpid(pid, &status, c.WNOHANG);
                 if (r2 == pid or r2 < 0) return;
-                syncNap();
+                core.sleepMs(10);
             }
             return;
         }
-        syncNap();
+        core.sleepMs(10);
     }
-}
-
-fn syncNap() void {
-    var req = std.os.linux.timespec{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
-    var rem = std.os.linux.timespec{ .sec = 0, .nsec = 0 };
-    _ = std.os.linux.nanosleep(&req, &rem);
 }

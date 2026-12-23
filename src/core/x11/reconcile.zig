@@ -23,28 +23,28 @@ const SentEntry = struct {
 
 const State = struct { sent: model.Store(model.WindowId, SentEntry, model.store_capacity) = .{}, float_order: [model.store_capacity]model.WindowId = undefined, float_len: usize = 0 };
 
-var st: State = .{};
+var reconcileState: State = .{};
 
 pub fn init() void {
-    st = .{};
+    reconcileState = .{};
 }
 
 pub fn sentGet(win: model.WindowId) ?SentEntry {
-    return st.sent.get(win);
+    return reconcileState.sent.get(win);
 }
 
 pub fn sentGetOrPut(win: model.WindowId) ?*SentEntry {
-    if (st.sent.getPtr(win)) |r| return r;
-    return st.sent.put(win, SentEntry.blank()) catch null;
+    if (reconcileState.sent.getPtr(win)) |r| return r;
+    return reconcileState.sent.put(win, SentEntry.blank()) catch null;
 }
 
 pub fn forget(win: model.WindowId) void {
-    _ = st.sent.remove(win);
+    _ = reconcileState.sent.remove(win);
     if (floatIndexOf(win)) |i| floatRemoveAt(i);
 }
 
 pub fn markParkedDirty(win: model.WindowId) void {
-    const e = st.sent.getPtr(win) orelse return;
+    const e = reconcileState.sent.getPtr(win) orelse return;
     if (e.parked) e.parked_dirty = true;
 }
 
@@ -65,7 +65,7 @@ pub fn markSentVisible(e: *SentEntry, rect: model.Rect, bw: u16, pixel: u32) voi
 }
 
 fn visibleSent(win: model.WindowId) ?*const SentEntry {
-    const e = st.sent.getPtr(win) orelse return null;
+    const e = reconcileState.sent.getPtr(win) orelse return null;
     if (!e.has_rect or e.parked) return null;
     return e;
 }
@@ -81,23 +81,23 @@ pub fn lastBorderWidthFor(win: model.WindowId) ?u16 {
 }
 
 fn floatIndexOf(win: model.WindowId) ?usize {
-    for (st.float_order[0..st.float_len], 0..) |w, i| {
+    for (reconcileState.float_order[0..reconcileState.float_len], 0..) |w, i| {
         if (w == win) return i;
     }
     return null;
 }
 
 fn floatRemoveAt(i: usize) void {
-    const tail = st.float_len - i - 1;
-    if (tail > 0) std.mem.copyForwards(model.WindowId, st.float_order[i .. i + tail], st.float_order[i + 1 .. st.float_len]);
-    st.float_len -= 1;
+    const tail = reconcileState.float_len - i - 1;
+    if (tail > 0) std.mem.copyForwards(model.WindowId, reconcileState.float_order[i .. i + tail], reconcileState.float_order[i + 1 .. reconcileState.float_len]);
+    reconcileState.float_len -= 1;
 }
 
 pub fn floatRaise(win: model.WindowId) void {
     if (floatIndexOf(win)) |i| floatRemoveAt(i);
-    if (st.float_len == model.store_capacity) floatRemoveAt(0);
-    st.float_order[st.float_len] = win;
-    st.float_len += 1;
+    if (reconcileState.float_len == model.store_capacity) floatRemoveAt(0);
+    reconcileState.float_order[reconcileState.float_len] = win;
+    reconcileState.float_len += 1;
 }
 
 const blank_sent: SentEntry = SentEntry.blank();
@@ -136,15 +136,15 @@ pub fn run(m: *const model.Model, ctx: *Ctx, opts: Opts) void {
     }
 }
 
-fn computeLayoutForWs(m: *const model.Model, ctx: *Ctx, plan: *Plan, ws: model.WSId) void {
-    const wa = ctx.workarea;
-    plan.fs_win = model.coveringOccupantOn(m, ws, .anchored_or_visible);
-    const params = m.paramsForWs(ws);
+fn computeLayoutForWs(m: *const model.Model, ctx: *Ctx, plan: *Plan, workspace: model.WSId) void {
+    const workarea = ctx.workarea;
+    plan.fs_win = model.coveringOccupantOn(m, workspace, .anchored_or_visible);
+    const params = m.paramsForWs(workspace);
     if (plan.fs_win != null) return;
 
     var order_buf: [model.store_capacity]model.WindowId = undefined;
     // Local tiled members plus pinned windows homed elsewhere.
-    const n = model.tiledOrderOnWs(m, ws, &order_buf);
+    const n = model.tiledOrderOnWs(m, workspace, &order_buf);
     if (n == 0) return;
     var hints_buf: [model.store_capacity]model.SizeHints = undefined;
     for (order_buf[0..n], 0..) |w, i| {
@@ -153,26 +153,26 @@ fn computeLayoutForWs(m: *const model.Model, ctx: *Ctx, plan: *Plan, ws: model.W
         hints_buf[i] = m.store.at(slot).val.size_hints;
     }
     // No layout provider or inactive: every window floats at workarea.
-    if (layout.count == 0 or !ctx.layout_active) {
+    if (layout.query.count == 0 or !ctx.layout_active) {
         for (order_buf[0..n]) |w| {
-            _ = plan.placements.append(.{ .win = w, .rect = wa, .visible = true });
+            _ = plan.placements.append(.{ .win = w, .rect = workarea, .visible = true });
         }
         return;
     }
-    const req: port.Request = .{ .order = order_buf[0..n], .params = params, .workarea = wa, .hints = hints_buf[0..n], .focused = m.focused, .env = ctx.env };
-    layout.compute(params.kind, &req, &plan.placements);
+    const req: port.Request = .{ .order = order_buf[0..n], .params = params, .workarea = workarea, .hints = hints_buf[0..n], .focused = m.focused, .env = ctx.env };
+    layout.query.compute(params.kind, &req, &plan.placements);
 }
 
 fn resizeParkedForWorkspaces(m: *const model.Model, ctx: *Ctx) void {
     var plan: Plan = .{};
     for (0..model.max_workspaces) |i| {
-        const ws = model.WSId.fromIndex(i);
-        if (ws.eql(m.current)) continue;
-        if (model.tiledCountOnWs(m, ws) == 0) continue;
-        if (model.coveringOccupantOn(m, ws, .anchored_or_visible) != null) continue;
+        const workspace = model.WSId.fromIndex(i);
+        if (workspace.eql(m.current)) continue;
+        if (model.tiledCountOnWs(m, workspace) == 0) continue;
+        if (model.coveringOccupantOn(m, workspace, .anchored_or_visible) != null) continue;
         plan.placements = .{};
         plan.pl_of_slot = @splat(null);
-        computeLayoutForWs(m, ctx, &plan, ws);
+        computeLayoutForWs(m, ctx, &plan, workspace);
         for (plan.placements.constSlice()) |pl| {
             const slot = m.store.indexOf(pl.win) orelse continue;
             const e = m.store.at(slot).val;
@@ -295,7 +295,15 @@ fn planShow(last: *const SentEntry, rect: model.Rect, bw: u16, pixel: u32, is_wi
     const moved = first_send or !last.rect.eqlGeom(rect);
     const unpark = last.parked;
     const raise = is_winner and (moved or unpark or force_restack);
-    return .{ .first_send = first_send, .unpark = unpark, .raise = raise, .need_map = first_send or unpark, .need_bw = !last.has_rect or last.bw != bw, .need_pixel = !last.has_rect or last.pixel != pixel, .need_geom = moved or unpark or raise };
+    return .{
+        .first_send = first_send,
+        .unpark = unpark,
+        .raise = raise,
+        .need_map = first_send or unpark,
+        .need_bw = !last.has_rect or last.bw != bw,
+        .need_pixel = !last.has_rect or last.pixel != pixel,
+        .need_geom = moved or unpark or raise,
+    };
 }
 
 fn reassertFloats(m: *const model.Model, ctx: *Ctx, fs_win: ?model.WindowId) void {
@@ -305,7 +313,7 @@ fn reassertFloats(m: *const model.Model, ctx: *Ctx, fs_win: ?model.WindowId) voi
         if (!inFloatLayer(m, it.val, it.key, fs_win)) continue;
         if (floatIndexOf(it.key) == null) floatRaise(it.key);
     }
-    for (st.float_order[0..st.float_len]) |win| {
+    for (reconcileState.float_order[0..reconcileState.float_len]) |win| {
         const slot = m.store.indexOf(win) orelse continue;
         if (!inFloatLayer(m, m.store.at(slot).val, win, fs_win)) continue;
         ctx.sink.stackOnly(win, .above);

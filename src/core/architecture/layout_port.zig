@@ -45,14 +45,46 @@ pub const SplitPlan = struct { knob: SplitKnob = .primary, sign: f32 = 1, start:
 
 pub const Viewport = struct { slot_w: i32, max_off: i32 };
 
-pub const Provider = struct { count: usize = 0, compute: *const fn (kind: u8, req: *const Request, out: *List) void = noCompute, status: *const fn (kind: u8) Status = noStatus, indexByName: *const fn (name: []const u8) ?u8 = noIndex, nameFor: *const fn (kind: u8) []const u8 = noName, variantCount: *const fn (kind: u8) u8 = oneVariant, hasVariantParse: *const fn (kind: u8) bool = noVariantParse, variantParse: *const fn (kind: u8, value: []const u8) ?u8 = noVariant, cycleKind: *const fn (kind: u8, dir: i32, names: []const []const u8) u8 = sameKind, preReconcile: *const fn (kind: u8, params: model.LayoutParams, count: usize, wa_width: u16) ?model.LayoutParams = noPreReconcile, viewport: *const fn (kind: u8, count: usize, wa_width: u16) ?Viewport = noViewport, spawnHeadSlot: *const fn (*const model.Model, model.WSId) ?usize = noSpawnHead, splitPlan: *const fn (*const model.Model, model.WindowId, SplitEdge, model.Rect, model.Rect, bool, u8) ?SplitPlan = noSplitPlan, reorderTiled: *const fn (*model.Model, model.WindowId, usize) void = noReorder, stepTiled: *const fn (*model.Model, model.WindowId, i32) void = noStep, swapFocusedWithPrevious: *const fn (*model.Model) void = noSwap, adjustPrimaryWidth: *const fn (*model.Model, f32) void = noAdjust };
+// Capability groups keep the adapter readable as layouts grow; each group has
+// inert defaults so `null_provider` works when tiling is absent.
+pub const Query = struct {
+    count: usize = 0,
+    compute: *const fn (kind: u8, req: *const Request, out: *List) void = noCompute,
+    status: *const fn (kind: u8) Status = noStatus,
+    indexByName: *const fn (name: []const u8) ?u8 = noIndex,
+    nameFor: *const fn (kind: u8) []const u8 = noName,
+    variantCount: *const fn (kind: u8) u8 = oneVariant,
+    hasVariantParse: *const fn (kind: u8) bool = noVariantParse,
+    variantParse: *const fn (kind: u8, value: []const u8) ?u8 = noVariant,
+    cycleKind: *const fn (kind: u8, dir: i32, names: []const []const u8) u8 = sameKind,
+};
+
+pub const Geometry = struct {
+    preReconcile: *const fn (kind: u8, params: model.LayoutParams, count: usize, wa_width: u16) ?model.LayoutParams = noPreReconcile,
+    viewport: *const fn (kind: u8, count: usize, wa_width: u16) ?Viewport = noViewport,
+    spawnHeadSlot: *const fn (*const model.Model, model.WSId) ?usize = noSpawnHead,
+    splitPlan: *const fn (*const model.Model, model.WindowId, SplitEdge, model.Rect, model.Rect, bool, u8) ?SplitPlan = noSplitPlan,
+};
+
+pub const Mutation = struct {
+    reorderTiled: *const fn (*model.Model, model.WindowId, usize) void = noReorder,
+    stepTiled: *const fn (*model.Model, model.WindowId, i32) void = noStep,
+    swapFocusedWithPrevious: *const fn (*model.Model) void = noSwap,
+    adjustPrimaryWidth: *const fn (*model.Model, f32) void = noAdjust,
+};
+
+pub const Provider = struct {
+    query: Query = .{},
+    geometry: Geometry = .{},
+    mutation: Mutation = .{},
+};
 
 pub const null_provider: Provider = .{};
 
 pub fn kindFallingBack(provider: *const Provider, name: []const u8, fallback: u8) u8 {
-    if (provider.indexByName(name)) |k| return k;
+    if (provider.query.indexByName(name)) |k| return k;
     log.warn("Config: layout name '{s}' did not resolve to a registered layout; " ++
-        "using layout '{s}'", .{ name, provider.nameFor(fallback) });
+        "using layout '{s}'", .{ name, provider.query.nameFor(fallback) });
     return fallback;
 }
 

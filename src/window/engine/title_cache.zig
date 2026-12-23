@@ -18,10 +18,10 @@ const State = struct {
     cache: idmap.IdMap(WindowData, max_entries) = .{},
     title_atoms: ?TitleAtoms = null,
 };
-var g: State = .{};
+var titleCacheState: State = .{};
 
 pub fn cachedWindowCount() usize {
-    return g.cache.count();
+    return titleCacheState.cache.count();
 }
 
 pub fn init(_: std.mem.Allocator) void {
@@ -33,12 +33,12 @@ pub fn deinit() void {
 }
 
 fn reset() void {
-    g.cache.clear();
-    g.title_atoms = null;
+    titleCacheState.cache.clear();
+    titleCacheState.title_atoms = null;
 }
 
 pub fn removeWindow(window_id: u32) void {
-    _ = g.cache.remove(window_id);
+    _ = titleCacheState.cache.remove(window_id);
 }
 
 const property_no_delete = icccm.property_no_delete;
@@ -48,22 +48,25 @@ const TitleAtoms = struct { net_wm_name: u32, utf8_string: u32 };
 pub const TitleCookies = struct { net_wm: xcb.xcb_get_property_cookie_t, wm_name: xcb.xcb_get_property_cookie_t };
 
 fn ensureAtoms() void {
-    if (g.title_atoms != null) return;
+    if (titleCacheState.title_atoms != null) return;
     // Only a full answer latches; a not-yet-ready atom cache is retried.
     const name = atoms.getAtomCached("_NET_WM_NAME") orelse return;
     const utf = atoms.getAtomCached("UTF8_STRING") orelse return;
-    g.title_atoms = .{ .net_wm_name = name, .utf8_string = utf };
+    titleCacheState.title_atoms = .{ .net_wm_name = name, .utf8_string = utf };
 }
 
 pub fn resolveTitleAtomsForTest() struct { resolved: bool, net_wm_name: ?u32, utf8_string: ?u32 } {
     ensureAtoms();
-    return if (g.title_atoms) |a| .{ .resolved = true, .net_wm_name = a.net_wm_name, .utf8_string = a.utf8_string } else .{ .resolved = false, .net_wm_name = null, .utf8_string = null };
+    return if (titleCacheState.title_atoms) |a| .{ .resolved = true, .net_wm_name = a.net_wm_name, .utf8_string = a.utf8_string } else .{ .resolved = false, .net_wm_name = null, .utf8_string = null };
 }
 
 pub fn fireTitleCookies(conn: core.Connection, win: u32) TitleCookies {
     ensureAtoms();
     const utf_type = utf8Type();
-    return .{ .net_wm = xcb.xcb_get_property(conn, property_no_delete, win, if (g.title_atoms) |a| a.net_wm_name else 0, utf_type, 0, max_title_len), .wm_name = xcb.xcb_get_property(conn, property_no_delete, win, xcb.XCB_ATOM_WM_NAME, xcb.XCB_ATOM_STRING, 0, max_title_len) };
+    return .{
+        .net_wm = xcb.xcb_get_property(conn, property_no_delete, win, if (titleCacheState.title_atoms) |a| a.net_wm_name else 0, utf_type, 0, max_title_len),
+        .wm_name = xcb.xcb_get_property(conn, property_no_delete, win, xcb.XCB_ATOM_WM_NAME, xcb.XCB_ATOM_STRING, 0, max_title_len),
+    };
 }
 
 pub fn discardTitleCookies(conn: core.Connection, cookies: TitleCookies) void {
@@ -86,13 +89,13 @@ pub fn refreshTitle(conn: core.Connection, win: u32) bool {
 }
 
 inline fn utf8Type() u32 {
-    return if (g.title_atoms) |a| a.utf8_string else xcb.XCB_ATOM_STRING;
+    return if (titleCacheState.title_atoms) |a| a.utf8_string else xcb.XCB_ATOM_STRING;
 }
 
 fn pickTitle(conn: core.Connection, cookies: TitleCookies, buf: []u8) []const u8 {
     ensureAtoms();
     var title: []const u8 = "";
-    if (g.title_atoms != null) {
+    if (titleCacheState.title_atoms != null) {
         if (takePropertyReply(conn, cookies.net_wm, utf8Type(), buf)) |t| title = t;
     } else xcb.xcb_discard_reply(conn, cookies.net_wm.sequence);
     if (title.len == 0) {
@@ -114,9 +117,9 @@ fn takePropertyReply(conn: core.Connection, cookie: xcb.xcb_get_property_cookie_
 }
 
 pub fn storeTitle(win: u32, title: []const u8) void {
-    const wd = g.cache.getPtr(win) orelse blk: {
-        if (!g.cache.put(win, .{})) return;
-        break :blk g.cache.getPtr(win).?;
+    const wd = titleCacheState.cache.getPtr(win) orelse blk: {
+        if (!titleCacheState.cache.put(win, .{})) return;
+        break :blk titleCacheState.cache.getPtr(win).?;
     };
     setTitle(wd, title);
 }
@@ -135,6 +138,6 @@ fn setTitle(wd: *WindowData, title: []const u8) void {
 }
 
 pub fn peekTitle(win: u32) []const u8 {
-    const wd = g.cache.getPtr(win) orelse return "";
+    const wd = titleCacheState.cache.getPtr(win) orelse return "";
     return wd.title_buf[0..wd.title_len];
 }

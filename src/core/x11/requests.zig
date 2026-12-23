@@ -53,7 +53,20 @@ inline fn changeProperty(conn: Connection, win: u32, atom: u32, comptime T: type
 
 // EWMH root window advertisement
 
-pub const supported_atoms = [_][]const u8{ "_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK", "_NET_WM_NAME", "_NET_WM_STATE", "_NET_WM_STATE_FULLSCREEN", "_NET_WM_PID", "_NET_CLOSE_WINDOW", "_NET_CURRENT_DESKTOP", "_NET_WM_DESKTOP", "_NET_ACTIVE_WINDOW", "_NET_WM_WINDOW_TYPE_DOCK", "_NET_WM_STRUT_PARTIAL" };
+pub const supported_atoms = [_][]const u8{
+    "_NET_SUPPORTED",
+    "_NET_SUPPORTING_WM_CHECK",
+    "_NET_WM_NAME",
+    "_NET_WM_STATE",
+    "_NET_WM_STATE_FULLSCREEN",
+    "_NET_WM_PID",
+    "_NET_CLOSE_WINDOW",
+    "_NET_CURRENT_DESKTOP",
+    "_NET_WM_DESKTOP",
+    "_NET_ACTIVE_WINDOW",
+    "_NET_WM_WINDOW_TYPE_DOCK",
+    "_NET_WM_STRUT_PARTIAL",
+};
 
 // Both lists must stay in sync at compile time: an advertised atom with no
 // AtomCache field would intern XCB_ATOM_NONE (0) and silently claim support

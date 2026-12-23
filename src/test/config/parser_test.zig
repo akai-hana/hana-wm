@@ -11,6 +11,7 @@ const testing = std.testing;
 // warn-level diagnostics; the test runner captures std.log output in the
 // diagnostics bag without printing it, so this stays quiet on success.
 const parser = @import("parser");
+const parse_value = @import("value");
 const color = @import("color");
 const types = @import("types");
 
@@ -36,18 +37,18 @@ test "parses root + named sections into a flat Document" {
     );
 
     // Root-level keys land on the root section.
-    try testing.expectEqualStrings("hello", doc.root.get("str_key").?.asScalar([]const u8).?);
-    try testing.expectEqual(@as(i64, 42), doc.root.get("num").?.asScalar(i64).?);
-    try testing.expectEqual(true, doc.root.get("flag").?.asScalar(bool).?);
+    try testing.expectEqualStrings("hello", parse_value.asScalar(doc.root.get("str_key").?, []const u8).?);
+    try testing.expectEqual(@as(i64, 42), parse_value.asScalar(doc.root.get("num").?, i64).?);
+    try testing.expectEqual(true, parse_value.asScalar(doc.root.get("flag").?, bool).?);
 
     // Named sections, including duplicate headers collapsing into one.
     const general = doc.sections.getPtr("general").?;
-    try testing.expectEqual(@as(i64, 800), general.get("width").?.asScalar(i64).?);
-    try testing.expectEqualStrings("hana", general.get("name").?.asScalar([]const u8).?);
+    try testing.expectEqual(@as(i64, 800), parse_value.asScalar(general.get("width").?, i64).?);
+    try testing.expectEqualStrings("hana", parse_value.asScalar(general.get("name").?, []const u8).?);
     // Bare decimals parse as absolute ScalableValues, not strings.
     const extra = general.get("extra").?;
-    try testing.expectEqual(@as(f32, 1.5), extra.asScalar(types.ScalableValue).?.value);
-    try testing.expect(!extra.asScalar(types.ScalableValue).?.is_percentage);
+    try testing.expectEqual(@as(f32, 1.5), parse_value.asScalar(extra, types.ScalableValue).?.value);
+    try testing.expect(!parse_value.asScalar(extra, types.ScalableValue).?.is_percentage);
 }
 
 test "double-quoted strings resolve escapes; single-quoted pass through" {
@@ -55,9 +56,9 @@ test "double-quoted strings resolve escapes; single-quoted pass through" {
     defer arena.deinit();
     var doc = try parse(arena.allocator(), "a = \"line1\\nline2\\ttab\"\n" ++ "b = 'raw\\nnot-an-escape'\n");
 
-    try testing.expectEqualStrings("line1\nline2\ttab", doc.root.get("a").?.asScalar([]const u8).?);
+    try testing.expectEqualStrings("line1\nline2\ttab", parse_value.asScalar(doc.root.get("a").?, []const u8).?);
     // TOML literal strings keep backslashes verbatim.
-    try testing.expectEqualStrings("raw\\nnot-an-escape", doc.root.get("b").?.asScalar([]const u8).?);
+    try testing.expectEqualStrings("raw\\nnot-an-escape", parse_value.asScalar(doc.root.get("b").?, []const u8).?);
 }
 
 test "missing key / missing section yield absent, not panic" {
@@ -110,9 +111,9 @@ test "mergeDocumentsInto: later document wins for scalars" {
 
     try parser.mergeDocumentsInto(a, &base, &overlay);
 
-    try testing.expectEqualStrings("light", base.root.get("theme").?.asScalar([]const u8).?);
+    try testing.expectEqualStrings("light", parse_value.asScalar(base.root.get("theme").?, []const u8).?);
     const bar = base.sections.getPtr("bar").?;
-    try testing.expectEqual(@as(i64, 32), bar.get("height").?.asScalar(i64).?);
+    try testing.expectEqual(@as(i64, 32), parse_value.asScalar(bar.get("height").?, i64).?);
 }
 
 test "malformed lines are skipped without aborting the parse" {
@@ -127,9 +128,9 @@ test "malformed lines are skipped without aborting the parse" {
         \\kept = 7
     );
 
-    try testing.expectEqualStrings("value", doc.root.get("good").?.asScalar([]const u8).?);
+    try testing.expectEqualStrings("value", parse_value.asScalar(doc.root.get("good").?, []const u8).?);
     const sane = doc.sections.getPtr("sane").?;
-    try testing.expectEqual(@as(i64, 7), sane.get("kept").?.asScalar(i64).?);
+    try testing.expectEqual(@as(i64, 7), parse_value.asScalar(sane.get("kept").?, i64).?);
     // C1: skipped lines flag the Document so the load can fail on broken configs.
     try testing.expect(doc.had_errors);
 }
@@ -149,7 +150,7 @@ test "duplicate key accumulates and flags scalar-duplicate reads" {
     const sec = doc.sections.getPtr("demo").?;
     const val = sec.get("count").?;
     try testing.expectEqual(@as(usize, 2), val.asArray().?.len);
-    try testing.expectEqual(@as(i64, 5), sec.getAs(i64, "count").?);
+    try testing.expectEqual(@as(i64, 5), parse_value.getAs(sec, i64, "count").?);
 }
 
 test "array-of-tables and empty section headers are skipped with a flag" {
@@ -169,7 +170,7 @@ test "array-of-tables and empty section headers are skipped with a flag" {
     try testing.expect(doc.had_errors);
     // The valid sections still parsed; the broken headers did not create keys.
     const bar = doc.sections.getPtr("bar").?;
-    try testing.expectEqual(@as(i64, 24), bar.get("height").?.asScalar(i64).?);
+    try testing.expectEqual(@as(i64, 24), parse_value.asScalar(bar.get("height").?, i64).?);
     try testing.expect(doc.sections.getPtr("tiling.arr") == null);
     try testing.expect(doc.sections.getPtr("") == null);
     try testing.expect(doc.root.get("width") == null);
@@ -189,9 +190,9 @@ test "unterminated string and junk after a pair are skipped with a flag" {
     );
 
     try testing.expect(doc.had_errors);
-    try testing.expectEqual(@as(i64, 3), doc.root.get("c").?.asScalar(i64).?);
+    try testing.expectEqual(@as(i64, 3), parse_value.asScalar(doc.root.get("c").?, i64).?);
     // `b`'s value was parsed, then the junk flagged the line: b survives.
-    try testing.expectEqualStrings("ok", doc.root.get("b").?.asScalar([]const u8).?);
+    try testing.expectEqualStrings("ok", parse_value.asScalar(doc.root.get("b").?, []const u8).?);
     try testing.expect(doc.root.get("a") == null);
 }
 
@@ -207,8 +208,8 @@ test "empty key and bare-key flag semantics" {
     );
 
     try testing.expect(doc.had_errors);
-    try testing.expect(doc.root.get("flag").?.asScalar(bool).?);
-    try testing.expectEqual(@as(i64, 1), doc.root.get("present").?.asScalar(i64).?);
+    try testing.expect(parse_value.asScalar(doc.root.get("flag").?, bool).?);
+    try testing.expectEqual(@as(i64, 1), parse_value.asScalar(doc.root.get("present").?, i64).?);
 }
 
 test "single-quoted and double-quoted strings both terminate correctly" {
@@ -216,8 +217,8 @@ test "single-quoted and double-quoted strings both terminate correctly" {
     defer arena.deinit();
     var doc = try parse(arena.allocator(), "s = 'hello'\n" ++ "d = \"hi\"\n");
     try testing.expect(!doc.had_errors);
-    try testing.expectEqualStrings("hello", doc.root.get("s").?.asScalar([]const u8).?);
-    try testing.expectEqualStrings("hi", doc.root.get("d").?.asScalar([]const u8).?);
+    try testing.expectEqualStrings("hello", parse_value.asScalar(doc.root.get("s").?, []const u8).?);
+    try testing.expectEqualStrings("hi", parse_value.asScalar(doc.root.get("d").?, []const u8).?);
 }
 
 test "mergeDocumentsInto propagates had_errors from an overlay" {
@@ -234,7 +235,7 @@ test "mergeDocumentsInto propagates had_errors from an overlay" {
     try parser.mergeDocumentsInto(a, &base, &broken);
     try testing.expect(base.had_errors);
     // The valid line in the broken overlay still landed.
-    try testing.expectEqualStrings("here", base.root.get("still").?.asScalar([]const u8).?);
+    try testing.expectEqualStrings("here", parse_value.asScalar(base.root.get("still").?, []const u8).?);
 }
 
 test "color-mix weight markers: isWeightToken / weightFromToken" {
@@ -266,9 +267,9 @@ test "color-mix: a weight token survives the tokenizer instead of erroring" {
     // "+(weight:50%)" is one bare token (no space after '+'), so three
     // elements, not four.
     try testing.expectEqual(@as(usize, 3), vals.len);
-    try testing.expectEqualStrings("primary_color", vals[0].asScalar([]const u8).?);
-    try testing.expectEqualStrings("+(weight:50%)", vals[1].asScalar([]const u8).?);
-    try testing.expectEqualStrings("secondary_color", vals[2].asScalar([]const u8).?);
+    try testing.expectEqualStrings("primary_color", parse_value.asScalar(vals[0], []const u8).?);
+    try testing.expectEqualStrings("+(weight:50%)", parse_value.asScalar(vals[1], []const u8).?);
+    try testing.expectEqualStrings("secondary_color", parse_value.asScalar(vals[2], []const u8).?);
 }
 
 test "color-mix: resolveColorExpr averages channels across spellings and weights" {
@@ -464,6 +465,93 @@ test "rejects inline tables, dotted keys, and date-shaped bare tokens" {
     }
 }
 
+// Array grammar: commas are optional separators, trailing commas are allowed,
+// nested arrays and comments/newlines inside a list are accepted.
+test "array grammar: optional commas, trailing comma, nesting, comments" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var doc = try parse(arena.allocator(),
+        \\plain = [1 2 3]
+        \\trailing = [1, 2, 3,]
+        \\nested = [[1, 2], [3, [4]]]
+        \\spaced = [
+        \\  1, # first
+        \\  2
+        \\]
+    );
+
+    try testing.expect(!doc.had_errors);
+    const plain = doc.root.get("plain").?.asArray().?;
+    try testing.expectEqual(@as(usize, 3), plain.len);
+    try testing.expectEqual(@as(i64, 1), parse_value.asScalar(plain[0], i64).?);
+    try testing.expectEqual(@as(i64, 3), parse_value.asScalar(plain[2], i64).?);
+
+    const trailing = doc.root.get("trailing").?.asArray().?;
+    try testing.expectEqual(@as(usize, 3), trailing.len);
+
+    const nested = doc.root.get("nested").?.asArray().?;
+    try testing.expectEqual(@as(usize, 2), nested.len);
+    const inner = nested[1].asArray().?;
+    try testing.expectEqual(@as(usize, 2), inner.len);
+    try testing.expectEqual(@as(usize, 1), inner[1].asArray().?.len);
+    try testing.expectEqual(@as(i64, 4), parse_value.asScalar(inner[1].asArray().?[0], i64).?);
+
+    const spaced = doc.root.get("spaced").?.asArray().?;
+    try testing.expectEqual(@as(usize, 2), spaced.len);
+    try testing.expectEqual(@as(i64, 2), parse_value.asScalar(spaced[1], i64).?);
+}
+
+test "duplicate arrays accumulate flat; scalar reads still use the last item" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var doc = try parse(arena.allocator(),
+        \\[demo]
+        \\list = [1, 2]
+        \\list = [3, 4]
+    );
+    const sec = doc.sections.getPtr("demo").?;
+    const val = sec.get("list").?;
+    const items = val.asArray().?;
+    try testing.expectEqual(@as(usize, 4), items.len);
+    try testing.expectEqual(@as(i64, 4), parse_value.getAs(sec, i64, "list").?);
+}
+
+test "malformed arrays flag the document and leave the key absent" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // A bad value inside a list drops the line but recovers on the next one.
+    var doc = try parse(arena.allocator(),
+        \\bad = [1, { a = 1 }]
+        \\good = 7
+    );
+    try testing.expect(doc.had_errors);
+    try testing.expect(doc.root.get("bad") == null);
+    try testing.expectEqual(@as(i64, 7), parse_value.asScalar(doc.root.get("good").?, i64).?);
+
+    // An unclosed list runs to EOF (lists may span newlines) and is rejected.
+    var doc2 = try parse(arena.allocator(), "unclosed = [1, [2, 3]\n");
+    try testing.expect(doc2.had_errors);
+    try testing.expect(doc2.root.get("unclosed") == null);
+}
+
+test "getAsOrWarn reads one entry, marks it consumed, and warns once" {
+    const diagnostics = @import("diagnostics");
+    var diag: diagnostics.Diagnostics = .{ .allocator = testing.allocator };
+    defer diag.deinit();
+    diagnostics.diagnostics = &diag;
+    defer diagnostics.diagnostics = null;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var doc = try parser.parse(arena.allocator(), "[demo]\nheight = true\n", "<demo.toml>");
+    const sec = doc.sections.getPtr("demo").?;
+
+    try testing.expect(parse_value.getAsOrWarn(sec, i64, "height") == null);
+    try testing.expect(sec.entries.items[0].consumed);
+    try testing.expectEqual(@as(usize, 1), diag.count());
+    try testing.expect(diag.contains("expects a number, got a boolean (<demo.toml>:2)"));
+}
+
 // Section-level entry diagnostics name the entry's FILE, not just its
 // line, so a key an include/theme file contributed names THAT file. parse
 // labels entries with the parser's source label; the cross-file merge passes
@@ -496,7 +584,7 @@ test "entry diagnostics name the source file:line, across merge too" {
     try testing.expectEqualStrings("<theme.toml>", bar.entries.items[1].file);
 
     // Wrong-typed value -> getAsOrWarn names file:line.
-    try testing.expect(bar.getAsOrWarn(i64, "height") == null);
+    try testing.expect(parse_value.getAsOrWarn(bar, i64, "height") == null);
     // Scalar read of the accumulated duplicate -> "first at file:line".
     _ = bar.get("dup");
     // The typo'd key nobody consumed -> warnUnconsumed names file:line.

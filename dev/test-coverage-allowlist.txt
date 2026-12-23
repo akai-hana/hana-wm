@@ -34,6 +34,7 @@ trace           debug tracing instrumentation; compiled out by default
 bar.variants        bar layout-variants segment; reached via the bar module registry
 window.contract window-module contract vocabulary; reached via the window module tests and registries
 no_surfaces     no-bar hook default; compiled into the generated surfaces shim only when the bar is absent
+surfaces_port   shared bar-surface hook contract; instantiated by both bar.surfaces and no_surfaces.surfaces at compile time
 bar.config_types    bar config data types; reached through bar.config's re-exports in the bar config and knob tests
 compositor_probe    private drawing helper; backoff logic covered through drawing's re-exported probe test
 pixel               private drawing helper; packFill/premultiply covered through drawing's re-exports in render_core_test

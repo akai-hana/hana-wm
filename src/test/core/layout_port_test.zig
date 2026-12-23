@@ -51,35 +51,37 @@ fn fakeCycle(kind: u8, dir: i32, names: []const []const u8) u8 {
 
 fn fakeProvider() port.Provider {
     return .{
-        .count = 2,
-        .status = fakeStatus,
-        .indexByName = fakeIndex,
-        .nameFor = fakeName,
-        .variantCount = fakeVariantCount,
-        .hasVariantParse = fakeHasVariantParse,
-        .variantParse = fakeVariantParse,
-        .cycleKind = fakeCycle,
+        .query = .{
+            .count = 2,
+            .status = fakeStatus,
+            .indexByName = fakeIndex,
+            .nameFor = fakeName,
+            .variantCount = fakeVariantCount,
+            .hasVariantParse = fakeHasVariantParse,
+            .variantParse = fakeVariantParse,
+            .cycleKind = fakeCycle,
+        },
     };
 }
 
 test "null provider: every hook is inert" {
     const p = port.null_provider;
-    try testing.expectEqual(@as(usize, 0), p.count);
-    try testing.expect(!p.status(0).active);
-    try testing.expectEqualStrings("", p.status(0).name);
-    try testing.expect(p.status(0).icon == null);
-    try testing.expectEqual(@as(u8, 1), p.status(0).variant_count);
-    try testing.expect(p.status(0).variant_indicators == null);
-    try testing.expect(p.indexByName("master") == null);
-    try testing.expectEqualStrings("", p.nameFor(0));
-    try testing.expectEqual(@as(u8, 1), p.variantCount(0));
-    try testing.expect(!p.hasVariantParse(0));
-    try testing.expect(p.variantParse(0, "fifo") == null);
-    try testing.expectEqual(@as(u8, 7), p.cycleKind(7, 1, &.{}));
-    try testing.expect(p.preReconcile(0, .{}, 0, 0) == null);
-    try testing.expect(p.viewport(0, 0, 0) == null);
-    try testing.expect(p.spawnHeadSlot(&.{}, .fromIndex(0)) == null);
-    try testing.expect(p.splitPlan(
+    try testing.expectEqual(@as(usize, 0), p.query.count);
+    try testing.expect(!p.query.status(0).active);
+    try testing.expectEqualStrings("", p.query.status(0).name);
+    try testing.expect(p.query.status(0).icon == null);
+    try testing.expectEqual(@as(u8, 1), p.query.status(0).variant_count);
+    try testing.expect(p.query.status(0).variant_indicators == null);
+    try testing.expect(p.query.indexByName("master") == null);
+    try testing.expectEqualStrings("", p.query.nameFor(0));
+    try testing.expectEqual(@as(u8, 1), p.query.variantCount(0));
+    try testing.expect(!p.query.hasVariantParse(0));
+    try testing.expect(p.query.variantParse(0, "fifo") == null);
+    try testing.expectEqual(@as(u8, 7), p.query.cycleKind(7, 1, &.{}));
+    try testing.expect(p.geometry.preReconcile(0, .{}, 0, 0) == null);
+    try testing.expect(p.geometry.viewport(0, 0, 0) == null);
+    try testing.expect(p.geometry.spawnHeadSlot(&.{}, .fromIndex(0)) == null);
+    try testing.expect(p.geometry.splitPlan(
         &.{},
         1,
         .left,
@@ -91,28 +93,28 @@ test "null provider: every hook is inert" {
 
     // The transitions are no-ops, not crashes, on the inert adapter.
     var m: model.Model = .{};
-    p.reorderTiled(&m, 1, 0);
-    p.stepTiled(&m, 1, 1);
-    p.swapFocusedWithPrevious(&m);
-    p.adjustPrimaryWidth(&m, 0.1);
+    p.mutation.reorderTiled(&m, 1, 0);
+    p.mutation.stepTiled(&m, 1, 1);
+    p.mutation.swapFocusedWithPrevious(&m);
+    p.mutation.adjustPrimaryWidth(&m, 0.1);
 }
 
 test "provider status and registry lookups flow through the adapter" {
     const p = fakeProvider();
-    const active = p.status(1);
+    const active = p.query.status(1);
     try testing.expect(active.active);
     try testing.expectEqualStrings("grid", active.name);
     try testing.expectEqualStrings("[]", active.icon.?);
     try testing.expectEqual(@as(u8, 2), active.variant_count);
     try testing.expectEqualStrings("b", active.variant_indicators.?[1]);
 
-    try testing.expectEqual(@as(?u8, 1), p.indexByName("grid"));
-    try testing.expect(p.indexByName("nope") == null);
-    try testing.expectEqualStrings("grid", p.nameFor(1));
-    try testing.expectEqual(@as(u8, 2), p.variantCount(1));
-    try testing.expect(p.hasVariantParse(1));
-    try testing.expectEqual(@as(?u8, 1), p.variantParse(1, "b"));
-    try testing.expect(p.variantParse(1, "nope") == null);
+    try testing.expectEqual(@as(?u8, 1), p.query.indexByName("grid"));
+    try testing.expect(p.query.indexByName("nope") == null);
+    try testing.expectEqualStrings("grid", p.query.nameFor(1));
+    try testing.expectEqual(@as(u8, 2), p.query.variantCount(1));
+    try testing.expect(p.query.hasVariantParse(1));
+    try testing.expectEqual(@as(?u8, 1), p.query.variantParse(1, "b"));
+    try testing.expect(p.query.variantParse(1, "nope") == null);
 }
 
 test "kindFallingBack resolves names and warns down to the fallback" {

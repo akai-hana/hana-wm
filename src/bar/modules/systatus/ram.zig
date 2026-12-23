@@ -22,7 +22,7 @@ pub fn usedPct(total: u64, avail: u64) ?u8 {
 }
 
 const RamState = struct { num: [16]u8 = undefined };
-var g: RamState = .{};
+var ramState: RamState = .{};
 
 fn read() ?systatus.Sample {
     var buf: [4096]u8 = undefined;
@@ -31,7 +31,7 @@ fn read() ?systatus.Sample {
     const total = parseRamField(r.bytes, "MemTotal:") orelse return null;
     const avail = parseRamField(r.bytes, "MemAvailable:") orelse return null;
     const pct = usedPct(total, avail) orelse return null;
-    return systatus.percentSample(&g.num, pct);
+    return systatus.percentSample(&ramState.num, pct);
 }
 
 pub const sub: systatus.Sub = .{ .name = "ram", .label = "RAM", .read = read };

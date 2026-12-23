@@ -10,6 +10,8 @@
 //! transitions). Each module named below is a `build-gate` feature: the gate
 //! line declares exactly what these imports make necessary.
 
+// x-gated: true
+
 // build-gate: tiling, floating, minimize, workspaces, fullscreen
 
 const std = @import("std");
