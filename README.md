@@ -35,6 +35,7 @@
     - [Tests](#tests)
         - [Harness](#harness)
     - [Extending hana](#extending-hana)
+- [License](#license)
 
 ---
 
@@ -369,9 +370,18 @@ Copy one into the matching `src/**/modules/` directory and edit the TODOs. Templ
 
 For details on the bar's internals, see [`src/bar/README.md`](src/bar/README.md).
 
-## License
+---
 
-Licensed under the GNU General Public License, version 2 only (GPL-2.0-only). See [`LICENSE`](LICENSE).
+# License
+
+hana is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, version 2 of the License only (GPL-2.0-only).
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the [`LICENSE`](LICENSE) file for the full text
+of the GNU General Public License, version 2.
 
 ---
 
