@@ -114,16 +114,16 @@ fn drawTitleCell(ctx: vocab.TitleRenderContext, baseline_y: u16, padding: u16, s
 
 fn drawFittedTitle(ctx: vocab.TitleRenderContext, baseline_y: u16, sg: SegmentGeometry, window: u32, title: []const u8, text_fg: types.Color, scroll_enabled: bool) void {
     const text_w = ctx.dc.measureTextWidth(title);
-    const now = core.monotonicMs();
 
     // The scroller tracks one cell per frame and owns overflow hysteresis.
     if (scroll_enabled) {
         if (scroller) |s| {
+            const now = core.monotonicMs();
             const scroll = s.offsetFor(window, title, text_w, sg.avail_w, ctx.config.carousel_enabled, ctx.config.carousel_speed_px_s, ctx.config.carousel_gap_px, now);
             titleState.scroll_active = scroll.active;
             if (scroll.active) {
                 const x0: f64 = @as(f64, @floatFromInt(sg.text_x)) - scroll.off;
-                ctx.dc.drawTextScrolled(sg.seg_x, sg.seg_w, baseline_y, .{ x0, x0 + scroll.cycle }, title, text_fg);
+                ctx.dc.drawTextScrolled(sg.seg_x, sg.seg_w, baseline_y, .{ x0, x0 + scroll.cycle }, title, text_w, text_fg);
                 return;
             }
         } else {

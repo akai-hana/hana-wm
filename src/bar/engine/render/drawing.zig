@@ -279,15 +279,29 @@ pub const DrawContext = struct {
         self.drawTextImpl(x, y, text, null, color, .{});
     }
 
-    pub fn drawTextScrolled(self: *DrawContext, clip_x: u16, clip_w: u16, y: u16, x_positions: [2]f64, text: []const u8, color: types.Color) void {
-        // One shared run guarantees both marquee copies use identical state.
-        var run = self.fonts.beginRun(text, .{}, null);
-        defer run.deinit();
-        const l = run.layout orelse return;
+    pub fn drawTextScrolled(self: *DrawContext, clip_x: u16, clip_w: u16, y: u16, x_positions: [2]f64, text: []const u8, text_w: u16, color: types.Color) void {
+        const clip_left: f64 = @floatFromInt(clip_x);
+        const clip_right: f64 = clip_left + @as(f64, @floatFromInt(clip_w));
+        const width: f64 = @floatFromInt(text_w);
+        var visible = false;
+        for (x_positions) |x| {
+            if (x < clip_right and x + width > clip_left) {
+                visible = true;
+                break;
+            }
+        }
+        if (!visible) return;
+
+        // One cached run per title keeps repeated animation frames from
+        // reshaping the same text, and both visible copies share it.
+        const l = self.fonts.scrolledLayout(text) orelse return;
         self.setColor(color);
         clipStrip(self.ctx, clip_x, clip_w, self.height);
         defer bindings.cairo_restore(self.ctx);
-        for (x_positions) |x| showLayoutAtBaseline(self.ctx, l, x, y);
+        for (x_positions) |x| {
+            if (x < clip_right and x + width > clip_left)
+                showLayoutAtBaseline(self.ctx, l, x, y);
+        }
     }
 
     pub fn drawTextEllipsis(self: *DrawContext, x: u16, y: u16, text: []const u8, max_width: u16, color: types.Color) void {

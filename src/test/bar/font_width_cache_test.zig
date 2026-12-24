@@ -112,6 +112,26 @@ test "a segment's configured size is its own cache key" {
     try testing.expectEqual(@as(u32, 3), dc.fonts.measure_misses);
 }
 
+test "scrolled title layout is reused until the text changes" {
+    const dc = try drawing.DrawContext.initImage(testing.allocator, 64, 16, 96.0);
+    defer dc.deinit();
+
+    const title = "a focused window title that scrolls across the bar";
+    const first = dc.fonts.scrolledLayout(title).?;
+    const second = dc.fonts.scrolledLayout(title).?;
+    try testing.expectEqual(first, second);
+
+    // A new title builds a new layout while the old one is still alive, so
+    // the cache replaces it rather than holding stale shaping.
+    const edited = dc.fonts.scrolledLayout(title ++ " (edited)").?;
+    try testing.expect(first != edited);
+
+    // A font swap drops the cached layout; the next request rebuilds it.
+    try dc.fonts.loadFonts(&[_][]const u8{"Sans"});
+    const after_reload = dc.fonts.scrolledLayout(title ++ " (edited)").?;
+    try testing.expect(after_reload != edited);
+}
+
 test "SizedFontList.build frees every partial entry when an allocation fails" {
     const names = [_][]const u8{ "Sans", "Serif", "Monospace" };
     try testing.checkAllAllocationFailures(testing.allocator, struct {

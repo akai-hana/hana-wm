@@ -15,24 +15,38 @@ pub fn offsetFor(win: u32, title: []const u8, text_w: u16, avail_w: u16, enabled
     const pivoting = carouselState.pivot_next_frame;
     carouselState.pivot_next_frame = false;
 
-    const hash = std.hash.Wyhash.hash(0, title);
-    const continues = carouselState.scrolling and win == carouselState.active_win and hash == carouselState.active_hash;
+    // Only hash while a running marquee might continue or start; static and
+    // disabled cells skip the per-frame title scan entirely.
+    const was_scrolling = carouselState.scrolling;
+    var hash: ?u64 = null;
+    var continues = false;
+    if (was_scrolling and enabled and win == carouselState.active_win) {
+        hash = std.hash.Wyhash.hash(0, title);
+        continues = hash.? == carouselState.active_hash;
+    }
 
     // Hysteresis: a scrolling cell stays scrolling until its slot grows to
     // fit the title with room to spare.
     const slack: u16 = if (continues) scroll_exit_slack_px else 0;
     const overflows = enabled and text_w > avail_w -| slack;
-    carouselState.scrolling = overflows;
-    carouselState.active_win = win;
-    carouselState.active_hash = hash;
+    const cycle: f32 = @as(f32, @floatFromInt(@as(u32, text_w) + gap_px));
 
-    // `@mod` by zero is undefined, so guard cycle == 0.
-    const cycle: f32 = @as(f32, @floatFromInt(text_w)) + @as(f32, @floatFromInt(gap_px));
+    if (!overflows) {
+        if (was_scrolling) {
+            carouselState.scrolling = false;
+            carouselState.anchor_ms = now_ms;
+            carouselState.shown_off_px = 0;
+        }
+        return .{ .off = 0, .cycle = cycle, .active = false };
+    }
 
-    if (!overflows or !continues) {
+    if (!continues) {
+        carouselState.scrolling = true;
+        carouselState.active_win = win;
+        carouselState.active_hash = hash orelse std.hash.Wyhash.hash(0, title);
         carouselState.anchor_ms = now_ms;
         carouselState.shown_off_px = 0;
-        return .{ .off = 0, .cycle = cycle, .active = overflows };
+        return .{ .off = 0, .cycle = cycle, .active = true };
     }
 
     const speed: f32 = @floatFromInt(speed_px_s);

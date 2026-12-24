@@ -52,6 +52,7 @@ pub extern fn pango_cairo_show_layout(cr: *cairo_t, layout: *PangoLayout) void;
 pub extern fn pango_cairo_context_set_resolution(context: *PangoContext, dpi: f64) void;
 
 pub extern fn pango_layout_set_text(layout: *PangoLayout, text: [*]const u8, length: c_int) void;
+pub extern fn pango_layout_get_text(layout: *PangoLayout) [*:0]const u8;
 pub extern fn pango_layout_set_font_description(layout: *PangoLayout, desc: ?*PangoFontDescription) void;
 pub extern fn pango_layout_get_context(layout: *PangoLayout) *PangoContext;
 pub extern fn pango_layout_new(ctx: *PangoContext) ?*PangoLayout;

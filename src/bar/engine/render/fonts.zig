@@ -69,13 +69,40 @@ pub const FontBook = struct {
     sized_desc: ?*bindings.PangoFontDescription = null,
     sized_px: u16 = 0,
     layout_font: ?*bindings.PangoFontDescription = null,
+    scrolled_layout: ?*bindings.PangoLayout = null,
+    scrolled_text: []const u8 = &.{},
 
     pub fn deinit(self: *FontBook) void {
+        self.clearScrolled();
         self.clearMeasureCache();
         self.measure_cache.deinit(self.allocator);
         if (self.sized_desc) |d| bindings.pango_font_description_free(d);
         if (self.current_font_desc) |desc| bindings.pango_font_description_free(desc);
         bindings.g_object_unref(self.pango_layout);
+    }
+
+    fn clearScrolled(self: *FontBook) void {
+        if (self.scrolled_layout) |l| bindings.g_object_unref(l);
+        self.scrolled_layout = null;
+        self.scrolled_text = &.{};
+    }
+
+    /// Borrowed layout for the scrolling title; reused until the text changes
+    /// or the font cache is invalidated. The slice tracks Pango's owned copy.
+    pub fn scrolledLayout(self: *FontBook, text: []const u8) ?*bindings.PangoLayout {
+        if (self.scrolled_layout) |l| {
+            if (self.scrolled_text.len == text.len and std.mem.eql(u8, self.scrolled_text, text))
+                return l;
+        }
+        var run = self.beginRun(text, .{}, null);
+        const l = run.layout orelse return null;
+        run.layout = null;
+        run.deinit();
+        if (self.scrolled_layout) |old| bindings.g_object_unref(old);
+        self.scrolled_layout = l;
+        const raw: [*]const u8 = bindings.pango_layout_get_text(l);
+        self.scrolled_text = raw[0..text.len];
+        return l;
     }
 
     pub fn loadFonts(self: *FontBook, font_names: []const []const u8) !void {
@@ -101,6 +128,7 @@ pub const FontBook = struct {
         self.layout_font = self.current_font_desc;
         self.cached_metrics = null;
         self.clearMeasureCache();
+        self.clearScrolled();
         self.invalidateSized();
     }
 
