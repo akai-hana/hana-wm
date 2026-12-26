@@ -83,7 +83,7 @@ const FrameState = struct {
 
 const TitleScratch = struct { minimized: std.AutoHashMapUnmanaged(u32, void) = .{}, minimized_api: segmod.MinimizedApi = .{} };
 
-const Facts = struct { focus_rev: u32 = std.math.maxInt(u32), window_rev: u32 = std.math.maxInt(u32), layout_rev: u32 = std.math.maxInt(u32), fullscreen_rev: u32 = std.math.maxInt(u32) };
+const Facts = struct { focus_rev: u32 = std.math.maxInt(u32), window_rev: u32 = std.math.maxInt(u32), layout_rev: u32 = std.math.maxInt(u32), fullscreen_rev: u32 = std.math.maxInt(u32), drag_holds_bar: bool = false };
 pub const State = struct {
     win: WindowCtx,
     render: RenderCtx,
@@ -98,7 +98,9 @@ pub const State = struct {
     clock: Clock = .{},
     clicks: Clicks = .{},
     drag_segment: ?usize = null,
+    drag_inside_bar: bool = false,
     scroll_segment: ?usize = null,
+    syncDragVisibility: ?*const fn () void = null,
     frame: FrameState = .{},
     title_data: TitleScratch = .{},
     facts: Facts = .{},

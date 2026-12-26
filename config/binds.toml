@@ -95,10 +95,10 @@ Mod+I       = "xeyes"
 #     /home/akai/.local/bin/gamemoderun %command%
 # The absolute path is needed inside Steam's sandbox, where ~/.local/bin is
 # not on PATH.
-Mod+Z       = "gamemoderun prismlauncher"
+Mod+Z       = "prismlauncher"
 Mod+Shift+Z = "otd-daemon & gamemoderun osu!"
 # Mod+Shift+Z = "distrobox enter aur -- ~/Games/factorio-vanilla"
-Mod+X       = "distrobox enter debian-box -- ~/Games/t-client/DDNet"
+Mod+X       = "gamemoderun distrobox enter debian-box -- ~/Games/t-client/DDNet"
 Mod+Shift+X = "gamemoderun etterna"
 Mod+C       = "steam steam://rungameid/1229490"
 Mod+Shift+C = "steam"

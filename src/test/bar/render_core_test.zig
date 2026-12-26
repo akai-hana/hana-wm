@@ -890,6 +890,30 @@ test "compositor probe backoff doubles from the initial delay to the cap" {
     );
 }
 
+test "handleButtonMotion outside the bar cancels the drag" {
+    var fx = try Fixture.setup();
+    defer fx.teardown();
+    const s = fx.s;
+    renderFull(fx);
+
+    const id = segmod.segId("clock").?;
+    const b = render.recordedBound(s, id).?;
+    var press: xcb.xcb_button_press_event_t = std.mem.zeroes(xcb.xcb_button_press_event_t);
+    press.event_x = @intCast(b.x);
+    press.event_y = 0;
+    press.detail = masks.mouse_button_left;
+    input_events.handleButtonPress(&press);
+    try testing.expectEqual(id, s.drag_segment.?);
+    try testing.expect(s.drag_inside_bar);
+
+    var motion: xcb.xcb_motion_notify_event_t = std.mem.zeroes(xcb.xcb_motion_notify_event_t);
+    motion.event_x = @intCast(b.x);
+    motion.event_y = bar_h;
+    input_events.handleButtonMotion(&motion);
+    try testing.expect(s.drag_segment == null);
+    try testing.expect(!s.drag_inside_bar);
+}
+
 test "handleButtonRelease ignores non-left buttons during a left drag" {
     var fx = try Fixture.setup();
     defer fx.teardown();

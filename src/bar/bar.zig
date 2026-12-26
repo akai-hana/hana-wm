@@ -93,6 +93,7 @@ fn createBar(m: Metrics, y_pos: i16) !BarSetup {
     errdefer dc.deinit();
     log.info("Bar transparency: {s}", .{if (setup.has_argb) "enabled (ARGB)" else "disabled (opaque)"});
     const barState = try State.init(cs.alloc, cs.conn, setup.win_id, setup.colormap, cs.screen.width_in_pixels, height, dc, cs.config.bar);
+    barState.syncDragVisibility = syncDragVisibility;
     return .{ .setup = setup, .state = barState };
 }
 
@@ -240,7 +241,16 @@ fn hideBarForFullscreen() void {
     const s = gBar.state orelse return;
     if (!s.vis.shown) return;
     if (gBar.prompt_forced_visible) return;
+    if (s.drag_segment != null and s.drag_inside_bar) return;
     applyVisibility(s, false, false, false);
+}
+
+fn syncDragVisibility() void {
+    const s = gBar.state orelse return;
+    if (gBar.prompt_forced_visible) return;
+    const ws = query.getCurrentWorkspace() orelse 0;
+    applyVisibilityDecision(ws, false, false);
+    if (s.vis.shown and s.drag_segment != null and s.drag_inside_bar) raiseBar();
 }
 
 fn applyFullscreenVisibility(resize_parked: bool) void {
@@ -250,7 +260,8 @@ fn applyFullscreenVisibility(resize_parked: bool) void {
 fn applyVisibilityDecision(ws: u8, do_reconcile: bool, resize_parked: bool) void {
     const s = gBar.state orelse return;
     if (gBar.prompt_forced_visible) return;
-    const decision = visibility.desiredVisibility(pipeline.state(), ws, s.vis.preferred);
+    const drag_holds = s.drag_segment != null and s.drag_inside_bar;
+    const decision = visibility.desiredVisibilityWithDrag(pipeline.state(), ws, s.vis.preferred, drag_holds);
     if (decision.should_be_visible == s.vis.shown) return;
     applyVisibility(s, decision.should_be_visible, do_reconcile, resize_parked);
     log.info("Bar {s} for workspace {d} ({s})", .{ if (decision.should_be_visible) "shown" else "hidden", ws, @tagName(decision.reason) });
@@ -303,6 +314,11 @@ pub fn updateIfDirty() void {
     const fullscreen_rev = core.fullscreen.rev();
     if (s.facts.fullscreen_rev != fullscreen_rev) {
         s.facts.fullscreen_rev = fullscreen_rev;
+        applyFullscreenVisibility(false);
+    }
+    const drag_holds = s.drag_segment != null and s.drag_inside_bar;
+    if (s.facts.drag_holds_bar != drag_holds) {
+        s.facts.drag_holds_bar = drag_holds;
         applyFullscreenVisibility(false);
     }
     if (!s.vis.shown) return;

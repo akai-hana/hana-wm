@@ -1,18 +1,37 @@
 //! The bar's input event intake: expose/button handlers and click dispatch into segment hooks.
 
 const std = @import("std");
-const xcb = @import("core").xcb;
+const core = @import("core");
+const xcb = core.xcb;
+const pipeline = @import("pipeline");
+const query = @import("query");
 const window = @import("window");
 const focus = @import("focus");
 const masks = @import("masks");
 const title_geom = @import("geom");
 const contract = @import("bar.contract");
 const segmod = @import("segment");
+const visibility = @import("visibility");
 
 const state = @import("state");
 const render = @import("render");
 const State = state.State;
 const SegBound = state.SegBound;
+
+fn dragHoldsBar(s: *const State) bool {
+    return s.drag_segment != null and s.drag_inside_bar;
+}
+
+fn syncDragVisibility(s: *State) void {
+    if (s.syncDragVisibility) |sync| {
+        sync();
+        return;
+    }
+    if (state.gBar.prompt_forced_visible or !core.isModelReady()) return;
+    const ws = query.getCurrentWorkspace() orelse 0;
+    const decision = visibility.desiredVisibilityWithDrag(pipeline.state(), ws, s.vis.preferred, dragHoldsBar(s));
+    s.vis.shown = decision.should_be_visible;
+}
 
 pub fn titleIdBound(s: *State) ?SegBound {
     const center_id = state.title_id orelse return null;
@@ -71,6 +90,8 @@ pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t) void {
     const detail = event.detail;
     if (detail == masks.mouse_button_left) {
         s.drag_segment = id;
+        s.drag_inside_bar = visibility.withinBar(event.event_x, event.event_y, s.render.width, s.render.height);
+        syncDragVisibility(s);
         dispatchClick(s, id, x - h.x, true, false);
         return;
     }
@@ -99,6 +120,18 @@ pub fn handleButtonPress(event: *const xcb.xcb_button_press_event_t) void {
 pub fn handleButtonMotion(event: *const xcb.xcb_motion_notify_event_t) void {
     const s = state.gBar.state orelse return;
     const id = s.drag_segment orelse return;
+    const inside = visibility.withinBar(event.event_x, event.event_y, s.render.width, s.render.height);
+    if (!inside) {
+        s.drag_inside_bar = false;
+        s.drag_segment = null;
+        if (segmod.segmentAt(id).onDragEnd) |end| end(render.redrawInsideGrab);
+        syncDragVisibility(s);
+        return;
+    }
+    if (!s.drag_inside_bar) {
+        s.drag_inside_bar = true;
+        syncDragVisibility(s);
+    }
     if (!s.vis.shown) return;
     if (segmod.segmentAt(id).onDragMotion) |drag| {
         const tb = render.recordedBound(s, id) orelse return;
@@ -116,7 +149,9 @@ pub fn handleButtonRelease(event: *const xcb.xcb_button_release_event_t) void {
     const s = state.gBar.state orelse return;
     const id = s.drag_segment orelse return;
     s.drag_segment = null;
+    s.drag_inside_bar = false;
     if (segmod.segmentAt(id).onDragEnd) |end| end(render.redrawInsideGrab);
+    syncDragVisibility(s);
 }
 
 pub const TitleAction = enum { unminimize, minimize, focus };

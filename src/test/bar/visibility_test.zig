@@ -24,6 +24,15 @@ test "F03: shared-screen predicate has the expected 4-row truth table" {
     try testing.expect(!visibility.shouldBeVisible(true, true));
 }
 
+test "F03: drag bounds include only pixels inside the bar" {
+    try testing.expect(visibility.withinBar(0, 0, 480, 24));
+    try testing.expect(visibility.withinBar(479, 23, 480, 24));
+    try testing.expect(!visibility.withinBar(-1, 0, 480, 24));
+    try testing.expect(!visibility.withinBar(480, 0, 480, 24));
+    try testing.expect(!visibility.withinBar(0, -1, 480, 24));
+    try testing.expect(!visibility.withinBar(0, 24, 480, 24));
+}
+
 test "F03: fullscreen occupancy forces the bar hidden" {
     // The absent-module branch is comptime-pruned out of builds with the
     // fullscreen module, so the default tree exercises the LIVE branch below;
@@ -75,6 +84,15 @@ test "F03: fullscreen occupancy forces the bar hidden" {
 
     // The prompt override is not kept while the screen is claimed.
     try testing.expect(!visibility.keepPromptOverride(m, 0, true));
+
+    // A drag in flight keeps the bar up over the cover, but never overrides
+    // the user's own hide preference.
+    const dragged = visibility.desiredVisibilityWithDrag(m, 0, true, true);
+    try testing.expect(dragged.should_be_visible);
+    try testing.expectEqual(.drag_holds_bar, dragged.reason);
+    const dragged_hidden = visibility.desiredVisibilityWithDrag(m, 0, false, true);
+    try testing.expect(!dragged_hidden.should_be_visible);
+    try testing.expectEqual(.user_hidden, dragged_hidden.reason);
 
     // Releasing the claim restores the natural show decision.
     const rel = m.store.getPtr(1).?;
