@@ -101,7 +101,7 @@ Mod+Shift+Z = "otd-daemon & gamemoderun osu!"
 Mod+X       = "gamemoderun distrobox enter debian-box -- ~/Games/t-client/DDNet"
 Mod+Shift+X = "gamemoderun etterna"
 Mod+C       = "steam steam://rungameid/1229490"
-Mod+Shift+C = "steam"
+Mod+Shift+C = "steam"steam steam://rungameid/1229490
 
 # -- Media --
 Mod+V       = "pear-desktop"
